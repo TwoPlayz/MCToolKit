@@ -3148,6 +3148,7 @@ impl NbtTree {
         }
         let (mut copy, mut cut, mut paste, mut all) = (false, false, false, false);
         ui.input(|i| {
+            all |= crate::keys::in_input(i, crate::keys::Cmd::SelectAll);
             for e in &i.events {
                 match e {
                     egui::Event::Copy => copy = true,
@@ -3157,7 +3158,6 @@ impl NbtTree {
                         egui::Key::C if modifiers.command => copy = true,
                         egui::Key::X if modifiers.command => cut = true,
                         egui::Key::V if modifiers.command => paste = true,
-                        egui::Key::A if modifiers.command => all = true,
                         _ => {}
                     },
                     _ => {}
@@ -4609,7 +4609,7 @@ impl NbtTree {
             self.trades_screen(ui);
             return;
         }
-        if self.rename.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+        if self.rename.is_none() && ui.input_mut(|i| crate::keys::consume(i, crate::keys::Cmd::Find)) {
             self.finding = true;
             self.focus_find = true;
         }
@@ -4653,7 +4653,7 @@ impl NbtTree {
             }
         }
         if !self.read_only
-            && ui.input(|i| i.key_pressed(egui::Key::Delete))
+            && crate::keys::pressed(ui.ctx(), crate::keys::Cmd::Delete)
             && self.rename.is_none()
             && !self.typing()
         {

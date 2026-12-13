@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use crate::icons::{self, Icon};
+use crate::jobs::Job;
 use crate::settings::Settings;
 use crate::theme;
 use crate::widgets;
@@ -91,6 +92,37 @@ pub struct WorldPicker {
     selected: Option<usize>,
     browsed: Option<Entry>,
     error: Option<String>,
+    /// The file window being shown, and what was chosen in it once it closes.
+    browsing: Option<Job<Option<PathBuf>>>,
+}
+
+/// What a Browse button asks the file window for.
+struct Ask {
+    title: String,
+    /// The kind of file offered; none for a folder.
+    filter: Option<(String, Vec<String>)>,
+}
+
+impl Ask {
+    fn folder(title: &str) -> Ask {
+        Ask { title: title.into(), filter: None }
+    }
+
+    fn file(title: &str, name: &str, extensions: &[&str]) -> Ask {
+        Ask { title: title.into(), filter: Some((name.into(), extensions.iter().map(|e| e.to_string()).collect())) }
+    }
+
+    /// Shows the window (until it is closed), starting in `start`.
+    fn run(self, start: Option<PathBuf>) -> Option<PathBuf> {
+        let mut d = rfd::FileDialog::new().set_title(self.title);
+        if let Some(p) = start {
+            d = d.set_directory(p);
+        }
+        match self.filter {
+            Some((name, extensions)) => d.add_filter(name, &extensions).pick_file(),
+            None => d.pick_folder(),
+        }
+    }
 }
 
 fn mtime(path: &Path) -> i64 {
@@ -401,8 +433,22 @@ fn scan_console(dir: &Path, edition: UiEdition, out: &mut Vec<PathBuf>) {
 }
 
 impl WorldPicker {
+    /// Takes what was chosen with a Browse button.
+    fn browsed_to(&mut self, picked: Option<PathBuf>, settings: &mut Settings) {
+        let Some(p) = picked else { return };
+        settings.visited(&p);
+        match describe(&p, self.edition) {
+            Some(e) => {
+                self.browsed = Some(e);
+                self.error = None;
+            }
+            None => self.error = Some(format!("That is not a {} world.", self.edition.label())),
+        }
+    }
+
     pub fn new(edition: UiEdition) -> Self {
         WorldPicker {
+            browsing: None,
             edition,
             entries: Vec::new(),
             by_name: false,
@@ -695,64 +741,32 @@ impl WorldPicker {
                 ui.add_space(8.0);
                 // Java worlds are folders, Bedrock worlds folders or .mcworld files, and
                 // console saves single files; each dialog only offers that kind.
-                let mut picked = None;
+                let mut ask: Option<Ask> = None;
+                // One file window at a time: a click while one is still coming up is not a
+                // second window, whose opening would look like the choice being ignored.
+                let free = self.browsing.is_none();
                 let label = self.edition.label();
+                let button = |ui: &mut egui::Ui, icon, text| widgets::button(ui, Some(icon), text, 200.0, free).clicked();
                 match self.edition {
                     UiEdition::Java => {
-                        if widgets::button(
-                            ui,
-                            Some(Icon::Folder),
-                            "Browse for a World...",
-                            200.0,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            picked = settings.dialog("Select Java World Folder").pick_folder();
+                        if button(ui, Icon::Folder, "Browse for a World...") {
+                            ask = Some(Ask::folder("Select Java World Folder"));
                         }
                     }
                     UiEdition::Bedrock => {
                         ui.horizontal(|ui| {
                             ui.add_space((ui.available_width() - 416.0) / 2.0);
-                            if widgets::button(
-                                ui,
-                                Some(Icon::Folder),
-                                "Browse for a Folder...",
-                                200.0,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                picked =
-                                    settings.dialog("Select Bedrock World Folder").pick_folder();
+                            if button(ui, Icon::Folder, "Browse for a Folder...") {
+                                ask = Some(Ask::folder("Select Bedrock World Folder"));
                             }
                             ui.add_space(8.0);
-                            if widgets::button(
-                                ui,
-                                Some(Icon::File),
-                                "Browse for a World File...",
-                                200.0,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                picked = settings
-                                    .dialog("Select Bedrock World File")
-                                    .add_filter("Bedrock World (*.mcworld)", &["mcworld"])
-                                    .pick_file();
+                            if button(ui, Icon::File, "Browse for a World File...") {
+                                ask = Some(Ask::file("Select Bedrock World File", "Bedrock World (*.mcworld)", &["mcworld"]));
                             }
                         });
                     }
                     console => {
-                        if widgets::button(
-                            ui,
-                            Some(Icon::File),
-                            "Browse for a World...",
-                            200.0,
-                            true,
-                        )
-                        .clicked()
-                        {
+                        if button(ui, Icon::File, "Browse for a World...") {
                             let (name, exts): (&str, &[&str]) = match console {
                                 UiEdition::Xbox360 => {
                                     ("Xbox 360 Save (*.dat, *.bin)", &["dat", "bin"])
@@ -765,27 +779,22 @@ impl WorldPicker {
                                 }
                                 _ => ("Wii U Save (*.ext, *.wii)", &["ext", "wii"]),
                             };
-                            picked = settings
-                                .dialog(&format!("Select {label} World File"))
-                                .add_filter(name, exts)
-                                .pick_file();
+                            ask = Some(Ask::file(&format!("Select {label} World File"), name, exts));
                         }
                     }
                 }
-                {
-                    if let Some(p) = picked {
-                        settings.visited(&p);
-                        match describe(&p, self.edition) {
-                            Some(e) => {
-                                self.browsed = Some(e);
-                                self.error = None;
-                            }
-                            None => {
-                                self.error =
-                                    Some(format!("That is not a {} world.", self.edition.label()))
-                            }
-                        }
+                if let Some(ask) = ask {
+                    let start = settings.remember_dirs.then(|| settings.last_dir.clone()).flatten().filter(|p| p.is_dir());
+                    // (macOS only allows a file window from the main thread.)
+                    if cfg!(target_os = "macos") {
+                        self.browsed_to(ask.run(start), settings);
+                    } else {
+                        self.browsing = Some(Job::spawn("File window", ctx, move || Ok(ask.run(start))));
                     }
+                }
+                if let Some(picked) = self.browsing.as_ref().and_then(Job::take) {
+                    self.browsing = None;
+                    self.browsed_to(picked.ok().flatten(), settings);
                 }
                 if let Some(e) = &self.error {
                     ui.add_space(4.0);

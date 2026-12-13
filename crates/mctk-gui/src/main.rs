@@ -35,6 +35,7 @@ mod item_picker;
 mod editor;
 mod icons;
 mod jobs;
+mod keys;
 mod map_view;
 mod mapping_update;
 mod nbt_view;
@@ -88,6 +89,8 @@ struct App {
     editor: editor::EditorPage,
     converter: converter::ConverterPage,
     picker: Option<(WorldPicker, Purpose)>,
+    /// The list of keyboard shortcuts is showing.
+    keys_sheet: bool,
     log: Vec<String>,
     /// The messages in the corner for the pages other than the NBT editor (which has its own).
     toasts: toasts::Toasts,
@@ -148,6 +151,7 @@ impl App {
             settings,
             editor: Default::default(),
             picker: None,
+            keys_sheet: false,
             log: vec![format!("MCToolKit {} started", env!("CARGO_PKG_VERSION"))],
             last_statuses: Default::default(),
             toasts: Default::default(),
@@ -629,6 +633,21 @@ impl eframe::App for App {
         if over_button {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        // (A key being chosen is given up on leaving Settings.)
+        if !matches!(self.page, Some(Page::Settings)) {
+            keys::stop_capture(ctx);
+        }
+        // The shortcut sheet: its key opens and closes it, Esc closes it.
+        if !ctx.wants_keyboard_input() && !keys::capturing(ctx) {
+            if keys::pressed(ctx, keys::Cmd::Help) {
+                self.keys_sheet = !self.keys_sheet;
+            } else if self.keys_sheet && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.keys_sheet = false;
+            }
+        }
+        if self.keys_sheet && keys::sheet(ctx, &mut self.keys_sheet) {
+            self.page = Some(Page::Settings);
+        }
         // Each page has its own accent color for highlights, buttons and switches.
         let accent = match self.page {
             Some(Page::Editor) => theme::Accent::Green,
@@ -646,8 +665,9 @@ impl eframe::App for App {
         if light != theme::is_light() {
             theme::set_light(ctx, light);
         }
-        if self.zoom != self.settings.zoom() {
-            self.zoom = self.settings.zoom();
+        // (The app is drawn at one size.)
+        if self.zoom != 1.0 {
+            self.zoom = 1.0;
             ctx.set_zoom_factor(self.zoom);
         }
         // Closing with unsaved changes in a world: not yet, first ask (from the taskbar too, so

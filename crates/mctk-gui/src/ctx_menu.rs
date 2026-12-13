@@ -450,6 +450,12 @@ pub fn dropdown(ui: &Ui, resp: &Response, content: impl FnOnce(&mut Ui, &mut Cx)
     menu_from(ui, resp, at, content);
 }
 
+/// [`dropdown`], opened too when `open` (by the key of its button).
+pub fn dropdown_or(ui: &Ui, resp: &Response, open: bool, content: impl FnOnce(&mut Ui, &mut Cx)) {
+    let at = (open || resp.clicked()).then(|| resp.rect.left_bottom() + vec2(0.0, 4.0));
+    menu_from(ui, resp, at, content);
+}
+
 fn menu_from(ui: &Ui, resp: &Response, open_at: Option<Pos2>, content: impl FnOnce(&mut Ui, &mut Cx)) {
     let ctx = ui.ctx().clone();
     let state = Id::new("mctk-ctx-menu");

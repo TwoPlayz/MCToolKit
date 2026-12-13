@@ -6,7 +6,6 @@ use eframe::egui::{self, Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, Ui, 
 use mctk_anvil::ChunkPos;
 use mctk_prune::{Comparison, Layer, Selection};
 
-use crate::editor::LEFT_PANEL;
 use crate::icons::{self, Icon};
 use crate::jobs::Job;
 use crate::map_view::MapFrame;
@@ -621,7 +620,12 @@ impl PruneTools {
         let tall = panel.height() >= 760.0;
         let (bh, icon_size, named) = if tall { (54.0, 22.0, true) } else { (38.0, 22.0, false) };
         let per_row = tools.len();
-        let w = (LEFT_PANEL - 12.0 - 4.0 * (per_row as f32 - 1.0)) / per_row as f32;
+        let w = (panel.width() - 4.0 * (per_row as f32 - 1.0)) / per_row as f32;
+        // The shapes, and Normal or Inverted, on one raised box (the panel is as dark as the
+        // switch's own track, which would not show on it).
+        ui.add_space(4.0);
+        let group = ui.painter().add(egui::Shape::Noop);
+        let start = ui.cursor().left_top();
         for row in tools.chunks(per_row) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -724,12 +728,14 @@ impl PruneTools {
             ui,
             &mut mode,
             &["Normal", "Inverted"],
-            LEFT_PANEL - 12.0,
+            panel.width(),
             true,
         ) {
             self.inverted = mode == 1;
         }
-        ui.add_space(8.0);
+        let around = Rect::from_min_max(start, pos2(start.x + panel.width(), ui.min_rect().bottom())).expand(4.0);
+        ui.painter().set(group, egui::Shape::rect_filled(around, theme::radius(6), theme::bg()));
+        ui.add_space(12.0);
         let prune_h = if tall { 46.0 } else { 36.0 };
         let list_h = (ui.available_height() - prune_h - 24.0).max(0.0);
         egui::ScrollArea::vertical()
@@ -846,8 +852,8 @@ impl PruneTools {
             });
         // The Prune button at the panel's foot.
         let r = Rect::from_min_size(
-            pos2(panel.left() + 6.0, panel.bottom() - prune_h - 8.0),
-            vec2(LEFT_PANEL - 12.0, prune_h),
+            pos2(panel.left(), panel.bottom() - prune_h - 8.0),
+            vec2(panel.width(), prune_h),
         );
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
         let enabled = !self.layers.is_empty();

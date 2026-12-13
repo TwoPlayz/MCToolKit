@@ -495,7 +495,19 @@ impl EditorPage {
         };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         if ws.show_explorer {
+            // The view's options are the app's: taken from the settings, and saved when changed.
+            if ws.map.options_seen.as_ref() != Some(&settings.view) {
+                ws.map.set_view_options(&settings.view);
+                ws.map.options_seen = Some(settings.view.clone());
+            }
+            let before = ws.map.view_options();
             crate::explorer_ui::show(&mut child, ws, &mut self.status, &mut self.prune);
+            let after = ws.map.view_options();
+            if after != before {
+                settings.view = after;
+                settings.save();
+                ws.map.options_seen = Some(settings.view.clone());
+            }
         } else {
             tabs(&mut child, ws, full_precision, settings, &mut self.status);
         }
@@ -730,11 +742,10 @@ impl EditorPage {
         let (mut undo, mut redo) = (false, false);
         let idle = !typing && !self.confirm_save && !self.confirm_close && self.notice.is_none();
         if idle {
-            use egui::{Key, Modifiers};
+            use crate::keys::{Cmd, consume};
             ui.input_mut(|i| {
-                redo |= i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                    || i.consume_key(Modifiers::COMMAND, Key::Y);
-                undo |= i.consume_key(Modifiers::COMMAND, Key::Z);
+                redo |= consume(i, Cmd::RedoToo) || consume(i, Cmd::Redo);
+                undo |= consume(i, Cmd::Undo);
             });
         }
         if undo || redo {
@@ -851,62 +862,6 @@ impl EditorPage {
             ws.show_explorer = true;
         }
         ui.add_space(6.0);
-        // In the World Explorer's Prune tab the Pruner's tools take the files' place: shapes drawn on the
-        // map pick chunks, and Prune deletes them (one step to undo, written on Save).
-        if ws.show_explorer && ws.map.task == crate::map_view::Task::Prune {
-            let bedrock = ws.edition == UiEdition::Bedrock;
-            self.prune.read_chunks(ui.ctx(), ws);
-            // Only on the flat map (zoomed out past Top-down): zoomed in, the clicks are the
-            // block tools', so the Prune tools are grayed out.
-            // Bedrock only: the database written again, compacted, when the world is saved.
-            if bedrock {
-                ui.checkbox(&mut ws.optimize_on_save, "Optimize on Save").on_hover_text(
-                    "When the world is saved, write its database again compacted, giving back the space the game leaves behind when it deletes things (can take a while for a big world)",
-                );
-                ui.add_space(4.0);
-            }
-            let flat = !ws.map.shows_blocks();
-            if !flat {
-                self.prune.drop_tool();
-                ui.label(egui::RichText::new("Zoom out to the map to prune chunks").size(12.5).color(theme::text_muted()));
-                ui.add_space(4.0);
-            }
-            let pressed = ui
-                .scope(|ui| {
-                    if !flat {
-                        ui.disable();
-                        ui.multiply_opacity(0.4);
-                    }
-                    self.prune.tool_panel(ui, panel, bedrock)
-                })
-                .inner;
-            if pressed && flat {
-                match self.prune.picked_chunks(bedrock) {
-                    None => self.status = "Still reading the world's chunks; try again in a moment".into(),
-                    Some(v) if v.is_empty() => self.status = "Draw a shape over the chunks to delete first".into(),
-                    Some(v) => {
-                        let n = v.len();
-                        let picked = std::mem::replace(&mut ws.map.selected, v);
-                        match ws.run_edit(crate::workspace::EditTool::DeleteChunks) {
-                            Ok(_) => {
-                                self.status = format!("Pruned {n} chunk{} (Ctrl+Z undoes it; Save writes it)", if n == 1 { "" } else { "s" });
-                                self.prune.clear_layers();
-                                ws.map.selected.clear();
-                            }
-                            Err(e) => {
-                                ws.map.selected = picked;
-                                self.status = e;
-                            }
-                        }
-                    }
-                }
-            }
-            let note = self.prune.take_status();
-            if !note.is_empty() {
-                self.status = note;
-            }
-            return;
-        }
         // The rows drawn last frame are what a range or drag selection works from.
         ws.file_rows_prev = std::mem::take(&mut ws.file_rows);
         ws.entry_rows_prev = std::mem::take(&mut ws.entry_rows);
@@ -1768,8 +1723,8 @@ fn sidebar_shortcuts(ui: &Ui, ws: &mut Workspace) {
         if ws.selected_entry.is_some() || !ws.selected_entries.is_empty() {
             let (delete, all) = ui.input(|i| {
                 (
-                    i.key_pressed(egui::Key::Delete),
-                    i.modifiers.command && i.key_pressed(egui::Key::A),
+                    crate::keys::in_input(i, crate::keys::Cmd::Delete),
+                    crate::keys::in_input(i, crate::keys::Cmd::SelectAll),
                 )
             });
             if all {
@@ -1785,8 +1740,18 @@ fn sidebar_shortcuts(ui: &Ui, ws: &mut Workspace) {
         }
         return;
     };
+    // (With the World Explorer open and something to copy or paste there, the clipboard is its.)
+    if ws.show_explorer && ui.input(|i| i.events.iter().any(|e| match e {
+        egui::Event::Copy | egui::Event::Cut => ws.map.sel_box.is_some(),
+        egui::Event::Paste(_) => ws.map.clipboard.is_some(),
+        _ => false,
+    })) {
+        return;
+    }
     let (mut copy, mut cut, mut paste, mut delete, mut all) = (false, false, false, false, false);
     ui.input(|i| {
+        delete |= crate::keys::in_input(i, crate::keys::Cmd::Delete);
+        all |= crate::keys::in_input(i, crate::keys::Cmd::SelectAll);
         for e in &i.events {
             match e {
                 egui::Event::Copy => copy = true,
@@ -1796,8 +1761,6 @@ fn sidebar_shortcuts(ui: &Ui, ws: &mut Workspace) {
                     egui::Key::C if modifiers.command => copy = true,
                     egui::Key::X if modifiers.command => cut = true,
                     egui::Key::V if modifiers.command => paste = true,
-                    egui::Key::A if modifiers.command => all = true,
-                    egui::Key::Delete => delete = true,
                     _ => {}
                 },
                 _ => {}

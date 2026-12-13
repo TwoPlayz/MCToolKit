@@ -17,8 +17,6 @@ pub struct Settings {
     pub remember_position: bool,
     /// Outer window position and size.
     pub window: Option<[f32; 4]>,
-    /// 0..=4 → 100 %, 125 %, 150 %, 175 %, 200 %.
-    pub scale: usize,
     pub remember_dirs: bool,
     pub last_dir: Option<PathBuf>,
     pub java_worlds: String,
@@ -37,6 +35,10 @@ pub struct Settings {
     pub conversion: [i64; 6],
     /// Look for a newer release on GitHub when the app starts.
     pub check_updates: bool,
+    /// The World Explorer's view options (chunk grid, overview...), as last left.
+    pub view: Vec<(String, i64)>,
+    /// Keyboard shortcuts changed from the ones they start on (name, keys).
+    pub keys: Vec<(String, String)>,
 }
 
 pub(crate) fn app_dir() -> PathBuf {
@@ -93,7 +95,6 @@ impl Default for Settings {
             theme: 0,
             remember_position: true,
             window: None,
-            scale: 0,
             remember_dirs: true,
             last_dir: None,
             java_worlds: java,
@@ -109,6 +110,8 @@ impl Default for Settings {
             remember_conversion_options: true,
             conversion: [1, 1, 1, 1, 0, 0],
             check_updates: true,
+            view: Vec::new(),
+            keys: Vec::new(),
         }
     }
 }
@@ -146,7 +149,6 @@ impl Settings {
                 .collect();
             (f.len() == 4).then(|| [f[0], f[1], f[2], f[3]])
         });
-        s.scale = v.get("scale").and_then(Value::as_u64).unwrap_or(0).min(4) as usize;
         s.remember_dirs = b("remember_dirs", s.remember_dirs);
         s.last_dir = v.get("last_dir").and_then(Value::as_str).map(PathBuf::from);
         s.java_worlds = st("java_worlds", &s.java_worlds);
@@ -156,6 +158,13 @@ impl Settings {
         s.ps3_worlds = st("ps3_worlds", &s.ps3_worlds);
         s.working_dir = st("working_dir", &s.working_dir);
         s.check_updates = b("check_updates", s.check_updates);
+        if let Some(o) = v.get("keys").and_then(Value::as_object) {
+            s.keys = o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect();
+        }
+        crate::keys::apply(&s.keys);
+        if let Some(o) = v.get("view").and_then(Value::as_object) {
+            s.view = o.iter().filter_map(|(k, v)| v.as_i64().map(|v| (k.clone(), v))).collect();
+        }
         s.show_log = b("show_log", s.show_log);
         s.hide_messages = b("hide_messages", s.hide_messages);
         s.log_right = b("log_right", s.log_right);
@@ -176,7 +185,6 @@ impl Settings {
             "theme": self.theme,
             "remember_position": self.remember_position,
             "window": self.window,
-            "scale": self.scale,
             "remember_dirs": self.remember_dirs,
             "last_dir": self.last_dir.as_ref().map(|p| p.display().to_string()),
             "java_worlds": self.java_worlds,
@@ -186,6 +194,8 @@ impl Settings {
             "ps3_worlds": self.ps3_worlds,
             "working_dir": self.working_dir,
             "check_updates": self.check_updates,
+            "view": self.view.iter().cloned().map(|(k, v)| (k, Value::from(v))).collect::<serde_json::Map<String, Value>>(),
+            "keys": self.keys.iter().cloned().map(|(k, v)| (k, Value::String(v))).collect::<serde_json::Map<String, Value>>(),
             "show_log": self.show_log,
             "hide_messages": self.hide_messages,
             "log_right": self.log_right,
@@ -198,10 +208,6 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
-    }
-
-    pub fn zoom(&self) -> f32 {
-        [1.0, 1.25, 1.5, 1.75, 2.0][self.scale.min(4)]
     }
 
     pub fn working_dir(&self) -> PathBuf {
@@ -443,10 +449,6 @@ pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
             ui.add_space(26.0);
             widgets::toggle_bold(ui, &mut settings.remember_position, "Remember Application Position");
             describe(ui, "Open the application at the same position that it was closed.");
-            titled(ui, "Scale Factor", "Make the application appear larger. The NBT tree is not affected: it has its own scale in the tag bar.");
-            ui.add_space(-12.0);
-            widgets::segmented(ui, &mut settings.scale, &["100% (Normal)", "125%", "150%", "175%", "200%"], 0.0, true);
-            ui.add_space(26.0);
             widgets::toggle_bold(ui, &mut settings.remember_dirs, "Remember Previously Visited Directories");
             describe(ui, "Open browse dialog windows at the previously visited directories.");
             folder_row(ui, settings, 0, "Java Worlds Folder", "The directory the world selection dialog uses to search for installed Java worlds.");
@@ -485,6 +487,12 @@ pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
             heading(ui, "Converter");
             widgets::toggle_bold(ui, &mut settings.remember_conversion_options, "Remember Conversion Options");
             describe(ui, "Remembers the conversion options for the next time a world is converted. The converter never modifies the input world, so it is not copied first.");
+            ui.separator();
+
+            // (Long, so folded away until wanted.)
+            egui::CollapsingHeader::new(RichText::new("Keyboard Shortcuts").font(theme::bold(26.0)).color(theme::strong())).id_salt("settings-keys").show(ui, |ui| {
+                crate::keys::settings_ui(ui, &mut settings.keys);
+            });
             ui.separator();
 
             heading(ui, "Community");

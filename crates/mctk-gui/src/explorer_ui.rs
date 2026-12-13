@@ -1,17 +1,13 @@
-//! The World Explorer's toolbars, in two layouts the user is choosing between:
-//!
-//! - **Strip**: a column of tool icons down the left of the view, and one bar on top with
-//!   the block and the settings of what is being done (the selection's height, the brush's size,
-//!   the paste's turn...).
-//! - **Grouped**: small toolbars on top (select, blocks, clipboard, file, history) that wrap to
-//!   more rows and drop their names when short of room, with the same settings bar under them.
-//!
-//! Both run the same actions and show the same settings (see [`context_row`]).
+//! The World Explorer's frame around the map, laid out as an editor: the tabs on top, a rail of
+//! tools down the left, the settings of what is being done in a panel on the right (see
+//! [`context_row`]) and a status bar along the bottom. The Prune tab's shapes are in the same
+//! panel.
 
 use eframe::egui::{self, Rect, Ui, Vec2, pos2, vec2};
 
 use crate::ctx_menu;
 use crate::icons::Icon;
+use crate::keys::Cmd;
 use crate::theme;
 use crate::widgets;
 use crate::map_view::Task;
@@ -66,23 +62,12 @@ fn button(ui: &mut Ui, icon: Icon, text: &str, enabled: bool, on: bool, tip: &st
     resp
 }
 
-/// How wide a toolbar button is (as [`button`] draws it).
-fn button_width(ui: &Ui, text: &str) -> f32 {
-    let k = theme::ui_scale();
-    if text.is_empty() {
-        return 36.0 * k;
-    }
-    let w = ui.painter().layout_no_wrap(text.to_string(), theme::regular(14.0 * k), theme::text()).size().x;
-    w + 26.0 * k + 24.0 * k
-}
-
-/// One button of a toolbar: what it does, its icon, its name (long and short), whether it can
+/// One button of the rail: what it does, its icon, its name, whether it can
 /// be used, whether it is lit, its tooltip.
 struct Tool {
     act: Act,
     icon: Icon,
-    long: &'static str,
-    short: &'static str,
+    name: &'static str,
     enabled: bool,
     on: bool,
     tip: &'static str,
@@ -91,8 +76,8 @@ struct Tool {
 fn tools(ws: &Workspace) -> Vec<Vec<Tool>> {
     let boxed = ws.map.sel_box.is_some();
     let m = mode(ws);
-    let t = |act: Act, icon, long, short, enabled, tip| Tool { on: act == m, act, icon, long, short, enabled, tip };
-    let open = t(Act::OpenChunks, Icon::Folder, "Open Chunks", "Open", !ws.map.selected.is_empty(), "Open the selected chunks' data in tabs");
+    let t = |act: Act, icon, name, enabled, tip| Tool { on: act == m, act, icon, name, enabled, tip };
+    let open = t(Act::OpenChunks, Icon::Folder, "Open Chunks", !ws.map.selected.is_empty(), "Open the selected chunks' data in tabs");
     // On the flat map only chunks are picked: the block tools come with the blocks (Top-down,
     // 3D).
     // (Prune has its own tools, on the left, and picks no chunks by clicking.)
@@ -103,36 +88,66 @@ fn tools(ws: &Workspace) -> Vec<Vec<Tool>> {
         return vec![vec![open]];
     }
     vec![
-        vec![open, t(Act::Import, Icon::File, "Schematic\u{2026}", "Schematic", true, "Import a schematic to paste, or export the selection as one")],
+        vec![open, t(Act::Import, Icon::File, "Schematic\u{2026}", true, "Import a schematic to paste, or export the selection as one")],
         vec![
-            t(Act::Select, Icon::Pointer, "Select", "Select", true, "Select: click a block, plant or mob in 3D (Shift+click adds blocks); Esc clears"),
-            t(Act::BoxSelect, Icon::ShapeBox, "Box Select", "Box", true, "Box Select: click the first block, move for width and length and click, then move for the height and click (on the flat map: two corners, or Shift+drag)"),
+            t(Act::Select, Icon::Pointer, "Select", true, "Select: click a block, plant or mob in 3D (Shift+click adds blocks); Esc clears"),
+            t(Act::BoxSelect, Icon::ShapeBox, "Box Select", true, "Box Select: click the first block, move for width and length and click, then move for the height and click (on the flat map: two corners, or Shift+drag)"),
         ],
         vec![
-            t(Act::Fill, Icon::Plus, "Fill", "Fill", boxed, "Fill the selection with the block"),
-            t(Act::Replace(String::new()), Icon::Refresh, "Replace\u{2026}", "Replace", boxed, "Replace: pick one of the blocks in the selection to turn into the block chosen below (stairs keep facing the same way...)"),
-            t(Act::Place, Icon::Place, "Place", "Place", true, "Place one block, mob or item: choose which, then click a block to put it on top (mobs and items in Java worlds); Esc stops"),
-            t(Act::Brush, Icon::Rename, "Brush", "Brush", true, "Paint a ball or cube of the block by clicking (Alt+drag paints along); Esc stops"),
-            t(Act::Biome, Icon::Biome, "Biome", "Biome", true, "Paint a biome by clicking: the game keeps biomes in cells of 4 x 4 x 4 blocks, so whole cells are painted; choose the biome, the size and the heights (Alt+drag paints along); Esc stops"),
-            t(Act::DeleteEntities, Icon::MobRemove, "Delete Entities", "Entities", boxed, "Remove the mobs, items, minecarts, frames... in the selection"),
-            t(Act::Cloud, Icon::Particles, "Potion Cloud", "Cloud", ws.edition == crate::world_picker::UiEdition::Java, "Place a lingering potion cloud: choose its size, effects, strength, time and whether its particles show; click a block to put it there (Java worlds); Esc stops"),
+            t(Act::Fill, Icon::Plus, "Fill", boxed, "Fill the selection with the block"),
+            t(Act::Replace(String::new()), Icon::Refresh, "Replace\u{2026}", boxed, "Replace: pick one of the blocks in the selection to turn into the block chosen below (stairs keep facing the same way...)"),
+            t(Act::Place, Icon::Place, "Place", true, "Place one block, mob or item: choose which, then click a block to put it on top (mobs and items in Java worlds); Esc stops"),
+            t(Act::Brush, Icon::Rename, "Brush", true, "Paint a ball or cube of the block by clicking (Alt+drag paints along); Esc stops"),
+            t(Act::Biome, Icon::Biome, "Biome", true, "Paint a biome by clicking: the game keeps biomes in cells of 4 x 4 x 4 blocks, so whole cells are painted; choose the biome, the size and the heights (Alt+drag paints along); Esc stops"),
+            t(Act::DeleteEntities, Icon::MobRemove, "Delete Entities", boxed, "Remove the mobs, items, minecarts, frames... in the selection"),
+            t(Act::Cloud, Icon::Particles, "Potion Cloud", ws.edition == crate::world_picker::UiEdition::Java, "Place a lingering potion cloud: choose its size, effects, strength, time and whether its particles show; click a block to put it there (Java worlds); Esc stops"),
         ],
         vec![
-            t(Act::Copy, Icon::Copy, "Copy", "Copy", boxed, "Copy the selection (blocks, chest contents, mobs...)"),
-            t(Act::Cut, Icon::Cut, "Cut", "Cut", boxed, "Copy the selection, then clear it"),
-            t(Act::Paste, Icon::Paste, "Paste", "Paste", ws.map.clipboard.is_some(), "Place the copy: it follows the pointer, click to paste; R turns, M mirrors, arrows and Page Up/Down nudge, Esc stops"),
+            t(Act::Copy, Icon::Copy, "Copy", boxed, "Copy the selection (blocks, chest contents, mobs...)"),
+            t(Act::Cut, Icon::Cut, "Cut", boxed, "Copy the selection, then clear it"),
+            t(Act::Paste, Icon::Paste, "Paste", ws.map.clipboard.is_some(), "Place the copy: it follows the pointer, click to paste; R turns, M mirrors, arrows and Page Up/Down nudge, Esc stops"),
         ],
     ]
 }
-/// Draws a tool (with its menu for Replace and Schematic); gives what it asks for.
-fn tool_ui(ui: &mut Ui, ws: &Workspace, tool: &Tool, text: &str) -> Option<Act> {
-    let resp = button(ui, tool.icon, text, tool.enabled, tool.on, tool.tip);
+/// The key of a tool's button.
+fn tool_key(act: &Act) -> Option<Cmd> {
+    Some(match act {
+        Act::Select => Cmd::ToolSelect,
+        Act::BoxSelect => Cmd::ToolBox,
+        Act::Fill => Cmd::ToolFill,
+        Act::Replace(_) => Cmd::ToolReplace,
+        Act::Place => Cmd::ToolPlace,
+        Act::Brush => Cmd::ToolBrush,
+        Act::Biome => Cmd::ToolBiome,
+        Act::DeleteEntities => Cmd::ToolEntities,
+        Act::Cloud => Cmd::ToolCloud,
+        Act::Import => Cmd::ToolSchematic,
+        Act::OpenChunks => Cmd::ToolOpen,
+        _ => return None,
+    })
+}
+
+/// Draws a tool (with its menu for Replace and Schematic, opened too by `open`, its key); gives
+/// what it asks for.
+fn tool_ui(ui: &mut Ui, ws: &Workspace, tool: &Tool, open: bool) -> Option<Act> {
+    let key = tool_key(&tool.act).map(crate::keys::label).or_else(|| match tool.act {
+        Act::Copy => Some("Ctrl+C".into()),
+        Act::Cut => Some("Ctrl+X".into()),
+        Act::Paste => Some("Ctrl+V".into()),
+        _ => None,
+    }).filter(|k| !k.is_empty());
+    let tip = key.as_ref().map_or_else(|| tool.tip.to_string(), |k| format!("{} ({k})", tool.tip));
+    let resp = button(ui, tool.icon, "", tool.enabled, tool.on, &tip);
+    // A one-letter key is shown in the button's corner.
+    if let Some(k) = key.filter(|k| k.chars().count() == 1) {
+        ui.painter().text(resp.rect.right_bottom() - vec2(3.0, 1.0), egui::Align2::RIGHT_BOTTOM, k, theme::regular(9.5 * theme::ui_scale()), theme::text_muted());
+    }
     match &tool.act {
         Act::Replace(_) => {
             // The blocks in the selection (most first): the one clicked becomes the block chosen.
             let mut from = None;
             if tool.enabled {
-                ctx_menu::dropdown(ui, &resp, |ui, _| {
+                ctx_menu::dropdown_or(ui, &resp, open, |ui, _| {
                     ctx_menu::widen(ui, 280.0);
                     let into = crate::item_picker::display_name(&ws.map.block.name);
                     ui.label(egui::RichText::new(format!("Turn which block into {into}?")).color(theme::text_muted()));
@@ -153,7 +168,7 @@ fn tool_ui(ui: &mut Ui, ws: &Workspace, tool: &Tool, text: &str) -> Option<Act> 
         }
         Act::Import => {
             let (mut import, mut export) = (false, false);
-            ctx_menu::dropdown(ui, &resp, |ui, _| {
+            ctx_menu::dropdown_or(ui, &resp, open && tool.enabled, |ui, _| {
                 ctx_menu::widen(ui, 330.0);
                 import = ctx_menu::item(ui, Icon::File, "Import\u{2026}", ".schem .nbt .mcstructure .schematic", true);
                 export = ctx_menu::item(ui, Icon::Save, "Export Selection\u{2026}", "", ws.map.sel_box.is_some());
@@ -407,18 +422,22 @@ fn biome_row(ui: &mut Ui, biome: &mut crate::map_view::BiomeBrush, here: Option<
     }
     if roomy {
         let here = here.map_or_else(|| "-".to_string(), crate::item_picker::display_name);
+        ui.end_row();
         muted(ui, format!("Here: {here}"));
     }
-    ui.separator();
+    ui.end_row();
+    muted(ui, "Size (cells of 4 blocks)");
+    ui.end_row();
     // The size in cells of 4 blocks, along each way: x, y (height) and z.
     for (i, name) in ["X", "Y", "Z"].into_iter().enumerate() {
         muted(ui, name);
         let max = if i == 1 { 96 } else { 64 };
         let tip = format!("How many cells of 4 blocks the brush is along {}", ["x", "y (height)", "z"][i]);
-        if ui.add(egui::DragValue::new(&mut biome.size[i]).range(1..=max).suffix(" cells")).on_hover_text(tip).changed() && i == 1 {
+        if ui.add(egui::DragValue::new(&mut biome.size[i]).range(1..=max)).on_hover_text(tip).changed() && i == 1 {
             biome.full = false;
         }
     }
+    ui.end_row();
     if ui.selectable_label(biome.full, "Full height").on_hover_text("Every height: from the bottom of the world to the top (the Y size follows)").clicked() {
         biome.full = !biome.full;
         if biome.full {
@@ -426,12 +445,9 @@ fn biome_row(ui: &mut Ui, biome: &mut crate::map_view::BiomeBrush, here: Option<
         } else {
             biome.size[1] = 1;
         }
-    }    ui.separator();
+    }
     if button(ui, Icon::Check, "", true, false, "Done (Esc)").clicked() {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("biome-done"), true));
-    }
-    if roomy {
-        muted(ui, "Click paints the box shown (cells of 4 x 4 x 4 blocks) \u{b7} Alt+drag paints along");
     }
 }
 
@@ -510,13 +526,16 @@ fn cloud_row(ui: &mut Ui, cloud: &mut crate::cloud::Cloud, roomy: bool, editing:
             cloud.effects.push(CloudEffect::new(&id));
         }
     });
-    ui.separator();
+    ui.end_row();
     ui.label(egui::RichText::new(if editing { "Potion Cloud (selected)" } else { "Potion Cloud" }).color(theme::text()));
+    ui.end_row();
     muted(ui, "Radius");
     ui.add(egui::DragValue::new(&mut cloud.radius).range(0.5..=32.0).speed(0.1).fixed_decimals(1)).on_hover_text("Blocks from the middle to the edge (a thrown potion's is 3)");
+    ui.end_row();
     muted(ui, "Lasts");
     ui.add_enabled(!cloud.forever, egui::DragValue::new(&mut cloud.lasts).range(1..=36_000).suffix(" s")).on_hover_text("How long the cloud lingers");
     ui.checkbox(&mut cloud.forever, "Forever").on_hover_text("The cloud never goes");
+    ui.end_row();
     // The particles' color: the effects' own mix, or one chosen.
     let mut custom = cloud.color.is_some();
     if ui.checkbox(&mut custom, "Color").on_hover_text("Color the particles yourself, instead of by the effects").changed() {
@@ -525,8 +544,10 @@ fn cloud_row(ui: &mut Ui, cloud: &mut crate::cloud::Cloud, roomy: bool, editing:
     if let Some(rgb) = cloud.color.as_mut() {
         ui.color_edit_button_srgb(rgb);
     }
+    ui.end_row();
     ui.checkbox(&mut cloud.particles, "Particles").on_hover_text("Show the cloud's particles in the game (the effects work either way; the editor always shows them)");
     ui.checkbox(&mut cloud.shrinks, "Shrinks").on_hover_text("As a thrown potion's cloud does, as it ages and is used");
+    ui.end_row();
     let done = button(ui, Icon::Check, "", true, false, if editing { "Deselect (Esc)" } else { "Done (Esc)" }).clicked();
     if roomy {
         muted(ui, if editing { "Changes are made as you set them" } else { "Click a block to place it" });
@@ -557,10 +578,10 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
     // the brush). The cloud's effects button takes the place in its own row.
     if let Some(m) = ws.map.place.as_mut() {
         place_button(ui, m);
-        ui.separator();
+        ui.end_row();
     } else if ws.map.cloud.is_none() && (ws.map.brush.as_ref().is_some_and(|b| b.biome.is_none()) || (ws.map.brush.is_none() && ws.map.sel_box.is_some())) {
         palette_button(ui, &mut ws.map);
-        ui.separator();
+        ui.end_row();
     }
     // The biome under the pointer (the biome tool shows it), as the world is now.
     let biome_now = if ws.map.brush.as_ref().is_some_and(|b| b.biome.is_some()) { biome_under_pointer(ui, ws) } else { None };
@@ -655,6 +676,7 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
     } else if let Some(b) = &mut map.brush {
         muted(ui, "Size");
         ui.add(egui::DragValue::new(&mut b.radius).range(0..=32)).on_hover_text("Blocks from the middle to the edge");
+        ui.end_row();
         // Its shape, and where it is centered: pictures, with what each is on hover.
         if button(ui, Icon::BrushBall, "", true, b.sphere, "Ball: paint a ball around the block pointed at").clicked() {
             b.sphere = true;
@@ -665,7 +687,7 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
         if button(ui, Icon::BrushChunk, "", true, b.snap, "Chunk center: paint around the middle of the chunk pointed at").clicked() {
             b.snap = !b.snap;
         }
-        ui.separator();
+        ui.end_row();
         // What it paints over.
         use crate::edit::tools::BrushOnly;
         for (only, icon, tip) in [
@@ -677,13 +699,11 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
                 b.only = only;
             }
         }
-        ui.separator();
+        ui.end_row();
         if button(ui, Icon::Check, "", true, false, "Done (Esc)").clicked() {
             map.brush = None;
         }
-        if roomy {
-            muted(ui, "Click paints \u{b7} Alt+drag paints along");
-        }    } else if let Some((lo, hi)) = map.sel_box {
+    } else if let Some((lo, hi)) = map.sel_box {
         let size = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
         let title = if size == [1, 1, 1] {
             format!("{} at {}, {}, {}", map.block_name_at(lo).unwrap_or_else(|| "Block".into()), lo[0], lo[1], lo[2])
@@ -691,6 +711,7 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
             format!("{} \u{d7} {} \u{d7} {}", size[0], size[1], size[2])
         };
         ui.label(egui::RichText::new(title).color(theme::text()));
+        ui.end_row();
         let (mut y0, mut y1) = (lo[1], hi[1]);
         muted(ui, "Y");
         let a = ui.add(egui::DragValue::new(&mut y0).range(-64..=y1)).changed();
@@ -700,6 +721,7 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
             map.sel_box = Some(([lo[0], y0, lo[2]], [hi[0], y1, hi[2]]));
             map.box_changed();
         }
+        ui.end_row();
         if ui.button("Full height").on_hover_text("From the bottom of the world to the top").clicked() {
             map.sel_box = Some(([lo[0], -64, lo[2]], [hi[0], 319, hi[2]]));
             map.box_changed();
@@ -1375,126 +1397,263 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
 }
 
 /// The World Explorer: its toolbars and the map.
+/// The tools asked for with their keys: the ones to do now, and the one whose menu to open.
+fn key_acts(ui: &Ui, ws: &Workspace) -> (Vec<Act>, Option<Act>) {
+    let (mut acts, mut menu) = (Vec::new(), None);
+    let ctx = ui.ctx();
+    if ws.map.task == Task::Prune || ctx.wants_keyboard_input() || crate::keys::capturing(ctx) {
+        return (acts, menu);
+    }
+    let tools = tools(ws);
+    // (Ctrl+C, X and V arrive as the clipboard's own events.)
+    let (copy, cut, paste) = ctx.input(|i| {
+        let has = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
+        (has(|e| matches!(e, egui::Event::Copy)), has(|e| matches!(e, egui::Event::Cut)), has(|e| matches!(e, egui::Event::Paste(_))))
+    });
+    for t in tools.iter().flatten().filter(|t| t.enabled) {
+        let asked = match t.act {
+            Act::Copy => copy,
+            Act::Cut => cut,
+            Act::Paste => paste,
+            _ => tool_key(&t.act).is_some_and(|c| crate::keys::pressed(ctx, c)),
+        };
+        if !asked {
+            continue;
+        }
+        match t.act {
+            Act::Replace(_) | Act::Import => menu = Some(t.act.clone()),
+            ref a => acts.push(a.clone()),
+        }
+    }
+    // (The system gives a paste only when its clipboard holds text, so a copy puts some there.)
+    if acts.iter().any(|a| matches!(a, Act::Copy | Act::Cut)) {
+        ctx.copy_text("MCToolKit selection".to_string());
+    }
+    (acts, menu)
+}
+
+/// What a click does now, for the status bar.
+fn click_hint(ws: &Workspace) -> &'static str {
+    if ws.map.task == Task::Prune {
+        return "Draw shapes with the tools on the left to delete chunks";
+    }
+    if !ws.map.shows_blocks() {
+        return "Zoom in to edit blocks, or click chunks to pick them";
+    }
+    match mode(ws) {
+        Act::Brush | Act::Biome => "Click paints \u{b7} Alt+drag paints along \u{b7} Esc stops",
+        Act::Cloud => "Click places the cloud \u{b7} Esc stops",
+        Act::Place => "Click places it \u{b7} Esc stops",
+        Act::Paste => "Click pastes \u{b7} R turns, M mirrors \u{b7} Esc stops",
+        Act::BoxSelect => ws.map.box_hint().unwrap_or("Click two corners, then the height"),
+        _ => ws.map.box_hint().unwrap_or("Click a block or mob to select it"),
+    }
+}
+
+/// The status bar: what is under the pointer on the left; what is selected and what a click does
+/// on the right.
+fn status_bar(ui: &Ui, ws: &Workspace, r: Rect) {
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 0.0, theme::deep());
+    let font = theme::regular(12.5 * theme::ui_scale());
+    let chosen = match (ws.map.sel_box, ws.map.selected.len()) {
+        _ if ws.map.task == Task::Prune => String::new(),
+        (Some((lo, hi)), _) => format!("Selection {} \u{d7} {} \u{d7} {}    \u{b7}    ", hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1),
+        (None, 0) => String::new(),
+        (None, 1) => "1 chunk selected    \u{b7}    ".to_string(),
+        (None, n) => format!("{n} chunks selected    \u{b7}    "),
+    };
+    let right = widgets::elide(ui, &format!("{chosen}{}", click_hint(ws)), &font, (r.width() * 0.55).max(0.0));
+    let used = p.text(pos2(r.right() - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, right, font.clone(), theme::text_muted());
+    let left = widgets::elide(ui, ws.map.info.as_deref().unwrap_or(""), &font, (used.left() - r.left() - 30.0).max(0.0));
+    p.text(pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER, left, font, theme::text());
+}
+
+/// The panel on the right: the name of the tool in hand and its settings (or those of what is
+/// selected).
+fn properties(ui: &mut Ui, ws: &mut Workspace, r: Rect, name: &str, status: &mut String) {
+    ui.painter().rect_filled(r, 0.0, theme::deep());
+    let inner = r.shrink2(vec2(10.0, 8.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    child.set_clip_rect(inner);
+    egui::ScrollArea::vertical().id_salt("explorer-properties").auto_shrink(false).show(&mut child, |ui| {
+        ui.set_width(inner.width() - 8.0);
+        ui.label(egui::RichText::new(name).font(theme::bold(16.0 * theme::ui_scale())).color(theme::strong()));
+        ui.add_space(4.0);
+        if ws.map.shows_blocks() {
+            ui.horizontal_wrapped(|ui| context_row(ui, ws, true, status));
+        } else {
+            let text = match ws.map.selected.len() {
+                0 => "Zoom in to edit blocks, or click chunks to pick them.".to_string(),
+                1 => "1 chunk selected.".to_string(),
+                n => format!("{n} chunks selected."),
+            };
+            ui.add(egui::Label::new(egui::RichText::new(text).color(theme::text_muted())).wrap());
+        }
+    });
+}
+
+/// The Prune tab's side of the panel: the shapes that pick chunks, their settings, and Prune,
+/// which deletes them (one step to undo, written on Save).
+fn prune_panel(ui: &mut Ui, ws: &mut Workspace, prune: &mut crate::pruner::PruneTools, r: Rect, status: &mut String) {
+    let bedrock = ws.edition == crate::world_picker::UiEdition::Bedrock;
+    prune.read_chunks(ui.ctx(), ws);
+    let inner = r.shrink2(vec2(10.0, 8.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    child.set_clip_rect(r);
+    let ui = &mut child;
+    ui.label(egui::RichText::new("Prune").font(theme::bold(16.0 * theme::ui_scale())).color(theme::strong()));
+    // Bedrock only: the database written again, compacted, when the world is saved.
+    if bedrock {
+        ui.checkbox(&mut ws.optimize_on_save, "Optimize on Save").on_hover_text("When the world is saved, write its database again compacted, giving back the space the game leaves behind when it deletes things (can take a while for a big world)");
+    }
+    ui.add_space(4.0);
+    // Only on the flat map (zoomed out past Top-down): zoomed in, the clicks are the block
+    // tools', so the Prune tools are grayed out.
+    let flat = !ws.map.shows_blocks();
+    if !flat {
+        prune.drop_tool();
+        ui.add(egui::Label::new(egui::RichText::new("Zoom out to the map to prune chunks").size(12.5).color(theme::text_muted())).wrap());
+        ui.add_space(4.0);
+    }
+    let pressed = ui
+        .scope(|ui| {
+            if !flat {
+                ui.disable();
+                ui.multiply_opacity(0.4);
+            }
+            prune.tool_panel(ui, inner, bedrock)
+        })
+        .inner;
+    if pressed && flat {
+        match prune.picked_chunks(bedrock) {
+            None => *status = "Still reading the world's chunks; try again in a moment".into(),
+            Some(v) if v.is_empty() => *status = "Draw a shape over the chunks to delete first".into(),
+            Some(v) => {
+                let n = v.len();
+                let picked = std::mem::replace(&mut ws.map.selected, v);
+                match ws.run_edit(EditTool::DeleteChunks) {
+                    Ok(_) => {
+                        *status = format!("Pruned {n} chunk{} (Ctrl+Z undoes it; Save writes it)", if n == 1 { "" } else { "s" });
+                        prune.clear_layers();
+                        ws.map.selected.clear();
+                    }
+                    Err(e) => {
+                        ws.map.selected = picked;
+                        *status = e;
+                    }
+                }
+            }
+        }
+    }
+    let note = prune.take_status();
+    if !note.is_empty() {
+        *status = note;
+    }
+}
 pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut crate::pruner::PruneTools) {
     // The sky follows the biome the camera is in.
     ws.update_sky_biome();
     let full = ui.max_rect();
-    let roomy = full.width() >= 1100.0;
+    let k = theme::ui_scale();
     let row_h = 40.0;
-    let mut acts: Vec<Act> = Vec::new();
     let close_w = 44.0;
-    // Groups of tools on top, wrapping to more rows; the settings bar under them (with the
-    // blocks shown).
-    let groups = tools(ws);
-    let avail = full.width() - 16.0 - close_w;
     let gap = 10.0;
-    // The tabs first, on the left of the top row.
-    let tabs_w = (170.0 * theme::ui_scale()).min(avail.max(0.0));
-    // Edit has a second row under them: which camera it is edited with.
-    let cameras = ws.map.task != Task::Prune;
-    let under = if cameras { full.top() + 4.0 + row_h * 2.0 } else { 0.0 };
-    let tabs = Rect::from_min_size(pos2(full.left() + 8.0, full.top() + 4.0), vec2(tabs_w, row_h - 4.0));
-    // Names as long as fit on one row, else short, else icons only (then wrapping).
-    // A group: its buttons, 4 between each, and 4 of margin at each end.
-    let group_w = |g: &Vec<Tool>, pick: &dyn Fn(&Tool) -> &'static str| -> f32 { g.iter().map(|t| button_width(ui, pick(t))).sum::<f32>() + 4.0 * (g.len() as f32 - 1.0) + 8.0 };
-    let total = |pick: &dyn Fn(&Tool) -> &'static str| -> f32 { groups.iter().map(|g| group_w(g, pick) + gap).sum() };
-    let beside = avail - tabs_w - gap;
-    let level = if total(&|t| t.long) <= beside {
-        0
-    } else if total(&|t| t.short) <= beside {
-        1
-    } else {
-        2
-    };
-    let text = |t: &Tool| -> &'static str {
-        match level {
-            0 => t.long,
-            1 => t.short,
-            _ => "",
-        }
-    };
-    // Each group placed left to right, onto a new row when it does not fit.
-    let mut placed: Vec<(usize, Rect)> = Vec::new();
-    let tools_left = tabs.right() + gap;
-    let (mut x, mut y) = (tools_left, full.top() + 4.0);
-    for (gi, g) in groups.iter().enumerate() {
-        let w = group_w(g, &text);
-        if x + w > full.left() + 8.0 + avail && x > tools_left {
-            x = tools_left;
-            y += row_h;
-        }
-        placed.push((gi, Rect::from_min_size(pos2(x, y), vec2(w, row_h - 4.0))));
-        x += w + gap;
-    }
-    let tools_bottom = y + row_h;
-    let blocks = ws.map.task != Task::Prune && ws.map.shows_blocks();
-    // The settings of what is being done wrap onto more rows when the window is narrow, like the
-    // tools; the bar is as tall as they were last frame.
-    let settings_id = egui::Id::new("explorer-settings-height");
-    let settings_h: f32 = ui.ctx().data(|d| d.get_temp(settings_id)).unwrap_or(row_h).max(row_h);
-    let bar = Rect::from_min_max(full.min, pos2(full.right(), (tools_bottom + if blocks { settings_h } else { 0.0 }).max(under)));
+    let (mut acts, menu) = key_acts(ui, ws);
+    let edit = ws.map.task != Task::Prune;
+    let bar = Rect::from_min_max(full.min, pos2(full.right(), (full.top() + row_h).min(full.bottom())));
+    let foot = Rect::from_min_max(pos2(full.left(), (full.bottom() - 24.0 * k).max(bar.bottom())), full.max);
     ui.painter().rect_filled(bar, 0.0, theme::bg());
-    let mut page = usize::from(ws.map.task == Task::Prune);
+
+    // The tabs: Edit or Prune, and after it which camera Edit uses.
+    let avail = (full.width() - 16.0 - close_w).max(0.0);
+    let tabs = Rect::from_min_size(pos2(full.left() + 8.0, full.top() + 4.0), vec2((170.0 * k).min(avail * 0.45), row_h - 8.0));
+    let mut page = usize::from(!edit);
     let mut tabs_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs));
     if widgets::segmented(&mut tabs_ui, &mut page, &["Edit", "Prune"], tabs.width(), true) {
         ws.map.set_task(if page == 1 { Task::Prune } else { Task::Edit });
     }
-    if cameras {
+    if edit {
+        ui.painter().text(pos2(tabs.right() + gap + 2.0, tabs.center().y), egui::Align2::CENTER_CENTER, "\u{203a}", theme::regular(20.0 * k), theme::text_dim());
+        let sub = Rect::from_min_size(pos2(tabs.right() + gap * 2.0 + 4.0, tabs.top()), vec2((200.0 * k).min((avail - tabs.width() - gap * 2.0 - 4.0).max(0.0)), tabs.height()));
         let mut camera = usize::from(ws.map.task == Task::FreeCam);
-        let mut sub_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs.translate(vec2(0.0, row_h))));
-        if widgets::segmented(&mut sub_ui, &mut camera, &["Fixed Cam", "Free Cam"], tabs.width(), true) {
+        let mut sub_ui = ui.new_child(egui::UiBuilder::new().max_rect(sub));
+        if widgets::segmented(&mut sub_ui, &mut camera, &["Fixed Cam", "Free Cam"], sub.width(), true) {
             ws.map.set_task(if camera == 1 { Task::FreeCam } else { Task::Edit });
         }
     }
-    for (gi, r) in placed {
-        ui.painter().rect_filled(r, theme::radius(6), theme::deep());
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(4.0, 0.0))));
-        child.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for t in &groups[gi] {
-                if let Some(a) = tool_ui(ui, ws, t, text(t)) {
-                    acts.push(a);
+
+    // The tool rail and the properties panel (Edit only). Their widths stay put between the flat
+    // map and the blocks, so zooming does not shift the map.
+    let edit = ws.map.task != Task::Prune;
+    let (top, bottom) = (bar.bottom(), foot.top());
+    let button_w = 36.0 * k;
+    // (Two columns where one would not show every tool.)
+    let columns = if 14.0 * (32.0 * k + 4.0) + 36.0 > bottom - top { 2.0 } else { 1.0 };
+    let tools_w = columns * button_w + (columns - 1.0) * 4.0;
+    let rail_w = if edit { (tools_w + 12.0).min(full.width() * 0.25) } else { 0.0 };
+    // (Both tabs have the panel; in a small window it keeps room enough for its settings.)
+    let panel_w = (240.0 * k).min(full.width() * 0.32).max((200.0 * k).min(full.width() * 0.42));
+    let body = Rect::from_min_max(pos2(full.left() + rail_w, top), pos2(full.right() - panel_w, bottom.max(top)));
+    if edit {
+        let rail = Rect::from_min_max(pos2(full.left(), top), pos2(body.left(), bottom));
+        ui.painter().rect_filled(rail, 0.0, theme::deep());
+        let inner = Rect::from_min_max(pos2(rail.left() + 6.0, rail.top() + 6.0), pos2(rail.left() + 6.0 + tools_w, rail.bottom()));
+        let groups = tools(ws);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+        child.set_clip_rect(rail);
+        egui::ScrollArea::vertical()
+            .id_salt("explorer-rail")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .auto_shrink(false)
+            .show(&mut child, |ui| {
+                ui.set_width(tools_w);
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for (i, g) in groups.iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for t in g {
+                            if let Some(a) = tool_ui(ui, ws, t, menu.as_ref() == Some(&t.act)) {
+                                // (A copy by its button: see key_acts.)
+                                if matches!(a, Act::Copy | Act::Cut) {
+                                    ui.ctx().copy_text("MCToolKit selection".to_string());
+                                }
+                                acts.push(a);
+                            }
+                        }
+                    });
                 }
-            }
-        });
-    }
-    // On the flat map: what is picked, beside the tools.
-    if !blocks {
-        let n = ws.map.selected.len();
-        // What a click does here, or what is picked.
-        let label = match (ws.map.task, n) {
-            (Task::Prune, _) => "Draw shapes with the tools on the left to delete chunks".to_string(),
-            (_, 0) => "Zoom in to edit blocks, or click chunks to pick them".to_string(),
-            (_, 1) => "1 chunk selected".to_string(),
-            (_, n) => format!("{n} chunks selected"),
-        };
-        let r = Rect::from_min_max(pos2(x, full.top() + 4.0), pos2(full.right() - close_w, full.top() + row_h));
-        let font = theme::regular(13.0);
-        let label = widgets::elide(ui, &label, &font, (r.width() - 8.0).max(0.0));
-        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, font, theme::text_muted());
-    } else {
-        let ctx_rect = Rect::from_min_max(pos2(tools_left, tools_bottom + 3.0), pos2(full.right() - 8.0, tools_bottom + 400.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ctx_rect));
-        child.set_clip_rect(ctx_rect);
-        child.horizontal_wrapped(|ui| context_row(ui, ws, roomy, status));
-        // Its height: what the rows took, with room around them.
-        let used = (child.min_rect().height() + 9.0).max(row_h);
-        if (used - settings_h).abs() > 1.0 {
-            ui.ctx().data_mut(|d| d.insert_temp(settings_id, used));
-            ui.ctx().request_repaint();
-        }
+            });
     }
     for a in acts {
         run(ws, a, status);
+    }
+    let mut panel = Rect::from_min_max(pos2(body.right(), top), pos2(full.right(), bottom));
+    ui.painter().rect_filled(panel, 0.0, theme::deep());
+    // The view's buttons at its foot (over the map only when there is no room).
+    let width = panel.width() - 20.0;
+    let dock_h = ((width - 16.0) / 5.0).min(36.0) + 6.0 + 30.0 * (width / 220.0).clamp(0.8, 1.0);
+    let dock = Rect::from_min_max(pos2(panel.left() + 10.0, panel.bottom() - 8.0 - dock_h), panel.max - vec2(10.0, 8.0));
+    ws.map.dock = (dock.top() > panel.top() + 120.0).then_some(dock);
+    if ws.map.dock.is_some() {
+        ui.painter().line_segment([pos2(dock.left(), dock.top() - 7.0), pos2(dock.right(), dock.top() - 7.0)], egui::Stroke::new(1.0_f32, theme::border()));
+        // (Lifted off the panel's own dark, which is the buttons' color: else they have no shape.)
+        ui.painter().rect_filled(dock.expand(4.0), theme::radius(6), theme::bg());
+        panel.max.y = dock.top() - 10.0;
+    }
+    if edit {
+        let name = if !ws.map.shows_blocks() { "Chunks" } else { tools(ws).iter().flatten().find(|t| t.on).map_or("Select", |t| t.name) };
+        properties(ui, ws, panel, name, status);
+    } else {
+        prune_panel(ui, ws, prune, panel, status);
     }
     run_view_requests(ws, status);
     let cr = Rect::from_center_size(pos2(full.right() - 20.0, full.top() + row_h / 2.0), Vec2::splat(28.0));
     if crate::editor::close_button(ui, cr, ui.id().with("explorer-close")).clicked() {
         ws.show_explorer = false;
     }
-    // (In a window shorter than the toolbar, which wraps onto more rows when narrow, the map
-    // gets no room rather than a rect turned inside out.)
-    let body = Rect::from_min_max(pos2(full.left(), bar.bottom().min(full.bottom())), full.max);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
     // (A shape tool is the Prune tab's: put down with it, so clicks pick again.)
     if ws.map.task != Task::Prune {
@@ -1516,4 +1675,5 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     }
     view_menu(&child, ws, &frame.response, status);
     ws.map.show_chrome(&mut child, &frame);
+    status_bar(ui, ws, foot);
 }

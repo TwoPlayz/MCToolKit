@@ -546,6 +546,10 @@ impl HexEditor {
                     let extend = modifiers.shift;
                     let c = self.cursor;
                     match key {
+                        _ if crate::keys::get(crate::keys::Cmd::SelectAll).label() == crate::keys::pressed_label(key, modifiers) => {
+                            self.anchor = Some(0);
+                            self.cursor = self.bytes.len().saturating_sub(1);
+                        }
                         Key::ArrowLeft => self.move_to(c.saturating_sub(1), extend),
                         Key::ArrowRight => self.move_to(c + 1, extend),
                         Key::ArrowUp => self.move_to(c.saturating_sub(per_line), extend),
@@ -556,10 +560,6 @@ impl HexEditor {
                         Key::End if modifiers.command => self.move_to(usize::MAX, extend),
                         Key::Home => self.move_to(c - c % per_line, extend),
                         Key::End => self.move_to(c - c % per_line + per_line - 1, extend),
-                        Key::A if modifiers.command => {
-                            self.anchor = Some(0);
-                            self.cursor = self.bytes.len().saturating_sub(1);
-                        }
                         Key::Backspace if !read_only => out.changed |= self.delete(true),
                         Key::Delete if !read_only => out.changed |= self.delete(false),
                         _ => {}
