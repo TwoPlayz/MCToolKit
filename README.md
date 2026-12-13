@@ -89,9 +89,17 @@ both games have go across: enchantments, names and lore, armor trims, the blocks
 placed on or break, fireworks and firework stars, a loaded crossbow's arrow, books, potions,
 colors and container contents.
 
-Not converted: entity details beyond type, position, motion, rotation, health, age, name and a
-few mob-specific fields (villager trades, owners, equipment, variants), and item details with no
-equivalent in the other game (Bedrock's item lock and keep-on-death, Java's attribute
+Between Java and Bedrock, mobs also keep what they wear and hold, saddles and chests, tameness,
+sitting and collar color, their coat or other variant, a villager's job, biome, level and trades,
+status effects, riders and leashes (including to fence posts, and a vehicle the player sits in).
+
+A Bedrock world does not know your Java account. Going to Java, give your account's UUID (in the
+converter's options, or `--java-uuid` on the command line) and the Bedrock player's inventory and
+pets become yours; without it pets are tied to an ID no account has.
+
+Not converted: mob AI state (targets, paths, memories, and Java's `NoAI`), effects the other
+game does not have (such as Glowing and Luck), pets owned by other players, and item details with
+no equivalent in the other game (Bedrock's item lock and keep-on-death, Java's attribute
 modifiers on Bedrock items). The report at the end of a conversion lists what was left out.
 
 How it was checked, on sample worlds only:

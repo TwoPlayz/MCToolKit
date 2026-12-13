@@ -7,7 +7,8 @@
 //! [`Db`] loads a whole database into memory: it replays the MANIFEST to find live table
 //! files, reads every table and every write-ahead log, and resolves sequence numbers and
 //! deletions. [`write_db`] writes a fresh, fully compacted database that LevelDB (and
-//! Minecraft) can open.
+//! Minecraft) can open; [`DbWriter`] does the same for entries that arrive one at a time,
+//! keeping only part of them in memory.
 
 mod coding;
 mod crc32c;
@@ -19,7 +20,10 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 
+mod writer;
+
 pub use table::BlockCompression;
+pub use writer::DbWriter;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -182,17 +186,12 @@ pub fn write_db(
     options: WriteOptions,
 ) -> Result<(), Error> {
     let dir = dir.as_ref();
-    std::fs::create_dir_all(dir)?;
-    if std::fs::read_dir(dir)?.next().is_some() {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "target folder is not empty",
-        )));
-    }
-    for (name, bytes) in build_db_files(entries, options)? {
-        std::fs::write(dir.join(name), bytes)?;
-    }
-    Ok(())
+    empty_dir(dir)?;
+    build_tables(
+        entries.iter().map(|(k, v)| Ok((k.clone(), v.clone()))),
+        options,
+        &mut |name, bytes| Ok(std::fs::write(dir.join(name), bytes)?),
+    )
 }
 
 /// Builds the files of a fresh database in memory, keyed by file name.
@@ -201,56 +200,112 @@ pub fn build_db_files(
     options: WriteOptions,
 ) -> Result<Vec<(String, Vec<u8>)>, Error> {
     let mut files = Vec::new();
-    let mut tables = Vec::new();
+    build_tables(
+        entries.iter().map(|(k, v)| Ok((k.clone(), v.clone()))),
+        options,
+        &mut |name, bytes| {
+            files.push((name, bytes));
+            Ok(())
+        },
+    )?;
+    Ok(files)
+}
+
+fn empty_dir(dir: &Path) -> Result<(), Error> {
+    std::fs::create_dir_all(dir)?;
+    if std::fs::read_dir(dir)?.next().is_some() {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "target folder is not empty",
+        )));
+    }
+    Ok(())
+}
+
+/// The key range and the raw entries of one table.
+struct Pending {
+    smallest: Vec<u8>,
+    largest: Vec<u8>,
+    /// (internal key, value)
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Turns sorted, unique entries into the files of a database, handing each file to `emit` as
+/// soon as it is complete. Tables are compressed on several threads; the result does not
+/// depend on how many.
+fn build_tables(
+    entries: impl Iterator<Item = Result<(Vec<u8>, Vec<u8>), Error>>,
+    options: WriteOptions,
+    emit: &mut dyn FnMut(String, Vec<u8>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let mut tables: Vec<manifest::FileMeta> = Vec::new();
     let mut next_file = 2u64;
     let mut seq = 0u64;
-    let mut builder = table::TableBuilder::new(options);
-    let mut smallest: Option<Vec<u8>> = None;
-    let mut largest = Vec::new();
+    let mut batch: Vec<Pending> = Vec::new();
+    let mut open: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut raw_size = 0;
 
-    let mut finish = |builder: &mut table::TableBuilder,
-                      smallest: &mut Option<Vec<u8>>,
-                      largest: &[u8],
-                      files: &mut Vec<(String, Vec<u8>)>,
-                      next_file: &mut u64| {
-        let Some(small) = smallest.take() else { return };
-        let bytes = std::mem::replace(builder, table::TableBuilder::new(options)).finish();
-        tables.push(manifest::FileMeta {
-            number: *next_file,
-            size: bytes.len() as u64,
-            smallest: small,
-            largest: largest.to_vec(),
+    let mut flush = |batch: &mut Vec<Pending>,
+                     emit: &mut dyn FnMut(String, Vec<u8>) -> Result<(), Error>|
+     -> Result<(), Error> {
+        let built: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = std::thread::scope(|scope| {
+            let workers: Vec<_> = batch
+                .drain(..)
+                .map(|p| {
+                    scope.spawn(move || {
+                        let mut builder = table::TableBuilder::new(options);
+                        for (k, v) in &p.entries {
+                            builder.add(k, v);
+                        }
+                        (p.smallest, p.largest, builder.finish())
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().expect("table builder"))
+                .collect()
         });
-        files.push((format!("{:06}.ldb", *next_file), bytes));
-        *next_file += 1;
+        for (smallest, largest, bytes) in built {
+            tables.push(manifest::FileMeta {
+                number: next_file,
+                size: bytes.len() as u64,
+                smallest,
+                largest,
+            });
+            emit(format!("{next_file:06}.ldb"), bytes)?;
+            next_file += 1;
+        }
+        Ok(())
     };
 
-    for (key, value) in entries {
-        seq += 1;
-        let mut ikey = key.clone();
-        ikey.extend_from_slice(&((seq << 8) | TYPE_VALUE as u64).to_le_bytes());
-        if smallest.is_none() {
-            smallest = Some(ikey.clone());
+    let close = |open: &mut Vec<(Vec<u8>, Vec<u8>)>, batch: &mut Vec<Pending>| {
+        if let (Some(first), Some(last)) = (open.first(), open.last()) {
+            batch.push(Pending {
+                smallest: first.0.clone(),
+                largest: last.0.clone(),
+                entries: std::mem::take(open),
+            });
         }
-        builder.add(&ikey, value);
-        largest = ikey;
-        if builder.estimated_size() >= options.table_size {
-            finish(
-                &mut builder,
-                &mut smallest,
-                &largest,
-                &mut files,
-                &mut next_file,
-            );
+    };
+
+    for entry in entries {
+        let (mut ikey, value) = entry?;
+        seq += 1;
+        ikey.extend_from_slice(&((seq << 8) | TYPE_VALUE as u64).to_le_bytes());
+        raw_size += ikey.len() + value.len();
+        open.push((ikey, value));
+        if raw_size >= options.table_size {
+            raw_size = 0;
+            close(&mut open, &mut batch);
+            if batch.len() >= threads {
+                flush(&mut batch, emit)?;
+            }
         }
     }
-    finish(
-        &mut builder,
-        &mut smallest,
-        &largest,
-        &mut files,
-        &mut next_file,
-    );
+    close(&mut open, &mut batch);
+    flush(&mut batch, emit)?;
 
     let manifest_number = next_file;
     let edit = manifest::VersionEdit {
@@ -264,11 +319,9 @@ pub fn build_db_files(
         ..Default::default()
     };
     let manifest_name = format!("MANIFEST-{manifest_number:06}");
-    files.push((manifest_name.clone(), log::write_records(&[edit.encode()])));
-    files.push(("CURRENT".into(), format!("{manifest_name}\n").into_bytes()));
-    Ok(files)
+    emit(manifest_name.clone(), log::write_records(&[edit.encode()]))?;
+    emit("CURRENT".into(), format!("{manifest_name}\n").into_bytes())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

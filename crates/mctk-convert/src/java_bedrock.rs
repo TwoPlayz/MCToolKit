@@ -9,7 +9,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,7 +30,7 @@ use mctk_replace::{Action, ReplacementMap};
 
 use crate::Error;
 use crate::options::{ConvertOptions, Progress, is_complete};
-use crate::pipeline::{ChunkStages, Flow, run_pipeline};
+use crate::pipeline::{ChunkStages, Flow, run_pipeline_into};
 
 /// The user's replacement choices for a Java to Bedrock conversion, with the Java-side view of
 /// what the target Bedrock version can hold (see [`crate::bedrock_view`]).
@@ -847,6 +848,39 @@ struct BedrockChunkOut {
     entities: Vec<Compound>,
 }
 
+/// One region file and its entity file, held in memory only while its chunks are read.
+struct RegionWork<'a> {
+    dimension: &'a mctk_java::Dimension,
+    info: &'static DimInfo,
+    path: PathBuf,
+    entities: Option<PathBuf>,
+    files: Mutex<RegionFiles>,
+}
+
+#[derive(Default)]
+struct RegionFiles {
+    open: Option<Arc<(Region, Option<Region>)>>,
+    /// Chunks not read yet.
+    unread: usize,
+}
+
+impl RegionWork<'_> {
+    /// The files for reading one chunk; the last reader lets them go.
+    fn take(&self) -> Result<Arc<(Region, Option<Region>)>, Error> {
+        let mut files = self.files.lock().expect("region files");
+        let open = match &files.open {
+            Some(open) => open.clone(),
+            None => {
+                let entities = self.entities.as_ref().map(Region::open).transpose()?;
+                Arc::new((Region::open(&self.path)?, entities))
+            }
+        };
+        files.unread = files.unread.saturating_sub(1);
+        files.open = (files.unread > 0).then(|| open.clone());
+        Ok(open)
+    }
+}
+
 #[derive(Default)]
 struct JavaSlot {
     root: Option<NamedTag>,
@@ -856,9 +890,9 @@ struct JavaSlot {
     out: BedrockChunkOut,
 }
 
-/// Per-chunk work of Java → Bedrock, for [`run_pipeline`].
+/// Per-chunk work of Java → Bedrock, for [`run_pipeline_into`].
 struct JavaToBedrockStages<'a> {
-    work: &'a [(&'a mctk_java::Dimension, &'static DimInfo, Region, Option<Region>)],
+    work: &'a [RegionWork<'a>],
     /// (index into `work`, local x, local z) of every chunk.
     jobs: &'a [(usize, usize, usize)],
     options: &'a ConvertOptions,
@@ -873,8 +907,10 @@ impl ChunkStages for JavaToBedrockStages<'_> {
 
     fn load(&self, index: usize, slot: &mut JavaSlot) -> Result<Flow, Error> {
         let (r, lx, lz) = self.jobs[index];
-        let (jdim, _, region, entity_region) = &self.work[r];
-        self.progress.set_dimension(&jdim.id);
+        let work = &self.work[r];
+        self.progress.set_dimension(&work.dimension.id);
+        let files = work.take()?;
+        let (region, entity_region) = &*files;
         slot.root = region.read_chunk(lx, lz)?;
         // Since 1.17 entities live in their own region files.
         if let (Some(_), Some(er)) = (&slot.root, entity_region) {
@@ -958,7 +994,7 @@ impl ChunkStages for JavaToBedrockStages<'_> {
 
     fn convert(&self, index: usize, slot: &mut JavaSlot) -> Result<Flow, Error> {
         let mut chunk = slot.chunk.take().expect("parsed");
-        let dim = self.work[self.jobs[index].0].1;
+        let dim = self.work[self.jobs[index].0].info;
         // A target whose overworld starts at y 0: deal with the part below it.
         if crate::bedrock_layout::get().legacy_height && dim.number == 0 && crate::depth::applies(&chunk) {
             let by = crate::depth::fix(&mut chunk, self.options.depth);
@@ -997,6 +1033,31 @@ impl ChunkStages for JavaToBedrockStages<'_> {
     }
 }
 
+/// The name of a player's file in `players/data`.
+fn player_file(uuid: &[i32]) -> String {
+    let hex: String = uuid.iter().map(|part| format!("{:08x}", *part as u32)).collect();
+    format!("{}-{}-{}-{}-{}.dat", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+/// The single player of a Java world: inside `level.dat` before 26.x, and since then a file
+/// of their own that `level.dat` names.
+fn host_player(src: &Path, level: &NamedTag) -> Result<Option<Compound>, Error> {
+    let Some(data) = level.tag.get("Data") else { return Ok(None) };
+    if let Some(player) = data.get("Player").and_then(Tag::as_compound) {
+        return Ok(Some(player.clone()));
+    }
+    let Some(Tag::IntArray(uuid)) = data.get("singleplayer_uuid") else { return Ok(None) };
+    if uuid.len() != 4 {
+        return Ok(None);
+    }
+    let path = src.join("players/data").join(player_file(uuid));
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let (_, root) = mctk_nbt::read_file(path, Flavor::Java)?;
+    Ok(root.tag.as_compound().cloned())
+}
+
 /// [`java_to_bedrock`] with options and live progress.
 pub fn java_to_bedrock_with(
     src: &Path,
@@ -1019,8 +1080,9 @@ pub fn java_to_bedrock_replacing(
     let world = JavaWorld::open(src)?;
     fresh_dir(out)?;
     let mut report = EditionReport::default();
-    let mut entries: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut entries = mctk_leveldb::DbWriter::create(out.join("db"), mctk_leveldb::WriteOptions::default())?;
     let mut work = Vec::new();
+    let mut jobs: Vec<(usize, usize, usize)> = Vec::new();
     for jdim in &world.dimensions {
         let Some(dim) = DIMS.iter().find(|d| d.java_id == jdim.id) else {
             report.notes.push(format!(
@@ -1031,26 +1093,25 @@ pub fn java_to_bedrock_replacing(
         };
         if options.includes(dim.number) {
             for rpos in jdim.regions()? {
-                let region = Region::open(jdim.region_dir().join(rpos.file_name()))?;
-                progress
-                    .chunks_total
-                    .fetch_add(region.chunks().count(), Ordering::Relaxed);
-                let entity_path = jdim.entities_dir().join(rpos.file_name());
-                let entity_region = if entity_path.exists() {
-                    Some(Region::open(entity_path)?)
-                } else {
-                    None
-                };
-                work.push((jdim, dim, region, entity_region));
+                let path = jdim.region_dir().join(rpos.file_name());
+                let found: Vec<(usize, usize)> = Region::open(&path)?.chunks().collect();
+                progress.chunks_total.fetch_add(found.len(), Ordering::Relaxed);
+                jobs.extend(found.iter().map(|&(lx, lz)| (work.len(), lx, lz)));
+                let entities = Some(jdim.entities_dir().join(rpos.file_name())).filter(|p| p.exists());
+                work.push(RegionWork {
+                    dimension: jdim,
+                    info: dim,
+                    path,
+                    entities,
+                    files: Mutex::new(RegionFiles {
+                        open: None,
+                        unread: found.len(),
+                    }),
+                });
             }
         }
     }
     progress.regions_total.store(work.len(), Ordering::Relaxed);
-    let jobs: Vec<(usize, usize, usize)> = work
-        .iter()
-        .enumerate()
-        .flat_map(|(r, (_, _, region, _))| region.chunks().map(move |(lx, lz)| (r, lx, lz)))
-        .collect();
     let stages = JavaToBedrockStages {
         work: &work,
         jobs: &jobs,
@@ -1058,45 +1119,59 @@ pub fn java_to_bedrock_replacing(
         progress,
         replace,
     };
-    let finished = run_pipeline(&stages, jobs.len(), 0, progress)?;
     // Actors are stored apart from chunks: one record per actor plus, per chunk, the list
     // of the actors in it.
     let mut ids = crate::entity::ActorIds::default();
-    let mut digests: BTreeMap<(i32, i32, i32), Vec<u8>> = BTreeMap::new();
-    let mut in_chunk: BTreeMap<(i32, i32, i32), Vec<u8>> = BTreeMap::new();
-    for (&(r, _, _), done) in jobs.iter().zip(finished) {
-        let Some(done) = done else { continue };
+    let host = host_player(src, &world.level.root)?;
+    ids.player = match host.as_ref().and_then(|p| p.get("UUID")) {
+        Some(Tag::IntArray(uuid)) => Some(uuid.clone()),
+        _ => None,
+    };
+    let mut actors = crate::entity_links::BedrockActors::default();
+    run_pipeline_into(&stages, jobs.len(), 0, progress, |job, done| {
+        let r = jobs[job].0;
         report.merge(done.report);
         if !done.records.is_empty() {
             *report
                 .chunks
-                .entry(work[r].1.java_id.to_string())
+                .entry(work[r].info.java_id.to_string())
                 .or_insert(0) += 1;
         }
-        entries.extend(done.records);
-        let dimension = work[r].1.bedrock;
-        for entity in done.entities.iter().filter(|_| options.entities) {
-            let Some(actor) =
-                crate::entity::entity_to_actor(entity, options.offset, &mut ids, &mut report)
-            else {
-                continue;
-            };
-            let named = NamedTag {
-                name: String::new(),
-                tag: Tag::Compound(actor.nbt),
-            };
-            let bytes = mctk_nbt::to_bytes(&named, Flavor::Bedrock)?;
-            // Before 1.18.30 a chunk holds its entities itself.
-            if crate::bedrock_layout::get().entities_in_chunk {
-                in_chunk.entry((dimension.id(), actor.chunk.0, actor.chunk.1)).or_default().extend(bytes);
-                continue;
-            }
-            entries.insert(Key::Actor(actor.key.to_vec()).encode(), bytes);
-            digests
-                .entry((dimension.id(), actor.chunk.0, actor.chunk.1))
-                .or_default()
-                .extend(actor.key);
+        for (k, v) in done.records {
+            entries.insert(k, v)?;
         }
+        let dimension = work[r].info.bedrock.id();
+        for entity in done.entities.iter().filter(|_| options.entities) {
+            actors.add(entity, dimension, options.offset, &mut ids, &mut report);
+        }
+        Ok(())
+    })?;
+    // Actors are written once all are known: leashes and riders tie them to each other.
+    if let Some(player) = host.as_ref().filter(|_| options.entities) {
+        let dimension = crate::entity::java_dimension_id(
+            player.get("Dimension").and_then(Tag::as_str).unwrap_or("minecraft:overworld"),
+        );
+        actors.add_player_vehicle(player, dimension, options.offset, &mut ids, &mut report);
+    }
+    actors.tie(ids.player.clone().as_deref(), &mut ids, &mut report);
+    let mut digests: BTreeMap<(i32, i32, i32), Vec<u8>> = BTreeMap::new();
+    let mut in_chunk: BTreeMap<(i32, i32, i32), Vec<u8>> = BTreeMap::new();
+    for (dimension, actor) in actors.list {
+        let named = NamedTag {
+            name: String::new(),
+            tag: Tag::Compound(actor.nbt),
+        };
+        let bytes = mctk_nbt::to_bytes(&named, Flavor::Bedrock)?;
+        // Before 1.18.30 a chunk holds its entities itself.
+        if crate::bedrock_layout::get().entities_in_chunk {
+            in_chunk.entry((dimension, actor.chunk.0, actor.chunk.1)).or_default().extend(bytes);
+            continue;
+        }
+        entries.insert(Key::Actor(actor.key.to_vec()).encode(), bytes)?;
+        digests
+            .entry((dimension, actor.chunk.0, actor.chunk.1))
+            .or_default()
+            .extend(actor.key);
     }
     for ((dim, x, z), list) in digests {
         let dimension = DIMS
@@ -1104,7 +1179,7 @@ pub fn java_to_bedrock_replacing(
             .map(|d| d.bedrock)
             .find(|d| d.id() == dim)
             .unwrap_or(BedrockDim::Overworld);
-        entries.insert(Key::ActorDigest { x, z, dimension }.encode(), list);
+        entries.insert(Key::ActorDigest { x, z, dimension }.encode(), list)?;
         entries.insert(
             ChunkKey {
                 x,
@@ -1115,21 +1190,14 @@ pub fn java_to_bedrock_replacing(
             }
             .encode(),
             vec![0],
-        );
+        )?;
     }
     for ((dim, x, z), bytes) in in_chunk {
         let dimension = DIMS.iter().map(|d| d.bedrock).find(|d| d.id() == dim).unwrap_or(BedrockDim::Overworld);
-        entries.insert(ChunkKey { x, z, dimension, tag: ChunkTag::Entity, subchunk: None }.encode(), bytes);
+        entries.insert(ChunkKey { x, z, dimension, tag: ChunkTag::Entity, subchunk: None }.encode(), bytes)?;
     }
     progress.regions_done.store(work.len(), Ordering::Relaxed);
-    if let Some(player) = world
-        .level
-        .root
-        .tag
-        .get("Data")
-        .and_then(|d| d.get("Player"))
-        .and_then(Tag::as_compound)
-    {
+    if let Some(player) = &host {
         let game_mode = options
             .game_mode
             .unwrap_or(world.level.game_type.unwrap_or(0));
@@ -1141,24 +1209,19 @@ pub fn java_to_bedrock_replacing(
         entries.insert(
             b"~local_player".to_vec(),
             mctk_nbt::to_bytes(&named, Flavor::Bedrock)?,
-        );
+        )?;
     } else {
         report
             .notes
             .push("the world has no single-player data; Bedrock will create a new player".into());
     }
     report.notes.push(
-        "entity data beyond type, position, health, age, name, sheep colour and dropped items \
-         (owners, trades, equipment, variants) is not converted"
+        "mob AI state (targets, paths, memories) is not converted"
             .into(),
     );
 
     let level = bedrock_level_dat(&world, options);
-    mctk_leveldb::write_db(
-        out.join("db"),
-        &entries,
-        mctk_leveldb::WriteOptions::default(),
-    )?;
+    entries.finish()?;
     std::fs::write(out.join("level.dat"), level.encode()?)?;
     std::fs::write(out.join("levelname.txt"), &world.level.name)?;
     Ok(report)
@@ -1613,6 +1676,15 @@ fn java_level_files(
     packs.insert("Disabled".into(), Tag::List(List::new(TagType::String)));
     data.insert("DataPacks".into(), Tag::Compound(packs));
     if let Some(p) = player {
+        // 26.x keeps the player in a file of their own, which `level.dat` names.
+        if let Some(Tag::IntArray(uuid)) = p.get("UUID") {
+            data.insert("singleplayer_uuid".into(), Tag::IntArray(uuid.clone()));
+            let path = out.join("players/data").join(player_file(uuid));
+            std::fs::create_dir_all(path.parent().expect("has a folder"))?;
+            let mut file = p.clone();
+            file.insert("DataVersion".into(), Tag::Int(JAVA_DATA_VERSION));
+            write_gzip_nbt(&path, &NamedTag { name: String::new(), tag: Tag::Compound(file) })?;
+        }
         data.insert("Player".into(), Tag::Compound(p));
     }
     let mut root = Compound::new();
@@ -1704,12 +1776,12 @@ fn entity_chunk(entity: &Compound) -> Option<(i32, i32)> {
 }
 
 /// A Bedrock chunk column queued for conversion.
-struct BedrockJob<'a> {
+struct BedrockJob {
     dim_index: usize,
     dim_id: i32,
     x: i32,
     z: i32,
-    col: &'a Column,
+    col: Mutex<Option<Column>>,
 }
 
 struct JavaChunkOut {
@@ -1721,12 +1793,14 @@ struct JavaChunkOut {
     spawn_y: Option<i32>,
     /// Java entities of the chunk (stored in the dimension's `entities` regions).
     entities: Vec<Compound>,
+    /// Riders and leashes of the chunk's actors.
+    ties: Vec<crate::entity_links::Ties>,
 }
 
 /// Per-chunk work of Bedrock → Java, for [`run_pipeline`]. The database is read up front,
 /// so only the Convert stage has work to do.
 struct BedrockToJavaStages<'a> {
-    jobs: &'a [BedrockJob<'a>],
+    jobs: &'a [BedrockJob],
     options: &'a ConvertOptions,
     progress: &'a Progress,
     timestamp: u32,
@@ -1753,13 +1827,14 @@ impl ChunkStages for BedrockToJavaStages<'_> {
             job.z + self.options.offset.1,
         );
         let mut report = EditionReport::default();
+        let source = job.col.lock().expect("column").take().expect("converted once");
         let replaced;
         let col = match self.replace {
             Some(r) => {
-                replaced = r.column(job.col, &mut report);
+                replaced = r.column(&source, &mut report);
                 &replaced
             }
-            None => job.col,
+            None => &source,
         };
         let bare;
         let col = if self.options.tile_entities {
@@ -1790,14 +1865,14 @@ impl ChunkStages for BedrockToJavaStages<'_> {
         .then(|| surface(&chunk, spawn_x, spawn_z))
         .flatten();
         let raw = RawChunk::encode(&chunk.to_nbt(), ChunkCompression::Zlib, self.timestamp)?;
-        let mut entities: Vec<Compound> = job
-            .col
+        let mut entities: Vec<Compound> = source
             .actors
             .iter()
             .filter(|_| self.options.entities)
             .filter_map(|a| crate::entity::actor_to_java(a, self.options.offset, &mut report))
             .collect();
         entities.extend(frames);
+        let ties = source.actors.iter().filter(|_| self.options.entities).filter_map(crate::entity_links::ties_of).collect();
         self.progress.chunk(ox, oz);
         slot.out = Some(JavaChunkOut {
             dim_index: job.dim_index,
@@ -1806,6 +1881,7 @@ impl ChunkStages for BedrockToJavaStages<'_> {
             report,
             spawn_y,
             entities,
+            ties,
         });
         Ok(Flow::Continue)
     }
@@ -1834,19 +1910,19 @@ pub fn bedrock_to_java_replacing(
     progress: &Progress,
     replace: Option<&JavaReplacements>,
 ) -> Result<EditionReport, Error> {
-    let world = BedrockWorld::open(src)?;
+    let mut world = BedrockWorld::open(src)?;
     fresh_dir(out)?;
     let mut report = EditionReport::default();
     let mut columns: BTreeMap<(i32, i32, i32), Column> = BTreeMap::new();
     // Actors are stored apart from chunks: `actorprefix<uid>` holds each one and
     // `digp<x><z>[<dim>]` lists the ids in a chunk.
     let mut actor_by_uid: HashMap<Vec<u8>, Compound> = HashMap::new();
-    let mut digests: Vec<(i32, i32, i32, &[u8])> = Vec::new();
+    let mut digests: Vec<(i32, i32, i32, Vec<u8>)> = Vec::new();
     let mut player = None;
-    for (k, v) in &world.db.entries {
-        match Key::decode(k) {
+    for (k, v) in std::mem::take(&mut world.db.entries) {
+        match Key::decode(&k) {
             Key::Actor(uid) => {
-                if let Ok(root) = mctk_nbt::from_bytes(v, Flavor::Bedrock) {
+                if let Ok(root) = mctk_nbt::from_bytes(&v, Flavor::Bedrock) {
                     if let Tag::Compound(c) = root.tag {
                         actor_by_uid.insert(uid, c);
                     }
@@ -1858,7 +1934,7 @@ pub fn bedrock_to_java_replacing(
                 continue;
             }
             Key::Other(name) if name == b"~local_player" => {
-                if let Ok(root) = mctk_nbt::from_bytes(v, Flavor::Bedrock) {
+                if let Ok(root) = mctk_nbt::from_bytes(&v, Flavor::Bedrock) {
                     if let Tag::Compound(c) = root.tag {
                         player = Some(c);
                     }
@@ -1868,16 +1944,16 @@ pub fn bedrock_to_java_replacing(
             _ => {}
         }
         #[allow(clippy::single_match)]
-        match Key::decode(k) {
+        match Key::decode(&k) {
             Key::Chunk(c) => {
                 let col = columns.entry((c.dimension.id(), c.x, c.z)).or_default();
                 match c.tag {
                     ChunkTag::SubChunkPrefix => {
-                        col.subchunks.insert(c.subchunk.unwrap_or(0), v.clone());
+                        col.subchunks.insert(c.subchunk.unwrap_or(0), v);
                     }
-                    ChunkTag::Data3D => col.data3d = Some(v.clone()),
-                    ChunkTag::Data2D => col.data2d = Some(v.clone()),
-                    ChunkTag::LegacyTerrain => col.legacy_terrain = Some(v.clone()),
+                    ChunkTag::Data3D => col.data3d = Some(v),
+                    ChunkTag::Data2D => col.data2d = Some(v),
+                    ChunkTag::LegacyTerrain => col.legacy_terrain = Some(v),
                     ChunkTag::FinalizedState if v.len() >= 4 => {
                         col.finalized = Some(i32::from_le_bytes(v[..4].try_into().unwrap()));
                     }
@@ -1938,19 +2014,20 @@ pub fn bedrock_to_java_replacing(
     let mut regions: HashMap<(usize, RegionPos), RegionBuilder> = HashMap::new();
     let mut entity_regions: HashMap<(usize, RegionPos), RegionBuilder> = HashMap::new();
     let mut entity_chunks: BTreeMap<(usize, i32, i32), Vec<Compound>> = BTreeMap::new();
+    let mut ties = Vec::new();
     let dim_of =|id: i32| DIMS.iter().enumerate().find(|(_, d)| d.bedrock.id() == id);
-    let todo: Vec<_> = columns
+    let todo = columns
         .iter()
         .filter(|((d, _, _), c)| {
             c.has_terrain()
                 && dim_of(*d).is_some_and(|(_, dim)| options.includes(dim.number))
         })
-        .collect();
-    progress.chunks_total.store(todo.len(), Ordering::Relaxed);
+        .count();
+    progress.chunks_total.store(todo, Ordering::Relaxed);
     // Columns that will be converted; the others are only counted in the report.
     let mut jobs = Vec::new();
-    for ((dim_id, x, z), col) in &columns {
-        let Some((di, dim)) = dim_of(*dim_id) else {
+    for ((dim_id, x, z), col) in columns {
+        let Some((di, dim)) = dim_of(dim_id) else {
             continue;
         };
         if !options.includes(dim.number) {
@@ -1966,10 +2043,10 @@ pub fn bedrock_to_java_replacing(
         }
         jobs.push(BedrockJob {
             dim_index: di,
-            dim_id: *dim_id,
-            x: *x,
-            z: *z,
-            col,
+            dim_id,
+            x,
+            z,
+            col: Mutex::new(Some(col)),
         });
     }
     let stages = BedrockToJavaStages {
@@ -1980,17 +2057,38 @@ pub fn bedrock_to_java_replacing(
         spawn: (spawn_x, spawn_z),
         replace,
     };
-    let finished = run_pipeline(&stages, jobs.len(), 0, progress)?;
-    for done in finished.into_iter().flatten() {
+    // How many chunks each region still lacks, so it can be written as soon as it is whole.
+    let region_of = |job: &BedrockJob| {
+        let pos = ChunkPos::new(job.x + options.offset.0, job.z + options.offset.1);
+        (job.dim_index, pos.region())
+    };
+    let mut missing: HashMap<(usize, RegionPos), usize> = HashMap::new();
+    for job in &jobs {
+        *missing.entry(region_of(job)).or_insert(0) += 1;
+    }
+    let write_region = |folder: &str, di: usize, pos: RegionPos, builder: &RegionBuilder| -> Result<(), Error> {
+        let dir = out.join(DIMS[di].java_folder).join(folder);
+        std::fs::create_dir_all(&dir)?;
+        builder.write(&dir, pos)?;
+        Ok(())
+    };
+    run_pipeline_into(&stages, jobs.len(), 0, progress, |_, done| {
         report.merge(done.report);
         if done.spawn_y.is_some() {
             java_spawn_y = done.spawn_y;
         }
         let (lx, lz) = done.pos.local();
-        regions
-            .entry((done.dim_index, done.pos.region()))
-            .or_default()
-            .set(lx, lz, Some(done.raw));
+        let key = (done.dim_index, done.pos.region());
+        regions.entry(key).or_default().set(lx, lz, Some(done.raw));
+        if let Some(left) = missing.get_mut(&key) {
+            *left -= 1;
+            if *left == 0
+                && let Some(builder) = regions.remove(&key)
+            {
+                write_region("region", key.0, key.1, &builder)?;
+            }
+        }
+        ties.extend(done.ties);
         // File each entity under the chunk its final position lies in (a painting's position
         // can move across a chunk edge when it is converted).
         for e in done.entities {
@@ -2001,7 +2099,11 @@ pub fn bedrock_to_java_replacing(
             .chunks
             .entry(DIMS[done.dim_index].java_id.to_string())
             .or_insert(0) += 1;
-    }
+        Ok(())
+    })?;
+    let player_id = player.as_ref().and_then(|p: &Compound| p.get("UniqueID")).and_then(Tag::as_i64).unwrap_or(crate::entity::PLAYER_ID);
+    let mut player = player.map(|p| crate::entity::player_to_java(&p, options.offset, &mut report));
+    crate::entity_links::tie_java(&mut entity_chunks, &mut player, player_id, options.java_account, ties, &mut report);
     for ((di, cx, cz), entities) in entity_chunks {
         let mut root = Compound::new();
         root.insert("DataVersion".into(), Tag::Int(JAVA_DATA_VERSION));
@@ -2027,21 +2129,16 @@ pub fn bedrock_to_java_replacing(
     }
     progress.regions_done.store(1, Ordering::Relaxed);
     for ((di, pos), builder) in &regions {
-        let dir = out.join(DIMS[*di].java_folder).join("region");
-        std::fs::create_dir_all(&dir)?;
-        builder.write(&dir, *pos)?;
+        write_region("region", *di, *pos, builder)?;
     }
     for ((di, pos), builder) in &entity_regions {
-        let dir = out.join(DIMS[*di].java_folder).join("entities");
-        std::fs::create_dir_all(&dir)?;
-        builder.write(&dir, *pos)?;
+        write_region("entities", *di, *pos, builder)?;
     }
     let spawn_y = if spawn_y == 32767 {
         java_spawn_y.unwrap_or(64)
     } else {
         spawn_y
     };
-    let player = player.map(|p| crate::entity::player_to_java(&p, options.offset, &mut report));
     java_level_files(&world, spawn_y, options, player, out)?;
     Ok(report)
 }

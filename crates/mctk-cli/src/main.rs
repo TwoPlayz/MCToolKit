@@ -54,7 +54,13 @@ enum ConvertAction {
     /// Java 1.13+ world (best: 26.3) to a Bedrock 1.26.60 world folder
     JavaToBedrock { world: PathBuf, out: PathBuf },
     /// Bedrock world (folder or .mcworld) to a Java 26.3 world folder
-    BedrockToJava { world: PathBuf, out: PathBuf },
+    BedrockToJava {
+        world: PathBuf,
+        out: PathBuf,
+        /// UUID of your Java account, so the Bedrock player's inventory and pets are yours
+        #[arg(long)]
+        java_uuid: Option<String>,
+    },
     /// Legacy Console save to a Java world (upgraded by the game on first open)
     ConsoleToJava { save: PathBuf, out: PathBuf },
     /// Java 26.x world to a console save in a folder: a signed PS3 save folder, an Xbox 360
@@ -653,8 +659,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             ConvertAction::JavaToBedrock { world, out } => {
                 print_edition_report(&mctk_convert::java_to_bedrock(&world, &out)?, &out)
             }
-            ConvertAction::BedrockToJava { world, out } => {
-                print_edition_report(&mctk_convert::bedrock_to_java(&world, &out)?, &out)
+            ConvertAction::BedrockToJava { world, out, java_uuid } => {
+                let java_account = match java_uuid {
+                    Some(text) => Some(mctk_convert::parse_uuid(&text).ok_or("that is not a UUID (32 hex digits)")?),
+                    None => None,
+                };
+                let options = mctk_convert::ConvertOptions { java_account, ..Default::default() };
+                let report = mctk_convert::bedrock_to_java_with(&world, &out, &options, &Default::default())?;
+                print_edition_report(&report, &out)
             }
             ConvertAction::ConsoleToJava { save, out } => {
                 let save = mctk_console::ConsoleSave::open(&save)?;

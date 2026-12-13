@@ -105,7 +105,7 @@ const EFFECTS: [&str; 23] = [
 ];
 
 /// Kinds that carry no data worth converting: (Java id, Bedrock id).
-const BARE: [(&str, &str); 11] = [
+const BARE: [(&str, &str); 13] = [
     ("minecraft:bell", "Bell"),
     ("minecraft:conduit", "Conduit"),
     ("minecraft:daylight_detector", "DaylightDetector"),
@@ -117,11 +117,13 @@ const BARE: [(&str, &str); 11] = [
     ("minecraft:sculk_shrieker", "SculkShrieker"),
     ("minecraft:sculk_catalyst", "SculkCatalyst"),
     ("minecraft:beehive", "Beehive"),
+    ("minecraft:creaking_heart", "CreakingHeart"),
+    ("minecraft:potent_sulfur", "PotentSulfurBlock"),
 ];
 
 /// Bedrock entities that only exist there; they are dropped without a note.
 pub fn is_bedrock_only(id: &str) -> bool {
-    matches!(id, "PistonArm" | "Lodestone" | "SporeBlossom" | "PotentSulfurBlock" | "MovingBlock" | "Bed" | "Cauldron" | "Music" | "FlowerPot")
+    matches!(id, "PistonArm" | "Lodestone" | "SporeBlossom" | "MovingBlock" | "Bed" | "Cauldron" | "Music" | "FlowerPot")
 }
 
 /// Java entities with no Bedrock form, dropped without a note.

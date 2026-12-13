@@ -76,6 +76,8 @@ pub struct ConverterPage {
     search: String,
     dims: [bool; 3],
     skip_partial: bool,
+    /// The Java account's UUID as typed, for Bedrock worlds converted to Java.
+    java_uuid: String,
     tiles: bool,
     mobs: bool,
     ticks: bool,
@@ -156,6 +158,7 @@ impl ConverterPage {
             search: String::new(),
             dims: [c[0] != 0, c[1] != 0, c[2] != 0],
             skip_partial: c[3] != 0,
+            java_uuid: String::new(),
             tiles: true,
             mobs: true,
             ticks: true,
@@ -371,6 +374,7 @@ impl ConverterPage {
             // classic 54-chunk world.
             console_format: mctk_convert::ConsoleFormat::Current,
             classic_world_size: true,
+            java_account: mctk_convert::parse_uuid(&self.java_uuid),
         }
     }
 
@@ -1342,6 +1346,16 @@ impl ConverterPage {
                             );
                         });
                         widgets::segmented(ui, &mut self.depth, &["Clip + Bedrock", "Clip", "Raise"], col - 20.0, true);
+                        if self.input.as_ref().is_some_and(|(_, ed)| *ed == UiEdition::Bedrock) && self.output == Some(UiEdition::Java) {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Your Java UUID (optional)").size(15.0).color(theme::text_muted())).on_hover_text(
+                                "Makes the Bedrock player's inventory and pets belong to your Java account. Look your UUID up by your player name on a site such as namemc.com.",
+                            );
+                            ui.add(egui::TextEdit::singleline(&mut self.java_uuid).desired_width(col - 20.0));
+                            if !self.java_uuid.trim().is_empty() && mctk_convert::parse_uuid(&self.java_uuid).is_none() {
+                                ui.label(RichText::new("That is not a UUID (32 hex digits).").size(12.0).color(theme::text_muted()));
+                            }
+                        }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("New World Center").size(15.0).color(theme::text_muted())).on_hover_text(

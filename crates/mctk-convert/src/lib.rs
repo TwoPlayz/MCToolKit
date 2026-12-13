@@ -12,6 +12,8 @@ mod block_entity;
 mod console_out;
 mod console_to_java;
 mod entity;
+mod entity_detail;
+mod entity_links;
 mod item_codec;
 mod java_bedrock;
 mod java_entities;
@@ -62,7 +64,7 @@ pub use console_out::{ConsoleReport, classic_keeps, console_supports, current_it
 pub use legacy_up::{LegacyReport, console_to_modern};
 pub use java_java::{JavaReport, JavaTarget, ReplacedBlock, java_to_java};
 pub use java_level::{LevelData, RuleValue};
-pub use options::{ConsoleFormat, ConvertOptions, Progress};
+pub use options::{ConsoleFormat, ConvertOptions, Progress, parse_uuid};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

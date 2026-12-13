@@ -49,6 +49,9 @@ const NOT_CONVERTED: [&str; 6] = [
 /// Height of a standing player's eyes above their feet.
 const BEDROCK_PLAYER_EYE_HEIGHT: f64 = 1.62;
 
+/// The `UniqueID` the converted local player gets.
+pub(crate) const PLAYER_ID: i64 = -4_294_967_295;
+
 /// The Java id of a Bedrock entity: the renamed ids first, and otherwise the id as it is.
 fn java_entity_id(bedrock: &str) -> Option<String> {
     if NOT_CONVERTED.contains(&bedrock) {
@@ -65,7 +68,7 @@ fn java_entity_id(bedrock: &str) -> Option<String> {
 }
 
 /// A Java UUID derived from Bedrock's unique id (Java needs one per entity).
-fn uuid_from(uid: i64) -> Tag {
+pub(crate) fn uuid_from(uid: i64) -> Tag {
     Tag::IntArray(vec![0x4D43_544Bu32 as i32, (uid >> 32) as i32, uid as i32, 1])
 }
 
@@ -283,6 +286,7 @@ pub(crate) fn actor_to_java(
         }
         _ => {}
     }
+    crate::entity_detail::to_java(actor, &mut out, report);
     *report
         .converted_entities
         .entry(id.to_string())
@@ -307,6 +311,10 @@ pub(crate) fn player_to_java(
     let mut out = Compound::new();
     common_fields(player, offset, &mut out);
     // Bedrock stores a player's position at eye level; Java stores the feet.
+    // The same UUID the player's pets name as their owner.
+    if let Some(uid) = i64_of(player, "UniqueID") {
+        out.insert("UUID".into(), uuid_from(uid));
+    }
     if let Some(Tag::List(pos)) = out.get_mut("Pos") {
         if let Some(Tag::Double(y)) = pos.get_mut(1) {
             *y -= BEDROCK_PLAYER_EYE_HEIGHT;
@@ -374,6 +382,7 @@ pub(crate) fn player_to_java(
             })
             .unwrap_or_default()
     };
+    crate::entity_detail::effects_to_java(player, &mut out, report);
     // Backpack and hotbar: slots 0–35 are numbered the same in both editions.
     let inventory: Vec<Compound> = stacks("Inventory", report).into_iter().flatten().collect();
     let count = inventory.len();
@@ -419,6 +428,8 @@ pub(crate) fn player_to_java(
 #[derive(Default)]
 pub(crate) struct ActorIds {
     next: u32,
+    /// UUID of the world's player, to tell their pets from other players'.
+    pub(crate) player: Option<Vec<i32>>,
 }
 
 impl ActorIds {
@@ -536,6 +547,10 @@ fn holds_items(java: &Compound) -> bool {
         })
 }
 
+fn int_is_not_set(c: &Compound, key: &str) -> bool {
+    i64_of(c, key).unwrap_or(0) == 0
+}
+
 /// Writes a Java entity as its type, position, motion and rotation only, which the game
 /// completes with the defaults for the type.
 fn minimal_actor(
@@ -595,7 +610,8 @@ fn minimal_actor(
         }
         carried = true;
     }
-    if !carried && holds_items(java) {
+    // Gear is carried by `entity_detail`; anything else held is not.
+    if !carried && java.contains_key("Items") && int_is_not_set(java, "ChestedHorse") && holds_items(java) {
         report.skip(&format!("entity contents: {java_id}"), 1);
     }
     *report.converted_entities.entry(java_id.to_string()).or_insert(0) += 1;
@@ -816,7 +832,9 @@ pub(crate) fn entity_to_actor(
         .then(|| mctk_mapping::bedrock_entity_definitions(&ident, baby))
         .flatten();
     let Some(definitions) = definitions else {
-        return minimal_actor(java, &ident, offset, ids, report);
+        let mut actor = minimal_actor(java, &ident, offset, ids, report)?;
+        crate::entity_detail::to_bedrock(java, ids.player.as_deref(), &mut actor.nbt, report);
+        return Some(actor);
     };
 
     let mut pos = floats(java, "Pos", 3);
@@ -893,11 +911,12 @@ pub(crate) fn entity_to_actor(
             Tag::Byte((i64_of(java, "Sheared").unwrap_or(0) != 0) as i8),
         );
     }
+    crate::entity_detail::to_bedrock(java, ids.player.as_deref(), &mut out, report);
     *report.converted_entities.entry(java_id.to_string()).or_insert(0) += 1;
     Some(Actor { chunk, key, nbt: out })
 }
 
-fn java_dimension_id(name: &str) -> i32 {
+pub(crate) fn java_dimension_id(name: &str) -> i32 {
     match name {
         "minecraft:the_nether" => 1,
         "minecraft:the_end" => 2,
@@ -1064,6 +1083,7 @@ pub(crate) fn player_to_bedrock(
     ];
 
     let mut out = Compound::new();
+    crate::entity_detail::effects_to_bedrock(java, &mut out, report);
     out.insert("Air".into(), Tag::Short(i64_of(java, "Air").unwrap_or(300) as i16));
     out.insert("Armor".into(), compound_list(armor_tags));
     out.insert("Attributes".into(), compound_list(attributes));
@@ -1141,7 +1161,7 @@ pub(crate) fn player_to_bedrock(
     );
     out.insert("Tags".into(), empty_list());
     out.insert("TargetID".into(), Tag::Long(-1));
-    out.insert("UniqueID".into(), Tag::Long(-4294967295));
+    out.insert("UniqueID".into(), Tag::Long(PLAYER_ID));
     out.insert(
         "abilities".into(),
         match java.get("abilities").and_then(Tag::as_compound) {
