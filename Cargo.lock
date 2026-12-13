@@ -2072,6 +2072,7 @@ dependencies = [
  "resvg",
  "rfd",
  "serde_json",
+ "sha1",
  "tiny-skia 0.11.4",
  "ureq",
  "wgpu",
@@ -2133,6 +2134,7 @@ version = "1.0.0"
 dependencies = [
  "indexmap",
  "serde_json",
+ "sha1",
  "thiserror 1.0.69",
 ]
 

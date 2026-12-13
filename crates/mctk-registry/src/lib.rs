@@ -8,6 +8,7 @@
 //! ([`Registry::check_block`]).
 
 pub mod builtin;
+pub mod updates;
 pub mod java_reports;
 mod renames;
 

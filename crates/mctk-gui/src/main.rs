@@ -36,6 +36,7 @@ mod editor;
 mod icons;
 mod jobs;
 mod map_view;
+mod mapping_update;
 mod nbt_view;
 mod pruner;
 mod resource_pack;
@@ -125,6 +126,10 @@ impl App {
         assets::set_root(pack.clone());
         let developing = std::env::vars().any(|(k, _)| k.starts_with("MCTK_DEV_"));
         let splash = (!developing).then(|| splash::Splash::new(&cc.egui_ctx, &settings, pack.clone()));
+        // Downloaded mappings, before anything reads a table (the splash screen may fetch newer ones).
+        if developing {
+            use_mappings(&settings);
+        }
         if developing {
             std::thread::spawn(move || resource_pack::ensure(&pack));
         }
@@ -682,6 +687,7 @@ impl eframe::App for App {
                     std::process::exit(0);
                 }
                 splash::Outcome::Ready(found, notes) => {
+                    use_mappings(&self.settings);
                     self.log.extend(notes);
                     // One that could not be installed here (not Windows, a folder that cannot be
                     // written to): said, with where to get it.
@@ -910,6 +916,17 @@ fn install_crash_log() {
         }
         default(info);
     }));
+}
+
+/// Reads tables from the downloaded mappings from now on, if there are newer ones.
+fn use_mappings(settings: &Settings) {
+    let root = settings.working_dir().join("mappings");
+    let folder = mapping_update::installed(&root);
+    // What earlier downloads left is removed now, while nothing is reading it.
+    mapping_update::clean_up(&root, folder.as_deref());
+    if let Some(folder) = folder {
+        mctk_registry::updates::use_folder(folder);
+    }
 }
 
 fn main() -> eframe::Result<()> {

@@ -33,7 +33,7 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 
 | Tool | What you can do |
 |---|---|
-| **Converter** | Java 1.8 – 26.3 (every release, as source and target) ↔ Bedrock 1.26.60, and Legacy Console (Xbox 360, PS3) ↔ Java, with a replace step for blocks the target cannot hold. Also reads older Java worlds (before 1.13, with numeric block ids) and older Bedrock worlds (from 1.2.13) when converting. |
+| **Converter** | Java 1.8 – 26.3 (every release, as source and target) ↔ Bedrock (writes 1.17.41 to 1.26.60), and Legacy Console (Xbox 360, PS3) ↔ Java, with a replace step for blocks the target cannot hold. Also reads older Java worlds (before 1.13, with numeric block ids) and older Bedrock worlds (from 1.2.13) when converting. |
 | **Pruner** | Remove chunks (or keep only some) by Box, Circle, Split, Polygon or Time layers, working on a copy and writing back with a backup. |
 | **NBT Editor** | Open worlds, players, maps and single NBT files; typed tree with undo; find by name or value (Ctrl+F, then Enter); tags copy and paste as SNBT text; search every record of a Bedrock database by text or hex; chunk locator. |
 | **World Explorer** | A 3D view of a world (Java, Bedrock and Console) with real blocks, lighting, mobs, particles and a time of day, and the tools to change it, below. |
@@ -116,6 +116,16 @@ Console limits: the converter can write a PS3 save folder signed for an account 
 Account ID, PSID, User ID) or unencrypted, but none of it has been tried on a real console; a
 modified Xbox 360 `savegame.dat` needs re-packing into its STFS container before a console
 accepts it. Wii U saves are untested (no sample). Java to console conversion runs on all cores.
+
+## Mapping updates
+
+The block and version tables are built into the app, and it also checks this repository for
+newer ones on the splash screen (with the update check). Pushing a change under
+`crates/mctk-registry/data`, `crates/mctk-mapping/data` or `crates/mctk-convert/data` to `main`
+is all it takes: apps built before that commit download the changed files, and new version tables
+appear in the converter's version lists. If a change to a table's layout needs new code, raise the
+number in `crates/mctk-registry/data/format.txt`; older apps then wait for a release. The
+command-line tool uses the built-in tables only.
 
 ## Building from source
 

@@ -1,6 +1,6 @@
 //! The splash screen: shown over the window while the app starts. It checks for a newer release
-//! (and, when allowed, downloads and installs it), and checks the game's assets are current; the
-//! app opens once both are done (and the screen has been up long enough to read).
+//! (and, when allowed, downloads and installs it), downloads newer block mappings, and checks the
+//! game's assets are current; the app opens once these are done (and the screen has been up long enough to read).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -41,6 +41,8 @@ pub struct Splash {
     install: Option<Job<()>>,
     installing: Option<update::Update>,
     progress: Arc<update::Progress>,
+    mappings: Option<Job<String>>,
+    mappings_line: Option<String>,
     found: Option<update::Update>,
     notes: Vec<String>,
     /// What the update check said, for its line on the screen.
@@ -54,7 +56,11 @@ impl Splash {
             crate::resource_pack::prepare(&pack);
             Ok(())
         });
+        let root = settings.working_dir().join("mappings");
+        let mappings = settings.check_updates.then(|| Job::spawn("Mapping check", ctx, move || crate::mapping_update::check(&root)));
         Splash {
+            mappings,
+            mappings_line: None,
             started: Instant::now(),
             updates_step: if updates.is_some() { Step::Running } else { Step::Skipped },
             updates,
@@ -97,6 +103,20 @@ impl Splash {
                 }
             }
         }
+        if let Some(r) = self.mappings.as_ref().and_then(Job::take) {
+            self.mappings = None;
+            let line = match r {
+                Ok(line) => {
+                    self.notes.push(line.clone());
+                    line
+                }
+                Err(e) => {
+                    self.notes.push(format!("Mapping check failed: {e}"));
+                    "Could not check for new mappings".into()
+                }
+            };
+            self.mappings_line = Some(line);
+        }
         if self.resources.as_ref().and_then(Job::take).is_some() {
             self.resources = None;
             self.resources_step = Step::Done;
@@ -113,7 +133,7 @@ impl Splash {
             }
         }
         let t = self.started.elapsed();
-        let idle = self.install.is_none() && self.updates_step != Step::Running && self.resources_step != Step::Running;
+        let idle = self.install.is_none() && self.updates_step != Step::Running && self.resources_step != Step::Running && self.mappings.is_none();
         if (idle && t >= SHOWN_AT_LEAST) || (self.install.is_none() && t >= GIVE_UP) {
             return Outcome::Ready(self.found.take(), std::mem::take(&mut self.notes));
         }
@@ -152,6 +172,11 @@ impl Splash {
             (None, Step::Running) => lines.push((Step::Running, "Checking for updates".into())),
             (None, Step::Done) => lines.push((Step::Done, self.updates_line.clone().unwrap_or_default())),
             (None, Step::Skipped) => {}
+        }
+        match (&self.mappings, &self.mappings_line) {
+            (Some(_), _) => lines.push((Step::Running, "Checking for new mappings".into())),
+            (None, Some(line)) => lines.push((Step::Done, line.clone())),
+            (None, None) => {}
         }
         lines.push(match self.resources_step {
             Step::Done => (Step::Done, "Game resources are ready".into()),

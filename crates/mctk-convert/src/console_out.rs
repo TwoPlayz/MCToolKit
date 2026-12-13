@@ -220,7 +220,7 @@ fn umt() -> &'static Umt {
         let t = LegacyTables::get();
         let mut items = HashMap::new();
         let mut item_names = HashMap::new();
-        for r in rows(include_str!("../data/umt_items.tsv")) {
+        for r in rows(mctk_registry::updates::text("crates/mctk-convert/data/umt_items.tsv", include_str!("../data/umt_items.tsv"))) {
             if r.len() < 3 {
                 continue;
             }
@@ -232,7 +232,7 @@ fn umt() -> &'static Umt {
             }
             items.insert(r[0].to_string(), (r[1].to_string(), damage));
         }
-        let entities = rows(include_str!("../data/umt_entities.tsv")).into_iter().filter(|r| r.len() >= 2).map(|r| (r[0].to_string(), r[1].to_string())).collect();
+        let entities = rows(mctk_registry::updates::text("crates/mctk-convert/data/umt_entities.tsv", include_str!("../data/umt_entities.tsv"))).into_iter().filter(|r| r.len() >= 2).map(|r| (r[0].to_string(), r[1].to_string())).collect();
         Umt { items, entities, item_names }
     })
 }
