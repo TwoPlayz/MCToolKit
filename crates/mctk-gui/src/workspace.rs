@@ -253,7 +253,7 @@ pub fn source_name(source: &DocSource) -> String {
     match source {
         DocSource::File(p) => p.file_name().unwrap_or_default().to_string_lossy().to_string(),
         DocSource::ConsoleEntry(n) => n.rsplit(['/', '\\']).next().unwrap_or(n).to_string(),
-        DocSource::BedrockKey(k) => String::from_utf8_lossy(k).to_string(),
+        DocSource::BedrockKey(k) => crate::db_browser::key_label(k),
         _ => "the item".to_string(),
     }
 }
@@ -349,6 +349,8 @@ pub struct Workspace {
     pub console: Option<ConsoleSave>,
     pub docs: Vec<Doc>,
     pub active: Option<usize>,
+    /// The DATABASE section's search (Bedrock).
+    pub db_search: crate::db_browser::DbSearch,
     pub map: MapView,
     /// Where the camera's biome was last read (cell and edits generation), see `update_sky_biome`.
     sky_key: Option<([i32; 3], u64)>,
@@ -524,6 +526,7 @@ impl Workspace {
             bedrock: None,
             console: None,
             docs: Vec::new(),
+            db_search: Default::default(),
             active: None,
             map: MapView::new(path.to_path_buf(), we),
             sky_key: None,
@@ -616,6 +619,7 @@ impl Workspace {
             bedrock: None,
             console: None,
             docs: Vec::new(),
+            db_search: Default::default(),
             active: None,
             map: MapView::new(dir, crate::world::Edition::Java),
             sky_key: None,
@@ -1326,12 +1330,13 @@ impl Workspace {
             DocSource::BedrockKey(k) => {
                 let w = self.bedrock.as_ref().ok_or("world not loaded")?;
                 let v = w.db.get(k).ok_or("record not found")?;
-                let root = bedrock_nbt(v).ok_or("record is not NBT")?;
+                // Records that are not one NBT tree open to be looked at only.
+                let (root, read_only) = crate::db_browser::read_record(v);
                 Ok((
-                    String::from_utf8_lossy(k).to_string(),
+                    crate::db_browser::key_label(k),
                     Some(Format::Bedrock(None)),
                     root,
-                    false,
+                    read_only,
                 ))
             }
             DocSource::BedrockChunk { dim, x, z } => {

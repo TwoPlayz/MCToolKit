@@ -42,6 +42,51 @@ fn clip_set(items: Vec<(String, Tag)>) {
     CLIPBOARD.with(|c| *c.borrow_mut() = items);
 }
 
+/// The system clipboard, kept open (some systems drop what was copied when it closes), and the
+/// text last written to or read from it. Tests leave the real one alone.
+#[cfg(not(test))]
+fn system_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard, &mut String) -> T) -> Option<T> {
+    thread_local! {
+        static SYSTEM: std::cell::RefCell<(Option<arboard::Clipboard>, String)> = const { std::cell::RefCell::new((None, String::new())) };
+    }
+    SYSTEM.with(|s| {
+        let (clipboard, last) = &mut *s.borrow_mut();
+        if clipboard.is_none() {
+            *clipboard = arboard::Clipboard::new().ok();
+        }
+        Some(f(clipboard.as_mut()?, last))
+    })
+}
+
+/// Puts the copied tags on the system clipboard as SNBT text.
+fn clip_publish(text: String) {
+    #[cfg(not(test))]
+    system_clipboard(|clipboard, last| {
+        if clipboard.set_text(text.clone()).is_ok() {
+            *last = text;
+        }
+    });
+    #[cfg(test)]
+    let _ = text;
+}
+
+/// Takes in SNBT copied elsewhere (another window, a command, a website), if there is some.
+fn clip_sync() {
+    #[cfg(not(test))]
+    system_clipboard(|clipboard, last| {
+        let Ok(text) = clipboard.get_text() else { return };
+        if text == *last {
+            return;
+        }
+        if let Ok(tags) = mctk_nbt::parse_snbt(&text) {
+            if !tags.is_empty() {
+                clip_set(tags.into_iter().map(|(name, tag)| (name.unwrap_or_else(|| "copy".into()), tag)).collect());
+            }
+        }
+        *last = text;
+    });
+}
+
 fn clip_get() -> Vec<(String, Tag)> {
     CLIPBOARD.with(|c| c.borrow().clone())
 }
@@ -1056,11 +1101,14 @@ pub struct NbtTree {
     find_focused: bool,
     find: String,
     finding: bool,
+    /// The tags matching the search, for the search and tree generation they were found for.
+    found: (String, u64, Vec<TagPath>),
+    /// A tag to bring into view when its row is next drawn.
+    scroll_to: Option<TagPath>,
+    focus_find: bool,
     rename: Option<(TagPath, String)>,
     /// A message for the editor to show as a toast; it takes it.
     pub status: String,
-    /// The live count of search matches, drawn in the corner while a search is typed.
-    find_status: String,
     /// Labels and icons from style extensions, by tag path.
     pub styles: HashMap<TagPath, crate::info::TagStyle>,
     /// Bumped on every edit, so styles can be refreshed.
@@ -1085,6 +1133,48 @@ pub struct NbtTree {
     announced: Option<TagPath>,
 }
 
+/// Whether a tag's name or value holds `find` (lower case). Arrays' elements are not searched.
+fn tag_matches(name: Option<&str>, tag: &Tag, find: &str) -> bool {
+    let value = match tag {
+        Tag::String(s) => s.clone(),
+        Tag::Byte(v) => v.to_string(),
+        Tag::Short(v) => v.to_string(),
+        Tag::Int(v) => v.to_string(),
+        Tag::Long(v) => v.to_string(),
+        Tag::Float(v) => v.to_string(),
+        Tag::Double(v) => v.to_string(),
+        _ => String::new(),
+    };
+    name.is_some_and(|n| n.to_lowercase().contains(find)) || value.to_lowercase().contains(find)
+}
+
+/// Every matching tag under `tag`, folded or not, in the order the tree shows them.
+fn find_matches(tag: &Tag, name: Option<&str>, find: &str, path: &mut TagPath, out: &mut Vec<TagPath>) {
+    if tag_matches(name, tag, find) {
+        out.push(path.clone());
+    }
+    match tag {
+        Tag::Compound(c) => {
+            // As the tree lists them: by type, then name.
+            let mut keys: Vec<&String> = c.keys().collect();
+            keys.sort_by_cached_key(|k| (type_rank(c[*k].tag_type()), k.to_lowercase()));
+            for k in keys {
+                path.push(Seg::Key(k.clone()));
+                find_matches(&c[k], Some(k), find, path, out);
+                path.pop();
+            }
+        }
+        Tag::List(l) => {
+            for (i, v) in l.iter().enumerate() {
+                path.push(Seg::Index(i));
+                find_matches(v, None, find, path, out);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
 fn path_key(p: &TagPath) -> String {
     format!("{p:?}")
 }
@@ -1107,6 +1197,7 @@ struct RowInfo {
 
 struct RowCtx<'a> {
     find: &'a str,
+    scroll_to: Option<&'a TagPath>,
     selected: &'a Option<TagPath>,
     marked: &'a HashSet<String>,
     rows: &'a RefCell<Vec<RowInfo>>,
@@ -1249,9 +1340,11 @@ impl NbtTree {
             find_focused: false,
             find: String::new(),
             finding: false,
+            found: (String::new(), 0, Vec::new()),
+            scroll_to: None,
+            focus_find: false,
             rename: None,
             status: String::new(),
-            find_status: String::new(),
             styles: HashMap::new(),
             generation: 0,
             hex: None,
@@ -1706,6 +1799,7 @@ impl NbtTree {
                         .hint_text("Find tag or value")
                         .background_color(theme::deep()),
                 )
+                .on_hover_text("Enter: next match. Shift+Enter: previous")
             } else {
                 let at = pos2(bar.right() - 8.0 - 220.0, bar.bottom() + 4.0);
                 egui::Area::new(Id::new("nbt-find-float"))
@@ -1728,10 +1822,57 @@ impl NbtTree {
                             .inner
                     })
                     .inner
-            };            self.find_focused = edit.has_focus();
+            };
+            if std::mem::take(&mut self.focus_find) {
+                edit.request_focus();
+            }
+            // Enter leaves a one-line box; it keeps the keyboard so Enter goes on to the next.
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let back = ui.input(|i| i.modifiers.shift);
+                self.find_step(!back);
+                edit.request_focus();
+            }
+            self.find_focused = edit.has_focus();
         } else {
             self.find_focused = false;
         }
+    }
+
+    /// The search's matches, found again when the text or the tree changed.
+    fn matches(&mut self) -> &[TagPath] {
+        let find = self.find.to_lowercase();
+        if self.found.0 != find || self.found.1 != self.generation {
+            let mut out = Vec::new();
+            if !find.is_empty() {
+                find_matches(&self.root.tag, None, &find, &mut Vec::new(), &mut out);
+            }
+            self.found = (find, self.generation, out);
+        }
+        &self.found.2
+    }
+
+    /// Selects the next (or previous) match, opening what it is folded in and bringing it into view.
+    fn find_step(&mut self, forward: bool) {
+        let selected = self.selected.clone();
+        let matches = self.matches();
+        let n = matches.len();
+        if n == 0 {
+            return;
+        }
+        let at = selected.and_then(|s| matches.iter().position(|p| *p == s));
+        let next = match at {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None if forward => 0,
+            None => n - 1,
+        };
+        let path = matches[next].clone();
+        for depth in 0..path.len() {
+            self.expanded.insert(path_key(&path[..depth].to_vec()));
+        }
+        self.selected = Some(path.clone());
+        self.marked = vec![path.clone()];
+        self.scroll_to = Some(path);
     }
 
     /// The selected container (or the root) that new tags are added to.
@@ -1774,7 +1915,6 @@ impl NbtTree {
         in_compound: bool,
         list_len: usize,
         actions: &mut Vec<Action>,
-        hits: &mut usize,
     ) {
         let depth = path.len() as f32;
         let k = cx.k;
@@ -1789,12 +1929,10 @@ impl NbtTree {
             rect,
             field: None,
         });
-        let found = !cx.find.is_empty() && {
-            let f = cx.find.to_lowercase();
-            label.to_lowercase().contains(&f)
-                || matches!(tag, Tag::String(s) if s.to_lowercase().contains(&f))
-        };
-        *hits += found as usize;
+        let found = !cx.find.is_empty() && tag_matches(in_compound.then_some(label), tag, &cx.find.to_lowercase());
+        if cx.scroll_to == Some(&path) {
+            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+        }
         let p = ui.painter().clone();
         let band = cx.stripe.get();
         cx.stripe.set(band + 1);
@@ -1903,6 +2041,10 @@ impl NbtTree {
         } else if resp.secondary_clicked() && !in_marked {
             // Right-clicking inside the selection keeps it, so the menu acts on all of it.
             actions.push(Action::Select(path.clone()));
+        }
+        // The menu about to open offers Paste for text copied elsewhere too.
+        if resp.secondary_clicked() {
+            clip_sync();
         }
         if resp.double_clicked() {
             if in_compound && !is_gone && !cx.read_only {
@@ -2261,7 +2403,7 @@ impl NbtTree {
                         let mut child = path.clone();
                         child.push(Seg::Key(k.clone()));
                         if let Some(v) = c.get_mut(&k) {
-                            Self::row(ui, cx, &k, v, child, true, 0, actions, hits);
+                            Self::row(ui, cx, &k, v, child, true, 0, actions);
                         }
                     }
                     cx.container.set(outer);
@@ -2271,7 +2413,7 @@ impl NbtTree {
                     for (i, v) in l.iter_mut().enumerate() {
                         let mut child = path.clone();
                         child.push(Seg::Index(i));
-                        Self::row(ui, cx, &i.to_string(), v, child, false, len, actions, hits);
+                        Self::row(ui, cx, &i.to_string(), v, child, false, len, actions);
                     }
                 }
                 _ => {}
@@ -2593,6 +2735,7 @@ impl NbtTree {
     /// Puts copies of the tags on the editor's clipboard.
     fn copy_tags(&mut self, paths: &[TagPath]) -> bool {
         let mut taken = Vec::new();
+        let mut text = Vec::new();
         for p in paths {
             let Some(t) = get_mut(&mut self.root.tag, p) else {
                 continue;
@@ -2601,6 +2744,9 @@ impl NbtTree {
                 Some(Seg::Key(k)) => k.clone(),
                 _ => "copy".into(),
             };
+            // Only a tag of a compound has a name worth writing.
+            let written = if matches!(p.last(), Some(Seg::Key(_))) { name.clone() } else { String::new() };
+            text.push(NamedTag { name: written, tag: t.clone() }.to_string());
             taken.push((name, t.clone()));
         }
         if taken.is_empty() {
@@ -2612,6 +2758,7 @@ impl NbtTree {
             format!("Copied {} tags", taken.len())
         };
         clip_set(taken);
+        clip_publish(text.join("\n"));
         true
     }
 
@@ -3022,6 +3169,9 @@ impl NbtTree {
         self.frame_start = Some(self.snap());
         if all {
             self.select_inside();
+        }
+        if paste {
+            clip_sync();
         }
         if copy {
             self.apply(Action::Copy(whole.clone()));
@@ -4459,6 +4609,10 @@ impl NbtTree {
             self.trades_screen(ui);
             return;
         }
+        if self.rename.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            self.finding = true;
+            self.focus_find = true;
+        }
         self.toolbar(ui);
         if let Some((path, mut name)) = self.rename.take() {
             let (mut keep, mut done) = (true, false);
@@ -4519,8 +4673,8 @@ impl NbtTree {
         }
         self.frame_start = Some(self.snap());
         let mut actions = Vec::new();
-        let mut hits = 0;
         let find = self.find.clone();
+        let scroll_to = self.scroll_to.take();
         let selected = self.selected.clone();
         let marked: HashSet<String> = self.marked.iter().map(path_key).collect();
         let rows = RefCell::new(Vec::new());
@@ -4550,6 +4704,7 @@ impl NbtTree {
                 }
                 let cx = RowCtx {
                     find: &find,
+                    scroll_to: scroll_to.as_ref(),
                     selected: &selected,
                     marked: &marked,
                     rows: &rows,
@@ -4583,7 +4738,6 @@ impl NbtTree {
                     false,
                     0,
                     &mut actions,
-                    &mut hits,
                 );
             });
         let rows = rows.into_inner();
@@ -4591,23 +4745,35 @@ impl NbtTree {
         self.row_order = rows.iter().map(|r| r.path.clone()).collect();
         self.chests.1 = chests;
         self.drag_select(ui, out.inner_rect, top.get(), &rows);
-        self.find_status = if find.is_empty() { String::new() } else { format!("{hits} matches") };
         for a in actions {
             self.apply(a);
         }
-        if !self.find_status.is_empty() {
-            let r = ui.max_rect();
-            ui.painter().text(
-                r.right_bottom() - vec2(12.0, 10.0),
-                Align2::RIGHT_BOTTOM,
-                &self.find_status,
-                theme::regular(12.0),
-                theme::text_muted(),
-            );
+        if !find.is_empty() {
+            let selected = self.selected.clone();
+            let matches = self.matches();
+            let n = matches.len();
+            let status = match selected.and_then(|s| matches.iter().position(|p| *p == s)) {
+                Some(i) => format!("{} of {n}", i + 1),
+                None if n == 1 => "1 match".to_string(),
+                None => format!("{n} matches"),
+            };
+            let corner = ui.max_rect().right_bottom() - vec2(12.0, 10.0);
+            let text = ui.painter().layout_no_wrap(status, theme::regular(12.0), theme::text_muted());
+            let back = Rect::from_min_size(pos2(corner.x - 52.0, corner.y - 22.0), Vec2::splat(22.0));
+            let on = Rect::from_min_size(pos2(corner.x - 26.0, corner.y - 22.0), Vec2::splat(22.0));
+            let at = pos2(back.left() - 8.0 - text.size().x, back.center().y - text.size().y / 2.0);
+            let behind = Rect::from_min_max(pos2(at.x - 8.0, back.top() - 3.0), corner + vec2(3.0, 3.0));
+            ui.painter().rect_filled(behind, theme::radius(5), theme::deep());
+            ui.painter().galley(at, text, theme::text_muted());
+            let previous = widgets::square_icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(back)), Icon::ArrowUp, "Previous match (Shift+Enter)");
+            let next = widgets::square_icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(on)), Icon::ArrowDown, "Next match (Enter)");
+            if previous.clicked() || next.clicked() {
+                self.find_step(next.clicked());
+                ui.ctx().request_repaint();
+            }
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

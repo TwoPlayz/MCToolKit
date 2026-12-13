@@ -35,7 +35,7 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 |---|---|
 | **Converter** | Java 1.8 – 26.3 (every release, as source and target) ↔ Bedrock 1.26.60, and Legacy Console (Xbox 360, PS3) ↔ Java, with a replace step for blocks the target cannot hold. Also reads older Java worlds (before 1.13, with numeric block ids) and older Bedrock worlds (from 1.2.13) when converting. |
 | **Pruner** | Remove chunks (or keep only some) by Box, Circle, Split, Polygon or Time layers, working on a copy and writing back with a backup. |
-| **NBT Editor** | Open worlds, players, maps and single NBT files; typed tree with undo; chunk locator. |
+| **NBT Editor** | Open worlds, players, maps and single NBT files; typed tree with undo; find by name or value (Ctrl+F, then Enter); tags copy and paste as SNBT text; search every record of a Bedrock database by text or hex; chunk locator. |
 | **World Explorer** | A 3D view of a world (Java, Bedrock and Console) with real blocks, lighting, mobs, particles and a time of day, and the tools to change it, below. |
 
 ### World Explorer

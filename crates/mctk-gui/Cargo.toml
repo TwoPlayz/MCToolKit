@@ -34,6 +34,8 @@ zip.workspace = true
 serde_json.workspace = true
 mctk-leveldb.workspace = true
 raw-window-handle = "0.6"
+# The system clipboard, for tags as SNBT text (the version the window library already uses).
+arboard = { version = "3", default-features = false }
 ureq = "2.12"
 resvg = { version = "0.50.0", default-features = false }
 

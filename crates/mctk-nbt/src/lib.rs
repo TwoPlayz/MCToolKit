@@ -6,6 +6,7 @@
 
 mod compression;
 mod mutf8;
+mod parse;
 mod read;
 mod snbt;
 mod write;
@@ -13,6 +14,7 @@ mod write;
 use indexmap::IndexMap;
 
 pub use compression::{Compression, decompress, read_file};
+pub use parse::parse_snbt;
 pub use read::{from_bytes, read_root};
 pub use write::{to_bytes, write_root};
 

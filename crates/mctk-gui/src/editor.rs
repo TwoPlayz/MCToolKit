@@ -922,8 +922,12 @@ impl EditorPage {
                     ("level", "WORLD SETTINGS"),
                     ("players", "PLAYERS"),
                     ("maps", "MAPS"),
+                    ("database", "DATABASE"),
                     ("files", "ALL FILES"),
                 ] {
+                    if key == "database" && ws.bedrock.is_none() {
+                        continue;
+                    }
                     let open = ws.expanded.contains(key);
                     if widgets::section_header(ui, title, open).clicked() {
                         if open {
@@ -980,6 +984,7 @@ impl EditorPage {
                                 }
                             }
                         }
+                        "database" => clicked = crate::db_browser::ui(ui, ws, entry_ctx),
                         _ => clicked = all_files(ui, ws, settings),
                     }
                     if let Some(src) = clicked {
@@ -1068,7 +1073,7 @@ impl EditorPage {
     }
 }
 
-fn file_row(
+pub(crate) fn file_row(
     ui: &mut Ui,
     depth: usize,
     icon: Icon,

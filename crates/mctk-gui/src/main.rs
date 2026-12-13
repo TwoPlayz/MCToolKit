@@ -15,6 +15,7 @@ mod info;
 mod chunk_preview;
 mod cloud;
 mod converter;
+mod db_browser;
 mod ctx_menu;
 mod edit;
 mod effects;

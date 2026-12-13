@@ -2050,6 +2050,7 @@ dependencies = [
 name = "mctk-gui"
 version = "1.0.0"
 dependencies = [
+ "arboard",
  "bytemuck",
  "eframe",
  "embed-resource",
