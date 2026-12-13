@@ -97,7 +97,37 @@ impl Default for Find {
     }
 }
 
+/// What the World Explorer is being used for: its tabs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Task {
+    /// Looking around, searching, and changing what is there.
+    #[default]
+    Edit,
+    /// The same in 3D with the free camera.
+    FreeCam,
+    /// Deleting chunks by shapes drawn on the flat map.
+    Prune,
+}
+/// Where the fixed camera was when the Free Cam tab was chosen, to come back to.
+#[derive(Clone)]
+struct FixedView {
+    dimension: String,
+    center: Vec2,
+    zoom: f32,
+    tilt: f32,
+    dolly: f32,
+    lens: f32,
+    yaw: f32,
+    pitch_hand: Option<f32>,
+    look_y: Option<f32>,
+    lift: f32,
+}
+
 pub struct MapView {
+    pub task: Task,
+    fixed_view: Option<FixedView>,
+    /// The Free Cam tab was chosen: the camera starts on the next frame it can.
+    start_free: bool,
     pub path: PathBuf,
     pub edition: Edition,
     pub dimension: String,
@@ -298,6 +328,8 @@ pub struct MapView {
     lens: f32,
     /// Easing back down to the Top-down view (the Top-down button), more slowly than a scroll.
     homing: bool,
+    /// Gliding home this frame: the part of the remaining way it covers.
+    home_step: Option<f32>,
     /// Scroll still to be applied (in zoom steps), eased in over the next frames, and the point
     /// zoomed around.
     pending_zoom: f32,
@@ -565,6 +597,9 @@ impl MapView {
             center: Vec2::ZERO,
             zoom: 1.0,
             fitted: false,
+            task: Task::Edit,
+            start_free: false,
+            fixed_view: None,
             chunk_mode: false,
             locate: (0.0, 0.0),
             slicer_open: false,
@@ -648,6 +683,7 @@ impl MapView {
             lift_wait: 0.0,
             lens: 1.0,
             homing: false,
+            home_step: None,
             pending_zoom: 0.0,
             zoom_anchor: None,
             panning: false,
@@ -848,6 +884,15 @@ impl MapView {
     /// The height to look at: the land under the middle of the view, eased toward so the camera
     /// does not jump at every hill (and never below the column right under the middle).
     fn ease_look_y(&mut self, ctx: &egui::Context) -> f32 {
+        // Gliding back to Top-down, the height looked at arrives with the camera: left to the
+        // end it jumped to the land's height as the glide finished.
+        if let (Some(k), Some(y), Some((img, _))) = (self.home_step, self.look_y, &self.image) {
+            let median = self.street.ground_near(img, self.center.x, self.center.y).unwrap_or(64.0);
+            let want = median.max(self.street.surface_at(img, self.center.x, self.center.y).unwrap_or(median));
+            let y = y + (want - y) * k;
+            self.look_y = Some(y);
+            return y;
+        }
         // The free camera keeps its height (Space and Ctrl raise and lower it) instead of
         // following the land.
         if self.noclip && self.tilt > 0.0 {
@@ -899,6 +944,74 @@ impl MapView {
         if let Some(g) = &mut self.gpu {
             g.reload_chunks(chunks);
         }
+    }
+
+    /// Changes tab. Free Cam starts the free camera (once the map can be drawn in 3D) and
+    /// leaving it goes back to Top-down; Prune puts the tools down and holds the flat map.
+    pub fn set_task(&mut self, task: Task) {
+        if task == Task::FreeCam && !self.noclip {
+            self.fixed_view = Some(FixedView {
+                dimension: self.dimension.clone(),
+                center: self.center,
+                zoom: self.zoom,
+                tilt: self.tilt,
+                dolly: self.dolly,
+                lens: self.lens,
+                yaw: self.yaw,
+                pitch_hand: self.pitch_hand,
+                look_y: self.look_y,
+                lift: self.lift,
+            });
+        }
+        self.task = task;
+        self.pending_zoom = 0.0;
+        self.momentum = Vec2::ZERO;
+        self.homing = false;
+        self.start_free = task == Task::FreeCam;
+        // Leaving Free Cam: straight back to the view as it was left, with no glide.
+        if task != Task::FreeCam {
+            if let Some(v) = self.fixed_view.take().filter(|v| v.dimension == self.dimension) {
+                self.center = v.center;
+                self.zoom = v.zoom;
+                self.tilt = v.tilt;
+                self.dolly = v.dolly;
+                self.lens = v.lens;
+                self.yaw = v.yaw;
+                self.pitch_hand = v.pitch_hand;
+                self.look_y = v.look_y;
+                self.lift = v.lift;
+                self.fade_3d = if v.tilt > 0.0 || v.zoom >= ABOVE_FROM { 1.0 } else { 0.0 };
+                self.noclip = false;
+                self.pending_lens = 0.0;
+            } else if self.noclip {
+                self.noclip = false;
+                self.pending_lens = 0.0;
+                self.go_top_down();
+            }
+        }
+        if task == Task::Prune {
+            self.box_mode = false;
+            self.box_anchor = None;
+            self.box_floor = None;
+            self.brush = None;
+            self.paste = None;
+            self.place = None;
+            self.cloud = None;
+            self.moving = None;
+            self.pick_rider = None;
+            self.fold = None;
+            self.keep_flat();
+            // (Already flat: what was left of leaving the free camera would zoom the map out.)
+            self.pending_zoom = 0.0;
+            self.homing = false;
+        }
+    }
+    /// Holds the view on the flat map (the Prune tab's).
+    fn keep_flat(&mut self) {
+        if self.tilt > 0.0 {
+            self.leave_street();
+        }
+        self.zoom = self.zoom.min(ABOVE_FROM * 0.95);
     }
 
     /// Whether the blocks are shown (Top-down zoomed in, or 3D), not the flat map.
@@ -1465,6 +1578,16 @@ impl MapView {
 
         // Zoomed in (and once the whole picture is drawn) the map is drawn in 3D: straight down
         // (the above view) or tilted (the street view).
+        if self.task == Task::Prune {
+            self.keep_flat();
+        }
+        if self.start_free && self.image.is_some() && self.job.is_none() {
+            self.start_free = false;
+            self.set_free_camera(true, rect);
+        } else if self.task == Task::FreeCam && !self.start_free && !self.noclip {
+            // (Turned off from the view itself, as by going back to Top-down.)
+            self.task = Task::Edit;
+        }
         let wants_3d = self.image.is_some() && self.job.is_none() && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
         // Eased between the flat picture and the 3D view (a third of a second), so neither way
         // is a cut: the 3D view stays drawn a moment going out, the picture over it fading in.
@@ -1527,14 +1650,17 @@ impl MapView {
                 let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
                 let lower = want < self.lift - 0.02;
                 self.lift_wait = if lower { self.lift_wait + dt } else { 0.0 };
-                self.lift = if want > self.lift || (want - self.lift).abs() <= 0.02 {
+                self.lift = if let Some(k) = self.home_step {
+                    // (Down with the glide home, for the same reason as the height looked at.)
+                    self.lift * (1.0 - k)
+                } else if want > self.lift || (want - self.lift).abs() <= 0.02 {
                     want
                 } else if self.lift_wait < 0.5 {
                     self.lift
                 } else {
                     self.lift + (want - self.lift) * 0.08
                 };
-                if self.lift != want {
+                if self.home_step.is_none() && self.lift != want {
                     ctx.request_repaint();
                 }
                 cam.target[1] += self.lift;
@@ -1795,6 +1921,7 @@ impl MapView {
                 self.yaw = 0.0;
             }
         }
+        self.home_step = None;
         if self.pending_zoom != 0.0 {
             // The Top-down button eases home more slowly than a scroll.
             let rate = if self.homing { 11.0 } else { 14.0 };
@@ -1803,6 +1930,8 @@ impl MapView {
             } else {
                 self.pending_zoom * (1.0 - (-dt * rate).exp())
             };
+            // (Going home: how much of what was left of the way this frame covers.)
+            self.home_step = (self.homing && self.pending_zoom < 0.0).then(|| (step / self.pending_zoom).clamp(0.0, 1.0));
             self.pending_zoom -= step;
             self.zoom_by(step, rect, can_tilt);
             ctx.request_repaint();
@@ -3568,7 +3697,8 @@ impl MapView {
             (false, false)
         };
         let last_icon = if gpu3d { pick_icon } else { view_icon };
-        if frame.street {
+        // (Not in Free Cam: its tabs say which camera is on.)
+        if frame.street && self.task != Task::FreeCam {
             let r = Rect::from_min_size(last_icon.right_top() + vec2(6.0 * ks, 0.0), vec2(124.0 * ks, 44.0 * ks));
             let resp = ui.interact(r, ui.id().with("street-back"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Back to the Top-down view (or scroll out)");
             ui.memory_mut(|m| m.surrender_focus(resp.id));
@@ -3981,15 +4111,6 @@ impl MapView {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, "Barriers", theme::regular(14.0 * ks), if self.show_barriers { theme::text() } else { theme::text_muted() });
             if resp.clicked() {
                 self.show_barriers = !self.show_barriers;
-            }
-            extra.push(r);
-        }
-        if view_open && (frame.street || self.camera.is_some()) {
-            let r = place(128.0);
-            let resp = pill(ui, r, "noclip", self.noclip, "Free camera, as in a 3D editor: goes into the 3D view up close, flies anywhere (through blocks too) and back to Top-down when turned off.\nWASD to move, Space to go up, Ctrl to go down, right-drag to look.");
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Free Camera", theme::regular(14.0 * ks), if self.noclip { theme::text() } else { theme::text_muted() });
-            if resp.clicked() {
-                self.set_free_camera(!self.noclip, frame.rect);
             }
             extra.push(r);
         }

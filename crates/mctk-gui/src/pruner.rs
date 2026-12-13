@@ -894,11 +894,6 @@ impl PruneTools {
         self.dragging = None;
     }
 
-    /// Whether a shape tool is chosen (the map's clicks are its).
-    pub(crate) fn drawing_tool(&self) -> bool {
-        self.tool.is_some()
-    }
-
     /// For development: a box layer (in chunks), chosen.
     pub(crate) fn dev_box(&mut self, x: f64, z: f64, w: f64, h: f64) {
         self.layers.push(PLayer::Box { x, z, w, h });

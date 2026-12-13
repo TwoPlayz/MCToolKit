@@ -851,9 +851,9 @@ impl EditorPage {
             ws.show_explorer = true;
         }
         ui.add_space(6.0);
-        // In the World Explorer the Pruner's tools take the files' place: shapes drawn on the
+        // In the World Explorer's Prune tab the Pruner's tools take the files' place: shapes drawn on the
         // map pick chunks, and Prune deletes them (one step to undo, written on Save).
-        if ws.show_explorer {
+        if ws.show_explorer && ws.map.task == crate::map_view::Task::Prune {
             let bedrock = ws.edition == UiEdition::Bedrock;
             self.prune.read_chunks(ui.ctx(), ws);
             // Only on the flat map (zoomed out past Top-down): zoomed in, the clicks are the

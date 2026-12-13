@@ -14,6 +14,7 @@ use crate::ctx_menu;
 use crate::icons::Icon;
 use crate::theme;
 use crate::widgets;
+use crate::map_view::Task;
 use crate::workspace::{EditTool, Workspace};
 
 /// Something a toolbar button asks for.
@@ -94,6 +95,10 @@ fn tools(ws: &Workspace) -> Vec<Vec<Tool>> {
     let open = t(Act::OpenChunks, Icon::Folder, "Open Chunks", "Open", !ws.map.selected.is_empty(), "Open the selected chunks' data in tabs");
     // On the flat map only chunks are picked: the block tools come with the blocks (Top-down,
     // 3D).
+    // (Prune has its own tools, on the left, and picks no chunks by clicking.)
+    if ws.map.task == Task::Prune {
+        return Vec::new();
+    }
     if !ws.map.shows_blocks() {
         return vec![vec![open]];
     }
@@ -1383,13 +1388,20 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     let groups = tools(ws);
     let avail = full.width() - 16.0 - close_w;
     let gap = 10.0;
+    // The tabs first, on the left of the top row.
+    let tabs_w = (170.0 * theme::ui_scale()).min(avail.max(0.0));
+    // Edit has a second row under them: which camera it is edited with.
+    let cameras = ws.map.task != Task::Prune;
+    let under = if cameras { full.top() + 4.0 + row_h * 2.0 } else { 0.0 };
+    let tabs = Rect::from_min_size(pos2(full.left() + 8.0, full.top() + 4.0), vec2(tabs_w, row_h - 4.0));
     // Names as long as fit on one row, else short, else icons only (then wrapping).
     // A group: its buttons, 4 between each, and 4 of margin at each end.
     let group_w = |g: &Vec<Tool>, pick: &dyn Fn(&Tool) -> &'static str| -> f32 { g.iter().map(|t| button_width(ui, pick(t))).sum::<f32>() + 4.0 * (g.len() as f32 - 1.0) + 8.0 };
     let total = |pick: &dyn Fn(&Tool) -> &'static str| -> f32 { groups.iter().map(|g| group_w(g, pick) + gap).sum() };
-    let level = if total(&|t| t.long) <= avail {
+    let beside = avail - tabs_w - gap;
+    let level = if total(&|t| t.long) <= beside {
         0
-    } else if total(&|t| t.short) <= avail {
+    } else if total(&|t| t.short) <= beside {
         1
     } else {
         2
@@ -1403,24 +1415,37 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     };
     // Each group placed left to right, onto a new row when it does not fit.
     let mut placed: Vec<(usize, Rect)> = Vec::new();
-    let (mut x, mut y) = (full.left() + 8.0, full.top() + 4.0);
+    let tools_left = tabs.right() + gap;
+    let (mut x, mut y) = (tools_left, full.top() + 4.0);
     for (gi, g) in groups.iter().enumerate() {
         let w = group_w(g, &text);
-        if x + w > full.left() + 8.0 + avail && x > full.left() + 8.0 {
-            x = full.left() + 8.0;
+        if x + w > full.left() + 8.0 + avail && x > tools_left {
+            x = tools_left;
             y += row_h;
         }
         placed.push((gi, Rect::from_min_size(pos2(x, y), vec2(w, row_h - 4.0))));
         x += w + gap;
     }
     let tools_bottom = y + row_h;
-    let blocks = ws.map.shows_blocks();
+    let blocks = ws.map.task != Task::Prune && ws.map.shows_blocks();
     // The settings of what is being done wrap onto more rows when the window is narrow, like the
     // tools; the bar is as tall as they were last frame.
     let settings_id = egui::Id::new("explorer-settings-height");
     let settings_h: f32 = ui.ctx().data(|d| d.get_temp(settings_id)).unwrap_or(row_h).max(row_h);
-    let bar = Rect::from_min_max(full.min, pos2(full.right(), tools_bottom + if blocks { settings_h } else { 0.0 }));
+    let bar = Rect::from_min_max(full.min, pos2(full.right(), (tools_bottom + if blocks { settings_h } else { 0.0 }).max(under)));
     ui.painter().rect_filled(bar, 0.0, theme::bg());
+    let mut page = usize::from(ws.map.task == Task::Prune);
+    let mut tabs_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs));
+    if widgets::segmented(&mut tabs_ui, &mut page, &["Edit", "Prune"], tabs.width(), true) {
+        ws.map.set_task(if page == 1 { Task::Prune } else { Task::Edit });
+    }
+    if cameras {
+        let mut camera = usize::from(ws.map.task == Task::FreeCam);
+        let mut sub_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs.translate(vec2(0.0, row_h))));
+        if widgets::segmented(&mut sub_ui, &mut camera, &["Fixed Cam", "Free Cam"], tabs.width(), true) {
+            ws.map.set_task(if camera == 1 { Task::FreeCam } else { Task::Edit });
+        }
+    }
     for (gi, r) in placed {
         ui.painter().rect_filled(r, theme::radius(6), theme::deep());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(4.0, 0.0))));
@@ -1436,17 +1461,19 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     // On the flat map: what is picked, beside the tools.
     if !blocks {
         let n = ws.map.selected.len();
-        let label = match n {
-            0 => "Zoom in to select blocks and mobs (and open their chunks); draw shapes on the left to prune chunks".to_string(),
-            1 => "1 chunk selected".to_string(),
-            n => format!("{n} chunks selected"),
+        // What a click does here, or what is picked.
+        let label = match (ws.map.task, n) {
+            (Task::Prune, _) => "Draw shapes with the tools on the left to delete chunks".to_string(),
+            (_, 0) => "Zoom in to edit blocks, or click chunks to pick them".to_string(),
+            (_, 1) => "1 chunk selected".to_string(),
+            (_, n) => format!("{n} chunks selected"),
         };
         let r = Rect::from_min_max(pos2(x, full.top() + 4.0), pos2(full.right() - close_w, full.top() + row_h));
         let font = theme::regular(13.0);
         let label = widgets::elide(ui, &label, &font, (r.width() - 8.0).max(0.0));
         ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, font, theme::text_muted());
     } else {
-        let ctx_rect = Rect::from_min_max(pos2(full.left() + 8.0, tools_bottom + 3.0), pos2(full.right() - 8.0, tools_bottom + 400.0));
+        let ctx_rect = Rect::from_min_max(pos2(tools_left, tools_bottom + 3.0), pos2(full.right() - 8.0, tools_bottom + 400.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ctx_rect));
         child.set_clip_rect(ctx_rect);
         child.horizontal_wrapped(|ui| context_row(ui, ws, roomy, status));
@@ -1469,16 +1496,20 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     // gets no room rather than a rect turned inside out.)
     let body = Rect::from_min_max(pos2(full.left(), bar.bottom().min(full.bottom())), full.max);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+    // (A shape tool is the Prune tab's: put down with it, so clicks pick again.)
+    if ws.map.task != Task::Prune {
+        prune.drop_tool();
+    }
     // A Prune shape tool chosen (on the left) has the map's clicks; the shapes are drawn on the
     // flat map (only when there are any: they animate).
-    ws.map.selectable = !prune.drawing_tool();
+    ws.map.selectable = ws.map.task != Task::Prune;
     // The flat map and Top-down stay north-up (as the Pruner's); only 3D turns, and its turn
     // unwinds on the way back down.
     ws.map.can_rotate = false;
     // (A drag that starts on a shape's dot is the dot's, not the map's.)
     let on_dot = ws.map.hide_hover && !ws.map.shows_blocks();
     let frame = ws.map.show_map(&mut child, prune.map_pans() && !on_dot);
-    if !frame.street && !ws.map.shows_blocks() && prune.has_shapes() {
+    if ws.map.task == Task::Prune && !frame.street && !ws.map.shows_blocks() && prune.has_shapes() {
         prune.overlay(&mut child, ws, &frame);
     } else {
         ws.map.hide_hover = false;
