@@ -1,9 +1,11 @@
 use std::path::PathBuf;
+mod convert;
+mod edit;
+
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use mctk_anvil::Region;
-use mctk_nbt::Flavor;
 
 #[derive(Parser)]
 #[command(name = "mctk", version, about = "Minecraft world toolkit")]
@@ -14,10 +16,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Inspect NBT files such as level.dat
+    /// Read and edit NBT: files, chunks, console save entries, Bedrock records and game rules (.grf)
     Nbt {
         #[command(subcommand)]
-        action: NbtAction,
+        action: edit::NbtAction,
     },
     /// Inspect Java Edition region files (r.x.z.mca)
     Region {
@@ -45,87 +47,8 @@ enum Command {
     /// Convert a world between editions into a new folder
     Convert {
         #[command(subcommand)]
-        action: ConvertAction,
+        action: convert::ConvertAction,
     },
-}
-
-#[derive(Subcommand)]
-enum ConvertAction {
-    /// Java 1.13+ world (best: 26.3) to a Bedrock 1.26.60 world folder
-    JavaToBedrock { world: PathBuf, out: PathBuf },
-    /// Bedrock world (folder or .mcworld) to a Java 26.3 world folder
-    BedrockToJava {
-        world: PathBuf,
-        out: PathBuf,
-        /// UUID of your Java account, so the Bedrock player's inventory and pets are yours
-        #[arg(long)]
-        java_uuid: Option<String>,
-    },
-    /// Legacy Console save to a Java world (upgraded by the game on first open)
-    ConsoleToJava { save: PathBuf, out: PathBuf },
-    /// Java 26.x world to a console save in a folder: a signed PS3 save folder, an Xbox 360
-    /// `savegame.dat`, or a Wii U `<name>.wii` with its `.ext` companion
-    JavaToConsole {
-        world: PathBuf,
-        /// Folder to write into (created if missing)
-        out: PathBuf,
-        /// ps3, xbox360 or wiiu
-        #[arg(long, default_value = "ps3")]
-        platform: String,
-        /// current (what the original converter writes: version 10 archive, Version 12 chunks, compressed PS3
-        /// GAMEDATA, fitted world size) or legacy (version 8, readable by older game versions)
-        #[arg(long, default_value = "current")]
-        format: String,
-        /// With --format current: write the classic 54-chunk world and drop the chunks beyond it, as the
-        /// original converter does (default: the smallest size class that holds every chunk)
-        #[arg(long)]
-        classic_size: bool,
-        /// PS3 only: us-digital, us-disc, eu-digital, eu-disc, jp-digital (or a title id)
-        #[arg(long, default_value = "us-digital")]
-        region: String,
-        /// The world's name as the console shows it (default: the world folder's name)
-        #[arg(long)]
-        name: Option<String>,
-        /// PS3 ICON0.png (default: the world's icon.png)
-        #[arg(long)]
-        icon: Option<PathBuf>,
-        /// PS3 THUMB and the Wii U thumbnail, 64x64 (default: the world's icon.png)
-        #[arg(long)]
-        thumb: Option<PathBuf>,
-        /// PS3 only: write the save folder unencrypted (plain METADATA, no PARAM.PFD) for an emulator such as
-        /// RPCS3, which cannot read a console's protected files. A real console will not accept it.
-        #[arg(long)]
-        unencrypted: bool,
-    },
-}
-
-fn print_edition_report(report: &mctk_convert::EditionReport, out: &std::path::Path) {
-    for (dim, n) in &report.chunks {
-        println!("{dim}: {n} chunks");
-    }
-    if !report.approximated.is_empty() {
-        println!(
-            "{} block states had no exact match and used the closest state",
-            report.approximated.len()
-        );
-    }
-    for (state, n) in &report.unmapped {
-        println!("unmapped (written as air): {state} ({n} palettes)");
-    }
-    for (what, n) in &report.skipped {
-        println!("not converted: {n} {what}");
-    }
-    for note in &report.notes {
-        println!("note: {note}");
-    }
-    println!("wrote {}", out.display());
-}
-
-/// What a conversion to a console save changed or left behind.
-fn print_console_notes(notes: &mctk_convert::Notes) {
-    for (what, n) in &notes.0 {
-        println!("note: {what} ({n})");
-    }
 }
 
 #[derive(clap::Args)]
@@ -310,17 +233,6 @@ enum WorldAction {
 }
 
 #[derive(Subcommand)]
-enum NbtAction {
-    /// Print a file as indented SNBT
-    Dump {
-        file: PathBuf,
-        /// Byte order of the file
-        #[arg(long, value_enum, default_value_t = Edition::Java)]
-        edition: Edition,
-    },
-}
-
-#[derive(Subcommand)]
 enum RegionAction {
     /// List the chunks stored in a region file
     List { file: PathBuf },
@@ -334,13 +246,9 @@ enum RegionAction {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum Edition {
-    Java,
-    Bedrock,
-}
-
 fn main() -> ExitCode {
+    // The block tables the app has downloaded, before any is read.
+    mctk_registry::updates::use_app_downloads();
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -352,17 +260,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
-        Command::Nbt {
-            action: NbtAction::Dump { file, edition },
-        } => {
-            let flavor = match edition {
-                Edition::Java => Flavor::Java,
-                Edition::Bedrock => Flavor::Bedrock,
-            };
-            let (compression, root) = mctk_nbt::read_file(&file, flavor)?;
-            eprintln!("# {} ({compression:?})", file.display());
-            println!("{root:#}");
-        }
+        Command::Nbt { action } => edit::run(action)?,
         Command::Region {
             action: RegionAction::List { file },
         } => {
@@ -481,7 +379,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Console {
             action: ConsoleAction::Info { save },
         } => {
-            let save = mctk_console::ConsoleSave::open(&save)?;
+            let save = mctk_console::ConsoleSave::peek(&save)?;
             println!("platform: {:?}", save.platform);
             if save.platform == mctk_console::Platform::Xbox360 {
                 println!("save:     {}", save.source.display());
@@ -550,30 +448,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Console {
             action: ConsoleAction::ToJava { save, out },
-        } => {
-            let save = mctk_console::ConsoleSave::open(&save)?;
-            let report = mctk_convert::console_to_java(&save, &out)?;
-            for (folder, n) in &report.chunks {
-                let name = if folder.is_empty() {
-                    "overworld"
-                } else {
-                    folder
-                };
-                println!("{name}: {n} chunks");
-            }
-            println!(
-                "{} region files, {} data files copied",
-                report.region_files,
-                report.copied_files.len()
-            );
-            for note in &report.notes {
-                println!("note: {note}");
-            }
-            println!(
-                "wrote {} (pre-1.9 format: open it in Java Edition to upgrade)",
-                out.display()
-            );
-        }
+        } => convert::console_to_java(&save, &out)?,
         Command::Console {
             action:
                 ConsoleAction::SignPs3 {
@@ -665,134 +540,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 return Err(format!("{failures} save(s) failed verification").into());
             }
         }
-        Command::Convert { action } => match action {
-            ConvertAction::JavaToBedrock { world, out } => {
-                print_edition_report(&mctk_convert::java_to_bedrock(&world, &out)?, &out)
-            }
-            ConvertAction::BedrockToJava { world, out, java_uuid } => {
-                let java_account = match java_uuid {
-                    Some(text) => Some(mctk_convert::parse_uuid(&text).ok_or("that is not a UUID (32 hex digits)")?),
-                    None => None,
-                };
-                let options = mctk_convert::ConvertOptions { java_account, ..Default::default() };
-                let report = mctk_convert::bedrock_to_java_with(&world, &out, &options, &Default::default())?;
-                print_edition_report(&report, &out)
-            }
-            ConvertAction::ConsoleToJava { save, out } => {
-                let save = mctk_console::ConsoleSave::open(&save)?;
-                let report = mctk_convert::console_to_java(&save, &out)?;
-                for (folder, n) in &report.chunks {
-                    let name = if folder.is_empty() {
-                        "overworld"
-                    } else {
-                        folder
-                    };
-                    println!("{name}: {n} chunks");
-                }
-                println!(
-                    "wrote {} (pre-1.9 format: open it in Java Edition to upgrade)",
-                    out.display()
-                );
-            }
-            ConvertAction::JavaToConsole {
-                world,
-                out,
-                platform,
-                format,
-                classic_size,
-                region,
-                name,
-                icon,
-                thumb,
-                unencrypted,
-            } => {
-                use mctk_console::{Platform, Ps3Random, Ps3Region};
-                let platform = match platform.to_ascii_lowercase().as_str() {
-                    "ps3" => Platform::Ps3,
-                    "xbox360" | "xbox" | "x360" => Platform::Xbox360,
-                    "wiiu" | "wii-u" => Platform::WiiU,
-                    other => return Err(format!("unknown platform '{other}' (ps3, xbox360 or wiiu)").into()),
-                };
-                let console_format = match format.to_ascii_lowercase().as_str() {
-                    "current" => mctk_convert::ConsoleFormat::Current,
-                    "legacy" => mctk_convert::ConsoleFormat::Legacy,
-                    other => return Err(format!("unknown format '{other}' (current or legacy)").into()),
-                };
-                let options = mctk_convert::ConvertOptions { console_format, classic_world_size: classic_size, ..Default::default() };
-                let progress = mctk_convert::Progress::default();
-                let map = mctk_replace::ReplacementMap::default();
-                let name = name.unwrap_or_else(|| {
-                    world.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into())
-                });
-                std::fs::create_dir_all(&out)?;
-                // The world's own icon (a 64x64 PNG) stands in for any image not given.
-                let world_icon = std::fs::read(world.join("icon.png")).ok();
-                let image = |given: &Option<PathBuf>| -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
-                    Ok(match given {
-                        Some(p) => Some(std::fs::read(p)?),
-                        None => world_icon.clone(),
-                    })
-                };
-                match platform {
-                    Platform::Xbox360 => {
-                        let file = out.join("savegame.dat");
-                        let report = mctk_convert::java_to_console(&world, &file, platform, &map, &options, &progress)?;
-                        println!("wrote {} ({} chunks, {} outside the world, {} unfinished left out)", file.display(), report.chunks, report.outside, report.partial);
-                        print_console_notes(&report.notes);
-                    }
-                    Platform::WiiU => {
-                        let file = out.join(format!("{name}.wii"));
-                        let report = mctk_convert::java_to_console(&world, &file, platform, &map, &options, &progress)?;
-                        let ext = mctk_console::write_wiiu_ext(&file, &name, &image(&thumb)?.unwrap_or_default())?;
-                        println!(
-                            "wrote {} and {} ({} chunks, {} outside the world, {} unfinished left out)",
-                            file.display(),
-                            ext.display(),
-                            report.chunks,
-                            report.outside,
-                            report.partial
-                        );
-                        print_console_notes(&report.notes);
-                    }
-                    _ => {
-                        let region = match region.to_ascii_lowercase().as_str() {
-                            "us-digital" | "us" => Ps3Region::UsDigital,
-                            "us-disc" => Ps3Region::UsDisc,
-                            "eu-digital" | "eu" => Ps3Region::EuDigital,
-                            "eu-disc" => Ps3Region::EuDisc,
-                            "jp-digital" | "jp" => Ps3Region::JpDigital,
-                            other => Ps3Region::from_title_id(&other.to_ascii_uppercase())
-                                .ok_or_else(|| format!("unknown region '{other}'"))?,
-                        };
-                        let icon_png = image(&icon)?.ok_or("no icon: pass --icon <png> (the world has no icon.png)")?;
-                        let thumb_png = image(&thumb)?.unwrap_or_else(|| icon_png.clone());
-                        // The converter writes the GAMEDATA file; it is then signed into a save folder.
-                        let stage = out.join(format!(".{name}.stage"));
-                        std::fs::create_dir_all(&stage)?;
-                        let gamedata = stage.join("GAMEDATA");
-                        let report = mctk_convert::java_to_console(&world, &gamedata, platform, &map, &options, &progress)?;
-                        let bytes = std::fs::read(&gamedata)?;
-                        std::fs::remove_dir_all(&stage)?;
-                        let stamp = mctk_console::utc_timestamp(std::time::SystemTime::now());
-                        let folder = if unencrypted {
-                            mctk_console::build_save_folder_unencrypted(bytes, icon_png, thumb_png, region, &name, &stamp)?
-                        } else {
-                            mctk_console::build_save_folder(bytes, icon_png, thumb_png, region, &name, &stamp, &Ps3Random::generate())?
-                        };
-                        let dest = mctk_console::write_save_folder(&out, &folder)?;
-                        println!(
-                            "wrote {} ({}; {} chunks, {} outside the world, {} unfinished left out)",
-                            dest.display(),
-                            if unencrypted { "unencrypted, for an emulator such as RPCS3" } else { "signed" },
-                            report.chunks,
-                            report.outside,
-                            report.partial
-                        );
-                        print_console_notes(&report.notes);
-                    }
-                }
-            }
-        },
+        Command::Convert { action } => convert::run(action)?,
         Command::Prune(args) => {
             let sel = selection(&args)?;
             let report = match args.edition {

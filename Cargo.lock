@@ -1994,14 +1994,18 @@ name = "mctk-cli"
 version = "1.0.0"
 dependencies = [
  "clap",
+ "flate2",
  "mctk-anvil",
  "mctk-bedrock",
  "mctk-console",
  "mctk-convert",
  "mctk-java",
+ "mctk-leveldb",
  "mctk-nbt",
  "mctk-prune",
+ "mctk-registry",
  "mctk-replace",
+ "zip",
 ]
 
 [[package]]
@@ -2019,6 +2023,7 @@ name = "mctk-convert"
 version = "1.0.0"
 dependencies = [
  "flate2",
+ "image",
  "indexmap",
  "mctk-anvil",
  "mctk-bedrock",

@@ -2,7 +2,7 @@
 //! lists it by and the profile, storage device and console it belongs to (which can be imported from a save or
 //! profile of the user's). The title name is the game's and is not asked for.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use eframe::egui::{self, Align2, Rect, RichText, Sense, Vec2, vec2};
 
@@ -47,31 +47,7 @@ fn unhex<const N: usize>(text: &str, what: &str) -> Result<Option<[u8; N]>, Stri
     Ok(Some(id))
 }
 
-/// The start of a package, which holds its details.
-fn header_of(file: &Path) -> Result<PackageDetails, String> {
-    let mut header = Vec::new();
-    std::fs::File::open(file)
-        .and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 0x2000), &mut header))
-        .map_err(|e| e.to_string())?;
-    mctk_console::package_details(&header).map_err(|e| e.to_string())
-}
-
-/// The newest `.bin` of a Minecraft saved game in `folder`.
-fn newest_save(folder: &Path) -> Option<PathBuf> {
-    let is_save = |p: &Path| {
-        let mut header = [0u8; 0x364];
-        std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header)).is_ok()
-            && mctk_console::is_package(&header)
-            && header[0x344..0x348] == 1u32.to_be_bytes()
-            && header[0x360..0x364] == 0x5841_11F7u32.to_be_bytes()
-    };
-    std::fs::read_dir(folder)
-        .ok()?
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("bin")) && is_save(&e.path()))
-        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
-        .map(|e| e.path())
-}
+use mctk_convert::route::{newest_minecraft_package as newest_save, package_details_of as header_of};
 
 impl XboxDialog {
     /// `package` is the `.bin` the world came from, whose details fill the fields. Without one, the

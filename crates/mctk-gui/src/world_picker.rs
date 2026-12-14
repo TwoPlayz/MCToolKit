@@ -155,10 +155,10 @@ fn world_detail(mode: Option<i64>, difficulty: Option<i64>, hardcore: bool) -> S
     [mode, difficulty].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
-/// A world's picture, or Minecraft's pack.png when it has none.
+/// A world's picture, or the game's own when it has none.
 fn draw_picture(p: &egui::Painter, rect: Rect, e: &Entry) {
     if !e.icon.as_deref().is_some_and(|i| icons::file_image(p, rect, i))
-        && !icons::pack_file("pack.png").is_some_and(|i| icons::file_image(p, rect, &i))
+        && !icons::pack_file(crate::resource_pack::WORLD_ICON).is_some_and(|i| icons::file_image(p, rect, &i))
     {
         p.rect_filled(rect, theme::radius(3), theme::chip());
     }
@@ -584,8 +584,8 @@ impl WorldPicker {
             .icon
             .as_deref()
             .is_some_and(|i| icons::file_image(p, icon, i))
-            // Minecraft's pack.png for worlds without an image.
-            && !icons::pack_file("pack.png").is_some_and(|i| icons::file_image(p, icon, &i))
+            // The game's picture for worlds without an image.
+            && !icons::pack_file(crate::resource_pack::WORLD_ICON).is_some_and(|i| icons::file_image(p, icon, &i))
         {
             p.rect_filled(icon, theme::radius(3), theme::chip());
         }
@@ -917,8 +917,8 @@ impl WorldPicker {
         if response.should_close() && matches!(result, Picked::Nothing) {
             result = Picked::Cancelled;
         }
-        // An Xbox 360 package is not opened itself: its savegame.dat is taken out beside it, and that
-        // is the world.
+        // An Xbox 360 package is not opened itself: its savegame.dat is unpacked to the temporary
+        // folder, and that is the world. Nothing is written beside the package until a save.
         if let Picked::Open(path) = &result
             && minecraft_package(path)
         {

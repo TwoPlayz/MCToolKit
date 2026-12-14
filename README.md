@@ -177,17 +177,26 @@ Use `--release`: world conversion and map rendering are many times slower in a d
 
 ## Command line
 
-The `mctk` tool covers the same conversions, pruning and NBT tasks without the window. Examples:
+The `mctk` tool covers the same conversions (every route, option and save setting of the Converter, through the same
+code), pruning, and NBT and game rule editing, without the window. The World Explorer is in the app only. Examples:
 
 ```
-mctk convert java-to-bedrock "New World" out-bedrock
+mctk convert java-to-bedrock "New World" out-bedrock --mcworld
 mctk convert bedrock-to-java "My World.mcworld" out-java
-mctk convert console-to-java savegame.dat out-java
+mctk convert console-to-java savegame.dat out-java --java-version 1.21.1
+mctk convert java-to-console "New World" out-ps3 --platform ps3 --account-id 0123456789abcdef
+mctk convert java-to-bedrock "New World" out --list-replacements
 mctk prune java world pruned --circle 0,0,500 --time ">=1200"
 mctk world info "path/to/world"
 mctk nbt dump level.dat
+mctk nbt set level.dat Data/LevelName '"New name"'
+mctk nbt set my-ps3-save Rules/0/Name '"MapOptions"' --entry requiredGameRules.grf
+mctk nbt get my-ps3-save Level/InhabitedTime --chunk "9,0"
 ```
 
+`mctk convert <route> --help` lists a route's options. `mctk nbt set`, `remove` and `rename` change the file where it
+is and keep what was there first as `..._MCTBackup`. Like the app, it uses newer block tables the app has
+downloaded.
 Settings are stored under `%APPDATA%\MCToolKit` (`~/.config/MCToolKit`
 elsewhere). Working copies and unsaved conversion results are removed after a week, and stale
 `mctk-...` folders in the system temp folder a day after a run that did not finish.

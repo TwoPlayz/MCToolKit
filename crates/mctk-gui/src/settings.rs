@@ -41,13 +41,7 @@ pub struct Settings {
     pub keys: Vec<(String, String)>,
 }
 
-pub(crate) fn app_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("MCToolKit")
-}
+pub(crate) use mctk_registry::updates::app_dir;
 
 /// `…\Minecraft Bedrock\Users\<id>\games\com.mojang\minecraftWorlds`, or the older UWP path.
 fn default_bedrock_worlds() -> String {

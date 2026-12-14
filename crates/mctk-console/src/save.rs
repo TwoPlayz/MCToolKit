@@ -46,8 +46,8 @@ pub struct ConsoleSave {
 
 impl ConsoleSave {
     /// Opens a PS3 save folder, a PS3 `GAMEDATA` file, an Xbox 360 `savegame.dat`, or the package (`.bin`)
-    /// holding one, whose `savegame.dat` is put beside it first (see [`crate::stfs::extract_savegame`]) and is
-    /// what gets written when the save is changed.
+    /// holding one, whose `savegame.dat` is unpacked to the temporary folder first (see
+    /// [`crate::stfs::extract_savegame`]): writing the save changes that copy, not the package.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
         if is_package_file(path) {

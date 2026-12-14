@@ -2382,7 +2382,11 @@ impl Workspace {
             let s = self.console.as_ref().ok_or("save not loaded")?;
             let bytes = s.encode().map_err(|e| e.to_string())?;
             let target = s.source.clone();
-            if !target
+            // (A .bin's save is unpacked in the temporary folder, which may since have been tidied.)
+            if let Some(folder) = target.parent() {
+                std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+            }
+            if target.is_file() && !target
                 .with_file_name(format!(
                     "{}_MCTBackup",
                     target.file_name().unwrap_or_default().to_string_lossy()
@@ -2503,6 +2507,23 @@ impl Workspace {
         let keys = keyvault.map(|b| mctk_console::KeyVault::parse(b).map_err(|e| e.to_string())).transpose()?;
         let picture = self.original.parent().and_then(|p| std::fs::read(p.join("icon.png")).ok());
         mctk_console::write_package(package, &bytes, details, picture.as_deref(), keys.as_ref()).map_err(|e| e.to_string())
+    }
+
+    /// Copies the saved `savegame.dat` to `dest`, keeping what was there as a backup, with the world's picture
+    /// beside it.
+    pub fn copy_save_to(&self, dest: &Path) -> Result<(), String> {
+        let e = |e: std::io::Error| e.to_string();
+        let save = self.console.as_ref().ok_or("save not loaded")?;
+        let backup = backup_name(dest, "_MCTBackup");
+        if dest.is_file() && !backup.exists() {
+            std::fs::copy(dest, backup).map_err(e)?;
+        }
+        std::fs::copy(&save.source, dest).map_err(e)?;
+        let picture = dest.with_file_name("icon.png");
+        if let Some(own) = self.original.parent().map(|p| p.join("icon.png")).filter(|p| p.is_file() && !picture.exists()) {
+            std::fs::copy(own, picture).map_err(e)?;
+        }
+        Ok(())
     }
 
     /// Writes the working copy over the original, keeping a backup of the original.

@@ -14,6 +14,8 @@ mod block_entity;
 mod console_move;
 mod console_out;
 mod console_to_java;
+/// The conversion routes the app and the command line share.
+pub mod route;
 mod entity;
 mod entity_detail;
 mod entity_links;
@@ -57,7 +59,12 @@ pub fn old_java_biome_id(name: &str) -> i32 {
 
 /// The Java biome a console game's biome number stands for.
 pub fn console_biome_name(id: u8) -> String {
-    legacy_tables::LegacyTables::get().biome(id).to_string()
+    console_biome_str(id).to_string()
+}
+
+/// [`console_biome_name`] without making a copy.
+pub fn console_biome_str(id: u8) -> &'static str {
+    legacy_tables::LegacyTables::get().biome(id)
 }
 
 /// The number the console games save a biome as.

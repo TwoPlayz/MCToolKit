@@ -41,7 +41,7 @@ pub use ps3::{
 };
 pub use region::{ChunkCodec, ConsoleRegion, ConsoleRegionBuilder, RawConsoleChunk};
 pub use rle::{rle_decode, rle_encode};
-pub use stfs::{PACKAGE_HEADER, extract_savegame, is_package, package_file, package_name, package_of, package_picture, replace_file, write_package};
+pub use stfs::{PACKAGE_HEADER, extract_savegame, is_package, package_file, package_name, package_of, package_picture, replace_file, unpacked_from, write_package};
 pub use stfs::{PackageDetails, new_package, package_details};
 pub use xsign::KeyVault;
 pub use save::{

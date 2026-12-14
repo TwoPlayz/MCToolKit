@@ -6,7 +6,11 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
+use mctk_convert::route::{self, fmt_int, world_name, world_thumbnail};
 use mctk_convert::{ConvertOptions, Progress};
+pub(crate) use mctk_convert::route::{default_png, default_ps3_icon, read_case_insensitive};
+#[cfg(test)]
+use mctk_convert::route::utc_stamp;
 use mctk_registry::Registry;
 use mctk_replace::{Choice, Plan, ReplacementMap};
 
@@ -350,7 +354,7 @@ impl ConverterPage {
         let mut offset = (0, 0);
         if let Some((path, ed)) = &self.input {
             let (cx, cz) = if self.center_spawn {
-                spawn_of(path, *ed).unwrap_or((0, 0))
+                route::spawn_of(path, kind(*ed)).unwrap_or((0, 0))
             } else {
                 (self.center.0 as i32, self.center.1 as i32)
             };
@@ -715,91 +719,21 @@ impl ConverterPage {
         };
         // A console save holds only the classic 54-chunk world (moved to the new center, in the
         // dimensions chosen), so only those chunks are scanned: what lies beyond is left out.
-        let offset = self.options().offset;
-        let dims = self.dims;
+        let options = self.options();
         let console = matches!(mode, 3 | 5);
-        let area = if console { format!("{offset:?}{dims:?}") } else { String::new() };
+        let area = if console { format!("{:?}{:?}", options.offset, self.dims) } else { String::new() };
         let key = (src.clone(), self.java_version + 1000 * BEDROCK_INDEX.load(std::sync::atomic::Ordering::Relaxed), mode, area);
         if self.scan_for.as_ref() == Some(&key) {
             return;
         }
-        let keep = move |dim: i32, cx: i32, cz: i32| {
-            !console
-                || (dims[match dim { 0 => 0, -1 => 1, _ => 2 }] && mctk_convert::classic_keeps(dim, cx, cz, offset))
-        };
         self.scan_for = Some(key);
         self.scanned = None;
         self.scan_error = None;
-        // Bedrock worlds are scanned against the newest Java; an older one is reached from it.
-        let version = if matches!(mode, 2 | 3 | 5) { Self::java_versions()[0] } else { self.java_version_name() };
+        let (Some(from), Some(to)) = (self.input.as_ref().map(|i| i.1), self.output.or(Some(UiEdition::Java))) else { return };
+        let version = self.java_version_name();
         self.scan_job = Some(Job::spawn("Scanning", ctx, move || {
-            let bedrock = || mctk_registry::builtin::bedrock(Self::bedrock_version()).ok_or("unknown Bedrock version");
-            // A Bedrock world being read is read as the newest version of the game.
-            let newest_bedrock = || {
-                mctk_registry::builtin::bedrock(mctk_registry::builtin::bedrock_versions()[0]).ok_or("unknown Bedrock version")
-            };
-            let java = || mctk_registry::builtin::java(version).ok_or("unknown output version");
-            // The Java world a Bedrock world goes through on its way to a Bedrock version or a
-            // console game: made here, only to be scanned.
-            let through_java = || -> Result<mctk_replace::Scan, String> {
-                let stage = std::env::temp_dir().join(format!("mctk-scan-{}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&stage);
-                let made = bedrock_to_java_job(
-                    &src,
-                    &stage,
-                    &ReplacementMap::default(),
-                    &ConvertOptions::default(),
-                    &Progress::default(),
-                );
-                let scan = made.and_then(|_| mctk_replace::Scan::java_world_where(&stage, keep).map_err(|e| e.to_string()));
-                let _ = std::fs::remove_dir_all(&stage);
-                scan
-            };
-            // The registry is what the target can hold, in the source's ids: for Bedrock output
-            // the Java-side view of the game, for Bedrock input the Bedrock-side view of Java.
-            let (registry, scan, renames) = match mode {
-                1 => (
-                    mctk_convert::bedrock_view(&bedrock()?),
-                    mctk_replace::Scan::java_world(&src).map_err(|e| e.to_string())?,
-                    mctk_registry::Renames::java_blocks(),
-                ),
-                2 => (
-                    mctk_convert::java_view(&java()?, &newest_bedrock()?),
-                    mctk_replace::Scan::bedrock_world(&src).map_err(|e| e.to_string())?,
-                    mctk_registry::Renames::default(),
-                ),
-                4 => (
-                    mctk_convert::bedrock_view(&bedrock()?),
-                    through_java()?,
-                    mctk_registry::Renames::java_blocks(),
-                ),
-                5 => (
-                    mctk_convert::legacy_registry_in(&java()?, true),
-                    through_java()?,
-                    mctk_registry::Renames::java_blocks(),
-                ),
-                // What a console game can hold, in Java's names (the console game's own source
-                // says which blocks exist).
-                3 => (
-                    mctk_convert::legacy_registry_in(&java()?, true),
-                    mctk_replace::Scan::java_world_where(&src, keep).map_err(|e| e.to_string())?,
-                    mctk_registry::Renames::java_blocks(),
-                ),
-                _ => (
-                    java()?,
-                    mctk_replace::Scan::java_world(&src).map_err(|e| e.to_string())?,
-                    mctk_registry::Renames::java_blocks(),
-                ),
-            };
-            // A console game also has blocks its registry does not describe (ones the conversion
-            // writes itself): they are not listed.
-            let plan = if console {
-                let reg = java()?;
-                Plan::build_where(&scan, &registry, &renames, |s| mctk_convert::console_supports(&reg, s, true))
-            } else {
-                Plan::build(&scan, &registry, &renames)
-            };
-            Ok(Scanned { plan, registry })
+            let found = route::replace_plan(kind(from), kind(to), &src, version, Self::bedrock_version(), &options)?;
+            found.map(|(plan, registry)| Scanned { plan, registry }).ok_or_else(|| "nothing to replace in a console save".into())
         }));
     }
 
@@ -1913,91 +1847,18 @@ impl ConverterPage {
     }
 }
 
-/// The app's logo on a dark card of this size, as an 8-bit RGB PNG (what the converter writes for
-/// thumbnails).
-pub(crate) fn default_png(width: u32, height: u32) -> Vec<u8> {
-    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-    let mut canvas = RgbaImage::from_pixel(width, height, Rgba([29, 33, 40, 255]));
-    if let Ok(logo) = image::load_from_memory_with_format(include_bytes!("../assets/logo.png"), ImageFormat::Png) {
-        let logo = logo.to_rgba8();
-        let room = width.min(height) as f32 * 0.82;
-        let scale = (room / logo.width() as f32).min(room / logo.height() as f32);
-        let (w, h) = (((logo.width() as f32 * scale) as u32).max(1), ((logo.height() as f32 * scale) as u32).max(1));
-        let small = image::imageops::resize(&logo, w, h, image::imageops::FilterType::Lanczos3);
-        image::imageops::overlay(&mut canvas, &small, i64::from((width - w) / 2), i64::from((height - h) / 2));
+/// The app's edition as the shared conversion routes name it.
+fn kind(e: UiEdition) -> route::Edition {
+    match e {
+        UiEdition::Java => route::Edition::Java,
+        UiEdition::Bedrock => route::Edition::Bedrock,
+        UiEdition::Xbox360 => route::Edition::Xbox360,
+        UiEdition::Ps3 => route::Edition::Ps3,
+        UiEdition::WiiU => route::Edition::WiiU,
     }
-    let mut out = std::io::Cursor::new(Vec::new());
-    let _ = DynamicImage::ImageRgba8(canvas).to_rgb8().write_to(&mut out, ImageFormat::Png);
-    out.into_inner()
 }
 
-/// The icon of a PlayStation 3 save when none is picked: 320x176, the size of the console's own.
-pub(crate) fn default_ps3_icon() -> Vec<u8> {
-    default_png(320, 176)
-}
-
-/// A world's thumbnail, 64x64 RGB: the world's own `icon.png` scaled down (as the original converter
-/// does), else the default image.
-fn world_thumbnail(world: &std::path::Path) -> Vec<u8> {
-    use image::{DynamicImage, ImageFormat};
-    let scaled = std::fs::read(world.join("icon.png")).ok().and_then(|b| image::load_from_memory(&b).ok()).and_then(|img| {
-        let small = image::imageops::resize(&img.to_rgba8(), 64, 64, image::imageops::FilterType::Lanczos3);
-        let mut out = std::io::Cursor::new(Vec::new());
-        DynamicImage::ImageRgba8(small).to_rgb8().write_to(&mut out, ImageFormat::Png).ok()?;
-        Some(out.into_inner())
-    });
-    scaled.unwrap_or_else(|| default_png(64, 64))
-}
-
-/// A file of a genuine save folder, whose names are not consistently cased (`ICON0.PNG`).
-pub(crate) fn read_case_insensitive(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
-        .and_then(|e| std::fs::read(e.path()).ok())
-}
-
-/// A time as the console names its saves: UTC, `YYMMDDHHMMSS`.
-pub(crate) fn utc_stamp(t: std::time::SystemTime) -> String {
-    let secs = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Civil date from days since 1970 (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{:02}{:02}{:02}{:02}{:02}{:02}", year.rem_euclid(100), month, day, rem / 3600, rem % 3600 / 60, rem % 60)
-}
-
-/// What a world is called: the folder for Java and Bedrock worlds (`.mcworld` files without
-/// the extension), and for the console saves whose file is named alike in every save (a PS3
-/// `GAMEDATA`, an Xbox 360 `savegame.dat`) the folder the file sits in.
-fn world_name(path: &std::path::Path) -> String {
-    let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let alike = file == "GAMEDATA" || file.eq_ignore_ascii_case("savegame.dat");
-    let named = if alike && path.is_file() {
-        path.parent().and_then(|p| p.file_name())
-    } else if path.is_file() {
-        path.file_stem()
-    } else {
-        path.file_name()
-    };
-    named
-        .map(|n| n.to_string_lossy().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "Converted World".into())
-}
-
-/// Converts `src` to `out_ed`, going through a temporary Java world (in the newest version, next to
-/// the output) wherever no converter goes straight there: a console save or a Bedrock world to an
-/// older Java version, a console save to Bedrock, a Bedrock world to a Bedrock world. The user
-/// picks the edition and version; the steps in between are not their business.
+/// [`route::route`] to the Bedrock version picked in the version list.
 #[allow(clippy::too_many_arguments)]
 fn route_job(
     ed: UiEdition,
@@ -2010,317 +1871,8 @@ fn route_job(
     accounts: Option<&std::path::Path>,
     p: &Progress,
 ) -> Result<String, String> {
-    let newest = mctk_registry::builtin::java_versions()[0];
-    let none = ReplacementMap::default();
-    // What the first leg's output is passed on with: the offset was applied there already.
-    let pass = ConvertOptions { offset: (0, 0), ..options.clone() };
-    let stage = target.with_extension("java-stage");
-    let console = !matches!(ed, UiEdition::Java | UiEdition::Bedrock);
-    let result = (|| -> Result<String, String> {
-        // A console save as the output: a Java world in the newest version first, then the
-        // console writer. The file is named as the game names it.
-        if let UiEdition::Xbox360 | UiEdition::Ps3 | UiEdition::WiiU = out_ed {
-            // The same console with nothing asked to change: the save is already in the latest game's
-            // format, so it is copied, and nothing is lost on a way through Java.
-            if ed == out_ed && replacements.is_empty() && changes_nothing(options) {
-                return copy_console_save(src, target, out_ed, p);
-            }
-            // Another console with nothing asked to change: the world is the same there, so it moves straight
-            // across.
-            if console && replacements.is_empty() && changes_nothing(options) {
-                return move_console_save(src, target, out_ed, accounts, p);
-            }
-            let platform = match out_ed {
-                UiEdition::Xbox360 => mctk_console::Platform::Xbox360,
-                UiEdition::WiiU => mctk_console::Platform::WiiU,
-                _ => mctk_console::Platform::Ps3,
-            };
-            let reg = mctk_registry::builtin::java(newest).ok_or("unknown Java version")?;
-            let last = match ed {
-                UiEdition::Java => {
-                    java_to_java_job(src, &stage, newest, replacements, options, p)?;
-                    options.clone()
-                }
-                UiEdition::Bedrock => {
-                    bedrock_to_java_job(src, &stage, &none, options, p)?;
-                    pass.clone()
-                }
-                _ => {
-                    let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
-                    mctk_convert::console_to_modern(&save, &stage, &reg, options, p).map_err(|e| e.to_string())?;
-                    pass.clone()
-                }
-            };
-            // A Java world's choices were applied on the way to the Java stage; a Bedrock world's
-            // were made against that stage, so the console writer applies them.
-            let choices = if ed == UiEdition::Bedrock { replacements } else { &none };
-            std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
-            let file = target.join(match out_ed {
-                UiEdition::Xbox360 => "savegame.dat".to_string(),
-                UiEdition::WiiU => format!("{}.wii", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into())),
-                _ => "GAMEDATA".to_string(),
-            });
-            let report = java_to_console_job(&stage, &file, platform, choices, &last, p)?;
-            if out_ed == UiEdition::WiiU {
-                // The Wii U companion: the world's name and a 64x64 thumbnail (its own icon, if it has one),
-                // beside the save (`<name>.wii` gets `<name>.ext`).
-                let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into());
-                mctk_console::write_wiiu_ext(&file, &name, &world_thumbnail(&stage)).map_err(|e| e.to_string())?;
-            }
-            return Ok(report);
-        }
-        match (ed, out_ed) {
-            (UiEdition::Java, UiEdition::Java) => java_to_java_job(src, target, java_version, replacements, options, p),
-            (UiEdition::Java, UiEdition::Bedrock) => java_to_bedrock_job(src, target, replacements, options, p),
-            (UiEdition::Bedrock, UiEdition::Java) if java_version == newest => bedrock_to_java_job(src, target, replacements, options, p),
-            (UiEdition::Bedrock, UiEdition::Java) => {
-                bedrock_to_java_job(src, &stage, replacements, options, p)?;
-                java_to_java_job(&stage, target, java_version, &none, &pass, p)
-            }
-            // The choices were made against the Java world in between (see `ensure_scan`).
-            (UiEdition::Bedrock, UiEdition::Bedrock) => {
-                bedrock_to_java_job(src, &stage, &none, options, p)?;
-                java_to_bedrock_job(&stage, target, replacements, &pass, p)
-            }
-            (_, UiEdition::Java | UiEdition::Bedrock) if console => {
-                let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
-                let reg = mctk_registry::builtin::java(newest).ok_or("unknown Java version")?;
-                // A console world to the newest Java is the first leg alone.
-                let first = if out_ed == UiEdition::Java && java_version == newest { target } else { &stage };
-                let r = mctk_convert::console_to_modern(&save, first, &reg, options, p).map_err(|e| e.to_string())?;
-                let mut text = r.chunks.to_string();
-                if r.players > 0 {
-                    text += &format!("\n{} player(s) carried over", r.players);
-                }
-                if r.maps > 0 {
-                    text += &format!("\n{} map(s) carried over", r.maps);
-                }
-                let mut notes: Vec<_> = r.notes.0.iter().collect();
-                notes.sort_by(|a, b| b.1.cmp(a.1));
-                for (what, n) in notes.iter().take(4) {
-                    text += &format!("\n{n}\u{00D7} {what}");
-                }
-                match out_ed {
-                    UiEdition::Bedrock => java_to_bedrock_job(&stage, target, &none, &pass, p),
-                    _ if java_version == newest => Ok(text),
-                    _ => java_to_java_job(&stage, target, java_version, &none, &pass, p),
-                }
-            }
-            _ => Err("this conversion is not available".into()),
-        }
-    })();
-    let _ = std::fs::remove_dir_all(&stage);
-    result
+    route::route(kind(ed), kind(out_ed), src, target, java_version, ConverterPage::bedrock_version(), replacements, options, accounts, p)
 }
-
-/// Whether a conversion was asked to leave anything out, move or change anything.
-fn changes_nothing(o: &ConvertOptions) -> bool {
-    o.overworld && o.nether && o.the_end && o.tile_entities && o.entities && o.game_mode.is_none() && o.difficulty.is_none() && o.offset == (0, 0)
-}
-
-/// A console save as a save of the same console: its file as it is. The result is the chunk count, then what
-/// was done.
-fn copy_console_save(src: &std::path::Path, target: &std::path::Path, edition: UiEdition, p: &Progress) -> Result<String, String> {
-    let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
-    let chunks: usize = save.archive.regions().iter().filter_map(|r| mctk_console::ConsoleRegion::parse(r.3.data.clone()).ok()).map(|r| r.chunks().count()).sum();
-    p.chunks_total.fetch_add(chunks, Ordering::Relaxed);
-    std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
-    let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into());
-    let file = console_file(target, edition);
-    // (Opened from a `.bin` or a save folder, the source is the save file inside.)
-    std::fs::copy(&save.source, &file).map_err(|e| e.to_string())?;
-    if edition == UiEdition::WiiU {
-        let companion = save.source.with_extension("ext");
-        if companion.is_file() {
-            std::fs::copy(companion, file.with_extension("ext")).map_err(|e| e.to_string())?;
-        } else {
-            mctk_console::write_wiiu_ext(&file, &name, &default_png(64, 64)).map_err(|e| e.to_string())?;
-        }
-    }
-    p.chunks_done.fetch_add(chunks, Ordering::Relaxed);
-    Ok(format!("{chunks}\nSame console, nothing to change: the save was copied whole"))
-}
-
-/// The file a console save of this edition is, in `target`.
-fn console_file(target: &std::path::Path, edition: UiEdition) -> PathBuf {
-    target.join(match edition {
-        UiEdition::Xbox360 => "savegame.dat".to_string(),
-        UiEdition::WiiU => format!("{}.wii", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into())),
-        _ => "GAMEDATA".to_string(),
-    })
-}
-
-/// A console save as a save of another console. The result is the chunk count, then what changed.
-fn move_console_save(src: &std::path::Path, target: &std::path::Path, edition: UiEdition, accounts: Option<&std::path::Path>, p: &Progress) -> Result<String, String> {
-    let platform = match edition {
-        UiEdition::Xbox360 => mctk_console::Platform::Xbox360,
-        UiEdition::WiiU => mctk_console::Platform::WiiU,
-        _ => mctk_console::Platform::Ps3,
-    };
-    let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
-    let file = console_file(target, edition);
-    let moved = mctk_convert::console_to_console(&save, &file, platform, accounts, p).map_err(|e| e.to_string())?;
-    if edition == UiEdition::WiiU {
-        let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into());
-        mctk_console::write_wiiu_ext(&file, &name, &default_png(64, 64)).map_err(|e| e.to_string())?;
-    }
-    let mut text = moved.chunks.to_string();
-    if moved.players > 0 {
-        text += &format!("\n{} player(s) carried over", moved.players);
-    }
-    for (what, n) in &moved.notes.0 {
-        text += &format!("\n{n}\u{00D7} {what}");
-    }
-    Ok(text)
-}
-
-/// Writes a Java world as a console save. The result is the chunk count on the first line, then a
-/// line for each kind of thing that changed or was left out.
-fn java_to_console_job(
-    src: &std::path::Path,
-    file: &std::path::Path,
-    platform: mctk_console::Platform,
-    replacements: &ReplacementMap,
-    options: &ConvertOptions,
-    progress: &Progress,
-) -> Result<String, String> {
-    let report = mctk_convert::java_to_console(src, file, platform, replacements, options, progress).map_err(|e| e.to_string())?;
-    let mut text = report.chunks.to_string();
-    let mut lines: Vec<(u64, String)> = Vec::new();
-    for (what, (to, n)) in &report.replaced {
-        lines.push((*n, format!("{} blocks replaced: {what} -> {to}", fmt_int(*n as usize))));
-    }
-    if report.outside > 0 {
-        lines.push((report.outside, format!("{} chunks outside the largest console world (320 chunks across) left out", report.outside)));
-    }
-    for (what, n) in &report.notes.0 {
-        lines.push((*n, format!("{n}\u{00D7} {what}")));
-    }
-    lines.sort_by_key(|l| std::cmp::Reverse(l.0));
-    for (_, line) in lines.iter().take(6) {
-        text += &format!("\n{line}");
-    }
-    Ok(text)
-}
-
-/// Runs a Java to Java conversion. The result is the chunk count on the first line, then one
-/// line for each thing that could not be carried over.
-fn java_to_java_job(
-    src: &std::path::Path,
-    dst: &std::path::Path,
-    version: &str,
-    replacements: &ReplacementMap,
-    options: &ConvertOptions,
-    progress: &Progress,
-) -> Result<String, String> {
-    let registry = mctk_registry::builtin::java(version).ok_or("unknown output version")?;
-    let target = mctk_convert::JavaTarget::for_version(registry).map_err(|e| e.to_string())?;
-    let report = mctk_convert::java_to_java(src, dst, &target, replacements, options, progress)
-        .map_err(|e| e.to_string())?;
-    let mut text = report.chunks.to_string();
-    if report.players > 0 {
-        text += &format!(
-            "\n{} player(s) carried over (inventory, ender chest, health, hunger, XP, spawn point, advancements, statistics)",
-            report.players
-        );
-    }
-    if report.saved_data_files > 0 {
-        text += &format!("\n{} saved-data files copied (scoreboard, maps, ...)", report.saved_data_files);
-    }
-    if report.unsupported_chunks > 0 {
-        text += &format!(
-            "\n{} chunks left out: they could not be read",
-            fmt_int(report.unsupported_chunks as usize)
-        );
-    }
-    for (what, n) in report.biomes_replaced.iter().take(3) {
-        text += &format!("\n{} biome cells replaced: {what}", fmt_int(*n as usize));
-    }
-    let mut notes: Vec<_> = report.notes.0.iter().collect();
-    notes.sort_by(|a, b| b.1.cmp(a.1));
-    for (what, n) in notes.iter().take(6) {
-        text += &format!("\n{n}\u{00D7} {what}");
-    }
-    if notes.len() > 6 {
-        text += &format!("\nand {} more kinds", notes.len() - 6);
-    }
-    Ok(text)
-}
-
-/// Runs a Bedrock to Java conversion with the user's replacement choices. The result is the chunk
-/// count on the first line, then a line for each kind of thing that changed or was left out.
-fn bedrock_to_java_job(
-    src: &std::path::Path,
-    dst: &std::path::Path,
-    replacements: &ReplacementMap,
-    options: &ConvertOptions,
-    progress: &Progress,
-) -> Result<String, String> {
-    let java = mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0]).ok_or("unknown Java version")?;
-    // A Bedrock world being read is read as the newest version of the game, whatever Bedrock
-    // version may have been picked for an output.
-    let bedrock = mctk_registry::builtin::bedrock(mctk_registry::builtin::bedrock_versions()[0]).ok_or("unknown Bedrock version")?;
-    mctk_convert::set_bedrock_target(&bedrock);
-    let replace = mctk_convert::JavaReplacements::new(replacements.clone(), &java, &bedrock);
-    let report = mctk_convert::bedrock_to_java_replacing(src, dst, options, progress, Some(&replace))
-        .map_err(|e| e.to_string())?;
-    let mut text = report.chunks.values().sum::<usize>().to_string();
-    let mut lines: Vec<(usize, String)> = Vec::new();
-    for (what, n) in &report.replaced {
-        lines.push((*n, format!("{} blocks replaced: {what}", fmt_int(*n))));
-    }
-    for (what, n) in &report.unmapped {
-        lines.push((*n, format!("{n}\u{00D7} no Java equivalent, left as air: {what}")));
-    }
-    for (what, n) in &report.skipped {
-        lines.push((*n, skipped_line(*n, what)));
-    }
-    lines.sort_by_key(|l| std::cmp::Reverse(l.0));
-    for (_, line) in lines.iter().take(6) {
-        text += &format!("\n{line}");
-    }
-    if lines.len() > 6 {
-        text += &format!("\nand {} more kinds", lines.len() - 6);
-    }
-    Ok(text)
-}
-
-/// Runs a Java to Bedrock conversion with the user's replacement choices. The result is the chunk
-/// count on the first line, then a line for each kind of thing that changed or was left out.
-fn java_to_bedrock_job(
-    src: &std::path::Path,
-    dst: &std::path::Path,
-    replacements: &ReplacementMap,
-    options: &ConvertOptions,
-    progress: &Progress,
-) -> Result<String, String> {
-    let bedrock = mctk_registry::builtin::bedrock(ConverterPage::bedrock_version()).ok_or("unknown Bedrock version")?;
-    mctk_convert::set_bedrock_target(&bedrock);
-    let replace = mctk_convert::BedrockReplacements::new(replacements.clone(), &bedrock);
-    let report = mctk_convert::java_to_bedrock_replacing(src, dst, options, progress, Some(&replace))
-        .map_err(|e| e.to_string())?;
-    let mut text = report.chunks.values().sum::<usize>().to_string();
-    let mut lines: Vec<(usize, String)> = Vec::new();
-    for (what, n) in &report.replaced {
-        lines.push((*n, format!("{} blocks replaced: {what}", fmt_int(*n))));
-    }
-    for (what, n) in &report.unmapped {
-        lines.push((*n, format!("{n}\u{00D7} no Bedrock equivalent, left as air: {what}")));
-    }
-    for (what, n) in &report.skipped {
-        lines.push((*n, skipped_line(*n, what)));
-    }
-    lines.sort_by_key(|l| std::cmp::Reverse(l.0));
-    for (_, line) in lines.iter().take(6) {
-        text += &format!("\n{line}");
-    }
-    if lines.len() > 6 {
-        text += &format!("\nand {} more kinds", lines.len() - 6);
-    }
-    Ok(text)
-}
-
 /// The choice dialog of the REPLACE step (see `ConverterPage::replace_dialog_ui`).
 struct ReplaceDialog {
     /// Which group of the plan it is for.
@@ -2378,34 +1930,12 @@ fn choice_row(ui: &mut Ui, width: f32, icon: &RowIcon, label: &str, note: &str, 
     resp
 }
 
-fn fmt_int(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 fn clock(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     } else {
         format!("{}:{:02}", s / 60, s % 60)
-    }
-}
-
-/// A line of the report for something not carried over, saying why where it is on purpose:
-/// unfinished chunks at the edge of what was explored are skipped (the option), and the game
-/// makes them again; the rest is what the target has no form for.
-fn skipped_line(n: usize, what: &str) -> String {
-    match what {
-        "partially generated chunks" => format!("{n} unfinished chunks at the explored edge skipped (the game generates them again)"),
-        _ => format!("{n}\u{00D7} left out: {what}"),
     }
 }
 
@@ -2419,29 +1949,6 @@ fn title_case(s: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn spawn_of(path: &std::path::Path, ed: UiEdition) -> Option<(i32, i32)> {
-    match ed {
-        UiEdition::Java => mctk_java::JavaWorld::open(path)
-            .ok()?
-            .level
-            .spawn
-            .map(|s| (s.x, s.z)),
-        UiEdition::Bedrock => {
-            let w = mctk_bedrock::BedrockWorld::open(path).ok()?;
-            let g = |k: &str| {
-                w.level
-                    .root
-                    .tag
-                    .get(k)
-                    .and_then(mctk_nbt::Tag::as_i64)
-                    .unwrap_or(0) as i32
-            };
-            Some((g("SpawnX"), g("SpawnZ")))
-        }
-        _ => None,
-    }
 }
 
 /// Working set of this process in MB (Windows).
@@ -2505,6 +2012,7 @@ mod tests {
                 version,
                 &ReplacementMap::default(),
                 &ConvertOptions::default(),
+                None,
                 &Progress::default(),
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2631,6 +2139,7 @@ mod tests {
                 "26.3",
                 &page.scanned.as_ref().unwrap().plan.to_map(),
                 &ConvertOptions::default(),
+                None,
                 &Progress::default(),
             )
             .unwrap_or_else(|e| panic!("{out:?}: {e}"));
@@ -2677,7 +2186,7 @@ mod tests {
         let map = page.scanned.as_ref().unwrap().plan.to_map();
         let dst = std::env::temp_dir().join(format!("mctk-gui-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dst);
-        let text = java_to_java_job(
+        let text = route::java_to_java_job(
             std::path::Path::new(&world),
             &dst,
             "1.20.1",
@@ -2734,7 +2243,7 @@ mod tests {
         let map = page.scanned.as_ref().unwrap().plan.to_map();
         let dst = std::env::temp_dir().join(format!("mctk-gui-bedrock-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dst);
-        let text = java_to_bedrock_job(std::path::Path::new(&world), &dst, &map, &ConvertOptions::default(), &Progress::default()).unwrap();
+        let text = route::java_to_bedrock_job(std::path::Path::new(&world), &dst, ConverterPage::bedrock_version(), &map, &ConvertOptions::default(), &Progress::default()).unwrap();
         assert!(text.lines().next().unwrap().parse::<usize>().unwrap() > 0, "{text}");
         assert!(text.contains("replaced: minecraft:black_wool_slab"), "{text}");
 
@@ -2789,7 +2298,7 @@ mod tests {
         let count_bedrock = |map: &ReplacementMap, tag: &str| -> u64 {
             let dst = std::env::temp_dir().join(format!("mctk-gui-b2j-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dst);
-            let text = bedrock_to_java_job(std::path::Path::new(&world), &dst, map, &ConvertOptions::default(), &Progress::default()).unwrap();
+            let text = route::bedrock_to_java_job(std::path::Path::new(&world), &dst, map, &ConvertOptions::default(), &Progress::default()).unwrap();
             assert!(text.lines().next().unwrap().parse::<usize>().unwrap() > 0, "{text}");
             let scan = mctk_replace::Scan::java_world(&dst).unwrap();
             let _ = std::fs::remove_dir_all(&dst);
@@ -2820,7 +2329,7 @@ mod tests {
         let settings = crate::settings::Settings::default();
         let convert = |tag: &str| -> Vec<((i32, i32), usize)> {
             let dst = base.join(tag);
-            bedrock_to_java_job(&bedrock, &dst, &ReplacementMap::default(), &ConvertOptions::default(), &Progress::default()).unwrap();
+            route::bedrock_to_java_job(&bedrock, &dst, &ReplacementMap::default(), &ConvertOptions::default(), &Progress::default()).unwrap();
             let mut found = Vec::new();
             for cx in -40..40 {
                 for cz in -40..40 {

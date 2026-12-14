@@ -732,8 +732,7 @@ impl eframe::App for App {
                     }
                     self.splash = None;
                     // The rest of the game files, fetched ahead of use in the background.
-                    let pack = resource_pack::default_dir(&self.settings.working_dir());
-                    std::thread::spawn(move || resource_pack::fetch_rest(&pack));
+                    std::thread::spawn(resource_pack::fetch_rest);
                 }
             }
         }

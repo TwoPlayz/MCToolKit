@@ -211,7 +211,9 @@ pub struct MapView {
     job: Option<Job<MapImage>>,
     progress: Option<Arc<MapProgress>>,
     started: Option<Instant>,
-    stream_dirty: bool,
+    /// The parts of the picture (squares of `STREAM_TILE` pixels) filled in since the last
+    /// upload.
+    stream_dirty: std::collections::HashSet<(usize, usize)>,
     last_upload: Option<Instant>,
     error: Option<String>,
     /// Camera center in block coordinates and scale in pixels per block.
@@ -469,6 +471,9 @@ impl MapFrame {
     }
 }
 
+/// Pixels across and down one part of the picture uploaded while it is being drawn.
+const STREAM_TILE: usize = 128;
+
 /// Cells across and down one zoomed-out tile.
 const LOD_TILE: usize = 96;
 
@@ -676,7 +681,7 @@ impl MapView {
             job: None,
             progress: None,
             started: None,
-            stream_dirty: false,
+            stream_dirty: Default::default(),
             last_upload: None,
             error: None,
             center: Vec2::ZERO,
@@ -893,6 +898,18 @@ impl MapView {
         self.picked
     }
 
+    /// The time of day the world was saved at, once it can be had without stalling.
+    fn saved_time(&mut self) -> Option<i64> {
+        if self.world_time.is_none() {
+            self.world_time = match self.edition {
+                // (From the map's drawing, which has the save open; not known till then.)
+                Edition::Console => self.progress.as_ref().and_then(|p| p.console_time.get().copied()),
+                _ => Some(crate::gpu_world::world_time(&self.path, self.edition)),
+            };
+        }
+        self.world_time.flatten()
+    }
+
     /// How bright the sky's light is for the time of day chosen (1 by day).
     /// The time of day the 3D view is for, in ticks (0 sunrise, 6000 noon, 18000 midnight).
     fn day_ticks(&mut self) -> i64 {
@@ -900,8 +917,7 @@ impl MapView {
             TimeOfDay::Day => 6000,
             TimeOfDay::Night => 18000,
             TimeOfDay::World => {
-                let (path, edition) = (self.path.clone(), self.edition);
-                self.world_time.get_or_insert_with(|| crate::gpu_world::world_time(&path, edition)).unwrap_or(6000).rem_euclid(24000)
+                self.saved_time().unwrap_or(6000).rem_euclid(24000)
             }
         }
     }
@@ -911,8 +927,7 @@ impl MapView {
             TimeOfDay::Day => 1.0,
             TimeOfDay::Night => crate::gpu_world::daylight(18000),
             TimeOfDay::World => {
-                let (path, edition) = (self.path.clone(), self.edition);
-                let t = *self.world_time.get_or_insert_with(|| crate::gpu_world::world_time(&path, edition));
+                let t = self.saved_time();
                 crate::gpu_world::daylight(t.unwrap_or(6000))
             }
         }
@@ -999,6 +1014,12 @@ impl MapView {
             }
         }
         let Some((img, _)) = &self.image else { return 64.0 };
+        // While the picture is filling in, land not drawn yet says nothing about its height.
+        let (bx, bz) = (self.center.x.floor() as i32 - img.min_x * 16, self.center.y.floor() as i32 - img.min_z * 16);
+        let drawn = bx >= 0 && bz >= 0 && (bx as usize) < img.width && (bz as usize) < img.height && img.blocks[bz as usize * img.width + bx as usize] != 0;
+        if self.job.is_some() && !drawn {
+            return self.look_y.unwrap_or(64.0);
+        }
         let median = self.street.ground_near(img, self.center.x, self.center.y).unwrap_or(64.0);
         let here = self.street.surface_at(img, self.center.x, self.center.y).unwrap_or(median);
         let want = median.max(here);
@@ -1551,6 +1572,7 @@ impl MapView {
         self.job = None;
         self.error = None;
         self.ghost_sent = None;
+        self.stream_dirty.clear();
     }
 
     /// While a render runs, paints finished chunks into a provisional picture (uploaded at
@@ -1559,6 +1581,10 @@ impl MapView {
         let Some(p) = self.progress.clone() else {
             return;
         };
+        // What the view is over is drawn first.
+        if self.fitted {
+            *p.focus.lock().expect("map focus") = Some(((self.center.x / 16.0).floor() as i32, (self.center.y / 16.0).floor() as i32));
+        }
         let Some((min_x, min_z, width, height)) = *p.layout.lock().expect("map layout") else {
             return;
         };
@@ -1572,14 +1598,23 @@ impl MapView {
         let Some((img, tex)) = &mut self.image else {
             return;
         };
-        for (cx, cz, p) in &fresh {
-            img.put(*cx, *cz, p);
+        for (cx, cz, painted) in &fresh {
+            img.put(*cx, *cz, painted);
+            self.stream_dirty.insert(((cx - img.min_x) as usize * 16 / STREAM_TILE, (cz - img.min_z) as usize * 16 / STREAM_TILE));
         }
-        self.stream_dirty |= !fresh.is_empty();
-        if self.stream_dirty && self.last_upload.is_none_or(|t| t.elapsed().as_millis() >= 100) {
-            let color = egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
-            tex.set(color, egui::TextureOptions::NEAREST);
-            self.stream_dirty = false;
+        // Only the parts that changed are uploaded: the whole of a large picture each time
+        // stalled the interface.
+        if !self.stream_dirty.is_empty() && self.last_upload.is_none_or(|t| t.elapsed().as_millis() >= 100) {
+            for (tx, ty) in self.stream_dirty.drain() {
+                let (x, y) = (tx * STREAM_TILE, ty * STREAM_TILE);
+                let (w, h) = (STREAM_TILE.min(img.width - x), STREAM_TILE.min(img.height - y));
+                let mut rgba = Vec::with_capacity(w * h * 4);
+                for row in y..y + h {
+                    let from = (row * img.width + x) * 4;
+                    rgba.extend_from_slice(&img.rgba[from..from + w * 4]);
+                }
+                tex.set_partial([x, y], egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba), egui::TextureOptions::NEAREST);
+            }
             self.last_upload = Some(Instant::now());
         }
     }
@@ -1670,7 +1705,10 @@ impl MapView {
 
         self.info = None;
         let outer = ui.available_rect_before_wrap();
-        let in_3d = self.image.is_some() && self.job.is_none() && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
+        // Drawn on the GPU, the 3D views read the world's blocks themselves and are there at
+        // once; the software view needs the whole picture first.
+        let can_3d = self.image.is_some() && (self.job.is_none() || crate::gpu_world::ready(&ctx).is_some());
+        let in_3d = can_3d && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
         self.ruler = if in_3d { 0.0 } else { RULER };
         let rect = Rect::from_min_max(outer.min + vec2(self.ruler, self.ruler), outer.max);
         let response = ui.allocate_rect(outer, Sense::click_and_drag());
@@ -1686,20 +1724,20 @@ impl MapView {
         if self.task == Task::Prune {
             self.keep_flat();
         }
-        if self.start_free && self.image.is_some() && self.job.is_none() {
+        if self.start_free && can_3d {
             self.start_free = false;
             self.set_free_camera(true, rect);
         } else if self.task == Task::FreeCam && !self.start_free && !self.noclip {
             // (Turned off from the view itself, as by going back to Top-down.)
             self.task = Task::Edit;
         }
-        let wants_3d = self.image.is_some() && self.job.is_none() && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
+        let wants_3d = can_3d && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
         // Eased between the flat picture and the 3D view (a third of a second), so neither way
         // is a cut: the 3D view stays drawn a moment going out, the picture over it fading in.
         {
             let target = if wants_3d { 1.0 } else { 0.0 };
             let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
-            if self.image.is_none() || self.job.is_some() || self.tilt > 0.0 {
+            if !can_3d || self.tilt > 0.0 {
                 self.fade_3d = target;
             } else if self.fade_3d != target {
                 let step = dt / 0.3;
@@ -1743,7 +1781,7 @@ impl MapView {
                 );
                 self.fitted = true;
             }
-            let street = self.tilt > 0.0 && self.job.is_none();
+            let street = self.tilt > 0.0 && can_3d;
             if street {
                 let mut cam = self.street_camera(rect, look.unwrap_or(64.0));
                 // Walls and hills in the way never clip the view: the whole camera rises straight
@@ -1811,7 +1849,8 @@ impl MapView {
             // The picture itself underneath, for whatever the zoomed-out tiles have not reached yet.
             // (Not under the 3D view once it is fully in: where nothing is below the blocks — the
             // void, a sky island — the map's squares showed through.)
-            let under_3d = look.is_some() && self.fade_3d >= 1.0 && self.gpu.is_some();
+            // (While chunks are still coming in, it stays under them: no holes.)
+            let under_3d = look.is_some() && self.fade_3d >= 1.0 && self.gpu.as_ref().is_some_and(|w| !w.unfinished());
             if !under_3d {
                 draw_turned(&clip, tex.id(), &frame, org, org + vec2(img.width as f32, img.height as f32), Color32::WHITE);
             }
@@ -2004,10 +2043,9 @@ impl MapView {
         }
 
         let shift = ui.input(|i| i.modifiers.shift);
-        // The street view needs the whole picture (it is not shown while the map is drawing).
-        let can_tilt = self.image.is_some() && self.job.is_none();
+        let can_tilt = can_3d;
         // (While the map is drawn again, after the Slicer changed, the 3D camera keeps its place
-        // and comes back as it was once the map is ready.)
+        // and comes back as it was once there is a picture.)
         let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
         // Scrolling is gathered and eased in over the next frames, so zooming glides. Zooming in
         // past the closest Top-down view tilts into 3D; in 3D it tilts toward the horizon, then

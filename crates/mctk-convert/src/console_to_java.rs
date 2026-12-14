@@ -1,4 +1,4 @@
-﻿//! Legacy Console â†’ Java Edition.
+//! Legacy Console â†’ Java Edition.
 //!
 //! Console Edition descends from Java Edition 1.8 and stores chunks with Java's numeric
 //! block ids. The conversion therefore writes classic Anvil chunks in the pre-1.9 layout
@@ -6,7 +6,7 @@
 //! 1.9 and runs its own complete upgrade chain on them when the world is opened (numeric
 //! ids to 1.13 block states, entity id renames, and every later format change). Blocks,
 //! data values and light are copied exactly; only the layout changes, from full-height
-//! console columns to 16-block sections.
+//! console columns to 16-block sections, and the newer ocean biomes' numbers.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -60,6 +60,22 @@ fn compound_list(level: &Compound, key: &str) -> Tag {
     match level.get(key) {
         Some(Tag::List(l)) if !l.is_empty() => Tag::List(l.clone()),
         _ => Tag::List(List::new(TagType::Compound)),
+    }
+}
+
+/// Java's pre-1.13 number for a console biome number. They differ only for the newer ocean variants, where the
+/// console's own numbers would upgrade to the End's biomes.
+fn java_biome_number(console: i8) -> i8 {
+    match console {
+        40 => 44, // warm
+        41 => 47, // deep warm
+        42 => 45, // lukewarm
+        43 => 48, // deep lukewarm
+        44 => 46, // cold
+        45 => 49, // deep cold
+        46 => 10, // frozen
+        47 => 50, // deep frozen
+        other => other,
     }
 }
 
@@ -143,7 +159,7 @@ pub fn console_chunk_to_anvil(chunk: &ConsoleChunk) -> Result<NamedTag, Error> {
     out.insert("V".into(), Tag::Byte(1));
     if let Some(Tag::ByteArray(b)) = level.get("Biomes") {
         if b.len() == 256 {
-            out.insert("Biomes".into(), Tag::ByteArray(b.clone()));
+            out.insert("Biomes".into(), Tag::ByteArray(b.iter().map(|&id| java_biome_number(id)).collect()));
         }
     }
     out.insert("HeightMap".into(), Tag::IntArray(heightmap));
@@ -483,6 +499,17 @@ mod tests {
         fix_times(&mut d);
         assert_eq!(d.get("DayTime"), Some(&Tag::Long(7981)));
         assert_eq!(d.get("LastPlayed"), Some(&Tag::Long(1_700_000_000_000)));
+    }
+
+    #[test]
+    fn ocean_biomes_get_javas_numbers() {
+        // What the game's own upgrade calls each number (see `biomes.tsv`).
+        let t = crate::legacy_tables::LegacyTables::get();
+        for id in 40..48u8 {
+            let java = mctk_mapping::legacy::legacy().biome(i32::from(java_biome_number(id as i8)));
+            assert_eq!(java, Some(t.biome(id)), "console biome {id}");
+        }
+        assert_eq!(java_biome_number(4), 4);
     }
 
     #[test]

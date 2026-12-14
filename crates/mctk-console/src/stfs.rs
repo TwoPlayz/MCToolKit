@@ -386,8 +386,30 @@ pub fn write_package(path: &Path, savegame: &[u8], details: &PackageDetails, pic
     std::fs::write(path, new)?;
     Ok(())
 }
-/// The package a `savegame.dat` was taken out of: the one its folder is named after, beside that folder.
+/// Where packages' saves are unpacked to: nothing is written beside a world that has only been opened.
+fn unpack_root() -> PathBuf {
+    std::env::temp_dir().join("mctk-packages")
+}
+
+/// In the folder a package's saves are unpacked to, the file naming the package.
+const UNPACKED_FROM: &str = "package.txt";
+
+/// The package a `savegame.dat` in the temporary folder was unpacked from (see [`extract_savegame`]).
+pub fn unpacked_from(savegame: &Path) -> Option<PathBuf> {
+    let of_package = savegame.parent()?.parent()?;
+    if of_package.parent()? != unpack_root() {
+        return None;
+    }
+    let named = std::fs::read_to_string(of_package.join(UNPACKED_FROM)).ok()?;
+    Some(PathBuf::from(named)).filter(|p| p.is_file())
+}
+
+/// The package a `savegame.dat` was taken out of: the one it was unpacked from, else the one its folder is
+/// named after, beside that folder.
 pub fn package_of(savegame: &Path) -> Option<PathBuf> {
+    if let Some(package) = unpacked_from(savegame) {
+        return Some(package);
+    }
     let folder = savegame.parent()?;
     let name = folder.file_name()?.to_str()?;
     // A later copy's folder is "<name> (n)".
@@ -422,9 +444,9 @@ pub fn package_picture(bytes: &[u8]) -> Option<&[u8]> {
     png.starts_with(b"\x89PNG").then_some(png)
 }
 
-/// Puts the `savegame.dat` of the package at `path` in a folder named after it, beside it, and returns the
-/// file. A copy already there is reused; one that differs (edited since) is left alone and a numbered folder is
-/// used instead.
+/// Puts the `savegame.dat` of the package at `path` in a folder named after it, in the system's temporary
+/// folder, and returns the file. A copy already there is reused; one that differs (edited since, and not put
+/// back into the package) is left alone and a numbered folder is used instead.
 pub fn extract_savegame(path: &Path) -> Result<PathBuf, Error> {
     let package = std::fs::read(path)?;
     let data = package_file(&package, "savegame.dat")?;
@@ -435,10 +457,15 @@ pub fn extract_savegame(path: &Path) -> Result<PathBuf, Error> {
             _ => Ok(()),
         }
     };
-    let beside = path.parent().unwrap_or(Path::new("."));
+    let full = std::path::absolute(path)?;
+    let mut hash = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&full, &mut hash);
+    let into = unpack_root().join(format!("{:016x}", std::hash::Hasher::finish(&hash)));
+    std::fs::create_dir_all(&into)?;
+    std::fs::write(into.join(UNPACKED_FROM), full.to_string_lossy().as_bytes())?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Xbox 360 world");
     for n in 1..1000 {
-        let folder = beside.join(if n == 1 && path.extension().is_some() { stem.to_string() } else { format!("{stem} ({n})") });
+        let folder = into.join(if n == 1 && path.extension().is_some() { stem.to_string() } else { format!("{stem} ({n})") });
         let target = folder.join("savegame.dat");
         match std::fs::read(&target) {
             Ok(there) if there == data => {
@@ -455,12 +482,29 @@ pub fn extract_savegame(path: &Path) -> Result<PathBuf, Error> {
             }
         }
     }
-    Err(bad("too many extracted copies beside this package"))
+    Err(bad("too many extracted copies of this package"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_a_package_writes_nothing_beside_it() {
+        let folder = std::env::temp_dir().join(format!("mctk-unpack-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let package = folder.join("A World.bin");
+        let details = PackageDetails { name: None, profile: None, device: None, console: None };
+        std::fs::write(&package, new_package(&[7; 100], &details, None).unwrap()).unwrap();
+        let save = extract_savegame(&package).unwrap();
+        assert_eq!(std::fs::read(&save).unwrap(), [7; 100]);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(package_of(&save), Some(std::path::absolute(&package).unwrap()));
+        // Unchanged, the same copy is used again.
+        assert_eq!(extract_savegame(&package).unwrap(), save);
+        let _ = std::fs::remove_dir_all(save.parent().unwrap().parent().unwrap());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     #[test]
     fn a_file_comes_out_of_a_package() {

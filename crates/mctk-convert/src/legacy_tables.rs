@@ -151,6 +151,12 @@ impl LegacyTables {
                 }
             }
         }
+        // The console games number the ocean variants their own way; Java's numbers there would read an ocean
+        // as one of the End's biomes. (Java has no deep warm ocean.)
+        const CONSOLE_OCEANS: [&str; 8] = ["warm", "warm", "lukewarm", "deep_lukewarm", "cold", "deep_cold", "frozen", "deep_frozen"];
+        for (i, kind) in CONSOLE_OCEANS.iter().enumerate() {
+            biomes[40 + i] = Some(format!("minecraft:{kind}_ocean"));
+        }
         let mut console_blocks = HashSet::from([0u8]);
         let mut console_items = HashSet::new();
         // The source the ids come from is an early update's; the final one (TU73) also holds the rest
@@ -288,5 +294,7 @@ mod tests {
         assert_eq!(t.item(383, 90).unwrap().entity.as_deref(), Some("minecraft:pig"));
         assert_eq!(t.biome(1), "minecraft:plains");
         assert_eq!(t.biome(4), "minecraft:forest");
+        assert_eq!(t.biome(43), "minecraft:deep_lukewarm_ocean");
+        assert_eq!(t.console_biome("minecraft:warm_ocean"), Some(40));
     }
 }

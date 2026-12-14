@@ -463,7 +463,7 @@ impl EditorPage {
                                         .clicked()
                                     {
                                         file_action = Some(true);
-                                        new_name = "GameRules.grf";
+                                        new_name = "requiredGameRules.grf";
                                     }
                                 });
                         });
@@ -491,7 +491,7 @@ impl EditorPage {
                 }
                 Some(true) => {
                     if let Some(p) = settings
-                        .dialog("New NBT File")
+                        .dialog(if workspace::is_grf_name(new_name) { "New GRF File" } else { "New NBT File" })
                         .set_file_name(new_name)
                         .save_file()
                     {
@@ -656,6 +656,15 @@ impl EditorPage {
                         let how = if keyvault.is_some() { "signed" } else { "unsigned" };
                         Ok(if saved == "Nothing to save" { format!("Put the world into {into} ({how})") } else { format!("{saved}, and put the world into {into} ({how}),") })
                     })
+                } else if let Some(package) = mctk_console::unpacked_from(&ws.original) {
+                    // Opened from a .bin, so the user has no savegame.dat yet: where it goes is asked.
+                    let mut pick = settings.dialog("Save savegame.dat as").set_file_name("savegame.dat");
+                    if let Some(folder) = package.parent() {
+                        pick = pick.set_directory(folder);
+                    }
+                    // (Not picked: the dialog stays.)
+                    let Some(dest) = pick.save_file() else { return };
+                    ws.save().and_then(|_| ws.copy_save_to(&dest)).map(|()| format!("Saved the world to {}", dest.display()))
                 } else {
                     ws.save()
                 };

@@ -578,7 +578,7 @@ fn find_item_texture(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// A file at MCToolKit's own resource pack's root, such as `pack.png`.
+/// A file at MCToolKit's own resource pack's root, or deeper by its path in a resource pack.
 pub fn pack_file(name: &str) -> Option<PathBuf> {
     let p = crate::assets::root()?.join(name);
     p.is_file().then_some(p).or_else(|| crate::assets::fetch(name))

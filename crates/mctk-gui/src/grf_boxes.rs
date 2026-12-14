@@ -250,7 +250,7 @@ fn pick(ws: &mut Workspace, path: Vec<usize>) {
     ws.grf_boxes.picked = Some(path);
 }
 
-/// A world without game rules gets an empty `GameRules.grf`.
+/// A world without game rules gets an empty `requiredGameRules.grf`.
 fn create(ws: &mut Workspace, status: &mut String) {
     let (packing, root) = mctk_console::grf_new(mctk_console::Platform::Ps3);
     let explorer = ws.show_explorer;

@@ -20,6 +20,8 @@ indexmap.workspace = true
 flate2.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# The thumbnails console saves carry.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [dev-dependencies]
 mctk-mapping.workspace = true

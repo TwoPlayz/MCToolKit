@@ -20,3 +20,7 @@ clap.workspace = true
 mctk-convert.workspace = true
 mctk-prune.workspace = true
 mctk-replace.workspace = true
+mctk-registry.workspace = true
+zip.workspace = true
+flate2.workspace = true
+mctk-leveldb.workspace = true

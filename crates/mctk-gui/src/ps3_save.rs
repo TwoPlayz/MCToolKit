@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align2, Rect, RichText, Sense, Vec2, vec2};
 
-use mctk_console::{Ps3Random, Ps3Region};
+use mctk_console::Ps3Region;
 
-use crate::converter::{default_png, default_ps3_icon, read_case_insensitive, utc_stamp};
+use crate::converter::{default_png, default_ps3_icon, read_case_insensitive};
 use crate::settings::Settings;
 use crate::{theme, widgets};
 
@@ -62,34 +62,8 @@ impl Ps3Dialog {
     }
 }
 
-/// Keeps the files a save folder is signed with, as they first were, beside them.
-fn back_up(folder: &Path) -> Result<(), String> {
-    for file in ["PARAM.SFO", "PARAM.PFD", "METADATA"] {
-        let (from, backup) = (folder.join(file), folder.join(format!("{file}_MCTBackup")));
-        if from.is_file() && !backup.exists() {
-            std::fs::copy(from, backup).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-/// Signs a world's save folder again after its `GAMEDATA` was written, leaving an unencrypted one unencrypted.
-/// A `GAMEDATA` on its own, not in a save folder, needs nothing.
-pub fn resign_after_change(gamedata: &Path) -> Result<(), String> {
-    let Some(folder) = gamedata.parent() else { return Ok(()) };
-    let is_save = gamedata.file_name().is_some_and(|n| n.eq_ignore_ascii_case("GAMEDATA"))
-        && ["PARAM.SFO", "METADATA", "THUMB"].iter().all(|f| folder.join(f).is_file());
-    if !is_save {
-        return Ok(());
-    }
-    let signed = folder.join("PARAM.PFD").is_file();
-    back_up(folder)?;
-    mctk_console::resign_save_folder(folder).map_err(|e| e.to_string())?;
-    if !signed {
-        mctk_console::unprotect_save_folder(folder).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
+use mctk_convert::route::back_up_signing as back_up;
+pub use mctk_convert::route::resign_after_change;
 
 /// Names of the regions, in the order of `mctk_console::Ps3Region::ALL`.
 const PS3_REGION_NAMES: [&str; 5] = ["US Digital", "US Disc", "EU Digital", "EU Disc", "JP Digital"];
@@ -259,20 +233,8 @@ impl Ps3Dialog {
         // imported, else the default logo image at each size.
         let icon = self.metadata.as_ref().and_then(|m| read_case_insensitive(m, "ICON0.png")).unwrap_or_else(default_ps3_icon);
         let thumb = self.metadata.as_ref().and_then(|m| read_case_insensitive(m, "THUMB")).unwrap_or_else(|| default_png(64, 64));
-        let ids = self.ids();
-        let stamp = utc_stamp(std::time::SystemTime::now());
-        let folder = if self.unencrypted {
-            mctk_console::build_save_folder_unencrypted(gamedata, icon, thumb, region, self.name(), &stamp).and_then(|mut f| {
-                mctk_console::apply_ids(&mut f, &ids, None)?;
-                Ok(f)
-            })
-        } else {
-            let random = Ps3Random::generate();
-            mctk_console::build_save_folder(gamedata, icon, thumb, region, self.name(), &stamp, &random).and_then(|mut f| {
-                mctk_console::apply_ids(&mut f, &ids, Some(&random))?;
-                Ok(f)
-            })
-        };
+        let save = mctk_convert::route::Ps3Save { ids: self.ids(), unencrypted: self.unencrypted };
+        let folder = mctk_convert::route::ps3_save_folder(gamedata, icon, thumb, region, self.name(), &save);
         let dest = folder.and_then(|f| mctk_console::write_save_folder(&parent, &f)).map_err(|e| e.to_string())?;
         let how = if self.unencrypted { "an unencrypted save for an emulator" } else { "a signed save" };
         Ok(Some(format!("Saved {how} to {}", dest.display())))

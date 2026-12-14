@@ -6,10 +6,11 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
-use mctk_registry::updates::{BUILT, BUILT_AT, FORMAT_PATH};
+use mctk_registry::updates::{BUILT, BUILT_AT, FORMAT_PATH, current};
+pub use mctk_registry::updates::installed;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 
@@ -18,28 +19,6 @@ use crate::update::REPO;
 const BRANCH: &str = "main";
 /// Nothing in the data folders comes near this.
 const LARGEST: u64 = 32 * 1024 * 1024;
-
-/// What `current.txt` holds: the commit downloaded and when it was made.
-struct Installed {
-    commit: String,
-    at: u64,
-}
-
-fn read_current(root: &Path) -> Option<Installed> {
-    let text = std::fs::read_to_string(root.join("current.txt")).ok()?;
-    let (commit, at) = text.trim().split_once(' ')?;
-    commit.chars().all(|c| c.is_ascii_hexdigit()).then_some(())?;
-    Some(Installed { commit: commit.to_string(), at: at.parse().ok()? })
-}
-
-/// The downloaded files to use, when they are newer than this build.
-pub fn installed(root: &Path) -> Option<PathBuf> {
-    let current = read_current(root).filter(|c| c.at > BUILT_AT)?;
-    let folder = root.join(current.commit);
-    // A later app may have been run since and downloaded data this one cannot read.
-    let format = std::fs::read_to_string(folder.join(FORMAT_PATH)).ok();
-    format.is_none_or(|f| f.trim() == mctk_registry::updates::FORMAT.trim()).then_some(folder)
-}
 
 /// Removes downloaded folders other than the one in use (not one still being downloaded).
 pub fn clean_up(root: &Path, in_use: Option<&Path>) {
@@ -106,12 +85,12 @@ fn readable(path: &str, bytes: &[u8]) -> bool {
 
 /// Looks for newer data and downloads it. The line to show on the splash screen.
 pub fn check(root: &Path) -> Result<String, String> {
-    let current = "Block mappings are up to date".to_string();
+    let up_to_date = "Block mappings are up to date".to_string();
     let head = json(&format!("https://api.github.com/repos/{REPO}/commits/{BRANCH}"))?;
     let commit = head.get("sha").and_then(Value::as_str).ok_or("no commit")?.to_string();
     let at = head.pointer("/commit/committer/date").and_then(Value::as_str).and_then(seconds).ok_or("no commit date")?;
-    if at <= BUILT_AT || read_current(root).is_some_and(|c| c.commit == commit && root.join(&c.commit).is_dir()) {
-        return Ok(current);
+    if at <= BUILT_AT || current(root).is_some_and(|(c, _)| c == commit && root.join(&c).is_dir()) {
+        return Ok(up_to_date);
     }
     let tree = json(&format!("https://api.github.com/repos/{REPO}/git/trees/{commit}?recursive=1"))?;
     let tree: Vec<(String, String)> = tree
@@ -127,7 +106,7 @@ pub fn check(root: &Path) -> Result<String, String> {
         return Ok("Newer block mappings need an app update".into());
     }
     if changed.is_empty() {
-        return Ok(current);
+        return Ok(up_to_date);
     }
     // Into a folder of its own, put in place only once every file is there and readable.
     let part = root.join(format!("{commit}.part"));
