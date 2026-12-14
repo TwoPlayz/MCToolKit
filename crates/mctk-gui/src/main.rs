@@ -22,9 +22,13 @@ mod effects;
 mod explorer_ui;
 mod enchant;
 mod assets;
+mod bedrock_save;
 mod entities;
 mod mobs;
 mod gpu_world;
+mod grf_boxes;
+mod grf_icons;
+mod grf_view;
 mod models;
 mod naming;
 mod mob_edit;
@@ -40,6 +44,7 @@ mod map_view;
 mod mapping_update;
 mod nbt_view;
 mod pruner;
+mod ps3_save;
 mod resource_pack;
 mod settings;
 #[cfg(test)]
@@ -51,6 +56,7 @@ mod update;
 mod widgets;
 mod workspace;
 mod world;
+mod xbox_save;
 mod world_picker;
 
 use eframe::egui::{
@@ -570,7 +576,8 @@ impl App {
         match answer {
             Some(Some(0)) => {
                 let mut failed = None;
-                for ws in self.editor.workspaces.iter_mut().filter(|w| w.dirty()) {
+                // (Worlds saved through a dialog are asked about one by one, after the others.)
+                for ws in self.editor.workspaces.iter_mut().filter(|w| w.dirty() && !w.asks_how_to_save()) {
                     if let Err(e) = ws.save() {
                         failed = Some(format!("Could not save {}: {e}", ws.name));
                         break;
@@ -582,10 +589,7 @@ impl App {
                         self.log.push(e.clone());
                         self.toasts.push(ctx, e);
                     }
-                    None => {
-                        self.quitting = true;
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
+                    None => self.quit_after_saving(ctx),
                 }
             }
             Some(Some(1)) => {
@@ -595,6 +599,16 @@ impl App {
             }
             Some(_) => self.confirm_quit = false,
             None => {}
+        }
+    }
+
+    /// Closes the app, once every world that asks how to save it has been through its save dialog.
+    fn quit_after_saving(&mut self, ctx: &egui::Context) {
+        if self.editor.save_before_quit() {
+            self.page = Some(Page::Editor);
+        } else {
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
 
@@ -742,6 +756,10 @@ impl eframe::App for App {
         }
         Self::resize_edges(ctx);
         self.quit_dialog(ctx);
+        // (Cancelled or failed: the app stays open.)
+        if self.editor.quit_answer.take() == Some(true) {
+            self.quit_after_saving(ctx);
+        }
         self.collect_log(ctx);
         self.toasts.show(ctx);
         egui::CentralPanel::default()

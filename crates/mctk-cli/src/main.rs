@@ -34,7 +34,7 @@ enum Command {
         #[command(subcommand)]
         action: BedrockAction,
     },
-    /// Legacy Console Edition saves (PS3 save folders / GAMEDATA, Xbox 360 savegame.dat)
+    /// Legacy Console Edition saves (PS3 save folders / GAMEDATA, Xbox 360 savegame.dat or .bin)
     Console {
         #[command(subcommand)]
         action: ConsoleAction,
@@ -119,6 +119,13 @@ fn print_edition_report(report: &mctk_convert::EditionReport, out: &std::path::P
         println!("note: {note}");
     }
     println!("wrote {}", out.display());
+}
+
+/// What a conversion to a console save changed or left behind.
+fn print_console_notes(notes: &mctk_convert::Notes) {
+    for (what, n) in &notes.0 {
+        println!("note: {what} ({n})");
+    }
 }
 
 #[derive(clap::Args)]
@@ -476,6 +483,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let save = mctk_console::ConsoleSave::open(&save)?;
             println!("platform: {:?}", save.platform);
+            if save.platform == mctk_console::Platform::Xbox360 {
+                println!("save:     {}", save.source.display());
+            }
             if save.platform == mctk_console::Platform::WiiU {
                 if let Some(ext) = mctk_console::read_wiiu_ext(&save.source) {
                     println!("name:     {} (thumbnail {} bytes)", ext.name, ext.thumbnail.len());
@@ -728,6 +738,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         let file = out.join("savegame.dat");
                         let report = mctk_convert::java_to_console(&world, &file, platform, &map, &options, &progress)?;
                         println!("wrote {} ({} chunks, {} outside the world, {} unfinished left out)", file.display(), report.chunks, report.outside, report.partial);
+                        print_console_notes(&report.notes);
                     }
                     Platform::WiiU => {
                         let file = out.join(format!("{name}.wii"));
@@ -741,6 +752,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             report.outside,
                             report.partial
                         );
+                        print_console_notes(&report.notes);
                     }
                     _ => {
                         let region = match region.to_ascii_lowercase().as_str() {
@@ -776,6 +788,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             report.outside,
                             report.partial
                         );
+                        print_console_notes(&report.notes);
                     }
                 }
             }

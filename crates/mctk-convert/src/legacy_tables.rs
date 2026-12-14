@@ -235,11 +235,7 @@ impl LegacyTables {
         let candidates = by_name.get(&state.name)?;
         candidates
             .iter()
-            .max_by_key(|(id, data)| {
-                let have = &self.blocks[&(*id, *data)];
-                let same = key.properties.iter().filter(|(k, v)| have.properties.get(*k) == Some(*v)).count();
-                (same, std::cmp::Reverse((*id, *data)))
-            })
+            .max_by_key(|(id, data)| (mctk_mapping::legacy::state_score(&key, &self.blocks[&(*id, *data)]), std::cmp::Reverse((*id, *data))))
             .copied()
     }
 

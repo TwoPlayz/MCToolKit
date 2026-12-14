@@ -208,7 +208,123 @@ const NEAREST: &[(&str, &[&str])] = &[
     ("creaking_heart", &["oak_log"]),
     ("resin_block", &["orange_terracotta", "orange_wool"]),
     ("resin_bricks", &["bricks"]),
+    ("deepslate_copper_ore", &["stone"]),
+    ("barrel", &["chest"]),
+    ("smoker", &["furnace"]),
+    ("blast_furnace", &["furnace"]),
+    ("lectern", &["bookshelf"]),
+    ("chiseled_bookshelf", &["bookshelf"]),
+    ("loom", &["crafting_table"]),
+    ("fletching_table", &["crafting_table"]),
+    ("cartography_table", &["crafting_table"]),
+    ("smithing_table", &["crafting_table"]),
+    ("composter", &["cauldron"]),
+    ("grindstone", &["smooth_stone_slab", "stone_slab"]),
+    ("stonecutter", &["smooth_stone_slab", "stone_slab"]),
+    ("bell", &["gold_block"]),
+    ("bee_nest", &["oak_planks"]),
+    ("beehive", &["oak_planks"]),
+    ("respawn_anchor", &["obsidian"]),
+    ("campfire", &["glowstone"]),
+    ("soul_campfire", &["glowstone"]),
+    ("soul_fire", &["fire"]),
+    ("ochre_froglight", &["glowstone"]),
+    ("verdant_froglight", &["glowstone"]),
+    ("pearlescent_froglight", &["glowstone"]),
+    ("cornflower", &["blue_orchid"]),
+    ("lily_of_the_valley", &["azure_bluet", "oxeye_daisy"]),
+    ("wither_rose", &["poppy"]),
+    ("open_eyeblossom", &["oxeye_daisy"]),
+    ("sweet_berry_bush", &["fern"]),
+    ("bush", &["fern"]),
+    ("firefly_bush", &["fern"]),
+    ("short_dry_grass", &["dead_bush"]),
+    ("tall_dry_grass", &["dead_bush"]),
+    ("bamboo", &["sugar_cane"]),
+    ("crimson_stem", &["acacia_log"]),
+    ("crimson_hyphae", &["acacia_wood", "acacia_log"]),
+    ("stripped_crimson_stem", &["stripped_acacia_log", "acacia_log"]),
+    ("stripped_crimson_hyphae", &["stripped_acacia_log", "acacia_log"]),
+    ("warped_stem", &["dark_oak_log"]),
+    ("warped_hyphae", &["dark_oak_wood", "dark_oak_log"]),
+    ("stripped_warped_stem", &["stripped_dark_oak_log", "dark_oak_log"]),
+    ("stripped_warped_hyphae", &["stripped_dark_oak_log", "dark_oak_log"]),
+    ("crimson_fungus", &["red_mushroom"]),
+    ("warped_fungus", &["brown_mushroom"]),
+    ("warped_wart_block", &["dark_prismarine", "prismarine"]),
+    ("pointed_dripstone", &["cobblestone_wall"]),
+    ("chain", &["iron_bars"]),
+    ("iron_chain", &["iron_bars"]),
+    ("moss_carpet", &["green_carpet"]),
+    ("pale_moss_carpet", &["light_gray_carpet"]),
+    ("mangrove_propagule", &["oak_sapling"]),
+    ("vault", &["iron_block"]),
+    ("lava_cauldron", &["cauldron"]),
+    ("powder_snow_cauldron", &["cauldron"]),
+    ("cinnabar", &["red_terracotta"]),
+    ("polished_cinnabar", &["red_terracotta"]),
+    ("chiseled_cinnabar", &["red_terracotta"]),
+    ("sulfur", &["yellow_terracotta"]),
+    ("polished_sulfur", &["yellow_terracotta"]),
+    ("chiseled_sulfur", &["yellow_terracotta"]),
+    ("potent_sulfur", &["yellow_terracotta"]),
+    ("chiseled_tuff", &["andesite", "stone"]),
+    ("chiseled_polished_blackstone", &["chiseled_stone_bricks", "stone_bricks"]),
+    ("sculk_catalyst", &["black_wool", "obsidian"]),
 ];
+
+/// The stand-ins for families of newer blocks, told apart by their names and states (see [`nearest`]):
+/// lights, candles, potted plants and copper.
+fn family_stand_ins(state: &BlockState, bare: &str) -> Vec<&'static str> {
+    let prop = |k: &str| state.properties.get(k).map(String::as_str);
+    if bare.starts_with("potted_") {
+        return vec!["flower_pot"];
+    }
+    if bare.ends_with("lantern") && !matches!(bare, "sea_lantern" | "jack_o_lantern") {
+        // A hanging lantern has nothing under it to stand a torch on.
+        return if prop("hanging") == Some("true") { vec!["glowstone"] } else { vec!["torch"] };
+    }
+    if bare.ends_with("_torch") && !bare.contains("redstone") {
+        return if bare.ends_with("wall_torch") { vec!["wall_torch"] } else { vec!["torch"] };
+    }
+    if bare.ends_with("_wall_hanging_sign") {
+        return vec!["oak_wall_sign"];
+    }
+    if bare.ends_with("candle_cake") {
+        return vec!["cake"];
+    }
+    if bare.ends_with("candle") {
+        return vec!["torch"];
+    }
+    if !(bare.contains("copper") || bare.ends_with("lightning_rod")) {
+        return Vec::new();
+    }
+    let mut base = bare.strip_prefix("waxed_").unwrap_or(bare);
+    let mut green = false;
+    for (stage, turned) in [("exposed_", false), ("weathered_", true), ("oxidized_", true)] {
+        if let Some(rest) = base.strip_prefix(stage) {
+            (base, green) = (rest, turned);
+        }
+    }
+    match base {
+        "copper" | "copper_block" | "chiseled_copper" | "copper_grate" | "copper_bulb" => {
+            if green {
+                vec!["prismarine", "green_terracotta"]
+            } else {
+                vec!["orange_terracotta", "orange_wool"]
+            }
+        }
+        "cut_copper" => vec![if green { "prismarine_bricks" } else { "bricks" }, "bricks"],
+        "cut_copper_stairs" => vec![if green { "prismarine_brick_stairs" } else { "brick_stairs" }, "brick_stairs"],
+        "cut_copper_slab" => vec![if green { "prismarine_brick_slab" } else { "brick_slab" }, "brick_slab"],
+        "copper_door" => vec!["iron_door"],
+        "copper_trapdoor" => vec!["iron_trapdoor"],
+        "copper_bars" | "copper_chain" => vec!["iron_bars"],
+        "copper_chest" => vec!["chest"],
+        "lightning_rod" => vec!["end_rod"],
+        _ => Vec::new(),
+    }
+}
 
 /// Newer materials inside longer names, and the older material put in their place (in order:
 /// the longer first), so a deepslate brick stair becomes a stone brick stair.
@@ -227,6 +343,15 @@ const MATERIALS: &[(&str, &str)] = &[
     ("mud_brick", "brick"),
     ("resin_brick", "brick"),
     ("bamboo_mosaic", "oak"),
+    ("smooth_red_sandstone_", "red_sandstone_"),
+    ("smooth_sandstone_", "sandstone_"),
+    ("smooth_quartz_", "quartz_"),
+    ("mossy_stone_brick_", "stone_brick_"),
+    ("mossy_cobblestone_", "cobblestone_"),
+    ("red_nether_brick_", "nether_brick_"),
+    ("end_stone_brick_", "sandstone_"),
+    ("wall_hanging_sign", "wall_sign"),
+    ("hanging_sign", "sign"),
 ];
 
 /// The nearest older block for one a later version added (see [`NEAREST`] and [`MATERIALS`]).
@@ -237,6 +362,11 @@ fn nearest(state: &BlockState, target: &Registry) -> Option<BlockState> {
             if let Some(s) = adapt(state, &format!("minecraft:{o}"), target) {
                 return Some(s);
             }
+        }
+    }
+    for o in family_stand_ins(state, bare) {
+        if let Some(s) = adapt(state, &format!("minecraft:{o}"), target) {
+            return Some(s);
         }
     }
     for (newer, older) in MATERIALS {

@@ -1480,6 +1480,7 @@ fn properties(ui: &mut Ui, ws: &mut Workspace, r: Rect, name: &str, status: &mut
         ui.set_width(inner.width() - 8.0);
         ui.label(egui::RichText::new(name).font(theme::bold(16.0 * theme::ui_scale())).color(theme::strong()));
         ui.add_space(4.0);
+        crate::grf_boxes::panel(ui, ws, status);
         if ws.map.shows_blocks() {
             ui.horizontal_wrapped(|ui| context_row(ui, ws, true, status));
         } else {
@@ -1667,6 +1668,8 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     ws.map.can_rotate = false;
     // (A drag that starts on a shape's dot is the dot's, not the map's.)
     let on_dot = ws.map.hide_hover && !ws.map.shows_blocks();
+    let shown = ws.map.task != Task::Prune;
+    crate::grf_boxes::sync(&child, ws, shown);
     let frame = ws.map.show_map(&mut child, prune.map_pans() && !on_dot);
     if ws.map.task == Task::Prune && !frame.street && !ws.map.shows_blocks() && prune.has_shapes() {
         prune.overlay(&mut child, ws, &frame);

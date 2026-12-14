@@ -87,7 +87,7 @@ fn from_number(n: i64, bedrock: bool) -> Option<String> {
     ALL.iter().find(|e| i64::from(e.2) == n && e.2 >= 0).map(|e| format!("minecraft:{}", e.0))
 }
 
-fn to_number(id: &str, bedrock: bool) -> Option<i16> {
+pub(crate) fn to_number(id: &str, bedrock: bool) -> Option<i16> {
     if bedrock {
         return bedrock_number(short(id));
     }

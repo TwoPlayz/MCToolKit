@@ -4,11 +4,14 @@
 
 mod bedrock_view;
 pub mod bedrock_layout;
+pub mod console_light;
+pub mod console_player;
 pub mod depth;
 mod block_entities;
 mod block_entities_more;
 mod frames;
 mod block_entity;
+mod console_move;
 mod console_out;
 mod console_to_java;
 mod entity;
@@ -19,6 +22,8 @@ mod java_bedrock;
 mod java_entities;
 mod java_era;
 mod java_items;
+pub use java_items::Notes;
+pub use console_move::{Moved, console_to_console};
 mod java_java;
 mod java_level;
 mod java_numeric;

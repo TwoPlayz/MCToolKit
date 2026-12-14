@@ -64,9 +64,18 @@ pub enum Edit {
 #[derive(Default)]
 pub struct State {
     pub selected: Option<i8>,
+    /// Drawn inside another screen: no bar of its own across the top.
+    pub bare: bool,
     dragging: Option<i8>,
     pending_count: Option<i64>,
     pending_damage: Option<i64>,
+}
+
+impl State {
+    /// A screen drawn inside another one.
+    pub fn bare() -> State {
+        State { bare: true, ..Default::default() }
+    }
 }
 
 pub(crate) const SLOT: f32 = 44.0;
@@ -318,6 +327,12 @@ pub(crate) fn paint_stack(p: &egui::Painter, r: Rect, s: &SlotInfo) {
     }
 }
 
+/// How tall the screen needs to be to fit `width` without its own bar.
+pub(crate) fn height_for(kind: Kind, width: f32) -> f32 {
+    let k = ((width - 16.0) / PANEL).clamp(0.4, 1.0);
+    24.0 + 116.0 + (kind.body() + 4.0) * (k * 20.0).floor() / 20.0
+}
+
 /// Draws the screen as a window. Gives what the user asked for and whether it is still open.
 pub fn show(
     ui: &mut Ui,
@@ -334,7 +349,8 @@ pub fn show(
     {
         {
             // The bar across the top, as the hex editor has: its name, and the way back.
-            let bar = Rect::from_min_size(full.min, vec2(full.width(), 40.0));
+            let bar = Rect::from_min_size(full.min, vec2(full.width(), if state.bare { 0.0 } else { 40.0 }));
+            if !state.bare {
             ui.painter().rect_filled(bar, 0.0, crate::theme::bg());
             ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], egui::Stroke::new(1.0_f32, crate::theme::border()));
             ui.painter().text(bar.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, title, crate::theme::bold(15.0), ink());
@@ -345,6 +361,7 @@ pub fn show(
             );
             if crate::widgets::square_icon_button(&mut right, Icon::Close, "Back to the tags").clicked() {
                 open = false;
+            }
             }
             // The screen itself, in the middle of what is left.
             // The screen shrinks to fit a short window instead of scrolling.

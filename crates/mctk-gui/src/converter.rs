@@ -6,7 +6,6 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
-use mctk_console::{Ps3Random, Ps3Region};
 use mctk_convert::{ConvertOptions, Progress};
 use mctk_registry::Registry;
 use mctk_replace::{Choice, Plan, ReplacementMap};
@@ -118,7 +117,9 @@ pub struct ConverterPage {
     /// When the world being converted last changed on disk (checked now and then), so a result made
     /// from it before is not taken for the world as it is.
     /// The Save dialog of a PlayStation 3 world, while it is open.
-    ps3_dialog: Option<Ps3Dialog>,
+    ps3_dialog: Option<crate::ps3_save::Ps3Dialog>,
+    xbox_dialog: Option<crate::xbox_save::XboxDialog>,
+    bedrock_dialog: Option<crate::bedrock_save::BedrockDialog>,
     /// The dialog for choosing what a block becomes, while it is open.
     replace_dialog: Option<ReplaceDialog>,
     /// How far the REPLACE list is scrolled (kept here, so the wheel works in the scaled page).
@@ -186,6 +187,8 @@ impl ConverterPage {
             preview_tex: None,
             converted_for: None,
             ps3_dialog: None,
+            xbox_dialog: None,
+            bedrock_dialog: None,
             replace_dialog: None,
             replace_scroll: 0.0,
             notes_scroll: 0.0,
@@ -412,8 +415,16 @@ impl ConverterPage {
         let target = out.clone();
         let java_version = self.java_version_name();
         let replacements =self.scanned.as_ref().map(|s| s.plan.to_map()).unwrap_or_default();
+        // The user's saves of the console converted to, for the account a player file is named after.
+        let accounts = match out_ed {
+            UiEdition::Xbox360 => &settings.xbox_worlds,
+            UiEdition::Ps3 => &settings.ps3_worlds,
+            UiEdition::WiiU => &settings.wiiu_worlds,
+            _ => "",
+        };
+        let accounts = Some(PathBuf::from(accounts)).filter(|p| p.is_dir());
         self.job = Some(Job::spawn_notifying("Converting", ctx, move || {
-            route_job(ed, out_ed, &src, &target, java_version, &replacements, &options, &p)
+            route_job(ed, out_ed, &src, &target, java_version, &replacements, &options, accounts.as_deref(), &p)
         }));
         self.converted_for = Some(self.choice_key());
         self.progress = Some(progress);
@@ -637,6 +648,8 @@ impl ConverterPage {
         widgets::set_page_transform(&ctx, None);
         // (Outside the scaled page, or its drop-down lists would be placed as if it were scaled.)
         self.ps3_dialog_ui(&ctx, settings);
+        self.xbox_dialog_ui(&ctx, settings);
+        self.bedrock_dialog_ui(&ctx, settings);
         self.replace_dialog_ui(&ctx);
         if let Some((step, height)) = measured {
             self.real_height[step.min(5)] = height;
@@ -1545,9 +1558,17 @@ impl ConverterPage {
                             ui.add_space(20.0);
                             if widgets::primary(ui, "Save World", vec2(200.0, 50.0), true).clicked()
                             {
+                                let name = self.input.as_ref().map_or("My Converted World".into(), |i| world_name(&i.0));
                                 if self.output == Some(UiEdition::Ps3) {
-                                    let name = self.input.as_ref().map_or("My Converted World".into(), |i| world_name(&i.0));
-                                    self.ps3_dialog = Some(Ps3Dialog::new(name));
+                                    self.ps3_dialog = Some(crate::ps3_save::Ps3Dialog::new(name));
+                                } else if self.output == Some(UiEdition::Xbox360) {
+                                    let package = self.input.as_ref().and_then(|i| mctk_console::package_of(&i.0));
+                                    self.xbox_dialog = Some(crate::xbox_save::XboxDialog::new(name, package.as_deref(), &settings.xbox_worlds));
+                                } else if self.output == Some(UiEdition::Bedrock) {
+                                    // (The converted world has a name of its own; the input's is the fallback.)
+                                    let own = self.out_dir.as_ref().and_then(|o| std::fs::read_to_string(o.join("levelname.txt")).ok());
+                                    let name = own.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or(name);
+                                    self.bedrock_dialog = Some(crate::bedrock_save::BedrockDialog::converted(name));
                                 } else {
                                     self.save(settings);
                                 }
@@ -1754,193 +1775,102 @@ impl ConverterPage {
         }
     }
 
-    /// The Save dialog of a PlayStation 3 world: its name, the game it is for (Region, which names the
-    /// save folder), the account, console and user it belongs to (Account ID, PSID, User ID, which can
-    /// be imported from a save of the game), and how it is saved. Signed on the way out unless it is
-    /// saved unencrypted for an emulator.
     fn ps3_dialog_ui(&mut self, ctx: &egui::Context, settings: &mut Settings) {
         let Some(mut d) = self.ps3_dialog.take() else { return };
-        let (mut close, mut save) = (false, false);
-        // The frame, title bar and close cross of the open-a-world dialogs.
-        let modal = egui::Modal::new(egui::Id::new("ps3-save-dialog")).frame(
-            egui::Frame::new()
-                .fill(theme::card())
-                .stroke(egui::Stroke::new(1.0_f32, theme::border()))
-                .corner_radius(theme::radius(6)),
-        );
-        let width = 420.0;
-        modal.show(ctx, |ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing = vec2(6.0, 10.0);
-            let (bar, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
-            ui.painter().text(
-                bar.left_center() + vec2(16.0, 0.0),
-                Align2::LEFT_CENTER,
-                "Save PlayStation 3 World",
-                theme::regular(16.0),
-                theme::text(),
-            );
-            let cross = Rect::from_center_size(bar.right_center() - vec2(22.0, 0.0), Vec2::splat(28.0));
-            if crate::editor::close_button(ui, cross, egui::Id::new("ps3-save-close")).clicked() {
-                close = true;
+        match d.show(ctx, settings) {
+            crate::ps3_save::Answer::Open => self.ps3_dialog = Some(d),
+            crate::ps3_save::Answer::Cancel => {}
+            crate::ps3_save::Answer::Save => {
+                if !self.save_ps3(&d, settings) {
+                    self.ps3_dialog = Some(d);
+                }
             }
-            let label_w = 100.0;
-            let inner = width - 32.0;
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 10.0;
-                    widgets::labeled_text(ui, "World Name", &mut d.world_name, label_w, inner, "");
-                    // The console's sub-title holds at most 127 UTF-8 bytes.
-                    while d.world_name.len() > 127 {
-                        d.world_name.pop();
-                    }
-                    let imported = widgets::primary(ui, "Import Metadata\u{2026}", vec2(inner, 38.0), true)
-                        .on_hover_text("Fill in Region, Account ID, PSID and User ID from a save of the game that you have (a folder under PS3/SAVEDATA), and take its icon for this save.");
-                    if imported.clicked() {
-                        let mut dialog = rfd::FileDialog::new().set_title("Pick a PlayStation 3 save folder of the game");
-                        if std::path::Path::new(&settings.ps3_worlds).is_dir() {
-                            dialog = dialog.set_directory(&settings.ps3_worlds);
-                        }
-                        if let Some(folder) = dialog.pick_folder() {
-                            match read_case_insensitive(&folder, "PARAM.SFO") {
-                                Some(sfo) => {
-                                    let ids = mctk_console::read_sfo_ids(&sfo);
-                                    d.account_id = if ids.account_id.is_empty() { "0".repeat(16) } else { ids.account_id };
-                                    d.psid = if ids.psid.is_empty() { "0".repeat(32) } else { ids.psid };
-                                    d.user_id = format!("{:08}", ids.user_id);
-                                    let title = folder.file_name().and_then(|n| n.to_str()).and_then(|n| n.split("--").next()).and_then(Ps3Region::from_title_id);
-                                    if let Some(i) = title.and_then(|r| Ps3Region::ALL.iter().position(|x| *x == r)) {
-                                        d.region = i;
-                                    }
-                                    d.error = None;
-                                }
-                                None => d.error = Some("That folder has no PARAM.SFO".into()),
-                            }
-                            d.metadata = Some(folder);
-                        }
-                    }
-                    if let Some(n) = d.metadata.as_ref().and_then(|m| m.file_name()).map(|n| n.to_string_lossy().to_string()) {
-                        ui.label(RichText::new(format!("Imported from: {n}")).size(12.5).color(theme::text_muted()));
-                    }
-                    // One tab for each thing the save records; the field of the one chosen shows below.
-                    widgets::segmented(ui, &mut d.tab, &["Region", "Account ID", "PSID", "User ID"], inner, true);
-                    match d.tab {
-                        0 => {
-                            let names: Vec<String> = PS3_REGION_NAMES.iter().zip(Ps3Region::ALL).map(|(n, r)| format!("{n} ({})", r.title_id())).collect();
-                            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                            if let Some(i) = widgets::choice_wide(ui, "ps3-region", d.region, &refs, inner) {
-                                d.region = i;
-                            }
-                        }
-                        1 => {
-                            widgets::labeled_text(ui, "Account ID", &mut d.account_id, label_w, inner, &"0".repeat(16));
-                            d.account_id.retain(|c| c.is_ascii_hexdigit());
-                            d.account_id.truncate(16);
-                        }
-                        2 => {
-                            widgets::labeled_text(ui, "PSID", &mut d.psid, label_w, inner, &"0".repeat(32));
-                            d.psid.retain(|c| c.is_ascii_hexdigit());
-                            d.psid.truncate(32);
-                        }
-                        _ => {
-                            widgets::labeled_text(ui, "User ID", &mut d.user_id, label_w, inner, "00000001");
-                            d.user_id.retain(|c| c.is_ascii_digit());
-                            d.user_id.truncate(8);
-                        }
-                    }
-                    widgets::toggle(ui, &mut d.unencrypted, "Save unencrypted (for emulators)", !d.gamedata_only)
-                        .on_hover_text("For an emulator such as RPCS3, which cannot read a console's protected files: METADATA is plain and there is no PARAM.PFD. Pick the emulator's dev_hdd0/home/00000001/savedata folder. A real PlayStation 3 will not accept it.");
-                    widgets::toggle(ui, &mut d.gamedata_only, "Save GAMEDATA only", true)
-                        .on_hover_text("Save just the GAMEDATA file, not a whole save folder.");
-                    if let Some(e) = &d.error {
-                        ui.label(RichText::new(e).size(12.5).color(theme::YELLOW));
-                    }
-                    if widgets::primary(ui, "Save", vec2(inner, 38.0), true).clicked() {
-                        match d.ids().check() {
-                            Ok(()) => save = true,
-                            Err(e) => d.error = Some(e.to_string()),
-                        }
-                    }
-                    ui.add_space(6.0);
-                });
-            });
-        });
-        if close {
-            return;
         }
-        if save && self.save_ps3(&d, settings) {
-            return;
-        }
-        self.ps3_dialog = Some(d);
     }
 
-    /// Writes the converted PlayStation 3 world: its GAMEDATA alone, or a save folder (named for the
-    /// game and the time, as the console names them), signed or unencrypted. Whether it was saved
-    /// (not when the folder to save into was not picked).
-    fn save_ps3(&mut self, d: &Ps3Dialog, settings: &mut Settings) -> bool {
+    /// Writes the converted PlayStation 3 world. Whether the dialog is done with (not when the place to save
+    /// into was not picked).
+    fn save_ps3(&mut self, d: &crate::ps3_save::Ps3Dialog, settings: &Settings) -> bool {
         let Some(out) = self.out_dir.clone() else { return false };
         let gamedata = out.join("GAMEDATA");
         if !gamedata.is_file() {
             self.status = "The converted world has no GAMEDATA".into();
             return false;
         }
-        if d.gamedata_only {
-            let Some(path) = rfd::FileDialog::new().set_title("Save GAMEDATA as").set_file_name("GAMEDATA").save_file() else { return false };
-            return match std::fs::copy(&gamedata, &path) {
-                Ok(_) => {
-                    self.saved = true;
-                    self.status = format!("Saved GAMEDATA to {}", path.display());
-                    true
-                }
-                Err(e) => {
-                    self.status = format!("Save failed: {e}");
-                    false
-                }
-            };
-        }
-        let mut dialog = rfd::FileDialog::new().set_title("Save the PlayStation 3 save into\u{2026}");
-        if std::path::Path::new(&settings.ps3_worlds).is_dir() {
-            dialog = dialog.set_directory(&settings.ps3_worlds);
-        }
-        let Some(parent) = dialog.pick_folder() else { return false };
-        // The folder is named for the game and the time; PARAM.SFO, METADATA and PARAM.PFD are
-        // generated and signed here, so no save of the game is needed to copy them from.
-        let region = Ps3Region::ALL[d.region.min(Ps3Region::ALL.len() - 1)];
-        let name = if d.world_name.trim().is_empty() { "My Converted World" } else { d.world_name.trim() };
-        // The menu icon (320x176) and the world thumbnail (64x64) are two images; take both from the
-        // save imported, else the default logo image at each size.
-        let icon = d.metadata.as_ref().and_then(|m| read_case_insensitive(m, "ICON0.png")).unwrap_or_else(default_ps3_icon);
-        let thumb = d.metadata.as_ref().and_then(|m| read_case_insensitive(m, "THUMB")).unwrap_or_else(|| default_png(64, 64));
-        let ids = d.ids();
-        let result = std::fs::read(&gamedata).map_err(mctk_console::Error::from).and_then(|bytes| {
-            let stamp = utc_stamp(std::time::SystemTime::now());
-            let folder = if d.unencrypted {
-                let mut f = mctk_console::build_save_folder_unencrypted(bytes, icon, thumb, region, name, &stamp)?;
-                mctk_console::apply_ids(&mut f, &ids, None)?;
-                f
-            } else {
-                let random = Ps3Random::generate();
-                let mut f = mctk_console::build_save_folder(bytes, icon, thumb, region, name, &stamp, &random)?;
-                mctk_console::apply_ids(&mut f, &ids, Some(&random))?;
-                f
-            };
-            mctk_console::write_save_folder(&parent, &folder)
-        });
-        crate::jobs::finished();
-        match result {
-            Ok(dest) => {
+        match std::fs::read(&gamedata).map_err(|e| e.to_string()).and_then(|bytes| d.write_new(bytes, settings)) {
+            Ok(None) => false,
+            Ok(Some(done)) => {
                 self.saved = true;
-                self.status = if d.unencrypted {
-                    format!("Saved an unencrypted save for an emulator to {}", dest.display())
-                } else {
-                    format!("Saved a signed save to {}", dest.display())
-                };
+                self.status = done;
                 true
             }
             Err(e) => {
                 self.status = format!("Save failed: {e}");
                 false
+            }
+        }
+    }
+    fn xbox_dialog_ui(&mut self, ctx: &egui::Context, settings: &mut Settings) {
+        let Some(mut d) = self.xbox_dialog.take() else { return };
+        match d.show(ctx, settings, None) {
+            crate::xbox_save::Answer::Open => self.xbox_dialog = Some(d),
+            crate::xbox_save::Answer::Cancel => {}
+            crate::xbox_save::Answer::Save if !d.bin => self.save(settings),
+            crate::xbox_save::Answer::Save => {
+                if !self.save_bin(&d, settings) {
+                    self.xbox_dialog = Some(d);
+                }
+            }
+        }
+    }
+
+    /// Writes the converted Xbox 360 world as a `.bin` package. Whether the dialog is done with (not when no
+    /// file to save as was picked).
+    fn save_bin(&mut self, d: &crate::xbox_save::XboxDialog, settings: &Settings) -> bool {
+        let Some(out) = self.out_dir.clone() else { return false };
+        let name = self.input.as_ref().map_or("Converted World".into(), |i| world_name(&i.0));
+        let mut dialog = rfd::FileDialog::new().set_title("Save the .bin as").set_file_name(format!("{name}.bin")).add_filter("Xbox 360 package", &["bin"]);
+        if std::path::Path::new(&settings.xbox_worlds).is_dir() {
+            dialog = dialog.set_directory(&settings.xbox_worlds);
+        }
+        let Some(path) = dialog.save_file() else { return false };
+        // The console's picture of it: the world's own, if it has one.
+        let picture = self.input.as_ref().map(|i| world_thumbnail(&i.0));
+        let result = d.details().and_then(|details| {
+            let keyvault = crate::xbox_save::keyvault().map_err(|e| format!("keyvault: {e}"))?;
+            let keys = keyvault.as_deref().map(|b| mctk_console::KeyVault::parse(b).map_err(|e| e.to_string())).transpose()?;
+            let bytes = std::fs::read(out.join("savegame.dat")).map_err(|e| e.to_string())?;
+            mctk_console::write_package(&path, &bytes, &details, picture.as_deref(), keys.as_ref()).map_err(|e| e.to_string())?;
+            Ok(if keys.is_some() { "signed" } else { "unsigned" })
+        });
+        crate::jobs::finished();
+        self.status = match result {
+            Ok(how) => {
+                self.saved = true;
+                format!("Saved a .bin ({how}) to {}", path.display())
+            }
+            Err(e) => format!("Save failed: {e}"),
+        };
+        true
+    }
+
+    fn bedrock_dialog_ui(&mut self, ctx: &egui::Context, settings: &mut Settings) {
+        let Some(mut d) = self.bedrock_dialog.take() else { return };
+        match d.show(ctx, None) {
+            crate::bedrock_save::Answer::Open => self.bedrock_dialog = Some(d),
+            crate::bedrock_save::Answer::Cancel => {}
+            crate::bedrock_save::Answer::Save => {
+                let Some(out) = self.out_dir.clone() else { return };
+                match crate::bedrock_save::set_world_name(&out, d.name()).and_then(|()| d.export(&out, settings)) {
+                    Ok(Some(done)) => {
+                        self.saved = true;
+                        self.status = done;
+                        crate::jobs::finished();
+                    }
+                    // No place picked: the dialog stays.
+                    Ok(None) => self.bedrock_dialog = Some(d),
+                    Err(e) => self.status = format!("Save failed: {e}"),
+                }
             }
         }
     }
@@ -1952,6 +1882,7 @@ impl ConverterPage {
         let Some(out_ed) = self.output else { return };
         let default_dir = match out_ed {
             UiEdition::Java => &settings.java_worlds,
+            UiEdition::Xbox360 => &settings.xbox_worlds,
             _ => &settings.bedrock_worlds,
         };
         let mut dialog = rfd::FileDialog::new().set_title("Save the converted world into…");
@@ -1982,54 +1913,9 @@ impl ConverterPage {
     }
 }
 
-/// The PlayStation 3 Save dialog (see `ConverterPage::ps3_dialog_ui`).
-struct Ps3Dialog {
-    region: usize,
-    /// The tab shown: Region, Account ID, PSID or User ID.
-    tab: usize,
-    /// A save of the game imported from: its `ICON0.png` and `THUMB` become the new save's images.
-    metadata: Option<PathBuf>,
-    /// Shown by the console as the save's sub-title.
-    world_name: String,
-    account_id: String,
-    psid: String,
-    user_id: String,
-    /// For an emulator: plain `METADATA`, no `PARAM.PFD`.
-    unencrypted: bool,
-    /// Only the `GAMEDATA` file, not a save folder.
-    gamedata_only: bool,
-    error: Option<String>,
-}
-
-impl Ps3Dialog {
-    fn new(world_name: String) -> Self {
-        Ps3Dialog {
-            region: 0,
-            tab: 0,
-            metadata: None,
-            world_name,
-            account_id: "0".repeat(16),
-            psid: "0".repeat(32),
-            user_id: "00000001".into(),
-            unencrypted: false,
-            gamedata_only: false,
-            error: None,
-        }
-    }
-
-    fn ids(&self) -> mctk_console::Ps3Ids {
-        // All zeros is no account or console at all.
-        let none = |s: &str| if s.bytes().all(|b| b == b'0') { String::new() } else { s.to_string() };
-        mctk_console::Ps3Ids { account_id: none(&self.account_id), psid: none(&self.psid), user_id: self.user_id.parse().unwrap_or(0) }
-    }
-}
-
-/// Names of the regions, in the order of `mctk_console::Ps3Region::ALL`.
-const PS3_REGION_NAMES: [&str; 5] = ["US Digital", "US Disc", "EU Digital", "EU Disc", "JP Digital"];
-
 /// The app's logo on a dark card of this size, as an 8-bit RGB PNG (what the converter writes for
 /// thumbnails).
-fn default_png(width: u32, height: u32) -> Vec<u8> {
+pub(crate) fn default_png(width: u32, height: u32) -> Vec<u8> {
     use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
     let mut canvas = RgbaImage::from_pixel(width, height, Rgba([29, 33, 40, 255]));
     if let Ok(logo) = image::load_from_memory_with_format(include_bytes!("../assets/logo.png"), ImageFormat::Png) {
@@ -2046,7 +1932,7 @@ fn default_png(width: u32, height: u32) -> Vec<u8> {
 }
 
 /// The icon of a PlayStation 3 save when none is picked: 320x176, the size of the console's own.
-fn default_ps3_icon() -> Vec<u8> {
+pub(crate) fn default_ps3_icon() -> Vec<u8> {
     default_png(320, 176)
 }
 
@@ -2064,7 +1950,7 @@ fn world_thumbnail(world: &std::path::Path) -> Vec<u8> {
 }
 
 /// A file of a genuine save folder, whose names are not consistently cased (`ICON0.PNG`).
-fn read_case_insensitive(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
+pub(crate) fn read_case_insensitive(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
     std::fs::read_dir(dir)
         .ok()?
         .flatten()
@@ -2073,7 +1959,7 @@ fn read_case_insensitive(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
 }
 
 /// A time as the console names its saves: UTC, `YYMMDDHHMMSS`.
-fn utc_stamp(t: std::time::SystemTime) -> String {
+pub(crate) fn utc_stamp(t: std::time::SystemTime) -> String {
     let secs = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Civil date from days since 1970 (Howard Hinnant's algorithm).
@@ -2121,6 +2007,7 @@ fn route_job(
     java_version: &str,
     replacements: &ReplacementMap,
     options: &ConvertOptions,
+    accounts: Option<&std::path::Path>,
     p: &Progress,
 ) -> Result<String, String> {
     let newest = mctk_registry::builtin::java_versions()[0];
@@ -2133,6 +2020,16 @@ fn route_job(
         // A console save as the output: a Java world in the newest version first, then the
         // console writer. The file is named as the game names it.
         if let UiEdition::Xbox360 | UiEdition::Ps3 | UiEdition::WiiU = out_ed {
+            // The same console with nothing asked to change: the save is already in the latest game's
+            // format, so it is copied, and nothing is lost on a way through Java.
+            if ed == out_ed && replacements.is_empty() && changes_nothing(options) {
+                return copy_console_save(src, target, out_ed, p);
+            }
+            // Another console with nothing asked to change: the world is the same there, so it moves straight
+            // across.
+            if console && replacements.is_empty() && changes_nothing(options) {
+                return move_console_save(src, target, out_ed, accounts, p);
+            }
             let platform = match out_ed {
                 UiEdition::Xbox360 => mctk_console::Platform::Xbox360,
                 UiEdition::WiiU => mctk_console::Platform::WiiU,
@@ -2216,6 +2113,68 @@ fn route_job(
     result
 }
 
+/// Whether a conversion was asked to leave anything out, move or change anything.
+fn changes_nothing(o: &ConvertOptions) -> bool {
+    o.overworld && o.nether && o.the_end && o.tile_entities && o.entities && o.game_mode.is_none() && o.difficulty.is_none() && o.offset == (0, 0)
+}
+
+/// A console save as a save of the same console: its file as it is. The result is the chunk count, then what
+/// was done.
+fn copy_console_save(src: &std::path::Path, target: &std::path::Path, edition: UiEdition, p: &Progress) -> Result<String, String> {
+    let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
+    let chunks: usize = save.archive.regions().iter().filter_map(|r| mctk_console::ConsoleRegion::parse(r.3.data.clone()).ok()).map(|r| r.chunks().count()).sum();
+    p.chunks_total.fetch_add(chunks, Ordering::Relaxed);
+    std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
+    let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into());
+    let file = console_file(target, edition);
+    // (Opened from a `.bin` or a save folder, the source is the save file inside.)
+    std::fs::copy(&save.source, &file).map_err(|e| e.to_string())?;
+    if edition == UiEdition::WiiU {
+        let companion = save.source.with_extension("ext");
+        if companion.is_file() {
+            std::fs::copy(companion, file.with_extension("ext")).map_err(|e| e.to_string())?;
+        } else {
+            mctk_console::write_wiiu_ext(&file, &name, &default_png(64, 64)).map_err(|e| e.to_string())?;
+        }
+    }
+    p.chunks_done.fetch_add(chunks, Ordering::Relaxed);
+    Ok(format!("{chunks}\nSame console, nothing to change: the save was copied whole"))
+}
+
+/// The file a console save of this edition is, in `target`.
+fn console_file(target: &std::path::Path, edition: UiEdition) -> PathBuf {
+    target.join(match edition {
+        UiEdition::Xbox360 => "savegame.dat".to_string(),
+        UiEdition::WiiU => format!("{}.wii", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into())),
+        _ => "GAMEDATA".to_string(),
+    })
+}
+
+/// A console save as a save of another console. The result is the chunk count, then what changed.
+fn move_console_save(src: &std::path::Path, target: &std::path::Path, edition: UiEdition, accounts: Option<&std::path::Path>, p: &Progress) -> Result<String, String> {
+    let platform = match edition {
+        UiEdition::Xbox360 => mctk_console::Platform::Xbox360,
+        UiEdition::WiiU => mctk_console::Platform::WiiU,
+        _ => mctk_console::Platform::Ps3,
+    };
+    let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
+    let file = console_file(target, edition);
+    let moved = mctk_convert::console_to_console(&save, &file, platform, accounts, p).map_err(|e| e.to_string())?;
+    if edition == UiEdition::WiiU {
+        let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into());
+        mctk_console::write_wiiu_ext(&file, &name, &default_png(64, 64)).map_err(|e| e.to_string())?;
+    }
+    let mut text = moved.chunks.to_string();
+    if moved.players > 0 {
+        text += &format!("\n{} player(s) carried over", moved.players);
+    }
+    for (what, n) in &moved.notes.0 {
+        text += &format!("\n{n}\u{00D7} {what}");
+    }
+    Ok(text)
+}
+
 /// Writes a Java world as a console save. The result is the chunk count on the first line, then a
 /// line for each kind of thing that changed or was left out.
 fn java_to_console_job(
@@ -2238,7 +2197,6 @@ fn java_to_console_job(
     for (what, n) in &report.notes.0 {
         lines.push((*n, format!("{n}\u{00D7} {what}")));
     }
-    lines.push((0, "player data is not written: console player files belong to a console profile".to_string()));
     lines.sort_by_key(|l| std::cmp::Reverse(l.0));
     for (_, line) in lines.iter().take(6) {
         text += &format!("\n{line}");

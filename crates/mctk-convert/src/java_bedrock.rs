@@ -1041,7 +1041,7 @@ fn player_file(uuid: &[i32]) -> String {
 
 /// The single player of a Java world: inside `level.dat` before 26.x, and since then a file
 /// of their own that `level.dat` names.
-fn host_player(src: &Path, level: &NamedTag) -> Result<Option<Compound>, Error> {
+pub(crate) fn host_player(src: &Path, level: &NamedTag) -> Result<Option<Compound>, Error> {
     let Some(data) = level.tag.get("Data") else { return Ok(None) };
     if let Some(player) = data.get("Player").and_then(Tag::as_compound) {
         return Ok(Some(player.clone()));

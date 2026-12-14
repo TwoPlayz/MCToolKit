@@ -79,12 +79,15 @@ const ENCHANTMENTS: &[(i64, &str)] = &[
     (6, "aqua_affinity"),
     (7, "thorns"),
     (8, "depth_strider"),
+    (9, "frost_walker"),
+    (10, "binding_curse"),
     (16, "sharpness"),
     (17, "smite"),
     (18, "bane_of_arthropods"),
     (19, "knockback"),
     (20, "fire_aspect"),
     (21, "looting"),
+    (22, "sweeping"),
     (32, "efficiency"),
     (33, "silk_touch"),
     (34, "unbreaking"),
@@ -95,6 +98,8 @@ const ENCHANTMENTS: &[(i64, &str)] = &[
     (51, "infinity"),
     (61, "luck_of_the_sea"),
     (62, "lure"),
+    (70, "mending"),
+    (71, "vanishing_curse"),
 ];
 
 fn enchantments(t: &Tag, notes: &mut Notes) -> Tag {
@@ -145,6 +150,11 @@ fn attribute_name(n: &str) -> String {
     let bare = n.strip_prefix("generic.").unwrap_or(n);
     let s = match bare {
         "maxHealth" => "max_health",
+        "jumpStrength" | "jump_strength" => return "minecraft:horse.jump_strength".into(),
+        "spawnReinforcements" | "spawn_reinforcements" => return "minecraft:zombie.spawn_reinforcements".into(),
+        "attackSpeed" => "attack_speed",
+        "flyingSpeed" => "flying_speed",
+        "armorToughness" => "armor_toughness",
         "followRange" => "follow_range",
         "knockbackResistance" => "knockback_resistance",
         "movementSpeed" => "movement_speed",
@@ -167,6 +177,8 @@ pub(crate) fn item(it: &Compound, notes: &mut Notes) -> Option<Compound> {
     let damage = num(it, "Damage").unwrap_or(0);
     // The current console games write the id as text: the number (`"306"`) or the 1.12 name (`minecraft:planks`).
     let numeric = match it.get("id") {
+        // (No block or table entry goes by this name: the damage says which head.)
+        Some(Tag::String(n)) if n == "minecraft:skull" => Some(397),
         Some(Tag::String(n)) => n.parse::<i16>().ok().or_else(|| {
             let legacy = mctk_mapping::legacy::legacy();
             (legacy.numeric_item(n).is_none()).then(|| legacy.numeric_id(n)).flatten().map(|v| v as i16)
@@ -175,7 +187,20 @@ pub(crate) fn item(it: &Compound, notes: &mut Notes) -> Option<Compound> {
         None => return None,
     };
     let (name, extra): (String, Compound) = match (it.get("id"), numeric) {
-        (Some(Tag::String(n)), None) => (n.clone(), Compound::new()),
+        (Some(Tag::String(n)), None) => {
+            // Its damage says which one it is (a colour, a kind): it stays with it.
+            let mut tag = Compound::new();
+            if damage != 0 {
+                tag.insert("Damage".into(), Tag::Int(damage as i32));
+            }
+            let named = match n.as_str() {
+                "minecraft:nautilus" => "minecraft:nautilus_shell",
+                "minecraft:nautilus_core" => "minecraft:heart_of_the_sea",
+                "minecraft:chorus_fruit_popped" => "minecraft:popped_chorus_fruit",
+                other => other,
+            };
+            (named.to_string(), tag)
+        }
         (Some(_), Some(id)) => {
             let mut tag = Compound::new();
             if id == 373 {
@@ -384,6 +409,10 @@ fn attributes(t: &Tag) -> Tag {
                 let mut a = a.clone();
                 if let Some(Tag::String(n)) = a.get("Name") {
                     let n = attribute_name(n);
+                    a.insert("Name".into(), s(&n));
+                } else if let Some(named) = crate::java_items::attribute_of(&a) {
+                    let n = attribute_name(named.trim_start_matches("minecraft:"));
+                    a.shift_remove("ID");
                     a.insert("Name".into(), s(&n));
                 }
                 if let Some(Tag::List(mods)) = a.get("Modifiers") {

@@ -77,6 +77,8 @@ struct Entry {
     folder: String,
     /// Game mode and difficulty, as the game lists them ("Creative, Normal").
     detail: String,
+    /// "BIN" or "DAT" for an Xbox 360 world, which can be either; empty otherwise.
+    tag: &'static str,
 }
 
 pub enum Picked {
@@ -308,32 +310,31 @@ fn describe(path: &Path, edition: UiEdition) -> Option<Entry> {
                 path: path.to_path_buf(),
                 last_played: played.unwrap_or_else(|| mtime(&level)),
                 icon: Some(path.join("icon.png")),
+                tag: "FOLDER",
             })
         }
         UiEdition::Bedrock => {
-            if !path.join("db").is_dir() && path.extension().is_none_or(|e| e != "mcworld") {
+            let packed = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mcworld")) && path.is_file();
+            if !packed && !path.join("db").is_dir() {
                 return None;
             }
-            let name = std::fs::read_to_string(path.join("levelname.txt"))
-                .ok()
-                .map(|s| s.trim().to_string());
-            let played = std::fs::read(path.join("level.dat"))
-                .ok()
-                .and_then(|b| mctk_bedrock::LevelDat::parse(&b).ok())
-                .and_then(|l| l.root.tag.get("LastPlayed").and_then(mctk_nbt::Tag::as_i64));
-            let level = std::fs::read(path.join("level.dat")).ok().and_then(|b| mctk_bedrock::LevelDat::parse(&b).ok());
+            let [name, level, picture] = if packed {
+                mcworld_files(path, ["levelname.txt", "level.dat", "world_icon.jpeg"])
+            } else {
+                ["levelname.txt", "level.dat", "world_icon.jpeg"].map(|f| std::fs::read(path.join(f)).ok())
+            };
+            let name = name.map(|b| String::from_utf8_lossy(&b).trim().to_string()).filter(|n| !n.is_empty());
+            let level = level.and_then(|b| mctk_bedrock::LevelDat::parse(&b).ok());
             let number = |key: &str| level.as_ref().and_then(|l| l.root.tag.get(key)).and_then(mctk_nbt::Tag::as_i64);
+            let file = || path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             Some(Entry {
-                folder: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                folder: file(),
                 detail: world_detail(number("GameType"), number("Difficulty"), false),
-                name: name.unwrap_or_else(|| {
-                    path.file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                }),
+                name: name.unwrap_or_else(file),
                 path: path.to_path_buf(),
-                last_played: played.unwrap_or_else(|| mtime(path)),
-                icon: Some(path.join("world_icon.jpeg")),
+                last_played: number("LastPlayed").unwrap_or_else(|| mtime(path)),
+                icon: if packed { picture.and_then(|b| picture_file(&b, "jpeg")) } else { Some(path.join("world_icon.jpeg")) },
+                tag: if packed { "MCWORLD" } else { "FOLDER" },
             })
         }
         _ => {
@@ -350,7 +351,8 @@ fn describe(path: &Path, edition: UiEdition) -> Option<Entry> {
                 .or_else(|| path.parent().filter(|_| generic))
                 .unwrap_or(path);
             // The save keeps its own level.dat: the game mode and difficulty are in it.
-            let data = mctk_console::ConsoleSave::open(path).ok().and_then(|save| {
+            let package = minecraft_package(path);
+            let data = mctk_console::ConsoleSave::peek(path).ok().and_then(|save| {
                 let entry = save.archive.get("level.dat")?;
                 let (_, raw) = mctk_nbt::decompress(&entry.data).ok()?;
                 let root = mctk_nbt::from_bytes(&raw, mctk_nbt::Flavor::Java).ok()?;
@@ -358,20 +360,83 @@ fn describe(path: &Path, edition: UiEdition) -> Option<Entry> {
             });
             let number = |key: &str| data.as_ref().and_then(|d| d.get(key)).and_then(mctk_nbt::Tag::as_i64);
             let detail = world_detail(number("GameType"), number("Difficulty"), number("hardcore") == Some(1));
-            let played = number("LastPlayed").filter(|ms| *ms > 0).map(|ms| ms / 1000);
+            let played = number("LastPlayed").filter(|ms| *ms > 1_000_000_000_000).map(|ms| ms / 1000);
+            // The name the console shows: inside an Xbox 360 package, or in the .ext beside a Wii U save.
+            let companion = (edition == UiEdition::WiiU).then(|| mctk_console::read_wiiu_ext(path)).flatten();
+            let titled = if package {
+                std::fs::read(path).ok().and_then(|b| mctk_console::package_name(&b))
+            } else {
+                companion.as_ref().map(|c| c.name.clone()).filter(|n| !n.trim().is_empty())
+            };
             Some(Entry {
-                name: shown
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default(),
+                name: titled.unwrap_or_else(|| shown.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
                 path: path.to_path_buf(),
                 last_played: played.unwrap_or_else(|| mtime(path)),
-                icon: folder.map(|f| f.join("ICON0.PNG")),
+                // A PS3 save folder has ICON0.PNG; an Xbox 360 package holds its picture, which is also
+                // left beside a savegame.dat taken out of one.
+                icon: if package {
+                    cached_picture(path)
+                } else if let Some(c) = &companion {
+                    picture_file(&c.thumbnail, "png")
+                } else {
+                    folder.map(|f| f.join("ICON0.PNG")).or_else(|| generic.then(|| path.with_file_name("icon.png")))
+                },
                 folder: String::new(),
                 detail,
+                tag: match edition {
+                    UiEdition::Xbox360 if package => "BIN",
+                    UiEdition::Xbox360 => "DAT",
+                    UiEdition::Ps3 => "GAMEDATA",
+                    UiEdition::WiiU if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ext")) => "EXT",
+                    UiEdition::WiiU => "WII",
+                    _ => "",
+                },
             })
         }
     }
+}
+
+/// Whether the file is a Minecraft package from an Xbox 360 (a `.bin` off a USB stick): read from its header
+/// alone, since other games' packages can be huge.
+fn minecraft_package(path: &Path) -> bool {
+    let mut head = [0u8; 0x364];
+    let read = std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
+    read.is_ok() && mctk_console::is_package(&head) && head[0x360..] == 0x5841_11F7u32.to_be_bytes()
+}
+
+/// The picture inside an Xbox 360 package, as a file the list can draw (in the temporary folder, so that
+/// listing worlds leaves them alone).
+fn cached_picture(path: &Path) -> Option<PathBuf> {
+    let mut head = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).ok()?, mctk_console::PACKAGE_HEADER as u64), &mut head).ok()?;
+    picture_file(mctk_console::package_picture(&head)?, "png")
+}
+
+/// A picture held inside a save, as a file in the temporary folder that the list can draw.
+fn picture_file(picture: &[u8], extension: &str) -> Option<PathBuf> {
+    if picture.is_empty() {
+        return None;
+    }
+    let mut hash = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(picture, &mut hash);
+    let folder = std::env::temp_dir().join("mctk-pictures");
+    let file = folder.join(format!("{:016x}.{extension}", std::hash::Hasher::finish(&hash)));
+    if !file.is_file() {
+        std::fs::create_dir_all(&folder).ok()?;
+        std::fs::write(&file, picture).ok()?;
+    }
+    Some(file)
+}
+
+/// Files from the top of a `.mcworld` (a zip), each None when it is not there.
+fn mcworld_files<const N: usize>(path: &Path, names: [&str; N]) -> [Option<Vec<u8>>; N] {
+    let mut zip = std::fs::File::open(path).ok().and_then(|f| zip::ZipArchive::new(f).ok());
+    names.map(|name| {
+        let mut file = zip.as_mut()?.by_name(name).ok()?;
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, 16 << 20), &mut out).ok()?;
+        Some(out)
+    })
 }
 
 /// Whether a file found while scanning a console worlds folder is a save of that console.
@@ -387,8 +452,11 @@ fn console_candidate(path: &Path, edition: UiEdition) -> bool {
     match edition {
         UiEdition::Ps3 => name == "gamedata",
         UiEdition::Xbox360 => {
-            // savegame.dat: compressed length, 4 bytes, decompressed length (big-endian),
-            // then the stream. Checking the header skips other .dat files (level.dat, …).
+            if minecraft_package(path) {
+                return true;
+            }
+            // savegame.dat: a length (of what follows it, or of the stream), 4 bytes, the
+            // decompressed length (big-endian), then the stream. Checking the header skips other .dat files (level.dat, …).
             if ext != "dat" {
                 return false;
             }
@@ -402,9 +470,9 @@ fn console_candidate(path: &Path, edition: UiEdition) -> bool {
             let len = f.metadata().map_or(0, |m| m.len());
             let compressed = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
             let decompressed = u32::from_be_bytes([h[8], h[9], h[10], h[11]]) as u64;
-            compressed > 0 && compressed + 12 <= len && decompressed >= compressed
+            compressed > 0 && compressed + 4 <= len && decompressed >= compressed
         }
-        _ => ext == "ext" || ext == "wii",
+        _ => ext == "wii" || (ext == "ext" && !path.with_extension("wii").is_file()),
     }
 }
 
@@ -525,10 +593,19 @@ impl WorldPicker {
         let name = p.layout_no_wrap(e.name.clone(), theme::bold(15.0), theme::text());
         let name_width = name.size().x;
         p.galley(pos2(x, rect.center().y - 9.0 - name.size().y / 2.0), name, theme::text());
-        // The folder, after the name, when it is not the name itself (Bedrock folders never are).
-        if !e.folder.is_empty() && e.folder != e.name {
+        // Which kind of file or folder the world is, between its name and its folder.
+        let mut after = x + name_width + 6.0;
+        if !e.tag.is_empty() {
+            let label = p.layout_no_wrap(e.tag.to_string(), theme::bold(11.0), theme::text_dim());
+            let chip = Rect::from_min_size(pos2(after + 2.0, rect.center().y - 17.0), label.size() + vec2(10.0, 3.0));
+            after = chip.right() + 8.0;
+            p.rect_filled(chip, theme::radius(3), theme::chip());
+            p.galley(chip.center() - label.size() / 2.0, label, theme::text_dim());
+        }
+        // The folder, after the name (console worlds have none to show).
+        if !e.folder.is_empty() {
             p.text(
-                pos2(x + name_width + 6.0, rect.center().y - 9.0),
+                pos2(after, rect.center().y - 9.0),
                 Align2::LEFT_CENTER,
                 format!("- {}", e.folder),
                 theme::regular(14.0),
@@ -651,39 +728,38 @@ impl WorldPicker {
                     self.by_name = sort == 1;
                     self.sort();
                 }
+                // Chooses the folder whose worlds are listed.
                 let folder = self.folder(settings);
-                let console = self.edition.world() == Edition::Console;
-                // Console saves have no install location: the button chooses the folder
-                // that is searched (with its subfolders) instead of opening it.
-                let (label, enabled) = if console {
-                    ("World Folder...", true)
-                } else {
-                    ("Minecraft Folder", folder.is_some())
-                };
-                let resp = widgets::button(ui, Some(Icon::Folder), label, 0.0, enabled);
-                let resp = match (&folder, console) {
-                    (Some(f), true) => resp.on_hover_text(f.display().to_string()),
-                    _ => resp,
+                let resp = widgets::button(ui, Some(Icon::Folder), "World Folder...", 0.0, true);
+                let resp = match &folder {
+                    Some(f) => resp.on_hover_text(f.display().to_string()),
+                    None => resp,
                 };
                 if resp.clicked() {
-                    if console {
-                        let mut d = rfd::FileDialog::new()
-                            .set_title(format!("Select {} Worlds Folder", self.edition.label()));
-                        if let Some(f) = folder.as_ref().filter(|f| f.is_dir()) {
-                            d = d.set_directory(f);
+                    let mut d = rfd::FileDialog::new().set_title(format!("Select {} Worlds Folder", self.edition.label()));
+                    if let Some(f) = folder.as_ref().filter(|f| f.is_dir()) {
+                        d = d.set_directory(f);
+                    }
+                    if let Some(mut f) = d.pick_folder() {
+                        // Picking the game's own folder means the worlds inside it.
+                        let inside = match self.edition {
+                            UiEdition::Java => Some("saves"),
+                            UiEdition::Bedrock => Some("minecraftWorlds"),
+                            _ => None,
+                        };
+                        if let Some(worlds) = inside.map(|name| f.join(name)).filter(|p| p.is_dir()) {
+                            f = worlds;
                         }
-                        if let Some(f) = d.pick_folder() {
-                            let f = f.display().to_string();
-                            match self.edition {
-                                UiEdition::Xbox360 => settings.xbox_worlds = f,
-                                UiEdition::Ps3 => settings.ps3_worlds = f,
-                                _ => settings.wiiu_worlds = f,
-                            }
-                            settings.save();
-                            self.refresh(ctx, settings);
+                        let f = f.display().to_string();
+                        match self.edition {
+                            UiEdition::Java => settings.java_worlds = f,
+                            UiEdition::Bedrock => settings.bedrock_worlds = f,
+                            UiEdition::Xbox360 => settings.xbox_worlds = f,
+                            UiEdition::Ps3 => settings.ps3_worlds = f,
+                            UiEdition::WiiU => settings.wiiu_worlds = f,
                         }
-                    } else if let Some(f) = folder {
-                        let _ = std::process::Command::new("explorer").arg(f).spawn();
+                        settings.save();
+                        self.refresh(ctx, settings);
                     }
                 }
                 if widgets::button(ui, Some(Icon::Refresh), "Refresh", 0.0, true).clicked() {
@@ -840,6 +916,19 @@ impl WorldPicker {
         });
         if response.should_close() && matches!(result, Picked::Nothing) {
             result = Picked::Cancelled;
+        }
+        // An Xbox 360 package is not opened itself: its savegame.dat is taken out beside it, and that
+        // is the world.
+        if let Picked::Open(path) = &result
+            && minecraft_package(path)
+        {
+            match mctk_console::extract_savegame(path) {
+                Ok(save) => result = Picked::Open(save),
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    result = Picked::Nothing;
+                }
+            }
         }
         result
     }

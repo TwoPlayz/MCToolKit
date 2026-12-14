@@ -26,6 +26,14 @@ pub struct EditorPage {
     confirm_close: bool,
     /// The "Save changes?" dialog is up.
     confirm_save: bool,
+    /// The same for an Xbox 360 world, which also asks what to save it as.
+    xbox_save: Option<crate::xbox_save::XboxDialog>,
+    ps3_save: Option<crate::ps3_save::Ps3Dialog>,
+    bedrock_save: Option<crate::bedrock_save::BedrockDialog>,
+    /// That dialog is up because the app is closing.
+    saving_to_quit: bool,
+    /// How it then ended (saved, or not), for the app to act on.
+    pub quit_answer: Option<bool>,
     /// A dialog with one OK button: icon, title and message.
     notice: Option<(Icon, String, String)>,
     pub status: String,
@@ -292,7 +300,9 @@ impl EditorPage {
             self.already_open(i, &name);
             return;
         }
-        let tree = if new {
+        let tree = if new && workspace::is_grf_name(&path.to_string_lossy()) {
+            Ok(NbtTree::new(mctk_console::grf_new(mctk_console::Platform::Ps3).1))
+        } else if new {
             Ok(NbtTree::new(mctk_nbt::NamedTag {
                 name: String::new(),
                 tag: mctk_nbt::Tag::Compound(Default::default()),
@@ -381,6 +391,7 @@ impl EditorPage {
             let area = ui.max_rect();
             let mut more_open = self.more_open;
             let mut file_action: Option<bool> = None;
+            let mut new_name = "new.dat";
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
             let mut more = |ui: &mut Ui| {
                 // One click target for the word and its arrow. Both turn white while the
@@ -447,6 +458,13 @@ impl EditorPage {
                                     {
                                         file_action = Some(true);
                                     }
+                                    if widgets::button(ui, Some(Icon::File), "New GRF File", 150.0, true)
+                                        .on_hover_text("A console game rules file (.grf)")
+                                        .clicked()
+                                    {
+                                        file_action = Some(true);
+                                        new_name = "GameRules.grf";
+                                    }
                                 });
                         });
                 }
@@ -474,7 +492,7 @@ impl EditorPage {
                 Some(true) => {
                     if let Some(p) = settings
                         .dialog("New NBT File")
-                        .set_file_name("new.dat")
+                        .set_file_name(new_name)
                         .save_file()
                     {
                         settings.visited(&p);
@@ -512,6 +530,142 @@ impl EditorPage {
             tabs(&mut child, ws, full_precision, settings, &mut self.status);
         }
         request
+    }
+
+    /// Before closing: the save dialog of the next Xbox 360, PS3 or Bedrock world with changes, which asks what to save it as.
+    /// Whether there was one.
+    pub fn save_before_quit(&mut self) -> bool {
+        let Some(i) = self.workspaces.iter().position(|w| w.dirty() && w.asks_how_to_save()) else {
+            return false;
+        };
+        self.current = i;
+        self.choosing = false;
+        self.notice = None;
+        self.xbox_save = None;
+        self.ps3_save = None;
+        self.bedrock_save = None;
+        self.confirm_save = true;
+        self.saving_to_quit = true;
+        true
+    }
+
+    /// The save dialog is done with: `saved`, or given up on.
+    fn save_dialog_done(&mut self, saved: bool) {
+        self.confirm_save = false;
+        if std::mem::take(&mut self.saving_to_quit) {
+            self.quit_answer = Some(saved);
+        }
+    }
+
+    /// The outcome of a save from a dialog, said and counted.
+    fn save_dialog_saved(&mut self, result: Result<String, String>, name: &str) {
+        crate::jobs::finished();
+        let saved = result.is_ok();
+        self.notice = Some(saved_notice(result, name));
+        self.save_dialog_done(saved);
+    }
+
+    /// The Save dialog of a PlayStation 3 world: its save folder brought up to date, or a new one.
+    fn ps3_save_ui(&mut self, ctx: &egui::Context, settings: &Settings) {
+        let Some(ws) = self.workspaces.get_mut(self.current) else {
+            self.confirm_save = false;
+            return;
+        };
+        let mut dialog = self.ps3_save.take().unwrap_or_else(|| match ws.console_file() {
+            Some(file) => crate::ps3_save::Ps3Dialog::for_save(ws.name.clone(), &file),
+            None => crate::ps3_save::Ps3Dialog::new(ws.name.clone()),
+        });
+        match dialog.show(ctx, settings) {
+            crate::ps3_save::Answer::Open => self.ps3_save = Some(dialog),
+            crate::ps3_save::Answer::Cancel => self.save_dialog_done(false),
+            crate::ps3_save::Answer::Save => {
+                let name = ws.name.clone();
+                let result = ws.save().and_then(|saved| {
+                    if dialog.keeps_folder() {
+                        dialog.update_folder()?;
+                        return Ok(format!("{saved}, and signed the save folder again"));
+                    }
+                    // (A loose GAMEDATA saved as such is already saved.)
+                    let Some(file) = ws.console_file().filter(|_| !dialog.gamedata_only) else { return Ok(saved) };
+                    let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+                    let new = dialog.write_new(bytes, settings)?;
+                    Ok(match new {
+                        Some(done) => format!("{saved}. {done}"),
+                        None => format!("{saved} (no new save folder was picked)"),
+                    })
+                });
+                self.save_dialog_saved(result, &name);
+            }
+        }
+    }
+
+    /// The Save dialog of a Bedrock world: its name, and the other form of it to save as well.
+    fn bedrock_save_ui(&mut self, ctx: &egui::Context, settings: &Settings, note: &str) {
+        let Some(ws) = self.workspaces.get_mut(self.current) else {
+            self.confirm_save = false;
+            return;
+        };
+        let mut dialog = self.bedrock_save.take().unwrap_or_else(|| crate::bedrock_save::BedrockDialog::edited(ws.name.clone(), &ws.original));
+        match dialog.show(ctx, Some(note)) {
+            crate::bedrock_save::Answer::Open => self.bedrock_save = Some(dialog),
+            crate::bedrock_save::Answer::Cancel => self.save_dialog_done(false),
+            crate::bedrock_save::Answer::Save => {
+                let rename = dialog.name() != ws.name;
+                let renamed = if rename { ws.rename_bedrock(dialog.name()) } else { Ok(()) };
+                let result = renamed.and_then(|()| ws.save()).and_then(|mut saved| {
+                    if rename && saved == "Nothing to save" {
+                        saved = "Saved your changes".into();
+                    }
+                    Ok(match dialog.export(&ws.path, settings)? {
+                        Some(done) if done.is_empty() => saved,
+                        Some(done) => format!("{saved}. {done}"),
+                        None => format!("{saved} (no place for the copy was picked)"),
+                    })
+                });
+                let name = ws.name.clone();
+                self.save_dialog_saved(result, &name);
+            }
+        }
+    }
+
+    /// The Save dialog of an Xbox 360 world: `savegame.dat`, or that put into a `.bin` as well.
+    fn xbox_save_ui(&mut self, ctx: &egui::Context, settings: &Settings, note: &str) {
+        let Some(ws) = self.workspaces.get_mut(self.current) else {
+            self.confirm_save = false;
+            return;
+        };
+        let dialog = self.xbox_save.get_or_insert_with(|| crate::xbox_save::XboxDialog::new(ws.name.clone(), ws.package().as_deref(), &settings.xbox_worlds));
+        let mut saved = false;
+        match dialog.show(ctx, settings, Some(note)) {
+            crate::xbox_save::Answer::Open => return,
+            crate::xbox_save::Answer::Cancel => {}
+            crate::xbox_save::Answer::Save => {
+                let name = ws.name.clone();
+                let result = if dialog.bin {
+                    // The package the world came from, else a new one where the user says.
+                    let package = ws.package().or_else(|| {
+                        settings.dialog("Save the .bin as").set_file_name(format!("{name}.bin")).add_filter("Xbox 360 package", &["bin"]).save_file()
+                    });
+                    // (Not picked: the dialog stays.)
+                    let Some(package) = package else { return };
+                    dialog.details().and_then(|details| {
+                        let keyvault = crate::xbox_save::keyvault().map_err(|e| format!("keyvault: {e}"))?;
+                        let saved = ws.save()?;
+                        ws.pack_into(&package, &details, keyvault.as_deref())?;
+                        let into = package.file_name().unwrap_or_default().to_string_lossy().to_string();
+                        let how = if keyvault.is_some() { "signed" } else { "unsigned" };
+                        Ok(if saved == "Nothing to save" { format!("Put the world into {into} ({how})") } else { format!("{saved}, and put the world into {into} ({how}),") })
+                    })
+                } else {
+                    ws.save()
+                };
+                crate::jobs::finished();
+                saved = result.is_ok();
+                self.notice = Some(saved_notice(result, &name));
+            }
+        }
+        self.xbox_save = None;
+        self.save_dialog_done(saved);
     }
 
     fn left_panel(&mut self, ui: &mut Ui, settings: &mut Settings) {
@@ -769,26 +923,30 @@ impl EditorPage {
             } else {
                 "Each file is backed up the first time it is changed."
             };
-            let answer = dialog(
-                ui.ctx(),
-                "confirm-save",
-                "Save changes?",
-                &[(format!("Your edits to {name} will be written to disk."), false), (backup.into(), true)],
-                &[(Some(Icon::Save), "Save"), (None, "Cancel")],
-                true,
-            );
-            match answer {
-                Some(Some(0)) => {
-                    self.confirm_save = false;
-                    if let Some(ws) = self.workspaces.get_mut(self.current) {
-                        let name = ws.name.clone();
-                        let result = ws.save();
-                        crate::jobs::finished();
-                        self.notice = Some(saved_notice(result, &name));
+            let ws = self.workspaces.get(self.current);
+            let (xbox, ps3, bedrock) = (ws.is_some_and(|w| w.is_xbox360()), ws.is_some_and(|w| w.is_ps3()), ws.is_some_and(|w| w.bedrock.is_some()));
+            if xbox {
+                self.xbox_save_ui(ui.ctx(), settings, backup);
+            } else if ps3 {
+                self.ps3_save_ui(ui.ctx(), settings);
+            } else if bedrock {
+                self.bedrock_save_ui(ui.ctx(), settings, backup);
+            } else {
+                let lines = [(format!("Your edits to {name} will be written to disk."), false), (backup.into(), true)];
+                let answer = dialog(ui.ctx(), "confirm-save", "Save changes?", &lines, &[(Some(Icon::Save), "Save"), (None, "Cancel")], true);
+                match answer {
+                    Some(Some(0)) => {
+                        self.confirm_save = false;
+                        if let Some(ws) = self.workspaces.get_mut(self.current) {
+                            let name = ws.name.clone();
+                            let result = ws.save();
+                            crate::jobs::finished();
+                            self.notice = Some(saved_notice(result, &name));
+                        }
                     }
+                    Some(_) => self.confirm_save = false,
+                    None => {}
                 }
-                Some(_) => self.confirm_save = false,
-                None => {}
             }
         }
         if self.confirm_close {
@@ -877,10 +1035,15 @@ impl EditorPage {
                     ("level", "WORLD SETTINGS"),
                     ("players", "PLAYERS"),
                     ("maps", "MAPS"),
+                    ("grf", "GRF"),
                     ("database", "DATABASE"),
                     ("files", "ALL FILES"),
                 ] {
                     if key == "database" && ws.bedrock.is_none() {
+                        continue;
+                    }
+                    // (Game rules files are the consoles'.)
+                    if key == "grf" && ws.console.is_none() {
                         continue;
                     }
                     let open = ws.expanded.contains(key);
@@ -940,6 +1103,7 @@ impl EditorPage {
                             }
                         }
                         "database" => clicked = crate::db_browser::ui(ui, ws, entry_ctx),
+                        "grf" => clicked = grf_rows(ui, ws),
                         _ => clicked = all_files(ui, ws, settings),
                     }
                     if let Some(src) = clicked {
@@ -1402,6 +1566,14 @@ fn file_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, path: &Path,
         ws.peeked = None;
     }
     ctx_menu::context(ui, resp, |ui, cx| {
+        if !is_dir && workspace::is_grf_name(&path.to_string_lossy()) {
+            if ctx_menu::item(ui, Icon::Level, "Edit GRF", "", true) {
+                if let Err(e) = edit_grf(ws, DocSource::File(path.to_path_buf())) {
+                    ws.file_note = e;
+                }
+            }
+            ctx_menu::separator(ui);
+        }
         if can_undo && crate::nbt_view::white_item(ui, Icon::Undo, "Undo") {
             let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
             ws.file_note = match ws.file_undo(path) {
@@ -1687,6 +1859,11 @@ fn entry_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, source: &Do
         if is_map {
             ctx_menu::separator(ui);
         }
+        if let DocSource::ConsoleEntry(name) = source {
+            if workspace::is_grf_name(name) {
+                grf_menu(ui, ws, name);
+            }
+        }
         if ctx_menu::item(ui, Icon::Trash, "Delete", "Del", true) {
             ws.pending_delete = if ws.selected_entries.contains(source) {
                 ws.selected_entries.clone()
@@ -1697,6 +1874,104 @@ fn entry_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, source: &Do
     });
 }
 
+fn grf_dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new().add_filter("Game rules", &["grf"])
+}
+
+/// Export and Replace, on a console save's game rules file.
+fn grf_menu(ui: &mut Ui, ws: &mut Workspace, name: &str) {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let mut done: Option<Result<(), String>> = None;
+    if ctx_menu::item(ui, Icon::Level, "Edit GRF", "", true) {
+        done = Some(edit_grf(ws, DocSource::ConsoleEntry(name.to_string())));
+    }
+    if ctx_menu::item(ui, Icon::File, "Export GRF...", "", true) {
+        let data = ws.console.as_ref().and_then(|s| s.archive.get(name)).map(|e| e.data.clone());
+        if let (Some(data), Some(path)) = (data, grf_dialog().set_file_name(base).save_file()) {
+            done = Some(std::fs::write(path, data).map_err(|e| e.to_string()));
+        }
+    }
+    if ctx_menu::item(ui, Icon::File, "Replace With GRF File...", "", true) {
+        if let Some(path) = grf_dialog().pick_file() {
+            done = Some(std::fs::read(path).map_err(|e| e.to_string()).and_then(|d| ws.put_grf(Some(name.to_string()), d)));
+        }
+    }
+    if let Some(Err(e)) = done {
+        ws.file_note = e;
+    }
+    ctx_menu::separator(ui);
+}
+
+/// Opens a game rules file in its editor.
+fn edit_grf(ws: &mut Workspace, source: DocSource) -> Result<(), String> {
+    ws.show_explorer = false;
+    let file = match &source {
+        DocSource::File(p) => Some(p.clone()),
+        _ => None,
+    };
+    ws.open_doc(source)?;
+    let opened = ws.active.and_then(|i| ws.docs.get_mut(i)).is_some_and(|d| d.tree.open_grf_editor(file));
+    if opened { Ok(()) } else { Err("That is not a game rules file".into()) }
+}
+
+/// The GRF section of a console save: its game rules files, or buttons to add one.
+fn grf_rows(ui: &mut Ui, ws: &mut Workspace) -> Option<DocSource> {
+    let names: Vec<String> = ws
+        .console
+        .as_ref()
+        .map(|s| s.archive.entries.iter().map(|e| e.name.clone()).filter(|n| workspace::is_grf_name(n)).collect())
+        .unwrap_or_default();
+    // (The preview reads button images from the game, found from where the world is.)
+    crate::grf_icons::hint(&ws.original);
+    let mut clicked = None;
+    for name in &names {
+        let source = DocSource::ConsoleEntry(name.clone());
+        let resp = file_row_img(ui, 1, None, Icon::File, name.rsplit('/').next().unwrap_or(name), None);
+        entry_ctx(ui, ws, &resp, &source);
+        if resp.clicked() {
+            clicked = Some(source);
+        }
+    }
+    if names.is_empty() {
+        // One button; the popup asks which way.
+        let asking = egui::Id::new("grf-add");
+        ui.add_space(4.0);
+        if widgets::button(ui, Some(Icon::Plus), "Add", LEFT_PANEL - 12.0, true).on_hover_text("Add a game rules file (.grf) to this world").clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(asking, true));
+        }
+        ui.add_space(4.0);
+        if ui.ctx().data(|d| d.get_temp::<bool>(asking)).unwrap_or(false) {
+            let answer = dialog(
+                ui.ctx(),
+                "grf-add-dialog",
+                "Add game rules",
+                &[("Start a new requiredGameRules.grf, or import a .grf file.".into(), false)],
+                &[(Some(Icon::Plus), "New File"), (Some(Icon::File), "Import..."), (None, "Cancel")],
+                false,
+            );
+            if let Some(picked) = answer {
+                ui.ctx().data_mut(|d| d.remove::<bool>(asking));
+                let data = match picked {
+                    Some(0) => {
+                        let platform = ws.console.as_ref().map_or(mctk_console::Platform::Ps3, |s| s.platform);
+                        let (packing, root) = mctk_console::grf_new(platform);
+                        Some(mctk_console::grf_write(packing, &root).map_err(|e| e.to_string()))
+                    }
+                    // (A pack's words, when they are beside it, come with its rules.)
+                    Some(1) => grf_dialog().pick_file().map(|path| {
+                        let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+                        mctk_console::grf_for_world(&data, crate::grf_view::words_bytes_beside(&path)).map_err(|e| e.to_string())
+                    }),
+                    _ => None,
+                };
+                if let Some(Err(e)) = data.map(|d| d.and_then(|d| ws.put_grf(None, d))) {
+                    ws.file_note = e;
+                }
+            }
+        }
+    }
+    clicked
+}
 /// Pastes into `path` when it is a folder, else into the folder holding it.
 fn paste_beside(ws: &mut Workspace, path: &Path, is_dir: bool) {
     let dir = if is_dir {

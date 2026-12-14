@@ -9,13 +9,13 @@
 //! (big-endian, deflate). A Windows 64 `saveData.ms` (little-endian, zlib) is the same code with
 //! another byte order; it is what the converter is tested with, since that game runs on a PC.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use indexmap::IndexMap;
 use mctk_anvil::{ChunkPos, Region};
-use mctk_console::{
+use mctk_console::{rle_decode, rle_encode, 
     ArchiveEntry, ConsoleRegionBuilder, ConsoleSave, Platform, RawConsoleChunk, SaveArchive, console_block_index,
 };
 use mctk_java::{BlockState, BlockStorage, Chunk, JavaWorld};
@@ -103,6 +103,12 @@ pub fn legacy_registry_in(java: &Registry, newer: bool) -> Registry {
     reg
 }
 
+/// Item names of the console games (those of Java 1.12) that no table knows.
+const CONSOLE_ONLY_NAMES: &[&str] = &[
+    "minecraft:skull", "minecraft:banner", "minecraft:bed", "minecraft:stained_glass", "minecraft:lit_redstone_lamp",
+    "minecraft:command_block_minecart",
+];
+
 const ENCHANTMENTS: &[(&str, i64)] = &[
     ("protection", 0),
     ("fire_protection", 1),
@@ -126,6 +132,14 @@ const ENCHANTMENTS: &[(&str, i64)] = &[
     ("punch", 49),
     ("flame", 50),
     ("infinity", 51),
+    ("depth_strider", 8),
+    ("frost_walker", 9),
+    ("binding_curse", 10),
+    ("sweeping", 22),
+    ("luck_of_the_sea", 61),
+    ("lure", 62),
+    ("mending", 70),
+    ("vanishing_curse", 71),
 ];
 
 /// The text of a JSON chat component, as plain text.
@@ -237,6 +251,55 @@ fn umt() -> &'static Umt {
     })
 }
 
+/// The name and damage the newer console games hold a block item under, where the block has an id above 255.
+/// Such a number is another item (306 is the iron helmet, not the acacia button), so these go by name. The
+/// names are the ones in the PS3 game's program.
+fn extended_item(name: &str) -> Option<(String, i16)> {
+    extended_value(&BlockState::new(name))?;
+    let bare = name.trim_start_matches("minecraft:");
+    let (dead, rest) = match bare.strip_prefix("dead_") {
+        Some(r) => (true, r),
+        None => (false, bare),
+    };
+    let coral = ["tube", "brain", "bubble", "fire", "horn"]
+        .iter()
+        .enumerate()
+        .find_map(|(i, k)| Some((i as i16, rest.strip_prefix(k)?.strip_prefix("_coral")?)));
+    let (game, damage) = match coral {
+        Some((kind, "")) => ("coral", kind + if dead { 8 } else { 0 }),
+        Some((kind, "_block")) => ("coral_block", kind + if dead { 8 } else { 0 }),
+        Some((kind, "_fan")) => (if dead { "coral_fan_dead" } else { "coral_fan" }, kind),
+        Some(_) => return None,
+        None => match bare {
+            "prismarine_brick_stairs" => ("prismarine_bricks_stairs", 0),
+            "prismarine_brick_slab" => ("prismarine_slab", 1),
+            other => (other, 0),
+        },
+    };
+    Some((format!("minecraft:{game}"), damage))
+}
+
+/// The entity numbers of spawn eggs the original converter writes as 0 (a blank egg): the game's mobs keep
+/// their Java 1.12 numbers.
+const EGG_IDS: &[(&str, i16)] = &[
+    ("elder_guardian", 4),
+    ("wither_skeleton", 5),
+    ("stray", 6),
+    ("husk", 23),
+    ("zombie_villager", 27),
+    ("skeleton_horse", 28),
+    ("zombie_horse", 29),
+    ("donkey", 31),
+    ("mule", 32),
+    ("evoker", 34),
+    ("vex", 35),
+    ("vindicator", 36),
+    ("zombified_piglin", 57),
+    ("polar_bear", 102),
+    ("llama", 103),
+    ("parrot", 105),
+];
+
 /// A 1.20.1 item stack as a legacy one (numeric `id`, `Damage`, `tag`), or None when the console
 /// game has no such item.
 pub(crate) fn item_to_legacy(it: &Compound, notes: &mut Notes) -> Option<Compound> {
@@ -252,6 +315,16 @@ pub(crate) fn item_to_legacy(it: &Compound, notes: &mut Notes) -> Option<Compoun
         (358, num(&tag, "map").unwrap_or(0) as i16, false)
     } else if let Some(door) = current_dialect().then(|| door_item(name)).flatten() {
         (door, 0, false)
+    } else if name == "minecraft:shulker_box" {
+        // The console has no undyed shulker box; purple is the colour it looks like.
+        (229, 0, false)
+    } else if let Some((sid, dmg)) = extended_item(name) {
+        if !current_dialect() {
+            notes.add(format!("{name} does not exist in the console game"));
+            return None;
+        }
+        named = Some(sid);
+        (0, dmg, false)
     } else if let Some((sid, dmg)) = current_dialect()
         .then(|| umt().items.get(name.trim_start_matches("minecraft:")))
         .flatten()
@@ -271,7 +344,17 @@ pub(crate) fn item_to_legacy(it: &Compound, notes: &mut Notes) -> Option<Compoun
         found
     } else if let Some((sid, dmg)) = current_dialect().then(|| umt().items.get(name.trim_start_matches("minecraft:"))).flatten() {
         named = Some(sid.clone());
-        (0, *dmg, false)
+        let mob = name.trim_start_matches("minecraft:").strip_suffix("_spawn_egg");
+        let dmg = mob.and_then(|m| EGG_IDS.iter().find(|(n, _)| *n == m)).map_or(*dmg, |(_, id)| *id);
+        if mob.is_some() && dmg == 0 {
+            notes.add(format!("{name}: the console game's number for that mob's egg is not known, left out"));
+            return None;
+        }
+        (0, dmg, false)
+    } else if current_dialect() && CONSOLE_ONLY_NAMES.contains(&name) {
+        // A console save's own item that newer Java calls something else: it goes back as it was.
+        named = Some(name.to_string());
+        (0, 0, true)
     } else {
         notes.add(format!("{name} does not exist in the console game"));
         return None;
@@ -397,6 +480,89 @@ const ENTITIES: &[(&str, &str)] = &[
     ("end_crystal", "EnderCrystal"),
 ];
 
+/// Entity names in the PS3 game's own table that differ from the Java ones (or from what the original
+/// converter wrote, where the game has no such name: it has ocelots, not cats).
+const GAME_RENAMED: &[(&str, &str)] = &[
+    ("cat", "ocelot"),
+    ("snow_golem", "snowman"),
+    ("eye_of_ender", "eye_of_ender_signal"),
+    ("experience_bottle", "xp_bottle"),
+    ("evoker_fangs", "evocation_fangs"),
+    ("illusioner", "illusion_illager"),
+    ("vindicator", "vindication_illager"),
+    ("firework_rocket", "fireworks_rocket"),
+    ("tropical_fish", "tropicalfish"),
+];
+
+/// Entities the game's table holds under their Java names that the original converter's list lacks.
+const GAME_SAME: &[&str] = &[
+    "area_effect_cloud", "dragon_fireball", "egg", "leash_knot", "llama_spit", "potion", "shulker_bullet", "spawner_minecart",
+    "spectral_arrow", "stray", "tnt_minecart", "trident", "turtle", "vex", "wither_skull",
+];
+
+/// The name the newer console games hold the entity under, when it is known.
+fn game_entity_name(id: &str) -> Option<String> {
+    if let Some((_, game)) = GAME_RENAMED.iter().find(|(j, _)| *j == id) {
+        return Some(format!("minecraft:{game}"));
+    }
+    if GAME_SAME.contains(&id) {
+        return Some(format!("minecraft:{id}"));
+    }
+    umt().entities.get(id).cloned()
+}
+
+/// Renames Java entities to the ones the console game can hold, before anything else looks at them: the boats
+/// of every wood are one entity with a `Type`, and a few newer mobs stand in as their nearest relative.
+fn alias_entity(e: &mut Compound, notes: &mut Notes) {
+    if let Some(Tag::List(riders)) = e.get_mut("Passengers") {
+        for p in riders.iter_mut().filter_map(Tag::as_compound_mut) {
+            alias_entity(p, notes);
+        }
+    }
+    let Some(id) = e.get("id").and_then(Tag::as_str).map(|n| n.trim_start_matches("minecraft:").to_string()) else { return };
+    if let Some(wood) = id.strip_suffix("_boat").or_else(|| id.strip_suffix("_raft")) {
+        let (wood, chest) = match wood.strip_suffix("_chest") {
+            Some(w) => (w, true),
+            None => (wood, false),
+        };
+        let kept = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak"].contains(&wood);
+        if !kept {
+            notes.add(format!("{id} becomes an oak boat"));
+        }
+        if chest {
+            notes.add("boats with chests become plain boats; what they held is left out");
+        }
+        e.insert("Type".into(), s(if kept { wood } else { "oak" }));
+        e.insert("id".into(), s("minecraft:boat"));
+        return;
+    }
+    let to = match id.as_str() {
+        "splash_potion" | "lingering_potion" => "potion",
+        "glow_item_frame" => "item_frame",
+        "glow_squid" => "squid",
+        "trader_llama" => "llama",
+        "wandering_trader" => "villager",
+        "bogged" | "parched" => "skeleton",
+        _ => return,
+    };
+    if to != "potion" {
+        notes.add(format!("{id} becomes {to}"));
+    }
+    e.insert("id".into(), s(&format!("minecraft:{to}")));
+}
+
+/// Sets the dimension an entity and its riders say they are in.
+fn set_dimension(e: &mut Compound, dim: i32) {
+    if e.contains_key("Dimension") {
+        e.insert("Dimension".into(), Tag::Int(dim));
+    }
+    if let Some(Tag::List(riders)) = e.get_mut("Passengers") {
+        for p in riders.iter_mut().filter_map(Tag::as_compound_mut) {
+            set_dimension(p, dim);
+        }
+    }
+}
+
 fn uuid_longs(c: &Compound) -> Option<(i64, i64)> {
     match c.get("UUID") {
         Some(Tag::IntArray(u)) if u.len() == 4 => {
@@ -414,8 +580,8 @@ pub(crate) fn entity_to_legacy(e: &Compound, notes: &mut Notes) -> Option<Compou
     let old_name: &str = match ENTITIES.iter().find(|(n, _)| *n == id) {
         Some((_, old)) => old,
         // The newer games have more mobs (bats, horses, the aquatic ones, ...) under their own names.
-        None => match current.then(|| umt().entities.get(&id)).flatten() {
-            Some(name) => name,
+        None => match current.then(|| game_entity_name(&id)).flatten() {
+            Some(_) => "",
             None => {
                 notes.add(format!("entity {id} does not exist in the console game"));
                 return None;
@@ -424,8 +590,8 @@ pub(crate) fn entity_to_legacy(e: &Compound, notes: &mut Notes) -> Option<Compou
     };
     let old = &old_name;
     let mut out = Compound::new();
-    // The ones the original converter left out get their 1.12 names, which the newer games read too.
-    let written = if current { umt().entities.get(&id).cloned().unwrap_or_else(|| format!("minecraft:{id}")) } else { old_name.to_string() };
+    // The ones the game's table does not rename keep their 1.12 names, which the newer games read too.
+    let written = if current { game_entity_name(&id).unwrap_or_else(|| format!("minecraft:{id}")) } else { old_name.to_string() };
     out.insert("id".into(), s(&written));
     for k in ["Pos", "Motion", "Rotation"] {
         if let Some(v) = e.get(k) {
@@ -444,7 +610,11 @@ pub(crate) fn entity_to_legacy(e: &Compound, notes: &mut Notes) -> Option<Compou
         *old,
         "Item" | "FallingSand" | "XPOrb" | "Painting" | "Arrow" | "Snowball" | "Fireball" | "SmallFireball" | "ThrownEnderpearl" | "EyeOfEnderSignal"
             | "ThrownExpBottle" | "ItemFrame" | "PrimedTnt" | "Minecart" | "Boat" | "EnderCrystal"
-    );
+    ) && !(id.ends_with("minecart") || id.ends_with("boat") || id.ends_with("_raft"))
+        && !matches!(
+            id.as_str(),
+            "area_effect_cloud" | "dragon_fireball" | "egg" | "evoker_fangs" | "firework_rocket" | "leash_knot" | "llama_spit" | "potion" | "shulker_bullet" | "spectral_arrow" | "trident" | "wither_skull"
+        );
     if living {
         out.insert("Health".into(), Tag::Short(float(e, "Health").unwrap_or(10.0).round() as i16));
         for k in ["HurtTime", "DeathTime", "AttackTime"] {
@@ -498,7 +668,12 @@ pub(crate) fn entity_to_legacy(e: &Compound, notes: &mut Notes) -> Option<Compou
             out.insert("ConversionTime".into(), Tag::Int(-1));
         }
         "Ozelot" => {
-            let t = num(e, "CatType").unwrap_or(0);
+            let variant = e.get("variant").and_then(Tag::as_str).map(|v| v.trim_start_matches("minecraft:"));
+            let t = num(e, "CatType").unwrap_or(match variant {
+                Some("red") => 2,
+                Some("siamese") => 3,
+                _ => 1,
+            });
             out.insert("CatType".into(), Tag::Int(if id == "cat" { (t as i32).clamp(1, 3) } else { 0 }));
         }
         "Villager" => {
@@ -557,18 +732,37 @@ pub(crate) fn entity_to_legacy(e: &Compound, notes: &mut Notes) -> Option<Compou
             }
         }
         "ItemFrame" | "Painting" => {
-            // Java 1.20 facing: 2 north, 3 south, 4 west, 5 east; the console uses 0 south, 1 west, 2 north, 3 east.
-            let facing = num(e, "Facing").unwrap_or(2);
-            let dir = match facing {
-                3 => 0,
-                4 => 1,
-                5 => 3,
-                _ => 2,
+            // An item frame faces 2 north, 3 south, 4 west, 5 east; a painting's `facing` is already the
+            // console's 0 south, 1 west, 2 north, 3 east.
+            let dir = if *old == "Painting" {
+                num(e, "facing").or_else(|| num(e, "Facing")).unwrap_or(0) as i8
+            } else {
+                let facing = num(e, "Facing").unwrap_or(2);
+                if facing < 2 {
+                    notes.add("item frames on floors and ceilings do not exist in the console game");
+                }
+                match facing {
+                    3 => 0,
+                    4 => 1,
+                    5 => 3,
+                    _ => 2,
+                }
             };
-            out.insert("Direction".into(), Tag::Byte(dir));
-            out.insert("Dir".into(), Tag::Byte(dir));
-            for (k, from) in [("TileX", "TileX"), ("TileY", "TileY"), ("TileZ", "TileZ")] {
-                out.insert(k.into(), Tag::Int(num(e, from).unwrap_or(0) as i32));
+            let mut tile = match e.get("block_pos") {
+                Some(Tag::IntArray(a)) if a.len() == 3 => [a[0], a[1], a[2]],
+                _ => ["TileX", "TileY", "TileZ"].map(|k| num(e, k).unwrap_or(0) as i32),
+            };
+            if current {
+                out.insert("Facing".into(), Tag::Byte(dir));
+            } else {
+                // The older form names the block the thing hangs on.
+                tile[0] -= [0, -1, 0, 1][dir.rem_euclid(4) as usize];
+                tile[2] -= [1, 0, -1, 0][dir.rem_euclid(4) as usize];
+                out.insert("Direction".into(), Tag::Byte(dir));
+                out.insert("Dir".into(), Tag::Byte(dir));
+            }
+            for (k, v) in ["TileX", "TileY", "TileZ"].into_iter().zip(tile) {
+                out.insert(k.into(), Tag::Int(v));
             }
             if *old == "ItemFrame" {
                 if let Some(i) = e.get("Item").and_then(Tag::as_compound).and_then(|i| item_to_legacy(i, notes)) {
@@ -583,20 +777,128 @@ pub(crate) fn entity_to_legacy(e: &Compound, notes: &mut Notes) -> Option<Compou
         }
         _ => {}
     }
+    if id == "hopper_minecart" {
+        out.insert("Items".into(), items_to_legacy(e.get("Items"), notes));
+    }
+    if id == "boat" {
+        out.insert("Type".into(), s(e.get("Type").and_then(Tag::as_str).unwrap_or("oak")));
+    }
+    if id == "potion" {
+        if let Some(stack) = e.get("Item").and_then(Tag::as_compound).and_then(|i| item_to_legacy(i, notes)) {
+            out.insert("Potion".into(), Tag::Compound(stack));
+        }
+    }
     if current {
-        current_entity_fields(&mut out, living, e);
+        current_entity_fields(&mut out, living, e, notes);
+    } else if living {
+        // 1.8 keeps one list of five: the hand, then boots to helmet.
+        let worn: Vec<Tag> = slots(e, "HandItems", 1, notes).into_iter().chain(slots(e, "ArmorItems", 4, notes)).collect();
+        if worn.iter().any(|t| t.as_compound().is_some_and(|c| !c.is_empty())) {
+            out.insert("Equipment".into(), list(TagType::Compound, worn));
+        }
+    }
+    let mut riders: Vec<Compound> = match e.get("Passengers") {
+        Some(Tag::List(l)) => l.iter().filter_map(Tag::as_compound).filter_map(|p| entity_to_legacy(p, notes)).collect(),
+        _ => Vec::new(),
+    };
+    if current {
+        if !riders.is_empty() {
+            out.insert("Passengers".into(), list(TagType::Compound, riders.into_iter().map(Tag::Compound).collect()));
+        }
+    } else if !riders.is_empty() {
+        // The older form is turned around: the rider is the entity and holds what it sits on.
+        if riders.len() > 1 {
+            notes.add("only one rider per mount can be kept in this console format");
+        }
+        let mut rider = riders.swap_remove(0);
+        let mut seat = &mut rider;
+        while seat.contains_key("Riding") {
+            seat = seat.get_mut("Riding").and_then(Tag::as_compound_mut)?;
+        }
+        seat.insert("Riding".into(), Tag::Compound(out));
+        return Some(rider);
     }
     Some(out)
 }
 
+/// The first `n` equipment slots of an entity, an empty compound where it holds nothing.
+fn slots(e: &Compound, key: &str, n: usize, notes: &mut Notes) -> Vec<Tag> {
+    let held = e.get(key).and_then(Tag::as_list);
+    (0..n)
+        .map(|i| {
+            let item = held.and_then(|l| l.iter().nth(i)).and_then(Tag::as_compound).filter(|c| !c.is_empty());
+            Tag::Compound(item.and_then(|c| item_to_legacy(c, notes)).unwrap_or_default())
+        })
+        .collect()
+}
+
+/// An armor stand's pose: the console games have no free limbs, only these numbered poses, each
+/// as head, body, left arm, right arm, left leg and right leg in degrees.
+const STAND_POSES: [[[f32; 3]; 6]; 13] = [
+    // default
+    [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [-10.0, 0.0, -10.0], [-15.0, 0.0, 10.0], [-1.0, 0.0, -1.0], [1.0, 0.0, 1.0]],
+    // none
+    [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+    // solemn
+    [[15.0, 0.0, 0.0], [0.0, 0.0, 2.0], [-30.0, 15.0, 15.0], [-60.0, -20.0, -10.0], [-1.0, 0.0, -1.0], [1.0, 0.0, 1.0]],
+    // athena
+    [[-5.0, 0.0, 0.0], [0.0, 0.0, 2.0], [10.0, 0.0, -5.0], [-60.0, 20.0, -10.0], [-3.0, -3.0, -3.0], [3.0, 3.0, 3.0]],
+    // brandish
+    [[-15.0, 0.0, 0.0], [0.0, 0.0, -2.0], [20.0, 0.0, -10.0], [-110.0, 50.0, 0.0], [5.0, -3.0, -3.0], [-5.0, 3.0, 3.0]],
+    // honor
+    [[-15.0, 0.0, 0.0], [0.0, 0.0, 0.0], [-110.0, 35.0, 0.0], [-110.0, -35.0, 0.0], [5.0, -3.0, -3.0], [-5.0, 3.0, 3.0]],
+    // entertain
+    [[-15.0, 0.0, 0.0], [0.0, 0.0, 0.0], [-110.0, -35.0, 0.0], [-110.0, 35.0, 0.0], [5.0, -3.0, -3.0], [-5.0, 3.0, 3.0]],
+    // salute
+    [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [10.0, 0.0, -5.0], [-70.0, -40.0, 0.0], [-1.0, 0.0, -1.0], [1.0, 0.0, 1.0]],
+    // riposte
+    [[16.0, 20.0, 0.0], [0.0, 0.0, 0.0], [4.0, 8.0, 237.0], [246.0, 0.0, 89.0], [-14.0, -18.0, -16.0], [8.0, 20.0, 4.0]],
+    // zombie
+    [[-10.0, 0.0, -5.0], [0.0, 0.0, 0.0], [-105.0, 0.0, 0.0], [-100.0, 0.0, 0.0], [7.0, 0.0, 0.0], [-46.0, 0.0, 0.0]],
+    // cancan a
+    [[-5.0, 18.0, 0.0], [0.0, 22.0, 0.0], [8.0, 0.0, -114.0], [0.0, 84.0, 111.0], [-111.0, 55.0, 0.0], [0.0, 23.0, -13.0]],
+    // cancan b
+    [[-10.0, -20.0, 0.0], [0.0, -18.0, 0.0], [0.0, 0.0, -112.0], [8.0, 90.0, 111.0], [0.0, 0.0, 13.0], [-119.0, -42.0, 0.0]],
+    // hero
+    [[-4.0, 67.0, 0.0], [0.0, 8.0, 0.0], [16.0, 32.0, -8.0], [-99.0, 63.0, 0.0], [0.0, -75.0, -8.0], [4.0, 63.0, 8.0]],
+];
+
+/// The console pose closest to a Java armor stand's limbs (Java leaves out the ones at rest).
+fn stand_pose(e: &Compound) -> i32 {
+    let pose = e.get("Pose").and_then(Tag::as_compound);
+    let limbs: [[f32; 3]; 6] = std::array::from_fn(|i| {
+        let key = ["Head", "Body", "LeftArm", "RightArm", "LeftLeg", "RightLeg"][i];
+        match pose.and_then(|p| p.get(key)).and_then(Tag::as_list) {
+            Some(l) if l.len() == 3 => {
+                let mut v = l.iter().map(|t| t.as_f64().unwrap_or(0.0) as f32);
+                std::array::from_fn(|_| v.next().unwrap_or(0.0))
+            }
+            _ => STAND_POSES[0][i],
+        }
+    });
+    let apart = |a: f32, b: f32| {
+        let d = (a - b).rem_euclid(360.0);
+        d.min(360.0 - d)
+    };
+    let off = |p: &[[f32; 3]; 6]| -> f32 { p.iter().zip(&limbs).flat_map(|(a, b)| a.iter().zip(b)).map(|(a, b)| apart(*a, *b).powi(2)).sum() };
+    (0..13).min_by(|&a, &b| off(&STAND_POSES[a]).total_cmp(&off(&STAND_POSES[b]))).unwrap_or(0) as i32
+}
+
 /// The fields the original converter gives every entity of the current games (a text UUID, the flags, and for
 /// the living the armour and hand slots and the health as a float), added to what the legacy form has.
-fn current_entity_fields(out: &mut Compound, living: bool, e: &Compound) {
+fn current_entity_fields(out: &mut Compound, living: bool, e: &Compound, notes: &mut Notes) {
     if let (Some(Tag::Long(most)), Some(Tag::Long(least))) = (out.shift_remove("UUIDMost"), out.shift_remove("UUIDLeast")) {
         out.insert("UUID".into(), s(&format!("{:016x}{:016x}", most as u64, least as u64)));
     }
     out.insert("Invulnerable".into(), Tag::Byte(num(e, "Invulnerable").unwrap_or(0) as i8));
     out.insert("Dimension".into(), Tag::Int(0));
+    if let Some(name) = e.get("CustomName").and_then(Tag::as_str) {
+        out.insert("CustomName".into(), s(&plain_text(name)));
+        out.insert("CustomNameVisible".into(), Tag::Byte(num(e, "CustomNameVisible").unwrap_or(0) as i8));
+    }
+    if let Some(v) = e.get("NoGravity") {
+        out.insert("NoGravity".into(), v.clone());
+    }
     out.insert("PortalCooldown".into(), Tag::Int(num(e, "PortalCooldown").unwrap_or(0) as i32));
     if living {
         for k in ["CanPickUpLoot", "FallFlying", "LeftHanded", "PersistenceRequired"] {
@@ -606,12 +908,84 @@ fn current_entity_fields(out: &mut Compound, living: bool, e: &Compound) {
         out.insert("HurtByTimestamp".into(), Tag::Short(0));
         out.insert("AbsorptionAmount".into(), Tag::Float(float(e, "AbsorptionAmount").unwrap_or(0.0) as f32));
         out.insert("Health".into(), Tag::Float(float(e, "Health").unwrap_or(20.0) as f32));
-        let empty = |n: usize| list(TagType::Compound, (0..n).map(|_| Tag::Compound(Compound::new())).collect());
-        let chances = |n: usize| list(TagType::Float, (0..n).map(|_| Tag::Float(0.085)).collect());
-        out.insert("ArmorItems".into(), empty(4));
-        out.insert("HandItems".into(), empty(2));
-        out.insert("ArmorDropChances".into(), chances(4));
-        out.insert("HandDropChances".into(), chances(2));
+        let chances = |key: &str, n: usize| match e.get(key).and_then(Tag::as_list) {
+            Some(l) if l.len() == n => Tag::List(l.clone()),
+            _ => list(TagType::Float, (0..n).map(|_| Tag::Float(0.085)).collect()),
+        };
+        out.insert("ArmorItems".into(), list(TagType::Compound, slots(e, "ArmorItems", 4, notes)));
+        out.insert("HandItems".into(), list(TagType::Compound, slots(e, "HandItems", 2, notes)));
+        out.insert("ArmorDropChances".into(), chances("ArmorDropChances", 4));
+        out.insert("HandDropChances".into(), chances("HandDropChances", 2));
+        // Attributes go by number.
+        if let Some(Tag::List(l)) = e.get("Attributes").or_else(|| e.get("attributes")) {
+            let attributes: Vec<Tag> = l
+                .iter()
+                .filter_map(Tag::as_compound)
+                .filter_map(|a| {
+                    let name = a.get("Name").or_else(|| a.get("id")).and_then(Tag::as_str)?;
+                    let base = a.get("Base").or_else(|| a.get("base")).and_then(Tag::as_f64)?;
+                    Some(Tag::Compound(Compound::from([
+                        ("ID".to_string(), Tag::Int(crate::java_items::attribute_number(name)?)),
+                        ("Base".to_string(), Tag::Double(base)),
+                    ])))
+                })
+                .collect();
+            if !attributes.is_empty() {
+                out.insert("Attributes".into(), list(TagType::Compound, attributes));
+            }
+        }
+        // What the kinds of mob keep about themselves, named alike in both games.
+        for k in [
+            "Variant", "Tame", "Temper", "Bred", "ChestedHorse", "Strength", "RabbitType", "ForcedAge", "Color", "Sheared", "Saddle",
+            "Sitting", "CollarColor", "Size", "CareerLevel", "Willing",
+        ] {
+            if let Some(v) = e.get(k) {
+                out.insert(k.into(), v.clone());
+            }
+        }
+        for k in ["SaddleItem", "ArmorItem", "DecorItem"] {
+            if let Some(i) = e.get(k).and_then(Tag::as_compound).and_then(|i| item_to_legacy(i, notes)) {
+                out.insert(k.into(), Tag::Compound(i));
+            }
+        }
+        if e.get("ChestedHorse").and_then(Tag::as_i64) == Some(1) {
+            out.insert("Items".into(), items_to_legacy(e.get("Items"), notes));
+        }
+        if let Some(Tag::List(recipes)) = e.get("Offers").and_then(|o| o.get("Recipes")) {
+            let recipes: Vec<Tag> = recipes
+                .iter()
+                .filter_map(Tag::as_compound)
+                .filter_map(|r| {
+                    let mut trade = Compound::new();
+                    for k in ["buy", "buyB", "sell"] {
+                        match r.get(k).and_then(Tag::as_compound).filter(|c| !c.is_empty()) {
+                            Some(i) => {
+                                trade.insert(k.into(), Tag::Compound(item_to_legacy(i, notes)?));
+                            }
+                            None if k == "buyB" => {}
+                            None => return None,
+                        }
+                    }
+                    for k in ["maxUses", "uses", "rewardExp"] {
+                        if let Some(v) = r.get(k) {
+                            trade.insert(k.into(), v.clone());
+                        }
+                    }
+                    Some(Tag::Compound(trade))
+                })
+                .collect();
+            out.insert("Offers".into(), Tag::Compound(Compound::from([("Recipes".to_string(), list(TagType::Compound, recipes))])));
+        }
+        if e.get("id").and_then(Tag::as_str) == Some("minecraft:armor_stand") {
+            for k in ["NoBasePlate", "Small", "Invisible"] {
+                out.insert(k.into(), Tag::Byte(num(e, k).unwrap_or(0) as i8));
+            }
+            out.insert("DisabledSlots".into(), Tag::Int(num(e, "DisabledSlots").unwrap_or(0) as i32));
+            out.insert(
+                "Pose".into(),
+                Tag::Compound(Compound::from([("LastSignal".to_string(), Tag::Int(0)), ("PoseIndex".to_string(), Tag::Int(stand_pose(e)))])),
+            );
+        }
     }
 }
 
@@ -628,12 +1002,33 @@ const BLOCK_ENTITIES: &[(&str, &str)] = &[
     ("brewing_stand", "Cauldron"),
     ("enchanting_table", "EnchantTable"),
     ("end_portal", "Airportal"),
+    ("end_gateway", "EndGateway"),
     ("skull", "Skull"),
+    ("hopper", "Hopper"),
+    ("dropper", "Dropper"),
+    ("beacon", "Beacon"),
+    ("banner", "Banner"),
+    ("comparator", "Comparator"),
+    ("daylight_detector", "DLDetector"),
+    ("shulker_box", "ShulkerBox"),
 ];
+
+/// A newer block entity as the older one it can be, and the block ids that one belongs to: it is only
+/// written where the block really became one of those.
+fn stand_in_tile(id: &str) -> Option<(&'static str, &'static [u8])> {
+    Some(match id {
+        "barrel" => ("chest", &[54, 146]),
+        "smoker" | "blast_furnace" => ("furnace", &[61, 62]),
+        "hanging_sign" => ("sign", &[63, 68]),
+        _ => return None,
+    })
+}
 
 /// One 1.20.1 block entity as a legacy one; None when the console game has no such block entity.
 pub(crate) fn block_entity_to_legacy(te: &Compound, notes: &mut Notes) -> Option<Compound> {
     let id = te.get("id")?.as_str()?.trim_start_matches("minecraft:");
+    // Newer blocks that stand in as older ones keep their contents and text as those do.
+    let id = stand_in_tile(id).map_or(id, |(to, _)| to);
     let Some((_, old)) = BLOCK_ENTITIES.iter().find(|(n, _)| *n == id) else {
         notes.add(format!("block entity {id} does not exist in the console game"));
         return None;
@@ -652,7 +1047,15 @@ pub(crate) fn block_entity_to_legacy(te: &Compound, notes: &mut Notes) -> Option
         (true, "Cauldron") => "minecraft:brewing_stand",
         (true, "EnchantTable") => "minecraft:enchanting_table",
         (true, "Airportal") => "minecraft:end_portal",
+        (true, "EndGateway") => "minecraft:end_gateway",
         (true, "Skull") => "minecraft:skull",
+        (true, "Hopper") => "minecraft:hopper",
+        (true, "Dropper") => "minecraft:dropper",
+        (true, "Beacon") => "minecraft:beacon",
+        (true, "Banner") => "minecraft:banner",
+        (true, "Comparator") => "minecraft:comparator",
+        (true, "DLDetector") => "minecraft:daylight_detector",
+        (true, "ShulkerBox") => "minecraft:shulker_box",
         _ => *old,
     };
     out.insert("id".into(), s(written));
@@ -665,6 +1068,56 @@ pub(crate) fn block_entity_to_legacy(te: &Compound, notes: &mut Notes) -> Option
                 out.insert(k.into(), Tag::Short(num(te, k).unwrap_or(0) as i16));
             }
             out.insert("Items".into(), items_to_legacy(te.get("Items"), notes));
+        }
+        "EndGateway" => {
+            out.insert("Age".into(), Tag::Long(num(te, "Age").unwrap_or(0)));
+            for k in ["ExitPortal", "ExactTeleport"] {
+                if let Some(v) = te.get(k) {
+                    out.insert(k.into(), v.clone());
+                }
+            }
+            // (The newest form of the way out is three numbers.)
+            if let Some(Tag::IntArray(p)) = te.get("exit_portal")
+                && let [x, y, z] = p[..]
+            {
+                out.insert("ExitPortal".into(), Tag::Compound(Compound::from([("X".to_string(), Tag::Int(x)), ("Y".to_string(), Tag::Int(y)), ("Z".to_string(), Tag::Int(z))])));
+            }
+        }
+        "Hopper" => {
+            out.insert("TransferCooldown".into(), Tag::Int(num(te, "TransferCooldown").unwrap_or(0) as i32));
+            out.insert("Items".into(), items_to_legacy(te.get("Items"), notes));
+        }
+        "Dropper" | "ShulkerBox" => {
+            out.insert("Items".into(), items_to_legacy(te.get("Items"), notes));
+        }
+        "Beacon" => {
+            for k in ["Primary", "Secondary", "Levels"] {
+                out.insert(k.into(), Tag::Int(num(te, k).unwrap_or(if k == "Levels" { 0 } else { -1 }) as i32));
+            }
+        }
+        "Comparator" => {
+            out.insert("OutputSignal".into(), Tag::Int(num(te, "OutputSignal").unwrap_or(0) as i32));
+        }
+        // The base colour comes from the block; pattern colours count from black in the console
+        // game and from white in Java.
+        "Banner" => {
+            let patterns = te
+                .get("Patterns")
+                .and_then(Tag::as_list)
+                .map(|l| {
+                    l.iter()
+                        .filter_map(Tag::as_compound)
+                        .filter_map(|p| {
+                            Some(Tag::Compound(Compound::from([
+                                ("Pattern".to_string(), p.get("Pattern")?.clone()),
+                                ("Color".to_string(), Tag::Int(15 - num(p, "Color")? as i32)),
+                            ])))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.insert("Base".into(), Tag::Int(0));
+            out.insert("Patterns".into(), list(TagType::Compound, patterns));
         }
         "Chest" | "Trap" | "Cauldron" => {
             if *old == "Cauldron" {
@@ -690,7 +1143,18 @@ pub(crate) fn block_entity_to_legacy(te: &Compound, notes: &mut Notes) -> Option
                 .map(|n| n.trim_start_matches("minecraft:"))
                 .and_then(|n| ENTITIES.iter().find(|(j, _)| *j == n))
                 .map_or("Pig", |(_, o)| *o);
-            out.insert("EntityId".into(), s(entity));
+            if current_dialect() {
+                // The current games name the mob inside `SpawnData`, as 1.12 does.
+                let java = te.get("SpawnData").and_then(|d| d.get("entity")).and_then(|e| e.get("id")).and_then(Tag::as_str).unwrap_or("minecraft:pig");
+                let java = java.trim_start_matches("minecraft:");
+                let name = game_entity_name(java).unwrap_or_else(|| format!("minecraft:{java}"));
+                let mob = Tag::Compound(Compound::from([("id".to_string(), s(&name))]));
+                out.insert("SpawnData".into(), mob.clone());
+                let potential = Compound::from([("Entity".to_string(), mob), ("Weight".to_string(), Tag::Int(1))]);
+                out.insert("SpawnPotentials".into(), list(TagType::Compound, vec![Tag::Compound(potential)]));
+            } else {
+                out.insert("EntityId".into(), s(entity));
+            }
             for k in ["Delay", "MinSpawnDelay", "MaxSpawnDelay", "SpawnCount", "MaxNearbyEntities", "RequiredPlayerRange", "SpawnRange"] {
                 if let Some(v) = te.get(k) {
                     out.insert(k.into(), v.clone());
@@ -710,81 +1174,23 @@ pub(crate) fn block_entity_to_legacy(te: &Compound, notes: &mut Notes) -> Option
     Some(out)
 }
 
-/// Blocks that let the sky light through.
-const CLEAR: &[u8] = &[
-    0, 6, 8, 9, 18, 20, 27, 28, 30, 31, 32, 37, 38, 39, 40, 50, 51, 55, 59, 63, 64, 65, 66, 68, 69, 70, 71, 72, 75, 76, 77,
-    83, 90, 92, 101, 102, 104, 105, 106, 107, 111, 115, 131, 132, 140, 141, 142, 143, 171,
-];
-
-/// The light a block gives (by its numeric id, as the console game has them).
-fn light_emitted(id: u8) -> u8 {
-    match id {
-        10 | 11 | 51 | 89 | 91 | 119 | 124 | 138 | 169 => 15,
-        50 | 198 => 14,
-        62 => 13,
-        90 => 11,
-        74 | 94 | 150 => 9,
-        76 | 130 => 7,
-        213 => 3,
-        39 | 117 | 120 | 122 => 1,
-        _ => 0,
+/// The cells as the light reads them (see [`crate::console_light`]): block id and data, the water a cell sits
+/// in, and the blocks under ids above 255 in place of the ones standing in for them.
+fn light_values(ids: &[u8], datas: &[u8], in_water: &[u8], extended: &[i32]) -> Vec<u16> {
+    let mut out: Vec<u16> = ids
+        .iter()
+        .enumerate()
+        .map(|(at, &id)| {
+            let data = datas.get(at).copied().unwrap_or(0) & 15;
+            let wet = if in_water.get(at).is_some_and(|&w| w != 0) { crate::console_light::WET } else { 0 };
+            u16::from(id) << 4 | u16::from(data) | wet
+        })
+        .collect();
+    for pair in extended.chunks_exact(2) {
+        out[pair[0] as usize] = pair[1] as u16;
     }
+    out
 }
-
-/// How much more than a step's 1 light loses going into a see-through block: water 3,
-/// leaves 1 (as the game dims them).
-fn light_cost(id: u8) -> u8 {
-    match id {
-        8 | 9 => 3,
-        18 | 161 => 1,
-        _ => 0,
-    }
-}
-
-/// Spreads light (one value per block, in the console's block order) from where it is to the
-/// see-through blocks around, a step dimmer each block (more through water and leaves), within
-/// the chunk: as the game's lighting fills in from the sky and from glowing blocks.
-fn spread_light(light: &mut [u8], ids: &[u8], h: usize) {
-    let mut queue: std::collections::VecDeque<(usize, usize, usize)> = std::collections::VecDeque::new();
-    for y in 0..h {
-        for z in 0..16 {
-            for x in 0..16 {
-                if light[console_block_index(x, y, z)] > 1 {
-                    queue.push_back((x, y, z));
-                }
-            }
-        }
-    }
-    while let Some((x, y, z)) = queue.pop_front() {
-        let here = light[console_block_index(x, y, z)];
-        let near = [
-            (x.wrapping_sub(1), y, z),
-            (x + 1, y, z),
-            (x, y.wrapping_sub(1), z),
-            (x, y + 1, z),
-            (x, y, z.wrapping_sub(1)),
-            (x, y, z + 1),
-        ];
-        for (nx, ny, nz) in near {
-            if nx >= 16 || nz >= 16 || ny >= h {
-                continue;
-            }
-            let at = console_block_index(nx, ny, nz);
-            let id = ids[at];
-            if !CLEAR.contains(&id) && light_emitted(id) == 0 {
-                continue;
-            }
-            let v = here.saturating_sub(1 + light_cost(id));
-            if v > light[at] {
-                light[at] = v;
-                if v > 1 {
-                    queue.push_back((nx, ny, nz));
-                }
-            }
-        }
-    }
-}
-
 /// Flower pot contents: the item the pot holds to the data value the console game keeps.
 fn potted(name: &str) -> Option<u8> {
     // An empty pot is the console's pot with no plant.
@@ -803,8 +1209,45 @@ fn potted(name: &str) -> Option<u8> {
         "cactus" => 9,
         "dead_bush" => 10,
         "fern" => 11,
+        // A plant the console has no pot for leaves the pot empty.
+        _ if name.starts_with("minecraft:potted_") => 0,
         _ => return None,
     })
+}
+
+/// The item and data value a current game's flower pot holds, by the Java potted block.
+fn pot_plant(name: &str) -> Option<(i32, i32)> {
+    Some(match name.strip_prefix("minecraft:potted_")? {
+        "poppy" => (38, 0),
+        "blue_orchid" => (38, 1),
+        "allium" => (38, 2),
+        "azure_bluet" => (38, 3),
+        "red_tulip" => (38, 4),
+        "orange_tulip" => (38, 5),
+        "white_tulip" => (38, 6),
+        "pink_tulip" => (38, 7),
+        "oxeye_daisy" => (38, 8),
+        "dandelion" => (37, 0),
+        "oak_sapling" => (6, 0),
+        "spruce_sapling" => (6, 1),
+        "birch_sapling" => (6, 2),
+        "jungle_sapling" => (6, 3),
+        "acacia_sapling" => (6, 4),
+        "dark_oak_sapling" => (6, 5),
+        "red_mushroom" => (40, 0),
+        "brown_mushroom" => (39, 0),
+        "cactus" => (81, 0),
+        "dead_bush" => (32, 0),
+        "fern" => (31, 2),
+        _ => return None,
+    })
+}
+
+/// A banner block's colour as the dye's place from white.
+fn banner_dye(name: &str) -> Option<usize> {
+    let bare = name.strip_prefix("minecraft:")?;
+    let dye = bare.strip_suffix("_wall_banner").or_else(|| bare.strip_suffix("_banner"))?;
+    crate::block_entities_more::DYES.iter().position(|d| *d == dye)
 }
 
 struct Ctx<'a> {
@@ -821,7 +1264,8 @@ struct Ctx<'a> {
 /// What converting one chunk gave: nothing (left out, with what it counted) or the chunk as it will be saved.
 enum Chunked {
     Skip(ConsoleReport),
-    Done(ChunkPos, RawConsoleChunk, ConsoleReport),
+    /// With the chunk's block ids (run-length encoded), for the light.
+    Done(ChunkPos, RawConsoleChunk, Vec<u8>, ConsoleReport),
 }
 
 /// A report of what a conversion to a console game changed or left out.
@@ -927,7 +1371,19 @@ fn state_to_console(state: &BlockState, ctx: &Ctx, report: &mut ConsoleReport, u
         return (144, data, Some(full));
     }
     if let Some(data) = potted(&full.name) {
-        return (140, data, None);
+        if data == 0 && full.name != "minecraft:flower_pot" && pot_plant(&full.name).is_none() {
+            report.notes.add(format!("{}: the console has no such potted plant, the pot is left empty", full.name));
+        }
+        // The current games keep the plant in a block entity, the older ones in the data value.
+        return if ctx.newer && pot_plant(&full.name).is_some() { (140, 0, Some(full)) } else { (140, data, None) };
+    }
+    // Banners are one block too; the colour goes in the block entity.
+    if banner_dye(&full.name).is_some() {
+        let mut white = full.clone();
+        white.name = if full.name.ends_with("_wall_banner") { "minecraft:white_wall_banner".into() } else { "minecraft:white_banner".into() };
+        if let Some((id, data)) = t.console_block_in(&white, ctx.newer) {
+            return (id, data, Some(full));
+        }
     }
     // A state the console has as it is stays, unless the user chose something else for it.
     let chosen = ctx.map.get(&full.to_string()).or_else(|| ctx.map.get(&full.name)).is_some();
@@ -951,6 +1407,7 @@ fn state_to_console(state: &BlockState, ctx: &Ctx, report: &mut ConsoleReport, u
             // The newer games keep still water and lava where the legacy table has the flowing ones.
             let id = if ctx.newer { still(id) } else { id };
             let data = if ctx.newer { current_data(state, &full, id, data) } else { data };
+            let data = if id == 69 { lever_data(&resolved).unwrap_or(data) } else { data };
             (id, data, None)
         }
         None => {
@@ -1025,10 +1482,8 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
         }
     }
 
-    // Heights, and the light as the game would work it out (within the chunk): the sky's down
-    // each column (dimmed by water and leaves) and spread sideways and down under overhangs, and
-    // the glowing blocks' spread out from them.
-    let mut heightmap = vec![0i8; 256];
+    // The height map counts water the console blocks sit in. The light is worked out once every
+    // chunk is converted (it spills over from the neighbours).
     let set = |arr: &mut [u8], i: usize, v: u8| {
         if i % 2 == 0 {
             arr[i / 2] = (arr[i / 2] & 0xf0) | v;
@@ -1036,45 +1491,8 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
             arr[i / 2] = (arr[i / 2] & 0x0f) | (v << 4);
         }
     };
-    let h = height as usize;
-    let cells = 16 * 16 * h;
-    let mut sky_v = vec![0u8; cells];
-    let mut lamp_v = vec![0u8; cells];
-    let cell = |x: usize, y: usize, z: usize| console_block_index(x, y, z);
-    for z in 0..16usize {
-        for x in 0..16usize {
-            let mut top = 0usize;
-            let mut light = if dim == -1 { 0u8 } else { 15u8 };
-            for y in (0..h).rev() {
-                let at = cell(x, y, z);
-                let id = ids[at];
-                if id != 0 && top == 0 {
-                    top = y + 1;
-                }
-                if light > 0 {
-                    if !CLEAR.contains(&id) {
-                        light = 0;
-                    } else {
-                        light = light.saturating_sub(light_cost(id));
-                    }
-                }
-                sky_v[at] = light;
-                let glow = light_emitted(id);
-                if glow > 0 {
-                    lamp_v[at] = glow;
-                }
-            }
-            heightmap[z * 16 + x] = top.min(255) as i8;
-        }
-    }
-    spread_light(&mut sky_v, &ids, h);
-    spread_light(&mut lamp_v, &ids, h);
-    let mut sky = vec![0u8; 32768];
-    let mut lamp = vec![0u8; 32768];
-    for i in 0..cells.min(32768 * 2) {
-        set(&mut sky, i, sky_v[i]);
-        set(&mut lamp, i, lamp_v[i]);
-    }
+    let heightmap = crate::console_light::height_map(&light_values(&ids, &datas, &in_water, &extended));
+    let dark = Tag::ByteArray(vec![0; 32768]);
 
     // Biomes: one per column, from the cell at the surface section.
     let biome_of = |x: usize, z: usize| -> u8 {
@@ -1094,13 +1512,30 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
     if let Some(Tag::List(l)) = root.tag.get("block_entities") {
         for te in l.iter().filter_map(Tag::as_compound) {
             let mut te = te.clone();
+            // Skulls and beds get theirs from the block, which says what kind and colour they are.
+            if matches!(te.get("id").and_then(Tag::as_str), Some("minecraft:skull" | "minecraft:bed")) {
+                continue;
+            }
             if raised != 0 {
                 crate::depth::raise(&mut te, raised);
             }
             if !block_entity_convert(&mut te, Form::Classic, ctx.classic, &mut report.notes) {
                 continue;
             }
-            if let Some(legacy) = block_entity_to_legacy(&te, &mut report.notes) {
+            let stand_in = te.get("id").and_then(Tag::as_str).and_then(|n| stand_in_tile(n.trim_start_matches("minecraft:")));
+            if let Some((_, blocks)) = stand_in {
+                let [x, y, z] = ["x", "y", "z"].map(|k| num(&te, k).unwrap_or(-1));
+                if !(0..256).contains(&y) || !blocks.contains(&ids[console_block_index(x.rem_euclid(16) as usize, y as usize, z.rem_euclid(16) as usize)]) {
+                    continue;
+                }
+            }
+            if let Some(mut legacy) = block_entity_to_legacy(&te, &mut report.notes) {
+                let at = |k: &str| num(&legacy, k).unwrap_or(0) as i32;
+                if let Some(block) = extra_tiles.get(&(at("x"), at("y"), at("z"))) {
+                    if let Some(dye) = banner_dye(&block.name) {
+                        legacy.insert("Base".into(), Tag::Int(15 - dye as i32));
+                    }
+                }
                 seen.insert((num(&legacy, "x").unwrap_or(0) as i32, num(&legacy, "y").unwrap_or(0) as i32, num(&legacy, "z").unwrap_or(0) as i32));
                 report.block_entities += 1;
                 tiles.push(Tag::Compound(legacy));
@@ -1118,13 +1553,28 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
         if let Some(dye) = st.name.strip_prefix("minecraft:").and_then(|n| n.strip_suffix("_bed")) {
             let color = crate::block_entities_more::DYES.iter().position(|d| *d == dye).unwrap_or(14);
             tiles.push(Tag::Compound(Compound::from([
-                ("id".to_string(), s("Bed")),
+                ("id".to_string(), s(if ctx.newer { "minecraft:bed" } else { "Bed" })),
                 ("x".to_string(), Tag::Int(*x)),
                 ("y".to_string(), Tag::Int(*y)),
                 ("z".to_string(), Tag::Int(*z)),
                 ("color".to_string(), Tag::Int(color as i32)),
             ])));
             report.block_entities += 1;
+            continue;
+        }
+        if let Some((item, data)) = pot_plant(&st.name) {
+            tiles.push(Tag::Compound(Compound::from([
+                ("id".to_string(), s("minecraft:flower_pot")),
+                ("x".to_string(), Tag::Int(*x)),
+                ("y".to_string(), Tag::Int(*y)),
+                ("z".to_string(), Tag::Int(*z)),
+                ("Item".to_string(), Tag::Int(item)),
+                ("Data".to_string(), Tag::Int(data)),
+            ])));
+            report.block_entities += 1;
+            continue;
+        }
+        if !(st.name.ends_with("_skull") || st.name.ends_with("_head")) {
             continue;
         }
         let kind = match st.name.trim_start_matches("minecraft:").trim_end_matches("_wall_skull").trim_end_matches("_wall_head").trim_end_matches("_skull").trim_end_matches("_head") {
@@ -1136,7 +1586,7 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
         };
         let rot = st.properties.get("rotation").and_then(|r| r.parse::<i8>().ok()).unwrap_or(0);
         tiles.push(Tag::Compound(Compound::from([
-            ("id".to_string(), s("Skull")),
+            ("id".to_string(), s(if ctx.newer { "minecraft:skull" } else { "Skull" })),
             ("x".to_string(), Tag::Int(*x)),
             ("y".to_string(), Tag::Int(*y)),
             ("z".to_string(), Tag::Int(*z)),
@@ -1153,8 +1603,10 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
         if raised != 0 {
             crate::depth::raise(&mut e, raised);
         }
+        alias_entity(&mut e, &mut report.notes);
         if entity_convert(&mut e, Form::Classic, ctx.classic, &mut report.notes) {
-            if let Some(legacy) = entity_to_legacy(&e, &mut report.notes) {
+            if let Some(mut legacy) = entity_to_legacy(&e, &mut report.notes) {
+                set_dimension(&mut legacy, dim);
                 report.entities += 1;
                 legacy_entities.push(Tag::Compound(legacy));
             }
@@ -1172,8 +1624,8 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
     level.insert("LastUpdate".into(), Tag::Long(0));
     level.insert("Blocks".into(), Tag::ByteArray(ids.iter().map(|&b| b as i8).collect()));
     level.insert("Data".into(), nibbles(&packed_data));
-    level.insert("SkyLight".into(), nibbles(&sky));
-    level.insert("BlockLight".into(), nibbles(&lamp));
+    level.insert("SkyLight".into(), dark.clone());
+    level.insert("BlockLight".into(), dark);
     level.insert("HeightMap".into(), Tag::ByteArray(heightmap));
     level.insert("TerrainPopulatedFlags".into(), Tag::Short(2046));
     level.insert("Biomes".into(), Tag::ByteArray(biomes));
@@ -1270,6 +1722,36 @@ fn current_data(state: &BlockState, full: &BlockState, id: u8, data: u8) -> u8 {
         118 if full.name.ends_with("water_cauldron") => prop("level").and_then(|l| l.parse::<u8>().ok()).map_or(data, |l| l * 2),
         _ => data,
     }
+}
+
+/// A lever's data value from its Java state (the table mixes floor and wall levers up): ceiling 0 or 7,
+/// wall east 1, west 2, south 3, north 4, floor 5 or 6, the pair by the axis it swings along, plus 8 when on.
+fn lever_data(state: &BlockState) -> Option<u8> {
+    let prop = |k: &str| state.properties.get(k).map(String::as_str);
+    let along_z = matches!(prop("facing")?, "north" | "south");
+    let base = match prop("face")? {
+        "floor" => {
+            if along_z {
+                5
+            } else {
+                6
+            }
+        }
+        "ceiling" => {
+            if along_z {
+                7
+            } else {
+                0
+            }
+        }
+        _ => match prop("facing")? {
+            "east" => 1,
+            "west" => 2,
+            "south" => 3,
+            _ => 4,
+        },
+    };
+    Some(base | if prop("powered") == Some("true") { 8 } else { 0 })
 }
 
 /// Flowing water and lava (8, 10) as the still blocks the original converter writes (9, 11) for every level.
@@ -1550,6 +2032,71 @@ fn level_dat(level: &LevelData, size: i32, current: Option<CurrentLevel>) -> Res
     Ok(mctk_nbt::to_bytes(&root, mctk_nbt::Flavor::Java)?)
 }
 
+/// `work` done for every item on every core; the results in the items' order.
+fn in_parallel<T: Sync, R: Send>(items: &[T], progress: &Progress, work: impl Fn(&T) -> Result<R, Error> + Sync) -> Result<Vec<R>, Error> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(items.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let mut finished: Vec<(usize, Result<R, Error>)> = Vec::with_capacity(items.len());
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let out = if progress.is_cancelled() { Err(Error::Invalid("conversion stopped".into())) } else { work(item) };
+                        if out.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        mine.push((i, out));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        for w in workers {
+            finished.extend(w.join().expect("a conversion thread"));
+        }
+    });
+    // In the order of the items, so the result does not depend on which core was quicker.
+    finished.sort_by_key(|(i, _)| *i);
+    finished.into_iter().map(|(_, r)| r).collect()
+}
+
+/// The cells of a converted chunk as the light reads them, two bytes each.
+fn light_cells(tree: &NamedTag) -> Vec<u8> {
+    let level = tree.tag.get("Level");
+    let bytes = |k: &str| match level.and_then(|l| l.get(k)) {
+        Some(Tag::ByteArray(a)) => a.iter().map(|&b| b as u8).collect(),
+        _ => Vec::new(),
+    };
+    let extended: &[i32] = match level.and_then(|l| l.get(EXTENDED_KEY)) {
+        Some(Tag::IntArray(a)) => a,
+        _ => &[],
+    };
+    let datas: Vec<u8> = bytes("Data").iter().flat_map(|&b| [b & 15, b >> 4]).collect();
+    light_values(&bytes("Blocks"), &datas, &bytes(IN_WATER_KEY), extended).iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+/// A packed chunk with its light in place, stored the way the save keeps it.
+fn relit(raw: &RawConsoleChunk, sky: &[u8], block: &[u8], codec: mctk_console::ChunkCodec, timestamp: u32) -> Result<RawConsoleChunk, Error> {
+    if let Some(mut v12) = raw.v12().map_err(Error::from)? {
+        v12.set_light(sky, block);
+        return Ok(RawConsoleChunk::from_v12(&v12, codec, timestamp).map_err(Error::from)?);
+    }
+    let mut tree = raw.nbt().map_err(Error::from)?;
+    if let Some(level) = tree.tag.as_compound_mut().and_then(|c| c.get_mut("Level")).and_then(Tag::as_compound_mut) {
+        for (k, v) in [("SkyLight", sky), ("BlockLight", block)] {
+            level.insert(k.into(), Tag::ByteArray(v.iter().map(|&b| b as i8).collect()));
+        }
+    }
+    Ok(RawConsoleChunk::encode_compressed(&tree, 8, codec, timestamp).map_err(Error::from)?)
+}
+
 /// Converts the 26.x Java world `src` into the console save file `dst` for `platform`.
 pub fn java_to_console(
     src: &Path,
@@ -1580,6 +2127,8 @@ pub fn java_to_console(
     let offset = options.offset;
 
     let mut files: Vec<ArchiveEntry> = Vec::new();
+    // Blocks the overworld was raised by: the spawn point and the player go up with it.
+    let raised_by = std::sync::atomic::AtomicI32::new(0);
     for dim in &world.dimensions {
         let number = match dim.id.as_str() {
             "minecraft:the_nether" => -1,
@@ -1609,7 +2158,7 @@ pub fn java_to_console(
         }
         let regions = dim.regions()?;
         progress.regions_total.fetch_add(regions.len(), Ordering::Relaxed);
-        let mut builders: HashMap<(i32, i32), ConsoleRegionBuilder> = HashMap::new();
+        let mut converted: BTreeMap<(i32, i32), (RawConsoleChunk, Vec<u8>)> = BTreeMap::new();
         for rpos in regions {
             let region = Region::open(dim.region_dir().join(rpos.file_name()))?;
             let coords: Vec<(usize, usize)> = region.chunks().collect();
@@ -1648,6 +2197,9 @@ pub fn java_to_console(
                 let entities = entity_chunks.get(&(chunk.x, chunk.z)).cloned().filter(|_| options.entities).unwrap_or_default();
                 let mut chunk = chunk;
                 let raised = if crate::depth::applies(&chunk) { crate::depth::fix(&mut chunk, options.depth) } else { 0 };
+                if number == 0 {
+                    raised_by.fetch_max(raised, Ordering::Relaxed);
+                }
                 let Some(mut tree) = chunk_to_console(&chunk, &entities, number, raised, &ctx, &mut report) else { return Ok(Chunked::Skip(report)) };
                 if !options.tile_entities {
                     if let Some(level) = tree.tag.as_compound_mut().and_then(|c| c.get_mut("Level")).and_then(Tag::as_compound_mut) {
@@ -1657,74 +2209,64 @@ pub fn java_to_console(
                 if offset != (0, 0) {
                     shift_chunk(&mut tree, offset);
                 }
+                let ids = rle_encode(&light_cells(&tree));
                 if !current {
                     if let Some(level) = tree.tag.as_compound_mut().and_then(|c| c.get_mut("Level")).and_then(Tag::as_compound_mut) {
                         level.shift_remove(IN_WATER_KEY);
                         level.shift_remove(EXTENDED_KEY);
                     }
                 }
+                // Packed only for now: the light pass below stores each chunk for good.
                 let raw = if current {
-                    RawConsoleChunk::encode_v12(&tree, codec, timestamp)
+                    RawConsoleChunk::encode_v12(&tree, mctk_console::ChunkCodec::Deflate, timestamp)
                 } else {
-                    RawConsoleChunk::encode_compressed(&tree, 8, codec, timestamp)
+                    RawConsoleChunk::encode_compressed(&tree, 8, mctk_console::ChunkCodec::Deflate, timestamp)
                 }
                 .map_err(Error::from)?;
                 report.chunks += 1;
                 progress.chunk(pos.x, pos.z);
-                Ok(Chunked::Done(pos, raw, report))
+                Ok(Chunked::Done(pos, raw, ids, report))
             };
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(raws.len().max(1));
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let failed = std::sync::atomic::AtomicBool::new(false);
-            let mut finished: Vec<(usize, Result<Chunked, Error>)> = Vec::with_capacity(raws.len());
-            std::thread::scope(|s| {
-                let workers: Vec<_> = (0..threads)
-                    .map(|_| {
-                        s.spawn(|| {
-                            let mut mine = Vec::new();
-                            loop {
-                                let i = next.fetch_add(1, Ordering::Relaxed);
-                                let Some((_, _, raw)) = raws.get(i) else { break };
-                                if failed.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let out = if progress.is_cancelled() { Err(Error::Invalid("conversion stopped".into())) } else { work(raw) };
-                                if out.is_err() {
-                                    failed.store(true, Ordering::Relaxed);
-                                }
-                                mine.push((i, out));
-                            }
-                            mine
-                        })
-                    })
-                    .collect();
-                for w in workers {
-                    finished.extend(w.join().expect("a conversion thread"));
-                }
-            });
-            // In the order the chunks were read, so the result does not depend on which core was quicker.
-            finished.sort_by_key(|(i, _)| *i);
-            for (_, out) in finished {
-                let (pos, raw, r) = match out? {
+            for out in in_parallel(&raws, progress, |(_, _, raw)| work(raw))? {
+                let (pos, raw, ids, r) = match out {
                     Chunked::Skip(r) => {
                         report.merge(r);
                         continue;
                     }
-                    Chunked::Done(pos, raw, r) => (pos, raw, r),
+                    Chunked::Done(pos, raw, ids, r) => (pos, raw, ids, r),
                 };
                 report.merge(r);
                 let reach = [-pos.x, pos.x + 1, -pos.z, pos.z + 1].into_iter().max().unwrap_or(0);
                 let slot = need.entry(number).or_insert(0);
                 *slot = (*slot).max(reach);
-                let (rx, rz) = (pos.x.div_euclid(32), pos.z.div_euclid(32));
-                let builder = builders.entry((rx, rz)).or_insert_with(|| {
-                    let mut b = ConsoleRegionBuilder::default();
-                    b.little = little;
-                    b
-                });
-                builder.set(pos.x.rem_euclid(32) as usize, pos.z.rem_euclid(32) as usize, Some(raw));
+                converted.insert((pos.x, pos.z), (raw, ids));
             }
             progress.regions_done.fetch_add(1, Ordering::Relaxed);
+        }
+        // Light, now that every chunk's neighbours are there to take it from and give it to.
+        let chunks: Vec<((i32, i32), &(RawConsoleChunk, Vec<u8>))> = converted.iter().map(|(at, c)| (*at, c)).collect();
+        let lit = in_parallel(&chunks, progress, |&((x, z), (raw, _))| -> Result<RawConsoleChunk, Error> {
+            let mut near: [[Option<Vec<u16>>; 3]; 3] = Default::default();
+            for (dz, row) in near.iter_mut().enumerate() {
+                for (dx, slot) in row.iter_mut().enumerate() {
+                    if let Some((_, ids)) = converted.get(&(x + dx as i32 - 1, z + dz as i32 - 1)) {
+                        let bytes = rle_decode(ids, Some(131_072)).map_err(Error::from)?;
+                        *slot = Some(bytes.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect());
+                    }
+                }
+            }
+            let near: [[Option<&[u16]>; 3]; 3] = std::array::from_fn(|dz| std::array::from_fn(|dx| near[dz][dx].as_deref()));
+            let (sky, block) = crate::console_light::light_chunk(&near, number == 0);
+            relit(raw, &sky, &block, codec, timestamp)
+        })?;
+        let mut builders: BTreeMap<(i32, i32), ConsoleRegionBuilder> = BTreeMap::new();
+        for (((x, z), _), raw) in chunks.iter().zip(lit) {
+            let builder = builders.entry((x.div_euclid(32), z.div_euclid(32))).or_insert_with(|| {
+                let mut b = ConsoleRegionBuilder::default();
+                b.little = little;
+                b
+            });
+            builder.set(x.rem_euclid(32) as usize, z.rem_euclid(32) as usize, Some(raw));
         }
         for ((rx, rz), b) in builders {
             files.push(ArchiveEntry::new(region_name(number, rx, rz), b.build().map_err(Error::from)?, 0));
@@ -1746,6 +2288,8 @@ pub fn java_to_console(
     }
     level.spawn[0] += offset.0 * 16;
     level.spawn[2] += offset.1 * 16;
+    let raised = raised_by.load(Ordering::Relaxed);
+    level.spawn[1] += raised;
     let (level_bytes, archive_version) = if current {
         let (size, hell_scale) = world_size_class(&need);
         let difficulty = options.difficulty.map_or(level.difficulty, |d| d.clamp(0, 3) as i8);
@@ -1755,6 +2299,33 @@ pub fn java_to_console(
     };
     files.push(ArchiveEntry::new("level.dat", level_bytes, 0));
 
+    // The player, in the layout read off the game. Its file is named after the console account.
+    if let Some(player) = crate::console_player::java_player(src)? {
+        let mut owners = crate::console_player::owners(dst, platform);
+        if owners.is_empty() && platform == Platform::Ps3 {
+            report.notes.add(format!("the player is saved as {}, the name an offline RPCS3 user has", crate::console_player::DEFAULT_FILE));
+            owners.push(crate::console_player::Owner::emulator());
+        }
+        if !current {
+            report.notes.add("the player's inventory is only carried over to current console saves");
+        } else if owners.is_empty() {
+            report.notes.add("the player was not carried over: its file is named after your console account, so put a save made on your console in the output folder and convert again");
+        } else {
+            CURRENT_DIALECT.with(|c| c.set(true));
+            let half = if classic.is_some() { WORLD_SIZES[0].0 } else { world_size_class(&need).0 } * 8;
+            let place = crate::console_player::Placement { offset, raised, half, spawn: level.spawn, game_mode: options.game_mode };
+            if owners.len() > 1 {
+                report.notes.add(format!("the console save has {} players: each of them gets the Java player", owners.len()));
+            }
+            for (at, owner) in owners.into_iter().enumerate() {
+                // What the items lose is the same for every copy, so it is counted once.
+                let mut again = Default::default();
+                let notes = if at == 0 { &mut report.notes } else { &mut again };
+                let bytes = crate::console_player::player_to_console(player.clone(), &place, &owner, ctx.classic, notes)?;
+                files.push(ArchiveEntry::new(owner.file, bytes, 0));
+            }
+        }
+    }
     let archive = SaveArchive::new(archive_version, files, little);
     // Legacy keeps the raw archive, readable by older game versions; only the current layout compresses a
     // PS3 GAMEDATA (newer PS3 game versions read both).
@@ -2001,51 +2572,6 @@ mod tests {
         }
     }
 
-    /// Light spreads a step dimmer each block through air, not through stone, more slowly
-    /// through water; sky light reaches in under an overhang.
-    #[test]
-    fn light_spreads_as_the_game_does() {
-        let h = 128;
-        let mut ids = vec![0u8; 16 * 16 * h];
-        // A stone wall along x = 10.
-        for y in 0..h {
-            for z in 0..16 {
-                ids[console_block_index(10, y, z)] = 1;
-            }
-        }
-        let mut lamp = vec![0u8; 16 * 16 * h];
-        lamp[console_block_index(5, 60, 5)] = 14;
-        spread_light(&mut lamp, &ids, h);
-        assert_eq!(lamp[console_block_index(6, 60, 5)], 13);
-        assert_eq!(lamp[console_block_index(9, 60, 5)], 10);
-        assert_eq!(lamp[console_block_index(11, 60, 5)], 0, "not through stone");
-        // Through water: a step and its cost.
-        ids[console_block_index(5, 61, 5)] = 9;
-        let mut lamp = vec![0u8; 16 * 16 * h];
-        lamp[console_block_index(5, 60, 5)] = 14;
-        spread_light(&mut lamp, &ids, h);
-        assert_eq!(lamp[console_block_index(5, 61, 5)], 10);
-        // Sky light under an overhang: a stone roof over (0..4, 70, 0..4) with the column under
-        // it dark from above, lit from the open side.
-        let mut ids = vec![0u8; 16 * 16 * h];
-        let mut sky = vec![0u8; 16 * 16 * h];
-        for z in 0..16 {
-            for x in 0..16 {
-                for y in (0..h).rev() {
-                    let roof = x < 4 && z < 4 && y == 70;
-                    if roof {
-                        ids[console_block_index(x, y, z)] = 1;
-                    }
-                    let covered = x < 4 && z < 4 && y <= 70;
-                    sky[console_block_index(x, y, z)] = if covered { 0 } else { 15 };
-                }
-            }
-        }
-        spread_light(&mut sky, &ids, h);
-        assert_eq!(sky[console_block_index(3, 69, 2)], 14, "beside the open side");
-        assert_eq!(sky[console_block_index(0, 69, 0)], 11, "four blocks in");
-    }
-
     /// A falling block and a chest minecart keep what they carry going to the console game.
     #[test]
     fn falling_blocks_and_chest_minecarts_keep_their_contents_for_the_console() {
@@ -2069,6 +2595,55 @@ mod tests {
         cart.insert("Items".into(), Tag::List(List::from_tags(TagType::Compound, vec![Tag::Compound(stack)]).unwrap()));
         let out = entity_to_legacy(&cart, &mut notes).expect("a minecart");
         assert_eq!(out.get("Items").and_then(Tag::as_list).map(|l| l.len()), Some(1));
+    }
+
+    /// A mushroom face pattern the old blocks lack keeps its cap faces rather than turning to pores.
+    #[test]
+    fn mushroom_caps_stay_caps() {
+        let t = LegacyTables::get();
+        let state = |faces: &[&str]| {
+            let mut s = BlockState::new("minecraft:red_mushroom_block");
+            for side in ["north", "east", "south", "west", "up", "down"] {
+                s.properties.insert(side.into(), faces.contains(&side).to_string());
+            }
+            s
+        };
+        assert_eq!(t.console_block(&state(&["north"])), Some((100, 2)));
+        assert_eq!(t.console_block(&state(&["north", "south"])), Some((100, 14)));
+        assert_eq!(t.console_block(&state(&[])), Some((100, 0)));
+    }
+
+    #[test]
+    fn armor_stands_keep_their_pose_and_gear_and_frames_their_place() {
+        let mut notes = Notes::default();
+        let floats = |v: [f32; 3]| list(TagType::Float, v.iter().map(|&f| Tag::Float(f)).collect());
+        let mut pose = Compound::new();
+        pose.insert("LeftArm".into(), floats([-108.0, 30.0, 0.0]));
+        pose.insert("RightArm".into(), floats([-108.0, -30.0, 0.0]));
+        pose.insert("Head".into(), floats([-15.0, 0.0, 0.0]));
+        let mut helmet = Compound::new();
+        helmet.insert("id".into(), Tag::String("minecraft:golden_helmet".into()));
+        helmet.insert("Count".into(), Tag::Byte(1));
+        let mut stand = Compound::new();
+        stand.insert("id".into(), Tag::String("minecraft:armor_stand".into()));
+        stand.insert("Pose".into(), Tag::Compound(pose));
+        let armor = [Compound::new(), Compound::new(), Compound::new(), helmet].into_iter().map(Tag::Compound).collect();
+        stand.insert("ArmorItems".into(), list(TagType::Compound, armor));
+        CURRENT_DIALECT.with(|c| c.set(true));
+        let out = entity_to_legacy(&stand, &mut notes).expect("a stand");
+        assert_eq!(out.get("Pose").and_then(|p| p.get("PoseIndex")).and_then(Tag::as_i64), Some(5), "honor");
+        let worn = out.get("ArmorItems").and_then(Tag::as_list).unwrap();
+        assert!(worn.iter().nth(3).and_then(Tag::as_compound).is_some_and(|c| c.contains_key("id")));
+
+        let mut frame = Compound::new();
+        frame.insert("id".into(), Tag::String("minecraft:item_frame".into()));
+        frame.insert("block_pos".into(), Tag::IntArray(vec![-21, 93, -221]));
+        frame.insert("Facing".into(), Tag::Byte(5));
+        let out = entity_to_legacy(&frame, &mut notes).expect("a frame");
+        assert_eq!(out.get("TileX").and_then(Tag::as_i64), Some(-21));
+        assert_eq!(out.get("Facing").and_then(Tag::as_i64), Some(3));
+        assert!(out.get("Direction").is_none());
+        CURRENT_DIALECT.with(|c| c.set(false));
     }
 
     #[test]
@@ -2100,7 +2675,8 @@ mod tests {
         let stack = |id: &str| Compound::from([("id".to_string(), s(id)), ("Count".to_string(), Tag::Byte(1))]);
         let id = |c: Compound| c.get("id").and_then(Tag::as_str).unwrap_or("").to_string();
         assert_eq!(id(item_to_legacy(&stack("minecraft:apple"), &mut notes).unwrap()), "minecraft:apple");
-        assert_eq!(id(item_to_legacy(&stack("minecraft:acacia_button"), &mut notes).unwrap()), "306");
+        // Not the original converter's 306, which the game reads as an iron helmet.
+        assert_eq!(id(item_to_legacy(&stack("minecraft:acacia_button"), &mut notes).unwrap()), "minecraft:acacia_button");
         assert_eq!(id(item_to_legacy(&stack("minecraft:stone"), &mut notes).unwrap()), "1");
         assert_eq!(id(item_to_legacy(&stack("minecraft:oak_leaves"), &mut notes).unwrap()), "minecraft:leaves");
         let zombie = Compound::from([("id".to_string(), s("minecraft:zombified_piglin"))]);
@@ -2162,5 +2738,39 @@ mod tests {
                 assert_ne!(g.action, mctk_replace::Action::Air, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn newer_things_become_what_the_console_has() {
+        CURRENT_DIALECT.with(|c| c.set(true));
+        let mut notes = Notes::default();
+        let item = |name: &str, notes: &mut Notes| {
+            let it = Compound::from([("id".to_string(), s(name)), ("Count".to_string(), Tag::Byte(1))]);
+            item_to_legacy(&it, notes).map(|o| (o.get("id").and_then(Tag::as_str).unwrap_or("").to_string(), o.get("Damage").and_then(Tag::as_i64).unwrap_or(0)))
+        };
+        // By name: their block numbers are armour and tools when read as items.
+        assert_eq!(item("minecraft:acacia_button", &mut notes), Some(("minecraft:acacia_button".into(), 0)));
+        assert_eq!(item("minecraft:dead_brain_coral_fan", &mut notes), Some(("minecraft:coral_fan_dead".into(), 1)));
+        assert_eq!(item("minecraft:stray_spawn_egg", &mut notes), Some(("minecraft:spawn_egg".into(), 6)));
+
+        let pos = list(TagType::Double, vec![Tag::Double(1.0), Tag::Double(64.0), Tag::Double(1.0)]);
+        let entity = |id: &str| Compound::from([("id".to_string(), s(id)), ("Pos".to_string(), pos.clone())]);
+        let mut boat = entity("minecraft:cherry_chest_boat");
+        boat.insert("Passengers".into(), list(TagType::Compound, vec![Tag::Compound(entity("minecraft:cat"))]));
+        alias_entity(&mut boat, &mut notes);
+        let out = entity_to_legacy(&boat, &mut notes).unwrap();
+        assert_eq!(out.get("id").and_then(Tag::as_str), Some("minecraft:boat"));
+        assert_eq!(out.get("Type").and_then(Tag::as_str), Some("oak"));
+        let rider = out.get("Passengers").and_then(Tag::as_list).and_then(|l| l.get(0)).cloned().unwrap();
+        assert_eq!(rider.get("id").and_then(Tag::as_str), Some("minecraft:ocelot"));
+
+        let lever = |face: &str, facing: &str| {
+            let mut s = BlockState::new("minecraft:lever");
+            s.properties.insert("face".into(), face.into());
+            s.properties.insert("facing".into(), facing.into());
+            lever_data(&s)
+        };
+        assert_eq!((lever("floor", "south"), lever("floor", "east"), lever("wall", "north"), lever("ceiling", "west")), (Some(5), Some(6), Some(4), Some(0)));
+        CURRENT_DIALECT.with(|c| c.set(false));
     }
 }

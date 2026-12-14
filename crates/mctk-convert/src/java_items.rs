@@ -108,6 +108,28 @@ pub(crate) fn id_to_uuid(id: &str) -> Vec<i32> {
     out
 }
 
+/// The attributes the current console games record by number (`ID`) instead of by name; checked against a
+/// genuine Xbox 360 save by the values each number holds.
+const CONSOLE_ATTRIBUTES: [&str; 12] = [
+    "max_health", "follow_range", "knockback_resistance", "movement_speed", "attack_damage", "jump_strength",
+    "spawn_reinforcements", "attack_speed", "armor", "armor_toughness", "luck", "flying_speed",
+];
+
+/// The name of an attribute entry: its `Name`, else what its console number stands for.
+pub(crate) fn attribute_of(a: &Compound) -> Option<String> {
+    if let Some(n) = a.get("Name").and_then(Tag::as_str) {
+        return Some(attribute_up(n));
+    }
+    let id = a.get("ID").and_then(Tag::as_i64)?;
+    CONSOLE_ATTRIBUTES.get(usize::try_from(id).ok()?).map(|n| format!("minecraft:{n}"))
+}
+
+/// The console's number of an attribute, under any of the names it has had.
+pub(crate) fn attribute_number(name: &str) -> Option<i32> {
+    let bare = attribute_up(name);
+    CONSOLE_ATTRIBUTES.iter().position(|n| *n == strip_ns(&bare)).map(|i| i as i32)
+}
+
 pub(crate) fn attribute_up(name: &str) -> String {
     let bare = name.strip_prefix("minecraft:").unwrap_or(name);
     let bare = bare
@@ -115,11 +137,20 @@ pub(crate) fn attribute_up(name: &str) -> String {
         .or_else(|| bare.strip_prefix("zombie."))
         .or_else(|| bare.strip_prefix("horse."))
         .unwrap_or(bare);
-    format!("minecraft:{bare}")
+    // (Older games spell them `maxHealth`.)
+    let mut out = String::from("minecraft:");
+    for c in bare.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
 }
 
 pub(crate) fn attribute_down(name: &str) -> Option<String> {
-    let bare = strip_ns(name);
+    let name = attribute_up(name);
+    let bare = strip_ns(&name);
     if GENERIC_ATTRIBUTES.contains(&bare) {
         Some(format!("generic.{bare}"))
     } else if bare == "spawn_reinforcements" {

@@ -177,6 +177,9 @@ struct FixedView {
     lift: f32,
 }
 
+/// A handle of the game rule box being edited: see `MapView::rule_handles`.
+type RuleHandle = (Option<(usize, bool)>, Pos2, Vec2, Vec2);
+
 pub struct MapView {
     pub task: Task,
     /// The saved options this map last took or gave.
@@ -242,6 +245,22 @@ pub struct MapView {
     /// chunks it covers. `box_anchor` is the first corner while the second is being chosen.
     pub box_mode: bool,
     pub sel_box: Option<([i32; 3], [i32; 3])>,
+    /// Boxes drawn over the world with their names: the game rules' areas.
+    pub rule_boxes: Vec<([i32; 3], [i32; 3], Color32, String)>,
+    /// Game rule boxes are being edited: clicks and drags are theirs, and the block and chunk
+    /// selection is out of the way.
+    pub rules_on: bool,
+    /// The box being edited (its handles move it).
+    pub rule_pick: Option<([i32; 3], [i32; 3], Color32, String)>,
+    /// Set by a click: the box of `rule_boxes` clicked, or `None` for bare ground.
+    pub rule_clicked: Option<Option<usize>>,
+    /// Where each box was last drawn (`None`: the one being edited).
+    rule_hits: Vec<(Option<usize>, Rect)>,
+    /// The edited box's handles as last drawn: a face (axis, end) or the middle (`None`), its
+    /// place on screen and where one block along the axis (for the middle: along x, along z) goes.
+    rule_handles: Vec<RuleHandle>,
+    /// The handle being dragged, the box as it was, and where the drag began.
+    rule_drag: Option<(RuleHandle, ([i32; 3], [i32; 3]))>,
     box_anchor: Option<[i32; 3]>,
     /// The chunk borders drawn over the map (the game's F3+G).
     pub chunk_grid: bool,
@@ -685,6 +704,13 @@ impl MapView {
             can_rotate: true,
             box_mode: false,
             sel_box: None,
+            rule_boxes: Vec::new(),
+            rules_on: false,
+            rule_pick: None,
+            rule_clicked: None,
+            rule_hits: Vec::new(),
+            rule_handles: Vec::new(),
+            rule_drag: None,
             box_anchor: None,
             chunk_grid: false,
             show_details: true,
@@ -2064,13 +2090,16 @@ impl MapView {
         let turns = street_now
             && (response.dragged_by(egui::PointerButton::Secondary)
                 || (shift && response.dragged_by(egui::PointerButton::Primary)));
-        let boxing = !street_now && primary_pans && self.selectable && self.box_mode && (shift || self.marquee.is_some());
+        let boxing = !self.rules_on && !street_now && primary_pans && self.selectable && self.box_mode && (shift || self.marquee.is_some());
         // On the flat map further out, right-drag turns the map (where it may turn; else it moves it).
         let turns_flat = !street_now && self.camera.is_none() && self.can_rotate && response.dragged_by(egui::PointerButton::Secondary);
         // A face of the selection box dragged by its handle (in Box Select): that side moves,
         // a block at a time, instead of the map.
         let mut grabbing = false;
-        if self.box_mode && self.selectable && primary_pans && self.box_anchor.is_none() && self.box_floor.is_none() && self.paste.is_none() && self.brush.is_none() {
+        if self.rules_on && primary_pans && self.selectable {
+            grabbing = self.rule_drag_input(&response);
+        }
+        if !self.rules_on && self.box_mode && self.selectable && primary_pans && self.box_anchor.is_none() && self.box_floor.is_none() && self.paste.is_none() && self.brush.is_none() {
             if response.drag_started_by(egui::PointerButton::Primary) {
                 if let (Some(p), Some((lo, hi))) = (response.interact_pointer_pos(), self.sel_box) {
                     let near = self.handles.iter().filter(|h| h.2.distance(p) < 14.0).min_by(|a, b| a.2.distance(p).total_cmp(&b.2.distance(p)));
@@ -2286,6 +2315,11 @@ impl MapView {
             }
             if !frame.response.dragged() {
                 self.brush_last = None;
+            }
+        } else if self.rules_on && primary_pans && self.selectable {
+            self.marquee = None;
+            if frame.response.clicked() {
+                self.rule_click(frame.response.interact_pointer_pos());
             }
         } else if self.box_mode && primary_pans && self.selectable {
             self.box_input(ui, &frame, shift);
@@ -2533,7 +2567,7 @@ impl MapView {
 
     /// Whether the turn handle may be shown and used (not while a tool has the clicks).
     fn turn_free(&self, primary_pans: bool) -> bool {
-        self.paste.is_none() && self.brush.is_none() && self.cloud.is_none() && self.place.is_none() && !self.box_mode && self.moving.is_none() && self.pick_rider.is_none() && self.selectable && primary_pans
+        self.paste.is_none() && self.brush.is_none() && self.cloud.is_none() && self.place.is_none() && !self.box_mode && !self.rules_on && self.moving.is_none() && self.pick_rider.is_none() && self.selectable && primary_pans
     }
 
     /// Placing a block, mob or item: the block under the pointer is outlined and the thing stands
@@ -2894,6 +2928,149 @@ impl MapView {
     }
 
     /// The chunks the selection box covers become the chunks picked.
+    /// A click while editing game rule boxes: the smallest box under it, else bare ground.
+    fn rule_click(&mut self, at: Option<Pos2>) {
+        let Some(at) = at else { return };
+        if self.rule_handles.iter().any(|h| h.1.distance(at) < 14.0) {
+            return;
+        }
+        let hit = self.rule_hits.iter().filter(|h| h.1.contains(at)).min_by(|a, b| a.1.area().total_cmp(&b.1.area()));
+        match hit {
+            Some(&(None, _)) => {}
+            Some(&(Some(i), _)) => self.rule_clicked = Some(Some(i)),
+            None => self.rule_clicked = Some(None),
+        }
+    }
+
+    /// Drags the edited box by a face, or all of it (level) by its middle. True while it has the
+    /// drag.
+    fn rule_drag_input(&mut self, response: &egui::Response) -> bool {
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            if let (Some(p), Some(pick)) = (response.interact_pointer_pos(), &self.rule_pick) {
+                let near = self.rule_handles.iter().filter(|h| h.1.distance(p) < 14.0).min_by(|a, b| a.1.distance(p).total_cmp(&b.1.distance(p)));
+                if let Some(&(face, _, a, b)) = near {
+                    self.rule_drag = Some(((face, p, a, b), (pick.0, pick.1)));
+                }
+            }
+        }
+        let Some(((face, from, a, b), (mut lo, mut hi))) = self.rule_drag else { return false };
+        if let (Some(p), Some(pick)) = (response.interact_pointer_pos(), &mut self.rule_pick) {
+            let moved = p - from;
+            match face {
+                Some((axis, max)) => {
+                    let v = (moved.dot(a) / a.length_sq().max(1e-3)).round() as i32;
+                    if max {
+                        hi[axis] = (hi[axis] + v).max(lo[axis]);
+                    } else {
+                        lo[axis] = (lo[axis] + v).min(hi[axis]);
+                    }
+                }
+                None => {
+                    // The pointer's movement as so many blocks of x and of z on screen.
+                    let det = a.x * b.y - b.x * a.y;
+                    if det.abs() > 1e-3 {
+                        let x = ((moved.x * b.y - b.x * moved.y) / det).round() as i32;
+                        let z = ((a.x * moved.y - moved.x * a.y) / det).round() as i32;
+                        (lo[0], hi[0], lo[2], hi[2]) = (lo[0] + x, hi[0] + x, lo[2] + z, hi[2] + z);
+                    }
+                }
+            }
+            (pick.0, pick.1) = (lo, hi);
+        }
+        if !response.dragged() {
+            self.rule_drag = None;
+        }
+        true
+    }
+
+    /// The game rules' boxes, and the handles of the one being edited.
+    fn draw_rule_boxes(&mut self, p: &egui::Painter, frame: &MapFrame, view3d: Option<Camera>, ui: &Ui) {
+        self.rule_hits.clear();
+        self.rule_handles.clear();
+        let others = self.rule_boxes.iter().enumerate().map(|(i, b)| (Some(i), b, false));
+        let all: Vec<_> = others.chain(self.rule_pick.iter().map(|b| (None, b, true))).collect();
+        let flat = view3d.is_none() && !frame.street;
+        let project = |c: [f32; 3]| match view3d {
+            Some(cam) => cam.project(c).map(|(p, _)| p),
+            None if !frame.street => Some(frame.to_screen(vec2(c[0], c[2]))),
+            None => None,
+        };
+        let ends = |lo: [i32; 3], hi: [i32; 3]| ([lo[0] as f32, lo[1] as f32, lo[2] as f32], [hi[0] as f32 + 1.0, hi[1] as f32 + 1.0, hi[2] as f32 + 1.0]);
+        for (index, (lo, hi, color, text), picked) in all {
+            let (l, h) = ends(*lo, *hi);
+            // The one being edited stands out; the rest keep back.
+            let color = if picked || self.rule_pick.is_none() { *color } else { color.gamma_multiply(0.45) };
+            let corners: Vec<Pos2> = (0..8).filter_map(|i| project([if i & 1 == 0 { l[0] } else { h[0] }, if i & 2 == 0 { l[1] } else { h[1] }, if i & 4 == 0 { l[2] } else { h[2] }])).collect();
+            if corners.is_empty() {
+                continue;
+            }
+            let area = Rect::from_points(&corners);
+            self.rule_hits.push((index, area));
+            match view3d {
+                Some(cam) => Street::selection(p, &cam, l, h, color),
+                None if flat => {
+                    let pts = vec![area.left_top(), area.right_top(), area.right_bottom(), area.left_bottom()];
+                    if picked {
+                        p.add(egui::Shape::convex_polygon(pts.clone(), color.gamma_multiply(0.18), Stroke::NONE));
+                    }
+                    p.add(egui::Shape::closed_line(pts, Stroke::new(if picked { 3.0_f32 } else { 2.0 }, color)));
+                }
+                None => {}
+            }
+            let middle = [(l[0] + h[0]) / 2.0, (l[1] + h[1]) / 2.0, (l[2] + h[2]) / 2.0];
+            if let Some(at) = project([middle[0], h[1], middle[2]]) {
+                let at = if flat { area.center_top() + vec2(0.0, 10.0) } else { at - vec2(0.0, 10.0) };
+                let font = egui::FontId::proportional(12.0);
+                p.text(at + vec2(1.0, 1.0), Align2::CENTER_CENTER, text, font.clone(), Color32::BLACK);
+                p.text(at, Align2::CENTER_CENTER, text, font, color);
+            }
+            if !picked {
+                continue;
+            }
+            let along = |c: [f32; 3], axis: usize| {
+                let mut next = c;
+                next[axis] += 1.0;
+                project(c).zip(project(next)).map(|(a, b)| (a, b - a))
+            };
+            for axis in 0..3 {
+                for max in [false, true] {
+                    if flat && axis == 1 {
+                        continue;
+                    }
+                    let mut c = middle;
+                    c[axis] = if max { h[axis] } else { l[axis] };
+                    if let Some((at, step)) = along(c, axis) {
+                        self.rule_handles.push((Some((axis, max)), at, step, Vec2::ZERO));
+                    }
+                }
+            }
+            if let (Some((at, x)), Some((_, z))) = (along(middle, 0), along(middle, 2)) {
+                self.rule_handles.push((None, at, x, z));
+            }
+        }
+        let pointer = frame.response.hover_pos();
+        let held = self.rule_drag.map(|d| d.0.0);
+        for &(face, at, ..) in &self.rule_handles {
+            if !frame.rect.contains(at) {
+                continue;
+            }
+            let hot = held == Some(face) || pointer.is_some_and(|q| q.distance(at) < 14.0);
+            let fill = if hot { Color32::from_rgb(80, 220, 255) } else { Color32::WHITE };
+            let side = if hot { 12.0 } else { 9.0 };
+            let edge = Stroke::new(1.0_f32, Color32::from_black_alpha(160));
+            if face.is_some() {
+                let r = Rect::from_center_size(at, vec2(side, side));
+                p.rect_filled(r, 2.0, fill);
+                p.rect_stroke(r, 2.0, edge, StrokeKind::Inside);
+            } else {
+                p.circle(at, side * 0.7, fill, edge);
+            }
+            if hot {
+                ui.ctx().set_cursor_icon(if face.is_some() { egui::CursorIcon::Grab } else { egui::CursorIcon::Move });
+            }
+        }
+    }
+
     fn sync_box_chunks(&mut self) {
         self.selected.clear();
         let Some((lo, hi)) = self.sel_box else { return };
@@ -3348,7 +3525,7 @@ impl MapView {
             }
         }
         if self.selectable {
-            if let (Some(cam), Some((img, _))) = (view3d, &self.image) {
+            if let (false, Some(cam), Some((img, _))) = (self.rules_on, view3d, &self.image) {
                 let stroke = Stroke::new(2.0_f32, green);
                 // The first few picked chunks lined every 16 blocks up; the rest by their corners.
                 for (k, &(cx, cz)) in self.selected.iter().take(400).enumerate() {
@@ -3482,10 +3659,11 @@ impl MapView {
                     None => {}
                 }
             }
+            self.draw_rule_boxes(&inside, frame, view3d, ui);
             // Handles on the selection box's faces, to drag them (in Box Select, once both
             // corners are set): every face in 3D, the four sides on the flat map.
             self.handles.clear();
-            if let (true, Some((lo, hi)), None) = (self.box_mode && self.paste.is_none() && self.brush.is_none() && self.box_floor.is_none(), self.sel_box, self.box_anchor) {
+            if let (true, Some((lo, hi)), None) = (!self.rules_on && self.box_mode && self.paste.is_none() && self.brush.is_none() && self.box_floor.is_none(), self.sel_box, self.box_anchor) {
                 let (l, h) = ([lo[0] as f32, lo[1] as f32, lo[2] as f32], [hi[0] as f32 + 1.0, hi[1] as f32 + 1.0, hi[2] as f32 + 1.0]);
                 let mid = [(l[0] + h[0]) / 2.0, (l[1] + h[1]) / 2.0, (l[2] + h[2]) / 2.0];
                 for axis in 0..3 {
@@ -3519,7 +3697,7 @@ impl MapView {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                 }
             }
-            if let Some((lo, hi)) = self.sel_box {
+            if let Some((lo, hi)) = self.sel_box.filter(|_| !self.rules_on) {
                 let color = Color32::from_rgb(255, 255, 255);
                 let (l3, h3) = ([lo[0] as f32, lo[1] as f32, lo[2] as f32], [hi[0] as f32 + 1.0, hi[1] as f32 + 1.0, hi[2] as f32 + 1.0]);
                 match view3d {
@@ -3533,7 +3711,7 @@ impl MapView {
                 }
             }
         }
-        if self.selectable && view3d.is_none() && !frame.street {
+        if self.selectable && !self.rules_on && view3d.is_none() && !frame.street {
             for &(cx, cz) in &self.selected {
                 let (x0, z0) = (cx as f32 * 16.0, cz as f32 * 16.0);
                 let pts = square(x0, z0, x0 + 16.0, z0 + 16.0);
@@ -3701,7 +3879,7 @@ impl MapView {
             let wall = if to_gpu { Stroke::new(2.0_f32, crate::gpu_world::INVERT_LINE) } else { Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(0x14, 0x18, 0x1C, 220)) };
             // (Not while a box is being made or a face of it dragged: the box is what matters.)
             // (The highlight can be hidden in Top-down and 3D; the flat map always has it.)
-            let show_chunk = (self.chunk_highlight || self.camera.is_none()) && self.box_anchor.is_none() && self.box_floor.is_none() && self.box_drag.is_none();
+            let show_chunk = !self.rules_on && (self.chunk_highlight || self.camera.is_none()) && self.box_anchor.is_none() && self.box_floor.is_none() && self.box_drag.is_none();
             let _pointer = if frame.street {
                 if let (true, Some(cam), Some((img, _))) = (show_chunk, self.camera, &self.image) {
                     let stroke = wall;

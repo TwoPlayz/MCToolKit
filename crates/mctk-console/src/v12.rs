@@ -206,6 +206,19 @@ impl ChunkV12 {
         })
     }
 
+    /// Replaces the light with arrays of the `Level` tree's layout ([`console_block_index`] order).
+    pub fn set_light(&mut self, sky: &[u8], block: &[u8]) {
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 0..256 {
+                    let (c, t) = (cell(x, y, z), console_block_index(x, y, z));
+                    set_nibble(&mut self.sky_light, c, nibble(sky, t));
+                    set_nibble(&mut self.block_light, c, nibble(block, t));
+                }
+            }
+        }
+    }
+
     /// Encodes the chunk the way the real converter does (byte for byte on the chunks checked).
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
         if self.blocks.len() != CELLS || self.liquid.len() != CELLS {
@@ -559,6 +572,12 @@ fn encode_section(s: usize, blocks: &[u16], liquid: &[u16]) -> Option<Vec<u8>> {
 
 // --- light ------------------------------------------------------------------------------------
 
+/// Light is stored as two halves of the world (y 0 - 127, then 128 - 255), each a table of its 128
+/// layers; a stored layer holds one nibble per column (`x * 16 + z`, the even one in the low bits).
+fn light_cell(half: usize, layer: usize, column: usize) -> usize {
+    cell(column / 16, half * 128 + layer, column % 16)
+}
+
 fn read_light(r: &mut Reader, out: &mut [u8]) -> Result<(), Error> {
     for half in 0..2 {
         let count = r.u32()? as usize;
@@ -573,9 +592,8 @@ fn read_light(r: &mut Reader, out: &mut [u8]) -> Result<(), Error> {
             };
             for s in 0..128 {
                 let (lo, hi) = tile.map_or((15, 15), |t| (t[s] & 15, t[s] >> 4));
-                let base = cell(half * 8 + s / 16, 0, s % 16);
-                set_nibble(out, base + e, lo);
-                set_nibble(out, base + e + 128, hi);
+                set_nibble(out, light_cell(half, e, 2 * s), lo);
+                set_nibble(out, light_cell(half, e, 2 * s + 1), hi);
             }
         }
     }
@@ -589,10 +607,7 @@ fn write_light(light: &[u8], sky: bool, out: &mut Vec<u8>) {
         let mut count = 0u8;
         for (e, entry) in table.iter_mut().enumerate() {
             let tile: Vec<u8> = (0..128)
-                .map(|s| {
-                    let base = cell(half * 8 + s / 16, 0, s % 16);
-                    nibble(light, base + e) | (nibble(light, base + e + 128) << 4)
-                })
+                .map(|s| nibble(light, light_cell(half, e, 2 * s)) | (nibble(light, light_cell(half, e, 2 * s + 1)) << 4))
                 .collect();
             let zero = tile.iter().all(|b| *b == 0);
             let full = tile.iter().all(|b| *b == 0xff);

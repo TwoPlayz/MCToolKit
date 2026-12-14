@@ -409,6 +409,8 @@ pub struct Workspace {
     /// Records or entries were removed and the database or archive must be rewritten on save.
     db_dirty: bool,
     console_dirty: bool,
+    /// The game rules' boxes in the World Explorer.
+    pub grf_boxes: crate::grf_boxes::State,
     /// What the last file operation did, for the status line.
     pub file_note: String,
     backed_up: HashSet<PathBuf>,
@@ -469,7 +471,7 @@ fn unused_name(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
     unreachable!()
 }
 
-fn zip_dir(src: &Path, zip_path: &Path) -> std::io::Result<()> {
+pub(crate) fn zip_dir(src: &Path, zip_path: &Path) -> std::io::Result<()> {
     let mut z = zip::ZipWriter::new(std::fs::File::create(zip_path)?);
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
@@ -533,7 +535,7 @@ impl Workspace {
             show_explorer: false,
             world_changed: false,
             optimize_on_save: false,
-            expanded: HashSet::from(["level".to_string()]),
+            expanded: HashSet::from(["level".to_string(), "grf".to_string()]),
             selected_file: None,
             file_clip: None,
             selected_files: Vec::new(),
@@ -561,6 +563,7 @@ impl Workspace {
             batch_open: false,
             db_dirty: false,
             console_dirty: false,
+            grf_boxes: Default::default(),
             file_note: String::new(),
             peeked: None,
             backed_up: HashSet::new(),
@@ -654,6 +657,7 @@ impl Workspace {
             batch_open: false,
             db_dirty: false,
             console_dirty: false,
+            grf_boxes: Default::default(),
             file_note: String::new(),
             peeked: None,
             backed_up: HashSet::new(),
@@ -664,8 +668,47 @@ impl Workspace {
         self.expanded.contains("single")
     }
 
+    /// Puts `data` in the console save as the game rules file `name` (a new one when `name` is
+    /// `None`) and opens it, unsaved: Save writes the save.
+    pub fn put_grf(&mut self, name: Option<String>, data: Vec<u8>) -> Result<(), String> {
+        // A world's own rules are laid out as the game writes them.
+        let data = if name.as_deref().is_none_or(|n| n.ends_with("requiredGameRules.grf")) {
+            mctk_console::grf_for_world(&data, None).map_err(|e| e.to_string())?
+        } else {
+            data
+        };
+        let (format, root) = nbt_view::load(&data)?;
+        let save = self.console.as_mut().ok_or("save not loaded")?;
+        let name = name.unwrap_or_else(|| {
+            // The name the game looks for, else the first free one like it.
+            (1..)
+                .map(|i| if i == 1 { "requiredGameRules.grf".to_string() } else { format!("GameRules{i}.grf") })
+                .find(|n| save.archive.get(n).is_none())
+                .unwrap_or_default()
+        });
+        let newest = save.archive.entries.iter().map(|e| e.timestamp).max().unwrap_or(0);
+        match save.archive.entries.iter_mut().find(|e| e.name == name) {
+            Some(e) => e.data = data,
+            None => save.archive.entries.push(mctk_console::ArchiveEntry::new(name.clone(), data, newest)),
+        }
+        self.console_dirty = true;
+        let source = DocSource::ConsoleEntry(name);
+        self.open_doc(source.clone())?;
+        if let Some(d) = self.docs.iter_mut().find(|d| d.source == source) {
+            d.format = Some(format);
+            d.tree = NbtTree::new(root);
+            d.tree.mark_unsaved();
+        }
+        Ok(())
+    }
+
     /// Adds a document for a file that does not exist yet ("New NBT File").
     pub fn push_new_doc(&mut self, path: PathBuf, tree: NbtTree) {
+        let format = if is_grf_name(&path.to_string_lossy()) {
+            Format::Grf(mctk_console::GrfPacking::new(mctk_console::Platform::Ps3))
+        } else {
+            Format::Java(Compression::Gzip)
+        };
         self.docs.push(Doc {
             uid: next_uid(),
             title: path
@@ -674,7 +717,7 @@ impl Workspace {
                 .to_string_lossy()
                 .to_string(),
             source: DocSource::File(path),
-            format: Some(Format::Java(Compression::Gzip)),
+            format: Some(format),
             tree,
             styled: None,
             seen: (0, 0.0),
@@ -1347,6 +1390,10 @@ impl Workspace {
             DocSource::ConsoleEntry(name) => {
                 let s = self.console.as_ref().ok_or("save not loaded")?;
                 let e = s.archive.get(name).ok_or("file not in the save")?;
+                if mctk_console::is_grf(&e.data) {
+                    let (f, root) = nbt_view::load(&e.data)?;
+                    return Ok((name.rsplit('/').next().unwrap_or(name).to_string(), Some(f), root, false));
+                }
                 let (c, raw) = mctk_nbt::decompress(&e.data).map_err(|e| e.to_string())?;
                 let root = mctk_nbt::from_bytes(&raw, Flavor::Java)
                     .map_err(|e| not_nbt(name, &e.to_string()))?;
@@ -2189,9 +2236,12 @@ impl Workspace {
         // (A working copy is written back to the original with it.)
         self.world_changed |= optimize;
         let mut console_changed = std::mem::take(&mut self.console_dirty);
+        let edit_count = if only.is_none() { self.map.edits.read().map_or(0, |l| l.chunks().len()) } else { 0 };
         // The World Explorer's edits (with the whole world only).
         let (edited, edit_db, edit_console, edit_deleted) = if only.is_none() { self.save_edits(now)? } else { Default::default() };
         let had_edits = !edited.is_empty() || edit_db || edit_console;
+        // (How many chunks those edits were, in every dimension.)
+        let edited_chunks = if had_edits { edit_count } else { 0 };
         bedrock_db_changed |= edit_db;
         console_changed |= edit_console;
         let changed_world = self.world_changed || bedrock_db_changed || console_changed || had_edits;
@@ -2268,11 +2318,11 @@ impl Workspace {
                     bedrock_db_changed = true;
                 }
                 DocSource::ConsoleEntry(name) => {
-                    let Some(Format::Java(c)) = format else {
-                        continue;
+                    let data = match format {
+                        Some(Format::Java(c)) => nbt_view::compress(c, mctk_nbt::to_bytes(&root, Flavor::Java).map_err(|e| e.to_string())?)?,
+                        Some(f @ Format::Grf(_)) => nbt_view::encode(f, &root)?,
+                        _ => continue,
                     };
-                    let raw = mctk_nbt::to_bytes(&root, Flavor::Java).map_err(|e| e.to_string())?;
-                    let data = nbt_view::compress(c, raw)?;
                     let s = self.console.as_mut().ok_or("save not loaded")?;
                     if let Some(e) = s.archive.entries.iter_mut().find(|e| e.name == name) {
                         e.data = data;
@@ -2343,6 +2393,9 @@ impl Workspace {
                     .map_err(|e| e.to_string())?;
             }
             std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
+            if self.is_ps3() {
+                crate::ps3_save::resign_after_change(&target)?;
+            }
         }
         if self.copied && (written > 0 || self.world_changed) {
             self.sync_back()?;
@@ -2371,7 +2424,13 @@ impl Workspace {
         let mut msg = if written == 0 && !changed_world && !optimize {
             "Nothing to save".to_string()
         } else {
-            format!("Saved {written} file(s)")
+            // Chunks edited in the World Explorer are not documents, and are counted apart.
+            let parts: Vec<String> = [(written, "file"), (edited_chunks, "chunk")]
+                .into_iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, what)| format!("{n} {what}{}", if n == 1 { "" } else { "s" }))
+                .collect();
+            if parts.is_empty() { "Saved your changes".to_string() } else { format!("Saved {}", parts.join(" and ")) }
         };
         if optimize {
             let after = dir_size(&self.path.join("db"));
@@ -2379,6 +2438,71 @@ impl Workspace {
             msg = if written == 0 && !had_edits { format!("Optimized the database ({sizes})") } else { format!("{msg}; the database optimized ({sizes})") };
         }
         Ok(msg)
+    }
+
+    /// Whether this is an Xbox 360 world, which can also be saved into a `.bin` package.
+    pub fn is_xbox360(&self) -> bool {
+        self.console.as_ref().is_some_and(|s| s.platform == mctk_console::Platform::Xbox360)
+    }
+
+    pub fn is_ps3(&self) -> bool {
+        self.console.as_ref().is_some_and(|s| s.platform == mctk_console::Platform::Ps3)
+    }
+
+    /// Whether saving this world asks what to save it as.
+    pub fn asks_how_to_save(&self) -> bool {
+        self.is_xbox360() || self.is_ps3() || self.bedrock.is_some()
+    }
+
+    /// The file a console world was read from (a PS3 `GAMEDATA`).
+    pub fn console_file(&self) -> Option<PathBuf> {
+        self.console.as_ref().map(|s| s.source.clone())
+    }
+
+    /// Renames a Bedrock world (in an open `level.dat` too, or its tab would bring the old name back).
+    pub fn rename_bedrock(&mut self, name: &str) -> Result<(), String> {
+        let source = DocSource::File(self.path.join("level.dat"));
+        let open = self.docs.iter().position(|d| matches!(&d.source, DocSource::File(p) if *p == self.path.join("level.dat")));
+        let was = (self.active, self.show_explorer);
+        let i = match open {
+            Some(i) => i,
+            None => {
+                self.open_doc(source)?;
+                self.docs.len().checked_sub(1).ok_or("level.dat did not open")?
+            }
+        };
+        let root = &mut self.docs[i].tree.root;
+        if root.tag.get("LevelName").and_then(Tag::as_str) != Some(name) {
+            if let Some(c) = root.tag.as_compound_mut() {
+                c.insert("LevelName".into(), Tag::String(name.into()));
+            }
+            self.docs[i].tree.mark_unsaved();
+            std::fs::write(self.path.join("levelname.txt"), name).map_err(|e| e.to_string())?;
+            self.world_changed = true;
+            self.name = name.to_string();
+        }
+        self.save_doc(i)?;
+        if open.is_none() {
+            self.close_doc(i);
+            (self.active, self.show_explorer) = was;
+        }
+        Ok(())
+    }
+
+    /// The package this world's `savegame.dat` came out of.
+    pub fn package(&self) -> Option<PathBuf> {
+        mctk_console::package_of(&self.original)
+    }
+
+    /// Puts the saved `savegame.dat` into the `.bin` at `package` (made if there is none), signed with the
+    /// keyvault when there is one.
+    pub fn pack_into(&self, package: &Path, details: &mctk_console::PackageDetails, keyvault: Option<&[u8]>) -> Result<(), String> {
+        let save = self.console.as_ref().ok_or("save not loaded")?;
+        let bytes = std::fs::read(&save.source).map_err(|e| e.to_string())?;
+        // The keyvault is read first: a bad one must leave the package as it was.
+        let keys = keyvault.map(|b| mctk_console::KeyVault::parse(b).map_err(|e| e.to_string())).transpose()?;
+        let picture = self.original.parent().and_then(|p| std::fs::read(p.join("icon.png")).ok());
+        mctk_console::write_package(package, &bytes, details, picture.as_deref(), keys.as_ref()).map_err(|e| e.to_string())
     }
 
     /// Writes the working copy over the original, keeping a backup of the original.
@@ -2450,4 +2574,9 @@ pub struct FileMarquee {
     pub base: Vec<PathBuf>,
     pub base_entries: Vec<DocSource>,
     pub active: bool,
+}
+
+/// Whether a file's name says it is a game rules file.
+pub(crate) fn is_grf_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".grf")
 }

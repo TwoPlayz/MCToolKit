@@ -91,6 +91,28 @@ fn parse_state(s: &str) -> BlockState {
     state
 }
 
+/// How well a legacy entry's state `have` stands for the wanted one (higher is better), when none
+/// is exactly it. For most blocks that is the number of properties they agree on. The old mushroom
+/// blocks only have a few of the 64 face patterns, and there a cap face turned into pores is far
+/// more visible than a pore face turned into cap (mostly hidden inside the mushroom).
+pub fn state_score(want: &BlockState, have: &BlockState) -> i32 {
+    let mushroom = want.name.ends_with("_mushroom_block") || want.name == "minecraft:mushroom_stem";
+    have.properties
+        .iter()
+        .map(|(k, v)| match (want.properties.get(k), mushroom) {
+            (Some(w), false) => i32::from(w == v),
+            (Some(w), true) if w != v => {
+                if w == "true" {
+                    -10
+                } else {
+                    -1
+                }
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
 /// The legacy tables, parsed on first use.
 pub fn legacy() -> &'static Legacy {
     static L: OnceLock<Legacy> = OnceLock::new();
@@ -230,8 +252,10 @@ impl Legacy {
             return Some(*found);
         }
         let candidates = self.by_name.get(&state.name)?;
-        let score = |s: &BlockState| s.properties.iter().filter(|(k, v)| state.properties.get(*k) == Some(*v)).count();
-        candidates.iter().max_by_key(|(s, id, data)| (score(s), std::cmp::Reverse((*id, *data)))).map(|(_, id, data)| (*id, *data))
+        candidates
+            .iter()
+            .max_by_key(|(s, id, data)| (state_score(state, s), std::cmp::Reverse((*id, *data))))
+            .map(|(_, id, data)| (*id, *data))
     }
 
     /// The numeric id and damage value of a current item name (the lowest damage that makes it).

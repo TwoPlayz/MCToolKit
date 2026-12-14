@@ -30,6 +30,8 @@ pub enum Format {
     Java(Compression),
     /// Little-endian; `Some(version)` with Bedrock's 8-byte `level.dat` header.
     Bedrock(Option<u32>),
+    /// A console game rules file (.grf), shown as tags.
+    Grf(mctk_console::GrfPacking),
 }
 
 thread_local! {
@@ -101,6 +103,10 @@ pub(crate) fn clipboard_stack() -> Option<Compound> {
 }
 
 pub fn load(bytes: &[u8]) -> Result<(Format, NamedTag), String> {
+    if mctk_console::is_grf(bytes) {
+        let (packing, root) = mctk_console::grf_read(bytes).map_err(|e| e.to_string())?;
+        return Ok((Format::Grf(packing), root));
+    }
     if bytes.len() > 9 {
         let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
         if len == bytes.len() - 8 && bytes[8] == 0x0a {
@@ -121,6 +127,7 @@ pub fn load(bytes: &[u8]) -> Result<(Format, NamedTag), String> {
 
 pub fn encode(format: Format, root: &NamedTag) -> Result<Vec<u8>, String> {
     match format {
+        Format::Grf(packing) => mctk_console::grf_write(packing, root).map_err(|e| e.to_string()),
         Format::Java(c) => {
             let raw = mctk_nbt::to_bytes(root, Flavor::Java).map_err(|e| e.to_string())?;
             compress(c, raw)
@@ -459,6 +466,7 @@ enum Action {
     EditMob(TagPath, crate::mob_edit::MobEdit),
     /// Open the trades screen on the villager at this path.
     OpenTrades(TagPath),
+    OpenGrf,
     /// Change an item stack's attributes or adventure-mode blocks (see item_edit).
     EditItem(TagPath, crate::item_edit::ItemEdit),
     /// Put a new item stack at the end of the list at this path.
@@ -1121,6 +1129,10 @@ pub struct NbtTree {
     inventory_partner: Option<TagPath>,
     /// The villager (its path) whose trades screen is open.
     trades: Option<TagPath>,
+    /// The items are a console game's, named by number (the game rules editor's inventory).
+    numbered_items: bool,
+    /// The game rules editor, while it is open (see `grf_view`).
+    grf: Option<crate::grf_view::State>,
     /// The large chests' halves (see RowCtx::chests), and the tree generation they were found for.
     chests: (Option<u64>, HashMap<TagPath, (bool, usize)>),
     /// The document read as a Java chunk (for its block states), and the generation it was read at.
@@ -1352,6 +1364,8 @@ impl NbtTree {
             inventory_partner: None,
             chests: (None, HashMap::new()),
             trades: None,
+            grf: None,
+            numbered_items: false,
             decoded: RefCell::new(None),
             open_map_request: None,
             edit_note: String::new(),
@@ -1628,6 +1642,22 @@ impl NbtTree {
     }
 
     /// A document that has never been written (a new file): changed until it is saved.
+    /// Puts `tag` in place of the whole tree as an undo step; `merge` adds it to the last one
+    /// (a drag).
+    pub(crate) fn replace_tag(&mut self, tag: Tag, merge: bool) {
+        if self.read_only || tag == self.root.tag {
+            return;
+        }
+        if merge && self.dirty {
+            self.root.tag = tag;
+            self.generation += 1;
+        } else {
+            let before = self.snap();
+            self.root.tag = tag;
+            self.push_undo(before);
+        }
+    }
+
     pub fn mark_unsaved(&mut self) {
         self.dirty = true;
         self.clean = None;
@@ -2439,6 +2469,12 @@ impl NbtTree {
         actions: &mut Vec<Action>,
     ) {
         let root = path.is_empty();
+        if root && crate::grf_view::is_grf(tag) {
+            if ctx_menu::item(ui, Icon::Level, "Edit GRF", "", true) {
+                actions.push(Action::OpenGrf);
+            }
+            ctx_menu::separator(ui);
+        }
         if several && !root {
             // Several tags selected: only what applies to all of them.
             let mut item = |ui: &mut Ui, icon: Icon, text: &str, hint: &str, a: Action| {
@@ -3405,6 +3441,10 @@ impl NbtTree {
                 }
                 return self.apply(Action::SetValues(vec![(path, Tag::Compound(c))], edit.note()));
             }
+            Action::OpenGrf => {
+                self.open_grf_editor(None);
+                return;
+            }
             Action::OpenTrades(path) => {
                 self.trades = Some(path);
                 return;
@@ -3810,6 +3850,51 @@ impl NbtTree {
         }
         self.apply(Action::OpenInventory(vec![Seg::Key("Inventory".into())]));
         true
+    }
+
+    /// Opens the game rules editor over the tags; false when they are not a `.grf` file's.
+    /// Opens the inventory screen on this document's `Inventory` as a part of another screen:
+    /// items named by number, and no bar of its own.
+    pub(crate) fn open_items_only(&mut self) {
+        self.numbered_items = true;
+        let state = crate::inventory::State::bare();
+        self.inventory = Some((vec![Seg::Key("Inventory".into())], state));
+    }
+
+    pub fn open_grf_editor(&mut self, file: Option<std::path::PathBuf>) -> bool {
+        if !crate::grf_view::is_grf(&self.root.tag) {
+            return false;
+        }
+        self.hex = None;
+        self.grf = Some(crate::grf_view::State::new(file));
+        true
+    }
+
+    /// Draws the game rules editor and keeps what it changes as undo steps: a drag, or the
+    /// typing in one box, is one step.
+    fn grf_screen(&mut self, ui: &mut Ui) {
+        let Some(mut state) = self.grf.take() else { return };
+        let mut tag = self.root.tag.clone();
+        let title = self.root.tag.get("Compression").and_then(Tag::as_str).unwrap_or("").to_string();
+        let open = crate::grf_view::show(ui, &mut tag, &mut state, &title) && crate::grf_view::is_grf(&tag);
+        let group = if ui.input(|i| i.pointer.any_down()) { Some(Id::new("grf-drag")) } else { ui.memory(|m| m.focused()) };
+        self.typing = ui.ctx().wants_keyboard_input();
+        if tag != self.root.tag && !self.read_only {
+            if group.is_some() && group == state.group && self.dirty {
+                self.root.tag = tag;
+                self.generation += 1;
+            } else {
+                let before = self.snap();
+                self.root.tag = tag;
+                self.push_undo(before);
+            }
+            state.group = group;
+        } else if group.is_none() {
+            state.group = None;
+        }
+        if open {
+            self.grf = Some(state);
+        }
     }
 
     pub fn open_map_editor(&mut self) -> bool {
@@ -4257,7 +4342,7 @@ impl NbtTree {
     }
 
     /// Draws the inventory screen, if one is open, and applies what the user does in it.
-    fn inventory_screen(&mut self, ui: &mut Ui) {
+    pub(crate) fn inventory_screen(&mut self, ui: &mut Ui) {
         let Some((list, mut state)) = self.inventory.take() else { return };
         let slots = self.inventory_slots(&list);
         let name = match list.last() {
@@ -4269,7 +4354,7 @@ impl NbtTree {
         } else {
             self.container_kind(&list)
         };
-        let numeric = matches!(get_ref(&self.root.tag, &list), Some(Tag::List(l)) if l.iter().any(|t| matches!(t.get("id"), Some(Tag::Short(_) | Tag::Int(_)))));
+        let numeric = self.numbered_items || matches!(get_ref(&self.root.tag, &list), Some(Tag::List(l)) if l.iter().any(|t| matches!(t.get("id"), Some(Tag::Short(_) | Tag::Int(_)))));
         let _ = name;
         let (edits, open) = crate::inventory::show(ui, &mut state, &slots, kind.title(), kind, numeric, self.root.tag.get("DataVersion").and_then(Tag::as_i64));
         for edit in edits {
@@ -4451,6 +4536,18 @@ impl NbtTree {
     /// this version when there are none): a number for an id in console and old worlds, `count`
     /// as an int from 1.20.5 on, `Count` as a byte before.
     fn new_stack(&mut self, list: &TagPath, slot: i8, id: &str) -> Option<Compound> {
+        if self.numbered_items {
+            let Some((n, damage)) = mctk_mapping::legacy::legacy().numeric_item(id) else {
+                self.status = "That item has no number in this kind of world".into();
+                return None;
+            };
+            let mut c = Compound::new();
+            c.insert("id".into(), Tag::Short(n as i16));
+            c.insert("Damage".into(), Tag::Short(damage as i16));
+            c.insert("Count".into(), Tag::Byte(1));
+            c.insert("Slot".into(), Tag::Byte(slot));
+            return Some(c);
+        }
         let Some(Tag::List(l)) = get_ref(&self.root.tag, list) else { return None };
         let existing = l.iter().filter_map(Tag::as_compound);
         if existing.clone().any(is_bedrock_item) {
@@ -4607,6 +4704,10 @@ impl NbtTree {
         }
         if self.trades.is_some() {
             self.trades_screen(ui);
+            return;
+        }
+        if self.grf.is_some() {
+            self.grf_screen(ui);
             return;
         }
         if self.rename.is_none() && ui.input_mut(|i| crate::keys::consume(i, crate::keys::Cmd::Find)) {
