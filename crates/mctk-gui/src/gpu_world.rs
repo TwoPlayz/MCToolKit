@@ -1085,7 +1085,13 @@ fn info_of(id: u16) -> Info {
         i.solid &= b.full;
         let props = world::block_props(id);
         let has = |kv: &str| props.as_deref().is_some_and(|p| p.split(',').any(|x| x == kv));
-        i.wet = has("waterlogged=true");
+        // Corals are waterlogged unless they say otherwise (a default a saved state leaves out).
+        let coral_plant = base.ends_with("_coral") || base.ends_with("_coral_fan") || base.ends_with("_coral_wall_fan");
+        i.wet = has("waterlogged=true") || (coral_plant && !has("waterlogged=false"));
+        // A block that fills its cell has no room for water in it.
+        if i.solid {
+            i.wet = false;
+        }
         i.dims |= i.wet;
         // Lit or not, by its state (furnaces, lamps, campfires, candles...).
         if has("lit=false") {

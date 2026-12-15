@@ -849,8 +849,16 @@ fn state_at(t: &LegacyTables, at: Cells, x: i32, y: i32, z: i32) -> BlockState {
                 PANES.contains(&n) || id == 139 && (n == 139 || FENCE_GATES.contains(&n)) || SOLID.contains(&n)
             };
             if st.properties.contains_key(face) {
-                st.properties.insert(face.into(), connects.to_string());
+                // A wall's sides are `low` or `none` (not true/false as a fence's are).
+                let value = if id == 139 { if connects { "low" } else { "none" }.to_string() } else { connects.to_string() };
+                st.properties.insert(face.into(), value);
             }
+        }
+        if id == 139 {
+            // The post is left out only where the wall runs straight.
+            let sides: Vec<bool> = ["north", "east", "south", "west"].iter().map(|f| prop(&st, f) == "low").collect();
+            let straight = matches!(sides.as_slice(), [true, false, true, false] | [false, true, false, true]);
+            st.properties.insert("up".into(), (!straight).to_string());
         }
     } else if id == 55 {
         // Which sides the dust runs to: onto a neighbouring source or wire, up a block, or down.
@@ -1079,7 +1087,9 @@ pub(crate) fn chunk(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Registry, n
                         let wet = value & mctk_console::V12_IN_WATER != 0;
                         if (value & !mctk_console::V12_IN_WATER) >> 4 <= 255 && (value >> 4) != 257 {
                             // an ordinary block that sits in water: the block, waterlogged
-                            if wet && id != 0 && reg.blocks.get(&st.name).is_some_and(|b| b.properties.contains_key("waterlogged")) {
+                            // (A double slab fills its block: there is no room for the water.)
+                            let double = st.properties.get("type").is_some_and(|t| t == "double");
+                            if wet && id != 0 && !double && reg.blocks.get(&st.name).is_some_and(|b| b.properties.contains_key("waterlogged")) {
                                 st.properties.insert("waterlogged".into(), "true".into());
                             }
                         } else if let Some(s) = crate::console_out::state_from_extended(value, reg) {
