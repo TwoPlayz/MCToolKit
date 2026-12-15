@@ -3501,7 +3501,8 @@ impl Res {
     }
 }
 
-/// What the last frame's drawing did, for the timing readout (F3 in the 3D view).
+/// What the last frame's drawing did, for the timing readout (F3 in the 3D view of a developer build).
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub struct Stats {
     /// Chunks on the GPU, of those in view, and the low-detail tiles drawn.
     pub chunks: std::sync::atomic::AtomicU32,

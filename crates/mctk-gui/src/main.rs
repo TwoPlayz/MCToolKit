@@ -195,7 +195,15 @@ impl App {
         // World Explorer, and MCTK_DEV_MAP places its map (see `MapView::dev_preset`).
         if let Ok(path) = std::env::var("MCTK_DEV_OPEN") {
             app.page = Some(Page::Editor);
-            app.editor.open_world(std::path::Path::new(&path), world_picker::UiEdition::Java, &app.settings);
+            // MCTK_DEV_EDITION=xbox|ps3|wiiu|bedrock: the world is of that edition (Java when not set).
+            let edition = match std::env::var("MCTK_DEV_EDITION").as_deref() {
+                Ok("xbox") => world_picker::UiEdition::Xbox360,
+                Ok("ps3") => world_picker::UiEdition::Ps3,
+                Ok("wiiu") => world_picker::UiEdition::WiiU,
+                Ok("bedrock") => world_picker::UiEdition::Bedrock,
+                _ => world_picker::UiEdition::Java,
+            };
+            app.editor.open_world(std::path::Path::new(&path), edition, &app.settings);
             app.editor.dev_show_explorer(std::env::var("MCTK_DEV_MAP").ok().as_deref());
             // MCTK_DEV_QUIT: the "Save changes before closing?" question up (as on closing).
             app.confirm_quit = std::env::var("MCTK_DEV_QUIT").is_ok() && !app.unsaved_worlds().is_empty();

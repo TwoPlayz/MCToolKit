@@ -430,8 +430,11 @@ pub struct MapView {
     /// there at the end (the movement itself is read raw, so the pointer cannot leave the view).
     look_from: Option<egui::Pos2>,
     /// The timing readout (F3 in the 3D view): on, the frame time as an average, and what the last world update took.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     perf_on: std::cell::Cell<bool>,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     perf_dt: std::cell::Cell<f32>,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     perf_update_ms: f32,
 }
 
@@ -957,8 +960,9 @@ impl MapView {
     }
 
     /// How far the flat map and the Top-down view are turned (north-up where they may not turn).
-    /// The timing readout in the corner of the 3D view (F3): frames a second, where a frame's time goes and
-    /// what the drawing was handed.
+    /// Developer builds: the timing readout in the corner of the 3D view (F3): frames a second, where a frame's time
+    /// goes and what the drawing was handed. Once a second the same numbers are added to mctk-perf.log in the temp folder.
+    #[cfg(debug_assertions)]
     fn perf_draw(&self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect) {
         use std::sync::atomic::Ordering::Relaxed;
         if ctx.input(|i| i.key_pressed(egui::Key::F3)) {
@@ -985,6 +989,17 @@ impl MapView {
             s.draws.load(Relaxed),
             s.indices.load(Relaxed) as f32 / 3.0e6,
         );
+        thread_local! {
+            static LAST_LOG: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+        }
+        if LAST_LOG.with(|l| l.get()).is_none_or(|t| t.elapsed().as_secs_f32() >= 1.0) {
+            LAST_LOG.with(|l| l.set(Some(Instant::now())));
+            let line = format!("{}\n", text.replace('\n', " | "));
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("mctk-perf.log")) {
+                use std::io::Write;
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
         let galley = painter.layout(text, theme::regular(13.0), Color32::WHITE, 400.0);
         let at = rect.left_top() + vec2(10.0, 10.0);
         painter.rect_filled(Rect::from_min_size(at - vec2(6.0, 4.0), galley.size() + vec2(12.0, 8.0)), 4.0, Color32::from_black_alpha(170));
@@ -1887,6 +1902,7 @@ impl MapView {
                     }
                     None => self.street.draw(&ctx, &clip, img, &cam),
                 }
+                #[cfg(debug_assertions)]
                 self.perf_draw(&ctx, &clip, rect);
             } else {
             let frame = MapFrame {
@@ -2064,6 +2080,7 @@ impl MapView {
                     }
                     None => self.street.draw(&ctx, &clip, img, &cam),
                 }
+                #[cfg(debug_assertions)]
                 self.perf_draw(&ctx, &clip, rect);
                 // Crossing into (or out of) the Top-down view, the flat picture fades over it.
                 if self.fade_3d < 1.0 {
@@ -2241,10 +2258,12 @@ impl MapView {
                 || response.dragged_by(egui::PointerButton::Middle)
                 || (!street_now && response.dragged_by(egui::PointerButton::Secondary)));
         let mut delta = response.drag_delta();
-        // Looking around: the pointer's raw movement turns the camera and the pointer is held at the middle
+        // Looking around, or dragging to move in 3D: the pointer's raw movement turns the camera and the pointer is held at the middle
         // of the view, so a long drag never runs it out of the view (or the window). It goes back where it
         // was when the look ends. (Without raw movement, the drag as egui reports it.)
-        if turns {
+        let holds = turns || (pans && street_now);
+        if holds {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
             let raw: Vec2 = ctx.input(|i| i.events.iter().filter_map(|e| if let egui::Event::MouseMoved(d) = e { Some(*d) } else { None }).fold(Vec2::ZERO, |a, b| a + b));
             if self.look_from.is_none() {
                 self.look_from = ctx.input(|i| i.pointer.latest_pos()).or(Some(rect.center()));
