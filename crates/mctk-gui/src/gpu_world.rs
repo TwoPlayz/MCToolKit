@@ -3682,15 +3682,18 @@ impl egui_wgpu::CallbackTrait for Paint {
         let began = std::time::Instant::now();
         let Some(res) = resources.get::<Res>() else { return };
         let (mut draws, mut indices) = (0u32, 0u64);
-        let seen: Vec<&GpuChunk> = res
+        // Nearest first: what is in front hides what is behind it from the GPU before it is shaded,
+        // and the water, drawn farthest first, blends in the right order.
+        let mut seen: Vec<(f32, &GpuChunk)> = res
             .chunks
             .iter()
             .filter(|((cx, cz), g)| in_view(&self.view_proj, [(*cx * 16) as f32, g.lo, (*cz * 16) as f32], [(*cx * 16 + 16) as f32, g.hi, (*cz * 16 + 16) as f32]))
-            .map(|(_, g)| g)
+            .map(|((cx, cz), g)| ((*cx as f32 - self.near.0).powi(2) + (*cz as f32 - self.near.1).powi(2), g))
             .collect();
+        seen.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         pass.set_bind_group(0, &res.bind, &[]);
         pass.set_pipeline(&res.solid);
-        for g in &seen {
+        for (_, g) in &seen {
             if g.solid > 0 {
                 pass.set_vertex_buffer(0, g.vb.slice(..));
                 pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -3721,7 +3724,7 @@ impl egui_wgpu::CallbackTrait for Paint {
             }
         }
         pass.set_pipeline(&res.water);
-        for g in &seen {
+        for (_, g) in seen.iter().rev() {
             if g.water > 0 {
                 pass.set_vertex_buffer(0, g.vb.slice(..));
                 pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
