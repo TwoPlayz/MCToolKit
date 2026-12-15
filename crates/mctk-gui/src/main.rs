@@ -1055,6 +1055,14 @@ fn main() -> std::process::ExitCode {
             mcp::run(Settings::load());
             return std::process::ExitCode::SUCCESS;
         }
+        // A new build started from the temp folder after an update: it replaces the old program (see `update`).
+        Some(a) if a == update::FINISH => {
+            if let Some(target) = args.next() {
+                let start = args.next().is_some_and(|a| a == "--start");
+                update::finish(std::path::Path::new(&target), start);
+            }
+            return std::process::ExitCode::SUCCESS;
+        }
         // The command line, as `mctk` takes it (the AI server runs it this way).
         Some(a) if a == "--cli" => return mctk_cli::main_from(std::iter::once("mctk".into()).chain(args)),
         _ => {}

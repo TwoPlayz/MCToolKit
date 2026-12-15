@@ -341,6 +341,7 @@ fn license_text(ui: &mut Ui, id: &str, text: &str) {
     ui.add_space(4.0);
     egui::ScrollArea::vertical()
         .id_salt(id)
+        .drag_to_scroll(false)
         .max_height(240.0)
         .show(ui, |ui| {
             ui.add(
@@ -429,6 +430,7 @@ fn licenses(ui: &mut Ui) {
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt("license-rust-list")
+            .drag_to_scroll(false)
             .max_height(300.0)
             .show(ui, |ui| {
                 for [name, version, license, repo] in &deps {
@@ -458,7 +460,7 @@ fn ai_setup(ui: &mut Ui) {
 /// The Settings page. Returns true when something changed (and was saved).
 pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
     let before = settings.clone();
-    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+    egui::ScrollArea::vertical().auto_shrink(false).drag_to_scroll(false).show(ui, |ui| {
         ui.add_space(6.0);
         egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_max_width(640.0);

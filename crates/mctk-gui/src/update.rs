@@ -70,34 +70,49 @@ fn pick_asset(release: &Value) -> Option<(String, u64)> {
     })
 }
 
-/// The running program's file, and the names beside it the update uses.
-fn files() -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let (zip, new, old) = (exe.with_extension("download"), exe.with_extension("new"), exe.with_extension("old"));
-    Ok((exe, zip, new, old))
+/// The folder in the system's temp folder where an update is downloaded and unpacked. Nothing is
+/// created beside the running program until the new build puts itself there.
+fn staging_dir() -> PathBuf {
+    std::env::temp_dir().join("mctk-update")
 }
 
-/// Removes what an update left beside the program (the replaced file, a half download).
+/// The running program's file, and where the new build is unpacked (it keeps the program's file name).
+fn files() -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let name = exe.file_name().ok_or(t!("update.no_program_name"))?.to_owned();
+    let dir = staging_dir();
+    let staged = dir.join(name);
+    Ok((exe, dir.join("update.zip"), staged))
+}
+
+/// Removes what an update left behind: its folder in the temp folder, and the files an older
+/// version's updater put beside the program (the replaced file, a half download).
 pub fn clean_up() {
-    if let Ok((_, zip, new, old)) = files() {
-        for f in [zip, new, old] {
-            let _ = std::fs::remove_file(f);
+    let _ = std::fs::remove_dir_all(staging_dir());
+    if let Ok(exe) = std::env::current_exe() {
+        for ext in ["download", "new", "old"] {
+            let _ = std::fs::remove_file(exe.with_extension(ext));
         }
     }
 }
 
-/// Downloads `u`'s build and puts it in the running program's place (the running file is renamed
-/// aside, which Windows allows); the caller then starts the program again.
+/// Downloads `u`'s build and unpacks it in the temp folder. The running program is not touched:
+/// [`relaunch`] starts the new build from there, and it puts itself in the old one's place once the
+/// old one has closed.
 pub fn install(u: &Update, progress: &Progress) -> Result<(), String> {
     if !cfg!(windows) {
         return Err(t!("update.updates_are_installed_on_windows").into());
     }
     let (url, size) = u.asset.clone().ok_or(t!("update.the_release_has_no_windows_download"))?;
-    let (exe, zip_path, new_path, old_path) = files()?;
+    let (exe, zip_path, staged) = files()?;
     // Only from this project's own releases.
     if !url.starts_with(&format!("https://github.com/{REPO}/releases/download/")) {
         return Err(t!("update.the_download_is_not_from_the_projects").into());
     }
+    // Found out now, not after the program has closed: the new build must be able to write over this one.
+    check_writable(&exe)?;
+    let _ = std::fs::remove_dir_all(staging_dir());
+    std::fs::create_dir_all(staging_dir()).map_err(|e| t!("update.could_not_save_the_download_beside_the", e = e))?;
     let response = agent().get(&url).set("User-Agent", concat!("MCToolKit/", env!("CARGO_PKG_VERSION"))).call().map_err(|e| t!("update.could_not_download_it", e = e))?;
     let total = response.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(size);
     progress.total.store(total, Ordering::Relaxed);
@@ -113,13 +128,25 @@ pub fn install(u: &Update, progress: &Progress) -> Result<(), String> {
         progress.done.fetch_add(n as u64, Ordering::Relaxed);
     }
     drop(file);
-    let result = unpack_and_swap(&exe, &zip_path, &new_path, &old_path);
+    let result = unpack(&exe, &zip_path, &staged);
     let _ = std::fs::remove_file(&zip_path);
-    let _ = std::fs::remove_file(&new_path);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(staging_dir());
+    }
     result
 }
 
-fn unpack_and_swap(exe: &std::path::Path, zip_path: &std::path::Path, new_path: &std::path::Path, old_path: &std::path::Path) -> Result<(), String> {
+/// Whether a file can be created in the program's folder (a new build has to be written there). The
+/// test file is removed at once.
+fn check_writable(exe: &std::path::Path) -> Result<(), String> {
+    let dir = exe.parent().ok_or(t!("update.no_program_name"))?;
+    let probe = dir.join(format!(".mctk-write-test-{}", std::process::id()));
+    let made = std::fs::File::create(&probe).map(|_| ());
+    let _ = std::fs::remove_file(&probe);
+    made.map_err(|e| t!("update.could_not_replace_the_program_is_it_in_a", e = e))
+}
+
+fn unpack(exe: &std::path::Path, zip_path: &std::path::Path, new_path: &std::path::Path) -> Result<(), String> {
     let name = exe.file_name().and_then(|n| n.to_str()).ok_or(t!("update.no_program_name"))?.to_lowercase();
     let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path).map_err(|e| e.to_string())?).map_err(|e| t!("update.the_download_is_not_a_zip", e = e))?;
     let mut found = false;
@@ -143,22 +170,54 @@ fn unpack_and_swap(exe: &std::path::Path, zip_path: &std::path::Path, new_path: 
     if size < 1_000_000 || std::fs::File::open(new_path).and_then(|mut f| f.read_exact(&mut head)).is_err() || &head != b"MZ" {
         return Err(t!("update.the_downloaded_program_looks_damaged").into());
     }
-    let _ = std::fs::remove_file(old_path);
-    std::fs::rename(exe, old_path).map_err(|e| t!("update.could_not_replace_the_program_is_it_in_a", e = e))?;
-    if let Err(e) = std::fs::rename(new_path, exe) {
-        let _ = std::fs::rename(old_path, exe);
-        return Err(t!("update.could_not_put_the_new_program_in_place", e = e));
-    }
     Ok(())
 }
 
-/// Starts the program again (after an update); the caller then exits.
+/// Starts the new build from the temp folder (it replaces the old program once this one has exited,
+/// then starts it), after an update; the caller then exits. Without a downloaded build it starts
+/// this program again.
 pub fn relaunch() {
-    if let Ok(exe) = std::env::current_exe() {
+    let Ok((exe, _, staged)) = files() else { return };
+    if staged.is_file() {
+        let _ = std::process::Command::new(&staged).arg(FINISH).arg(&exe).arg("--start").spawn();
+    } else {
         let _ = std::process::Command::new(exe).arg("--updated").spawn();
     }
 }
 
+/// For a program with no window to restart (the AI server): the downloaded build replaces this one
+/// once it has exited, and does not start it.
+pub fn finish_on_exit() {
+    let Ok((exe, _, staged)) = files() else { return };
+    if staged.is_file() {
+        let _ = std::process::Command::new(&staged).arg(FINISH).arg(&exe).spawn();
+    }
+}
+
+/// The first argument the new build is started with from the temp folder: `--finish-update <the old
+/// program> [--start]`.
+pub const FINISH: &str = "--finish-update";
+
+/// What the new build does when started with [`FINISH`]: it waits until the old program has closed
+/// (Windows will not let a running program be written over), copies itself to its place and, with
+/// `start`, starts it from there. Its own folder in the temp folder is removed by that start.
+pub fn finish(target: &std::path::Path, start: bool) {
+    let Ok(me) = std::env::current_exe() else { return };
+    let mut copied = false;
+    // Up to two minutes: the old program may still be saving or closing.
+    for _ in 0..240 {
+        match std::fs::copy(&me, target) {
+            Ok(n) if std::fs::metadata(&me).is_ok_and(|m| m.len() == n) => {
+                copied = true;
+                break;
+            }
+            _ => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+    if copied && start {
+        let _ = std::process::Command::new(target).arg("--updated").spawn();
+    }
+}
 /// Numeric `major.minor.patch` comparison; a pre-release suffix is ignored.
 fn parse(v: &str) -> Option<Vec<u64>> {
     let core = v.trim().trim_start_matches(['v', 'V']);
@@ -175,7 +234,24 @@ fn is_newer(latest: &str, current: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_newer, pick_asset};
+    use super::{finish, is_newer, pick_asset, staging_dir};
+
+    #[test]
+    fn the_update_is_staged_in_the_temp_folder() {
+        assert!(staging_dir().starts_with(std::env::temp_dir()));
+    }
+
+    #[test]
+    fn the_new_build_copies_itself_over_the_old_program() {
+        let dir = std::env::temp_dir().join(format!("mctk-finish-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("MCToolKit.exe");
+        std::fs::write(&target, b"old program").unwrap();
+        finish(&target, false);
+        let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), me);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn compares_versions() {
