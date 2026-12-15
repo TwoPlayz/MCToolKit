@@ -1082,7 +1082,13 @@ fn info_of(id: u16) -> Info {
     if let Some(b) = baked_of(id) {
         i.model = true;
         i.drip = false;
-        i.solid &= b.full;
+        // A whole block's model makes it solid even when its name looks like a part of one (a
+        // double slab): the water beside it must not draw over its faces.
+        if b.full && i.group == 0 && !i.dims && matches!(i.shape, Shape::Cube(_)) {
+            i.solid = true;
+        } else {
+            i.solid &= b.full;
+        }
         let props = world::block_props(id);
         let has = |kv: &str| props.as_deref().is_some_and(|p| p.split(',').any(|x| x == kv));
         // Corals are waterlogged unless they say otherwise (a default a saved state leaves out).
