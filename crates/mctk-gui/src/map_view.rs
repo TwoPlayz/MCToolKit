@@ -426,6 +426,9 @@ pub struct MapView {
     panning: bool,
     drag_vel: Vec2,
     momentum: Vec2,
+    /// Looking around with the pointer held in place: where it was when the look began, to put it back
+    /// there at the end (the movement itself is read raw, so the pointer cannot leave the view).
+    look_from: Option<egui::Pos2>,
 }
 
 /// Where the map was drawn this frame, for overlays and tools.
@@ -792,6 +795,7 @@ impl MapView {
             panning: false,
             drag_vel: Vec2::ZERO,
             momentum: Vec2::ZERO,
+            look_from: None,
         }
     }
 
@@ -2189,7 +2193,22 @@ impl MapView {
             && ((primary_pans && response.dragged_by(egui::PointerButton::Primary))
                 || response.dragged_by(egui::PointerButton::Middle)
                 || (!street_now && response.dragged_by(egui::PointerButton::Secondary)));
-        let delta = response.drag_delta();
+        let mut delta = response.drag_delta();
+        // Looking around: the pointer's raw movement turns the camera and the pointer is held at the middle
+        // of the view, so a long drag never runs it out of the view (or the window). It goes back where it
+        // was when the look ends. (Without raw movement, the drag as egui reports it.)
+        if turns {
+            let raw: Vec2 = ctx.input(|i| i.events.iter().filter_map(|e| if let egui::Event::MouseMoved(d) = e { Some(*d) } else { None }).fold(Vec2::ZERO, |a, b| a + b));
+            if self.look_from.is_none() {
+                self.look_from = ctx.input(|i| i.pointer.latest_pos()).or(Some(rect.center()));
+            }
+            if raw != Vec2::ZERO {
+                delta = raw / ctx.pixels_per_point();
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(rect.center()));
+        } else if let Some(from) = self.look_from.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(from));
+        }
         if turns_flat {
             self.yaw = (self.yaw - delta.x * 0.006).rem_euclid(std::f32::consts::TAU);
         }
