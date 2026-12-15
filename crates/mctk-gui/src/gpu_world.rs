@@ -1047,6 +1047,9 @@ struct Info {
     wet: bool,
     /// Drawn in code, as the game draws it (chests, banners, heads...; see `entities`).
     entity: bool,
+    /// Per side (up, down, north, south, west, east) a face of its own covers the whole side on the
+    /// block's edge (a door's, a slab's top): water beside it leaves its own face out there.
+    covers: [bool; 6],
 }
 
 /// The game's models for a block's state, by map number (once worked out).
@@ -1089,6 +1092,7 @@ fn info_of(id: u16) -> Info {
         } else {
             i.solid &= b.full;
         }
+        i.covers = b.sides;
         let props = world::block_props(id);
         let has = |kv: &str| props.as_deref().is_some_and(|p| p.split(',').any(|x| x == kv));
         // Corals are waterlogged unless they say otherwise (a default a saved state leaves out).
@@ -1163,14 +1167,14 @@ fn glow_of(base: &str) -> u8 {
 }
 
 fn info_guess(id: u16) -> Info {
-    let air = Info { shape: Shape::Air, solid: false, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: 0, drip: false, sea_plant: false, model: false, wet: false, entity: false };
+    let air = Info { shape: Shape::Air, solid: false, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: 0, drip: false, sea_plant: false, model: false, wet: false, entity: false, covers: [false; 6] };
     if id == 0 {
         return air;
     }
     let Some(name) = world::block_name(id) else { return air };
     let plain = name.split('@').next().unwrap_or(&name).to_string();
     let (base, suffix) = plain.split_once('#').map_or((plain.as_str(), None), |(b, s)| (b, Some(s)));
-    let mut info = Info { shape: Shape::Cube(1.0), solid: true, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: glow_of(base), drip: false, sea_plant: false, model: false, wet: false, entity: false };
+    let mut info = Info { shape: Shape::Cube(1.0), solid: true, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: glow_of(base), drip: false, sea_plant: false, model: false, wet: false, entity: false, covers: [false; 6] };
     if base == "pointed_dripstone" {
         return Info { shape: Shape::Cross, solid: false, drip: true, ..info };
     }
@@ -1805,7 +1809,9 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                     for (k, d) in NORMALS.iter().enumerate() {
                         let n = info(at(lx + d[0], y + d[1], lz + d[2]));
                         let same = n.group == inf.group || (water && n.wet);
-                        show[k] = !same && (!n.solid || (k == 0 && hs.iter().any(|&h| h < 1.0)));
+                        // (A neighbor with its own face on the shared edge, as a door has, would fight the water's.)
+                        let flush = n.covers[k ^ 1];
+                        show[k] = !same && !flush && (!n.solid || (k == 0 && hs.iter().any(|&h| h < 1.0)));
                     }
                     if show == [false; 6] {
                         continue;
