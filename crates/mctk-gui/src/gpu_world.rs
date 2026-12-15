@@ -1127,8 +1127,17 @@ impl Infos {
 
 /// A block state's properties as the map keeps them: `key=value` pairs joined by commas.
 fn state_props(b: &mctk_java::BlockState) -> String {
+    static REG: std::sync::OnceLock<Option<mctk_registry::Registry>> = std::sync::OnceLock::new();
+    // A converted chunk leaves out the properties a block has by default (a door's `half=lower`, a coral's
+    // `waterlogged=true`): the model is picked by the whole state, so they are put back.
+    let reg = REG.get_or_init(|| mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0])).as_ref();
+    let full = reg.and_then(|r| r.complete_state(&b.name, b.properties.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
+    let props: Vec<(&String, &String)> = match &full {
+        Some(f) => f.iter().collect(),
+        None => b.properties.iter().collect(),
+    };
     let mut out = String::new();
-    for (k, v) in &b.properties {
+    for (k, v) in props {
         if !out.is_empty() {
             out.push(',');
         }
