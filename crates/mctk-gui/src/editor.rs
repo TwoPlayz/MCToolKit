@@ -210,6 +210,7 @@ impl EditorPage {
                 ws.map.dev_find(&q);
             }
             if let Ok(spec) = std::env::var("MCTK_DEV_PRUNE") {
+                ws.map.task = crate::map_view::Task::Prune;
                 let v: Vec<f64> = spec.split(',').filter_map(|s| s.trim().parse().ok()).collect();
                 if let [x, z, w, h] = v[..] {
                     self.prune.dev_box(x, z, w, h);
@@ -254,6 +255,21 @@ impl EditorPage {
                     eprintln!("dev edit: {r:?}");
                 }
             }
+        }
+    }
+
+    /// For screenshots (developer builds): the open console world's first game rules file in the
+    /// GRF editor.
+    #[cfg(debug_assertions)]
+    pub fn dev_show_grf(&mut self) {
+        let Some(ws) = self.workspaces.get_mut(self.current) else { return };
+        let entries = ws.console.iter().flat_map(|s| s.archive.entries.iter().map(|e| e.name.clone()));
+        let Some(name) = entries.into_iter().find(|n| workspace::is_grf_name(n)) else {
+            eprintln!("dev grf: the world has no game rules file");
+            return;
+        };
+        if let Err(e) = edit_grf(ws, DocSource::ConsoleEntry(name)) {
+            eprintln!("dev grf: {e}");
         }
     }
 

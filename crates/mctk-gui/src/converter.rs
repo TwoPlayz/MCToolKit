@@ -242,6 +242,28 @@ impl ConverterPage {
         }
     }
 
+    /// For screenshots (developer builds): a finished conversion's Save step with the save dialog
+    /// of `edition` open.
+    #[cfg(debug_assertions)]
+    pub fn dev_save(&mut self, path: PathBuf, edition: UiEdition, settings: &Settings) {
+        let name = world_name(&path);
+        self.input = Some((path, UiEdition::Java));
+        self.output = Some(edition);
+        self.step = self.convert_idx() + 1;
+        self.result = Some(Ok("4830".to_string()));
+        self.converted_for = Some(self.choice_key());
+        match edition {
+            UiEdition::Ps3 => self.ps3_dialog = Some(crate::ps3_save::Ps3Dialog::new(name)),
+            UiEdition::Xbox360 => {
+                let mut dialog = crate::xbox_save::XboxDialog::new(name, None, &settings.xbox_worlds);
+                // (The package, with what it asks for.)
+                dialog.bin = true;
+                self.xbox_dialog = Some(dialog);
+            }
+            _ => self.bedrock_dialog = Some(crate::bedrock_save::BedrockDialog::converted(name)),
+        }
+    }
+
     /// Notices when the world to convert was changed (saved in the NBT editor, played in the game)
     /// after a conversion or a scan of it: they are forgotten, so the next one is of the world as
     /// it is now.

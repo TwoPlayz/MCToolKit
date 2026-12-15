@@ -321,13 +321,19 @@ const RUST_DEPENDENCIES: &str = include_str!("../assets/rust-dependencies.tsv");
 
 /// Non-Rust code, data and assets MCToolKit builds on: (name, what it is used for, license,
 /// link, license text when it ships with the app).
-fn external() -> [(&'static str, &'static str, &'static str, &'static str, Option<&'static str>); 1] {
+fn external() -> [(&'static str, &'static str, &'static str, &'static str, Option<&'static str>); 2] {
     [(
     t!("settings.lato_font"),
     t!("settings.the_apps_typeface_by_ukasz_dziedzic"),
     "SIL Open Font License 1.1",
     "https://www.latofonts.com",
     Some(LATO_LICENSE),
+), (
+    t!("settings.project_lodestone_documentation"),
+    t!("settings.documentation_of_the_grf_format_by_team"),
+    "CC BY 4.0",
+    "https://github.com/Team-Lodestone/Documentation",
+    None,
 )]
 }
 

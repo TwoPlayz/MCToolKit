@@ -72,7 +72,8 @@ impl Plan {
     pub fn build_where(scan: &Scan, target: &Registry, renames: &Renames, supported: impl Fn(&BlockState) -> bool) -> Plan {
         let mut by_name: IndexMap<String, Vec<(BlockState, u64, Suggestion)>> = IndexMap::new();
         for u in scan.unsupported(target) {
-            if supported(&u.state) {
+            // Air under another name becomes air either way: nothing to decide.
+            if matches!(u.state.name.as_str(), "minecraft:cave_air" | "minecraft:void_air") || supported(&u.state) {
                 continue;
             }
             let Some(g) = suggest(&u.state, target, renames) else { continue };
@@ -192,6 +193,17 @@ mod tests {
             );
         }
         r
+    }
+
+    #[test]
+    fn air_by_another_name_is_not_listed() {
+        let mut s = Scan::default();
+        for n in ["minecraft:cave_air", "minecraft:void_air", "minecraft:sculk"] {
+            s.blocks.insert(BlockState::new(n), 5);
+        }
+        let plan = Plan::build(&s, &target(), &Renames::default());
+        assert_eq!(plan.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["minecraft:sculk"]);
+        assert_eq!(plan.blocks_removed(), 5);
     }
 
     fn scan() -> Scan {

@@ -38,6 +38,8 @@ mod item_edit;
 mod trades;
 mod inventory;
 mod item_picker;
+#[cfg(debug_assertions)]
+mod dev_shot;
 mod editor;
 mod icons;
 mod jobs;
@@ -113,6 +115,9 @@ struct App {
     quitting: bool,
     /// The AI server's way into this window (see `mcp::live`).
     ai: mcp::live::Live,
+    /// Developer builds: a picture of the window asked for (`MCTK_DEV_SHOT`).
+    #[cfg(debug_assertions)]
+    shot: Option<dev_shot::Shot>,
 }
 
 impl App {
@@ -170,6 +175,8 @@ impl App {
             confirm_quit: false,
             quitting: false,
             ai: mcp::live::Live::new(settings::app_dir()),
+            #[cfg(debug_assertions)]
+            shot: dev_shot::Shot::from_env(),
         };
         // It closed by crashing last time: say so, and where the details are.
         if std::env::args().any(|a| a == "--updated") {
@@ -206,6 +213,31 @@ impl App {
                 let step = rest.first().and_then(|s| s.parse().ok()).unwrap_or(3);
                 app.converter.dev_replace(std::path::PathBuf::from(path), version, step);
                 app.page = Some(Page::Converter);
+            }
+        }
+        // Developer builds, for screenshots. MCTK_DEV_SAVE=<java world>;xbox|ps3|bedrock: the
+        // converter's save dialog for that edition. MCTK_DEV_GRF=<console save>;xbox|ps3: that
+        // world's game rules in the GRF editor.
+        #[cfg(debug_assertions)]
+        {
+            let spec = |name: &str| {
+                let value = std::env::var(name).ok()?;
+                let (path, edition) = value.split_once(';')?;
+                let edition = match edition {
+                    "xbox" => world_picker::UiEdition::Xbox360,
+                    "ps3" => world_picker::UiEdition::Ps3,
+                    _ => world_picker::UiEdition::Bedrock,
+                };
+                Some((std::path::PathBuf::from(path), edition))
+            };
+            if let Some((path, edition)) = spec("MCTK_DEV_SAVE") {
+                app.converter.dev_save(path, edition, &app.settings);
+                app.page = Some(Page::Converter);
+            }
+            if let Some((path, edition)) = spec("MCTK_DEV_GRF") {
+                app.page = Some(Page::Editor);
+                app.editor.open_world(&path, edition, &app.settings);
+                app.editor.dev_show_grf();
             }
         }
         // MCTK_DEV_PAGE=home|settings|converter|editor: the page shown at start.
@@ -678,6 +710,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(debug_assertions)]
+        if let Some(shot) = &mut self.shot {
+            shot.tick(ctx);
+        }
         if self.zoom == 0.0 {
             round_corners(frame);
         }
@@ -1051,6 +1087,12 @@ fn window() -> eframe::Result<()> {
     // For development: MCTK_DEV_SIZE=w,h opens the window that size (for screenshots).
     if let Some((w, h)) = std::env::var("MCTK_DEV_SIZE").ok().and_then(|s| s.split_once(',').and_then(|(w, h)| Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?)))) {
         viewport = viewport.with_position([0.0, 0.0]).with_inner_size([w, h]);
+    }
+    // Developer builds, for screenshots: MCTK_DEV_POS=x,y puts the window there (another monitor,
+    // say), and it opens without taking the keyboard from what is being worked on.
+    #[cfg(debug_assertions)]
+    if let Some((x, y)) = std::env::var("MCTK_DEV_POS").ok().and_then(|s| s.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)))) {
+        viewport = viewport.with_position([x, y]).with_active(false);
     }
     // Drawn with wgpu (Vulkan or Direct3D 12) so the world viewer's 3D runs on the GPU, with a
     // depth buffer for it; OpenGL if wgpu cannot start (MCTK_RENDERER=gl forces it).
