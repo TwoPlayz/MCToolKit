@@ -3501,6 +3501,32 @@ impl Res {
     }
 }
 
+/// What the last frame's drawing did, for the timing readout (F3 in the 3D view).
+pub struct Stats {
+    /// Chunks on the GPU, of those in view, and the low-detail tiles drawn.
+    pub chunks: std::sync::atomic::AtomicU32,
+    pub seen: std::sync::atomic::AtomicU32,
+    pub lods: std::sync::atomic::AtomicU32,
+    /// Draw calls and indices drawn.
+    pub draws: std::sync::atomic::AtomicU32,
+    pub indices: std::sync::atomic::AtomicU64,
+    /// Microseconds spent sending data to the GPU (`prepare`) and recording the drawing (`paint`).
+    pub prepare_us: std::sync::atomic::AtomicU32,
+    pub paint_us: std::sync::atomic::AtomicU32,
+    /// Chunks and tiles sent to the GPU this frame.
+    pub uploaded: std::sync::atomic::AtomicU32,
+}
+
+pub static STATS: Stats = Stats {
+    chunks: std::sync::atomic::AtomicU32::new(0),
+    seen: std::sync::atomic::AtomicU32::new(0),
+    lods: std::sync::atomic::AtomicU32::new(0),
+    draws: std::sync::atomic::AtomicU32::new(0),
+    indices: std::sync::atomic::AtomicU64::new(0),
+    prepare_us: std::sync::atomic::AtomicU32::new(0),
+    paint_us: std::sync::atomic::AtomicU32::new(0),
+    uploaded: std::sync::atomic::AtomicU32::new(0),
+};
 struct Paint {
     /// The world drawing (`World::id`), and where to tell it its chunks were dropped.
     owner: u64,
@@ -3546,6 +3572,8 @@ impl egui_wgpu::CallbackTrait for Paint {
         _encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        let began = std::time::Instant::now();
+        let mut uploaded = 0u32;
         let Some(res) = resources.get_mut::<Res>() else { return Vec::new() };
         // Another world drew here last (an other open world's view): what is on the GPU is its,
         // so it goes, and this world sends its chunks and pictures again.
@@ -3579,6 +3607,7 @@ impl egui_wgpu::CallbackTrait for Paint {
                 res.lods.remove(&k);
             }
             for (k, m) in up.lod_add.drain(..) {
+                uploaded += 1;
                 if m.verts.is_empty() {
                     res.lods.remove(&k);
                     continue;
@@ -3591,6 +3620,7 @@ impl egui_wgpu::CallbackTrait for Paint {
                 res.lods.insert(k, GpuChunk { vb, ib, solid, water: m.water.len() as u32, lo: m.lo, hi: m.hi });
             }
             for (k, m) in up.add.drain(..) {
+                uploaded += 1;
                 if m.verts.is_empty() {
                     res.chunks.remove(&k);
                     continue;
@@ -3642,11 +3672,15 @@ impl egui_wgpu::CallbackTrait for Paint {
             }
         }
         queue.write_buffer(&res.uniform, 0, bytemuck::bytes_of(&Uniform { view_proj: self.view_proj, near: [self.near.0, self.near.1, self.near.2, 0.0], look: [if self.full_bright { 1.0 } else { 0.0 }, self.daylight, 0.0, 0.0] }));
+        STATS.uploaded.store(uploaded, std::sync::atomic::Ordering::Relaxed);
+        STATS.prepare_us.store(began.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
         Vec::new()
     }
 
     fn paint(&self, _info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, resources: &egui_wgpu::CallbackResources) {
+        let began = std::time::Instant::now();
         let Some(res) = resources.get::<Res>() else { return };
+        let (mut draws, mut indices) = (0u32, 0u64);
         let seen: Vec<&GpuChunk> = res
             .chunks
             .iter()
@@ -3660,6 +3694,8 @@ impl egui_wgpu::CallbackTrait for Paint {
                 pass.set_vertex_buffer(0, g.vb.slice(..));
                 pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..g.solid, 0, 0..1);
+                draws += 1;
+                indices += u64::from(g.solid);
             }
         }
         // The low-detail land further out (left out where the blocks are).
@@ -3689,6 +3725,8 @@ impl egui_wgpu::CallbackTrait for Paint {
                 pass.set_vertex_buffer(0, g.vb.slice(..));
                 pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(g.solid..g.solid + g.water, 0, 0..1);
+                draws += 1;
+                indices += u64::from(g.water);
             }
         }
         // The paste preview, see-through, over the world.
@@ -3712,6 +3750,13 @@ impl egui_wgpu::CallbackTrait for Paint {
             pass.set_pipeline(&res.line_invert);
             pass.draw(0..*n, 0..1);
         }
+        use std::sync::atomic::Ordering::Relaxed;
+        STATS.chunks.store(res.chunks.len() as u32, Relaxed);
+        STATS.seen.store(seen.len() as u32, Relaxed);
+        STATS.lods.store(res.lods.len() as u32, Relaxed);
+        STATS.draws.store(draws, Relaxed);
+        STATS.indices.store(indices, Relaxed);
+        STATS.paint_us.store(began.elapsed().as_micros() as u32, Relaxed);
     }
 }
 

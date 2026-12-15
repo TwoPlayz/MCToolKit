@@ -429,6 +429,10 @@ pub struct MapView {
     /// Looking around with the pointer held in place: where it was when the look began, to put it back
     /// there at the end (the movement itself is read raw, so the pointer cannot leave the view).
     look_from: Option<egui::Pos2>,
+    /// The timing readout (F3 in the 3D view): on, the frame time as an average, and what the last world update took.
+    perf_on: std::cell::Cell<bool>,
+    perf_dt: std::cell::Cell<f32>,
+    perf_update_ms: f32,
 }
 
 /// Where the map was drawn this frame, for overlays and tools.
@@ -796,6 +800,9 @@ impl MapView {
             drag_vel: Vec2::ZERO,
             momentum: Vec2::ZERO,
             look_from: None,
+            perf_on: Default::default(),
+            perf_dt: Default::default(),
+            perf_update_ms: 0.0,
         }
     }
 
@@ -950,6 +957,40 @@ impl MapView {
     }
 
     /// How far the flat map and the Top-down view are turned (north-up where they may not turn).
+    /// The timing readout in the corner of the 3D view (F3): frames a second, where a frame's time goes and
+    /// what the drawing was handed.
+    fn perf_draw(&self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if ctx.input(|i| i.key_pressed(egui::Key::F3)) {
+            self.perf_on.set(!self.perf_on.get());
+        }
+        if !self.perf_on.get() {
+            return;
+        }
+        let dt = ctx.input(|i| i.unstable_dt);
+        let avg = if self.perf_dt.get() == 0.0 { dt } else { self.perf_dt.get() * 0.95 + dt * 0.05 };
+        self.perf_dt.set(avg);
+        let s = &crate::gpu_world::STATS;
+        let text = format!(
+            "{:.0} fps  ({:.1} ms a frame)\nworld update {:.2} ms\nGPU send {:.2} ms, {} new\ndraw recording {:.2} ms\nchunks {} / {} in view, low detail {}\n{} draws, {:.2} M triangles",
+            1.0 / avg.max(1e-4),
+            avg * 1000.0,
+            self.perf_update_ms,
+            s.prepare_us.load(Relaxed) as f32 / 1000.0,
+            s.uploaded.load(Relaxed),
+            s.paint_us.load(Relaxed) as f32 / 1000.0,
+            s.seen.load(Relaxed),
+            s.chunks.load(Relaxed),
+            s.lods.load(Relaxed),
+            s.draws.load(Relaxed),
+            s.indices.load(Relaxed) as f32 / 3.0e6,
+        );
+        let galley = painter.layout(text, theme::regular(13.0), Color32::WHITE, 400.0);
+        let at = rect.left_top() + vec2(10.0, 10.0);
+        painter.rect_filled(Rect::from_min_size(at - vec2(6.0, 4.0), galley.size() + vec2(12.0, 8.0)), 4.0, Color32::from_black_alpha(170));
+        painter.galley(at, galley, Color32::WHITE);
+        ctx.request_repaint();
+    }
     fn map_yaw(&self) -> f32 {
         if self.can_rotate { self.yaw } else { 0.0 }
     }
@@ -1835,8 +1876,10 @@ impl MapView {
                                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                             }
                         }
+                        let began = Instant::now();
                         w.update(&ctx, (cam.target[0], cam.target[2]), self.render_distance);
                         w.update_lod((cam.target[0], cam.target[2]), self.render_distance);
+                        self.perf_update_ms = self.perf_update_ms * 0.9 + began.elapsed().as_secs_f32() * 1000.0 * 0.1;
                         if crate::gpu_world::World::can_paint(&cam) {
                             clip.add(egui::Shape::Callback(w.paint(&cam, ctx.input(|i| i.time), self.full_bright, daylight)));
                         }
@@ -1844,6 +1887,7 @@ impl MapView {
                     }
                     None => self.street.draw(&ctx, &clip, img, &cam),
                 }
+                self.perf_draw(&ctx, &clip, rect);
             } else {
             let frame = MapFrame {
                 rect,
@@ -2009,8 +2053,10 @@ impl MapView {
                 self.camera = Some(cam);
                 match self.gpu.as_mut() {
                     Some(w) => {
+                        let began = Instant::now();
                         w.update(&ctx, (cam.target[0], cam.target[2]), self.render_distance);
                         w.update_lod((cam.target[0], cam.target[2]), self.render_distance);
+                        self.perf_update_ms = self.perf_update_ms * 0.9 + began.elapsed().as_secs_f32() * 1000.0 * 0.1;
                         if crate::gpu_world::World::can_paint(&cam) {
                             clip.add(egui::Shape::Callback(w.paint(&cam, ctx.input(|i| i.time), self.full_bright, daylight)));
                         }
@@ -2018,6 +2064,7 @@ impl MapView {
                     }
                     None => self.street.draw(&ctx, &clip, img, &cam),
                 }
+                self.perf_draw(&ctx, &clip, rect);
                 // Crossing into (or out of) the Top-down view, the flat picture fades over it.
                 if self.fade_3d < 1.0 {
                     let tint = Color32::from_white_alpha(((1.0 - self.fade_3d) * 255.0) as u8);
