@@ -2,7 +2,9 @@
 //! open, noticing that it changed on disk since it was read, and backups before writing.
 
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(windows)]
+use std::io::Read;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
