@@ -1844,9 +1844,20 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                             s.uv.min + egui::vec2((0.5 + u) * s.uv.width(), (0.5 + v) * s.uv.height())
                         })
                     });
-                    for (k, (p, tall)) in faces.into_iter().enumerate() {
+                    for (k, (mut p, tall)) in faces.into_iter().enumerate() {
                         if !show[k] {
                             continue;
+                        }
+                        // Against a part-block (a door's top, a stair's step) the water's face is moved a hair
+                        // into its own cell, so it does not fight the block's own face on the same plane.
+                        let d = NORMALS[k];
+                        let n = info(at(lx + d[0], y + d[1], lz + d[2]));
+                        if n.model || n.entity {
+                            for c in p.iter_mut() {
+                                for a in 0..3 {
+                                    c[a] -= d[a] as f32 * 0.002;
+                                }
+                            }
                         }
                         if let (0, Some(uvs)) = (k, top_uvs) {
                             let lights = p.map(|c| corner_light(k, c));
