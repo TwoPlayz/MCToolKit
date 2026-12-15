@@ -45,7 +45,7 @@ pub fn show(ui: &mut Ui, trades: &[Trade], title: &str, data_version: Option<i64
     ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], egui::Stroke::new(1.0_f32, crate::theme::border()));
     ui.painter().text(bar.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, title, crate::theme::bold(15.0), crate::theme::text());
     let mut right = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(8.0, 5.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    if crate::widgets::square_icon_button(&mut right, Icon::Close, "Back to the tags").clicked() {
+    if crate::widgets::square_icon_button(&mut right, Icon::Close, t!("common.back_to_the_tags")).clicked() {
         open = false;
     }
     let left = (full.center().x - WIDTH / 2.0).max(full.left() + 8.0);
@@ -59,17 +59,17 @@ pub fn show(ui: &mut Ui, trades: &[Trade], title: &str, data_version: Option<i64
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         if trades.is_empty() {
-            ui.label(egui::RichText::new("No trades yet.").color(crate::theme::text_dim()));
+            ui.label(egui::RichText::new(t!("trades.no_trades_yet")).color(crate::theme::text_dim()));
         }
         for (n, t) in trades.iter().enumerate() {
             row(ui, n, t, trades.len(), data_version, &mut edits);
         }
         ui.add_space(8.0);
-        if crate::widgets::button(ui, Some(Icon::Plus), "Add Trade", 140.0, true).clicked() {
+        if crate::widgets::button(ui, Some(Icon::Plus), t!("trades.add_trade"), 140.0, true).clicked() {
             edits.push(TradeEdit::Add);
         }
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Right-click a stack to change the item or how many.").color(crate::theme::text_muted()).size(12.0));
+        ui.label(egui::RichText::new(t!("trades.right_click_a_stack_to_change_the_item_or")).color(crate::theme::text_muted()).size(12.0));
         ui.add_space(16.0);
     });
     (edits, open)
@@ -100,8 +100,8 @@ fn row(ui: &mut Ui, n: usize, t: &Trade, total: usize, data_version: Option<i64>
         let resp = ui.interact(r, Id::new(("trade-slot", n, which)), Sense::click());
         if resp.hovered() {
             p.rect_filled(r.shrink(2.0), 0.0, Color32::from_white_alpha(40));
-            let what = ["Paid", "Also paid", "Got"][which];
-            let text = stack.map_or_else(|| format!("{what}: nothing"), |(id, c)| format!("{what}: {} \u{d7}{c}", item_picker::display_name(id)));
+            let what = [t!("trades.paid"), t!("trades.also_paid"), t!("trades.got")][which];
+            let text = stack.map_or_else(|| t!("trades.nothing", what = what), |(id, c)| format!("{what}: {} \u{d7}{c}", item_picker::display_name(id)));
             resp.clone().on_hover_text(text);
         }
         slot_menu(ui, &resp, n, which, stack, t.stacks[which].as_ref(), t.max_count, data_version, edits);
@@ -125,17 +125,17 @@ fn row(ui: &mut Ui, n: usize, t: &Trade, total: usize, data_version: Option<i64>
         }
         x += 60.0;
     };
-    number(ui, "Uses", t.uses, "uses", &|v| TradeEdit::Uses { n, uses: v });
-    number(ui, "of", t.max_uses, "max", &|v| TradeEdit::MaxUses { n, max: v });
+    number(ui, t!("trades.uses"), t.uses, "uses", &|v| TradeEdit::Uses { n, uses: v });
+    number(ui, t!("trades.of"), t.max_uses, "max", &|v| TradeEdit::MaxUses { n, max: v });
     // Up, down, delete.
     let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.right() - 110.0, rect.top()), pos2(rect.right() - 8.0, rect.bottom()))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    if crate::widgets::square_icon_button(&mut buttons, Icon::Trash, "Delete this trade").clicked() {
+    if crate::widgets::square_icon_button(&mut buttons, Icon::Trash, t!("trades.delete_this_trade")).clicked() {
         edits.push(TradeEdit::Delete(n));
     }
-    if n + 1 < total && crate::widgets::square_icon_button(&mut buttons, Icon::ArrowDown, "Move down").clicked() {
+    if n + 1 < total && crate::widgets::square_icon_button(&mut buttons, Icon::ArrowDown, t!("trades.move_down")).clicked() {
         edits.push(TradeEdit::Move { n, up: false });
     }
-    if n > 0 && crate::widgets::square_icon_button(&mut buttons, Icon::ArrowUp, "Move up").clicked() {
+    if n > 0 && crate::widgets::square_icon_button(&mut buttons, Icon::ArrowUp, t!("trades.move_up")).clicked() {
         edits.push(TradeEdit::Move { n, up: true });
     }
 }
@@ -147,8 +147,8 @@ fn slot_menu(ui: &Ui, resp: &egui::Response, n: usize, which: usize, stack: Opti
     ctx_menu::context(ui, resp, |ui, cx| {
         ctx_menu::widen(ui, 232.0);
         let (label, current) = match stack {
-            Some((id, _)) => ("Change Item", id.as_str()),
-            None => ("Set Item", ""),
+            Some((id, _)) => (t!("common.change_item"), id.as_str()),
+            None => (t!("trades.set_item"), ""),
         };
         // The item, and how many at the top of the list (the count on its own too), up to what
         // the edition saves.
@@ -171,7 +171,7 @@ fn slot_menu(ui: &Ui, resp: &egui::Response, n: usize, which: usize, stack: Opti
                     edits.push(TradeEdit::Stack { n, which, edit });
                 }
             }
-            if which == 1 && ctx_menu::item(ui, Icon::Trash, "Remove", "", true) {
+            if which == 1 && ctx_menu::item(ui, Icon::Trash, t!("common.remove"), "", true) {
                 edits.push(TradeEdit::Item { n, which, id: None });
             }
         }

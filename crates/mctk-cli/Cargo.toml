@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "mctk"
 path = "src/main.rs"
@@ -20,3 +23,7 @@ clap.workspace = true
 mctk-convert.workspace = true
 mctk-prune.workspace = true
 mctk-replace.workspace = true
+mctk-registry.workspace = true
+zip.workspace = true
+flate2.workspace = true
+mctk-leveldb.workspace = true

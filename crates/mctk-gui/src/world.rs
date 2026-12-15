@@ -752,6 +752,12 @@ pub struct MapProgress {
     pub layout: Mutex<Option<(i32, i32, usize, usize)>>,
     /// Chunks drawn since the UI last looked, so the map can fill in while it renders.
     pub fresh: Mutex<Vec<Tile>>,
+    /// The chunk the view is over: the chunks nearest it are drawn first (set by the UI, so it
+    /// follows panning; the middle of the world until then).
+    pub focus: Mutex<Option<(i32, i32)>>,
+    /// A console save's time of day, read here while the save is open (opening it again on the
+    /// interface thread stalled the first 3D frame).
+    pub console_time: std::sync::OnceLock<Option<i64>>,
 }
 
 impl MapProgress {
@@ -818,7 +824,7 @@ fn draw_chunks<T: Sync>(
     draw: impl Fn(&T) -> Option<Painted> + Sync,
 ) -> Result<MapImage, String> {
     if all.is_empty() {
-        return Err(format!("no chunks in {dimension}"));
+        return Err(t!("world.no_chunks_in", dimension = dimension));
     }
     let (mut xs, mut zs): (Vec<i32>, Vec<i32>) = all.iter().map(|c| (c.0, c.1)).unzip();
     xs.sort_unstable();
@@ -830,12 +836,11 @@ fn draw_chunks<T: Sync>(
     let max_x = xs[xs.len() - 1].min(mx + half - 1);
     let min_z = zs[0].max(mz - half);
     let max_z = zs[zs.len() - 1].min(mz + half - 1);
-    let mut wanted: Vec<&(i32, i32, T)> = all
+    let wanted: Vec<&(i32, i32, T)> = all
         .iter()
         .filter(|c| c.0 >= min_x && c.0 <= max_x && c.1 >= min_z && c.1 <= max_z)
         .collect();
-    // From the middle outward, so what the user looks at first appears first.
-    wanted.sort_by_key(|c| (c.0 - mx).pow(2) as i64 + (c.1 - mz).pow(2) as i64);
+
     let (w, h) = (
         ((max_x - min_x + 1) * 16) as usize,
         ((max_z - min_z + 1) * 16) as usize,
@@ -843,19 +848,37 @@ fn draw_chunks<T: Sync>(
     progress.done.store(0, Ordering::Relaxed);
     progress.total.store(wanted.len(), Ordering::Relaxed);
     *progress.layout.lock().expect("map layout") = Some((min_x, min_z, w, h));
-    let tiles: Vec<Tile> = par_map(&wanted, |c| {
-        if progress.is_cancelled() {
-            return Vec::new();
+    // Nearest the view first: the chunks left, farthest first (taken from the end), and the
+    // spot (in 4-chunk steps) they were sorted around; sorted again when the view moves on.
+    let queue = Mutex::new(((0..wanted.len()).collect::<Vec<usize>>(), None::<(i32, i32)>));
+    let take = || {
+        let at = progress.focus.lock().expect("map focus").unwrap_or((mx, mz));
+        let at = (at.0 >> 2, at.1 >> 2);
+        let mut q = queue.lock().expect("map queue");
+        if q.1 != Some(at) {
+            q.1 = Some(at);
+            let (x, z) = (at.0 * 4 + 2, at.1 * 4 + 2);
+            q.0.sort_unstable_by_key(|&i| std::cmp::Reverse((wanted[i].0 - x).pow(2) as i64 + (wanted[i].1 - z).pow(2) as i64));
         }
-        let tile = draw(&c.2).map(|p| (c.0, c.1, p));
-        if let Some(t) = &tile {
-            progress.fresh.lock().expect("map tiles").push(t.clone());
+        q.0.pop()
+    };
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let tiles: Vec<Tile> = par_map(&vec![(); cores], |_| {
+        let mut out = Vec::new();
+        while !progress.is_cancelled() {
+            let Some(i) = take() else { break };
+            let c = wanted[i];
+            if let Some(p) = draw(&c.2) {
+                let tile = (c.0, c.1, p);
+                progress.fresh.lock().expect("map tiles").push(tile.clone());
+                out.push(tile);
+            }
+            progress.done.fetch_add(1, Ordering::Relaxed);
         }
-        progress.done.fetch_add(1, Ordering::Relaxed);
-        tile.into_iter().collect()
+        out
     });
     if progress.is_cancelled() {
-        return Err("cancelled".into());
+        return Err(t!("world.cancelled").into());
     }
     let mut img = MapImage::blank(min_x, min_z, w, h);
     for (cx, cz, p) in &tiles {
@@ -894,26 +917,33 @@ pub fn render_map_with(
     match edition {
         Edition::Java => {
             let world = JavaWorld::open(path).map_err(|e| e.to_string())?;
-            let dim = world.dimension(dimension).ok_or("no such dimension")?;
+            let dim = world.dimension(dimension).ok_or(t!("common.no_such_dimension"))?;
             let dir = dim.region_dir();
             let rpositions: Vec<_> = dim.regions().map_err(|e| e.to_string())?.into_iter().collect();
-            // Region files are read in parallel too.
-            let regions: Vec<(_, Region)> = par_map(&rpositions, |rpos| {
-                Region::open(dir.join(rpos.file_name()))
+            // Only each region's table of chunks is read to start with (a big world's whole
+            // files took long before anything showed); a region is read in full when the first
+            // chunk of it is drawn.
+            let headers: Vec<(_, Region)> = par_map(&rpositions, |rpos| {
+                let mut table = vec![0u8; 2 * mctk_anvil::SECTOR];
+                std::fs::File::open(dir.join(rpos.file_name()))
+                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut table))
                     .ok()
+                    .and_then(|()| Region::from_bytes(table).ok())
                     .map(|r| (*rpos, r))
                     .into_iter()
                     .collect()
             });
+            let full: Vec<std::sync::OnceLock<Option<Region>>> = headers.iter().map(|_| Default::default()).collect();
             let mut all = Vec::new();
-            for (rpos, region) in &regions {
-                for (lx, lz) in region.chunks() {
+            for (ri, (rpos, header)) in headers.iter().enumerate() {
+                for (lx, lz) in header.chunks() {
                     let pos = rpos.chunk(lx, lz);
-                    all.push((pos.x, pos.z, (region, lx, lz)));
+                    all.push((pos.x, pos.z, (ri, lx, lz)));
                 }
             }
-            draw_chunks(&all, dimension, progress, |(region, lx, lz)| {
-                let root = region.read_chunk(*lx, *lz).ok()??;
+            draw_chunks(&all, dimension, progress, |&(ri, lx, lz)| {
+                let region = full[ri].get_or_init(|| Region::open(dir.join(headers[ri].0.file_name())).ok()).as_ref()?;
+                let root = region.read_chunk(lx, lz).ok()??;
                 let chunk = Chunk::from_nbt_read_only(root).ok()?;
                 let mut cols = [None; 256];
                 for z in 0..16 {
@@ -993,6 +1023,7 @@ pub fn render_map_with(
         }
         Edition::Console => {
             let save = ConsoleSave::open(path).map_err(|e| e.to_string())?;
+            let _ = progress.console_time.set(crate::gpu_world::console_time(&save));
             let want = match dimension {
                 "minecraft:the_nether" => -1,
                 "minecraft:the_end" => 1,
@@ -1058,7 +1089,7 @@ pub fn render_map_with(
                     }
                 }
                 Some(paint(&cols, |x, z, _| {
-                    biomes.as_ref().and_then(|b| b.get(z * 16 + x)).and_then(|id| numeric_biome(*id as i32)).map_or(0, intern_biome)
+                    biomes.as_ref().and_then(|b| b.get(z * 16 + x)).map(|id| mctk_convert::console_biome_str(*id)).map_or(0, intern_biome)
                 }))
             })
         }

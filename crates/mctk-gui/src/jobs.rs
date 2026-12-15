@@ -51,7 +51,7 @@ impl<T: Send + 'static> Job<T> {
         let ctx = ctx.clone();
         let run = move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                .unwrap_or_else(|_| Err("the task crashed".into()));
+                .unwrap_or_else(|_| Err(t!("jobs.the_task_crashed").into()));
             *slot.lock().expect("job lock") = Some(r);
             if notify {
                 finished();

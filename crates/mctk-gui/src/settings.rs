@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{self, RichText, Ui};
 use serde_json::{Value, json};
 
+use crate::i18n::{AUTOMATIC, LANGUAGES, set_language, system_language};
 use crate::theme;
 use crate::widgets;
 
@@ -14,11 +15,11 @@ pub struct Settings {
     pub default_app: usize,
     /// The look: 0 as Windows is set (light or dark), 1 dark, 2 light.
     pub theme: usize,
+    /// The code of the language the app is shown in (`i18n::LANGUAGES`), or `i18n::AUTOMATIC`.
+    pub language: String,
     pub remember_position: bool,
     /// Outer window position and size.
     pub window: Option<[f32; 4]>,
-    /// 0..=4 → 100 %, 125 %, 150 %, 175 %, 200 %.
-    pub scale: usize,
     pub remember_dirs: bool,
     pub last_dir: Option<PathBuf>,
     pub java_worlds: String,
@@ -37,15 +38,15 @@ pub struct Settings {
     pub conversion: [i64; 6],
     /// Look for a newer release on GitHub when the app starts.
     pub check_updates: bool,
+    /// Let an AI connected over MCP work in the running window (see `mcp::live`).
+    pub mcp_live: bool,
+    /// The World Explorer's view options (chunk grid, overview...), as last left.
+    pub view: Vec<(String, i64)>,
+    /// Keyboard shortcuts changed from the ones they start on (name, keys).
+    pub keys: Vec<(String, String)>,
 }
 
-pub(crate) fn app_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("MCToolKit")
-}
+pub(crate) use mctk_registry::updates::app_dir;
 
 /// `…\Minecraft Bedrock\Users\<id>\games\com.mojang\minecraftWorlds`, or the older UWP path.
 fn default_bedrock_worlds() -> String {
@@ -91,9 +92,9 @@ impl Default for Settings {
         Settings {
             default_app: 0,
             theme: 0,
+            language: AUTOMATIC.into(),
             remember_position: true,
             window: None,
-            scale: 0,
             remember_dirs: true,
             last_dir: None,
             java_worlds: java,
@@ -109,6 +110,9 @@ impl Default for Settings {
             remember_conversion_options: true,
             conversion: [1, 1, 1, 1, 0, 0],
             check_updates: true,
+            mcp_live: false,
+            view: Vec::new(),
+            keys: Vec::new(),
         }
     }
 }
@@ -138,6 +142,9 @@ impl Settings {
             s.default_app = 1;
         }
         s.theme = v.get("theme").and_then(Value::as_u64).unwrap_or(0).min(2) as usize;
+        if let Some(code) = v.get("language").and_then(Value::as_str) {
+            s.language = code.to_string();
+        }
         s.remember_position = b("remember_position", s.remember_position);
         s.window = v.get("window").and_then(Value::as_array).and_then(|a| {
             let f: Vec<f32> = a
@@ -146,7 +153,6 @@ impl Settings {
                 .collect();
             (f.len() == 4).then(|| [f[0], f[1], f[2], f[3]])
         });
-        s.scale = v.get("scale").and_then(Value::as_u64).unwrap_or(0).min(4) as usize;
         s.remember_dirs = b("remember_dirs", s.remember_dirs);
         s.last_dir = v.get("last_dir").and_then(Value::as_str).map(PathBuf::from);
         s.java_worlds = st("java_worlds", &s.java_worlds);
@@ -156,6 +162,14 @@ impl Settings {
         s.ps3_worlds = st("ps3_worlds", &s.ps3_worlds);
         s.working_dir = st("working_dir", &s.working_dir);
         s.check_updates = b("check_updates", s.check_updates);
+        s.mcp_live = b("mcp_live", s.mcp_live);
+        if let Some(o) = v.get("keys").and_then(Value::as_object) {
+            s.keys = o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect();
+        }
+        crate::keys::apply(&s.keys);
+        if let Some(o) = v.get("view").and_then(Value::as_object) {
+            s.view = o.iter().filter_map(|(k, v)| v.as_i64().map(|v| (k.clone(), v))).collect();
+        }
         s.show_log = b("show_log", s.show_log);
         s.hide_messages = b("hide_messages", s.hide_messages);
         s.log_right = b("log_right", s.log_right);
@@ -174,9 +188,9 @@ impl Settings {
         let v = json!({
             "default_app": self.default_app,
             "theme": self.theme,
+            "language": self.language,
             "remember_position": self.remember_position,
             "window": self.window,
-            "scale": self.scale,
             "remember_dirs": self.remember_dirs,
             "last_dir": self.last_dir.as_ref().map(|p| p.display().to_string()),
             "java_worlds": self.java_worlds,
@@ -186,6 +200,9 @@ impl Settings {
             "ps3_worlds": self.ps3_worlds,
             "working_dir": self.working_dir,
             "check_updates": self.check_updates,
+            "mcp_live": self.mcp_live,
+            "view": self.view.iter().cloned().map(|(k, v)| (k, Value::from(v))).collect::<serde_json::Map<String, Value>>(),
+            "keys": self.keys.iter().cloned().map(|(k, v)| (k, Value::String(v))).collect::<serde_json::Map<String, Value>>(),
             "show_log": self.show_log,
             "hide_messages": self.hide_messages,
             "log_right": self.log_right,
@@ -198,10 +215,6 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
-    }
-
-    pub fn zoom(&self) -> f32 {
-        [1.0, 1.25, 1.5, 1.75, 2.0][self.scale.min(4)]
     }
 
     pub fn working_dir(&self) -> PathBuf {
@@ -289,7 +302,7 @@ fn folder_row(ui: &mut Ui, settings: &mut Settings, which: usize, title: &str, t
             _ => &mut settings.working_dir,
         };
         changed |= widgets::text_field(ui, value, 510.0).changed();
-        if widgets::button(ui, None, "Browse...", 80.0, true).clicked() {
+        if widgets::button(ui, None, t!("settings.browse"), 80.0, true).clicked() {
             if let Some(p) = rfd::FileDialog::new().set_title(title).pick_folder() {
                 *value = p.display().to_string();
                 changed = true;
@@ -308,13 +321,21 @@ const RUST_DEPENDENCIES: &str = include_str!("../assets/rust-dependencies.tsv");
 
 /// Non-Rust code, data and assets MCToolKit builds on: (name, what it is used for, license,
 /// link, license text when it ships with the app).
-const EXTERNAL: [(&str, &str, &str, &str, Option<&str>); 1] = [(
-    "Lato font",
-    "The app's typeface, by \u{141}ukasz Dziedzic",
+fn external() -> [(&'static str, &'static str, &'static str, &'static str, Option<&'static str>); 2] {
+    [(
+    t!("settings.lato_font"),
+    t!("settings.the_apps_typeface_by_ukasz_dziedzic"),
     "SIL Open Font License 1.1",
     "https://www.latofonts.com",
     Some(LATO_LICENSE),
-)];
+), (
+    t!("settings.project_lodestone_documentation"),
+    t!("settings.documentation_of_the_grf_format_by_team"),
+    "CC BY 4.0",
+    "https://github.com/Team-Lodestone/Documentation",
+    None,
+)]
+}
 
 fn license_text(ui: &mut Ui, id: &str, text: &str) {
     ui.add_space(4.0);
@@ -337,48 +358,48 @@ fn license_text(ui: &mut Ui, id: &str, text: &str) {
 
 /// "About & Licenses": the MCToolKit license, then everything external it uses.
 fn licenses(ui: &mut Ui) {
-    ui.label(RichText::new("About & Licenses").font(theme::bold(16.0)));
+    ui.label(RichText::new(t!("settings.about_licenses")).font(theme::bold(16.0)));
     ui.add_space(8.0);
-    ui.label(RichText::new(format!("MCToolKit {}", env!("CARGO_PKG_VERSION"))).color(theme::text()));
+    ui.label(RichText::new(t!("settings.mctoolkit", value = env!("CARGO_PKG_VERSION"))).color(theme::text()));
     ui.label(
-        RichText::new("Minecraft is a trademark of Mojang Synergies AB; MCToolKit is not affiliated with Mojang or Microsoft.")
+        RichText::new(t!("settings.minecraft_is_a_trademark_of_mojang"))
             .color(theme::text_dim()),
     );
     ui.add_space(14.0);
 
-    ui.label(RichText::new("MCToolKit License").font(theme::bold(14.0)));
+    ui.label(RichText::new(t!("settings.mctoolkit_license")).font(theme::bold(14.0)));
     ui.add(
         egui::Label::new(
-            RichText::new("MCToolKit is free software under the GNU Lesser General Public License, version 3 or (at your option) any later version (LGPL-3.0-or-later). You can use, modify and share it; if you distribute a modified version of the MCToolKit code, its source must be available under the same license.")
+            RichText::new(t!("settings.mctoolkit_is_free_software_under_the_gnu"))
                 .size(13.5)
                 .color(theme::text_muted()),
         )
         .wrap(),
     );
-    egui::CollapsingHeader::new("Full license text")
+    egui::CollapsingHeader::new(t!("settings.full_license_text"))
         .id_salt("license-lgpl")
         .show(ui, |ui| license_text(ui, "license-lgpl-text", LGPL_TEXT));
     ui.add_space(14.0);
 
-    ui.label(RichText::new("External Licenses").font(theme::bold(14.0)));
+    ui.label(RichText::new(t!("settings.external_licenses")).font(theme::bold(14.0)));
     ui.add(
         egui::Label::new(
-            RichText::new("MCToolKit builds on the following work. Each keeps its own license, all compatible with the LGPL.")
+            RichText::new(t!("settings.mctoolkit_builds_on_the_following_work"))
                 .size(13.5)
                 .color(theme::text_muted()),
         )
         .wrap(),
     );
     ui.add_space(6.0);
-    for (name, what, license, url, text) in EXTERNAL {
+    for (name, what, license, url, text) in external() {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(name).font(theme::bold(13.5)).color(theme::text()));
             ui.label(RichText::new(format!("\u{2014} {license}")).size(13.5).color(theme::text_muted()));
-            ui.hyperlink_to(RichText::new("link").size(13.0), url);
+            ui.hyperlink_to(RichText::new(t!("settings.link")).size(13.0), url);
         });
         ui.add(egui::Label::new(RichText::new(what).size(13.0).color(theme::text_dim())).wrap());
         if let Some(text) = text {
-            egui::CollapsingHeader::new("License text")
+            egui::CollapsingHeader::new(t!("settings.license_text"))
                 .id_salt(("license", name))
                 .show(ui, |ui| license_text(ui, name, text));
         }
@@ -393,13 +414,13 @@ fn licenses(ui: &mut Ui) {
         })
         .collect();
     egui::CollapsingHeader::new(
-        RichText::new(format!("Rust dependencies ({})", deps.len())).font(theme::bold(13.5)),
+        RichText::new(t!("settings.rust_dependencies", deps = deps.len())).font(theme::bold(13.5)),
     )
     .id_salt("license-rust")
     .show(ui, |ui| {
         ui.add(
             egui::Label::new(
-                RichText::new("Crates compiled into MCToolKit, with the license each one is published under (where a crate offers a choice, MCToolKit uses the permissive option). The same list is in THIRD_PARTY_LICENSES.md.")
+                RichText::new(t!("settings.crates_compiled_into_mctoolkit_with_the"))
                     .size(13.0)
                     .color(theme::text_dim()),
             )
@@ -426,70 +447,132 @@ fn licenses(ui: &mut Ui) {
 }
 
 /// The Settings page. Returns true when something changed (and was saved).
+/// Copies what an AI app needs to start this program as its MCP server.
+fn ai_setup(ui: &mut Ui) {
+    let exe = std::env::current_exe().map_or_else(|_| "MCToolKit".to_string(), |p| p.display().to_string());
+    if widgets::button(ui, None, t!("settings.copy_claude_code_command"), 0.0, true).clicked() {
+        ui.ctx().copy_text(format!("claude mcp add mctoolkit -- \"{exe}\" --mcp"));
+    }
+    ui.add_space(6.0);
+    if widgets::button(ui, None, t!("settings.copy_mcp_configuration"), 0.0, true).clicked() {
+        let config = json!({"mcpServers": {"mctoolkit": {"command": exe, "args": ["--mcp"]}}});
+        ui.ctx().copy_text(serde_json::to_string_pretty(&config).unwrap_or_default());
+    }
+    ui.add_space(6.0);
+    let said = egui::Id::new("ai-skill-saved");
+    if widgets::button(ui, None, t!("settings.add_skill_to_claude_code"), 0.0, true).clicked() {
+        let line = match save_skill() {
+            Ok(path) => t!("settings.skill_saved", path = path.display()),
+            Err(e) => t!("settings.skill_not_saved", e = e),
+        };
+        ui.data_mut(|d| d.insert_temp(said, line));
+    }
+    if let Some(line) = ui.data(|d| d.get_temp::<String>(said)) {
+        describe(ui, &line);
+    }
+}
+
+/// The skill that tells an AI how to use MCToolKit's tools well.
+const SKILL: &str = include_str!("../../../skills/mctk/SKILL.md");
+
+/// Puts [`SKILL`] where Claude Code looks for the user's skills.
+fn save_skill() -> std::io::Result<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).ok_or(std::io::ErrorKind::NotFound)?;
+    let folder = PathBuf::from(home).join(".claude").join("skills").join("mctk");
+    std::fs::create_dir_all(&folder)?;
+    let file = folder.join("SKILL.md");
+    std::fs::write(&file, SKILL)?;
+    Ok(file)
+}
+
 pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
     let before = settings.clone();
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         ui.add_space(6.0);
         egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_max_width(640.0);
-            heading(ui, "General");
-            titled(ui, "Default App", "Set the default app to open when the application starts.");
+            heading(ui, t!("common.general"));
+            titled(ui, t!("settings.default_app"), t!("settings.set_the_default_app_to_open_when_the"));
             ui.add_space(-12.0);
-            widgets::segmented(ui, &mut settings.default_app, &["No Default", "NBT Editor", "Converter"], 0.0, true);
+            widgets::segmented(ui, &mut settings.default_app, &[t!("settings.no_default"), t!("common.nbt_editor"), t!("common.converter")], 0.0, true);
             ui.add_space(26.0);
-            titled(ui, "Theme", "How the application looks: as Windows is set (light or dark), or always dark or light.");
+            titled(ui, t!("settings.theme"), t!("settings.how_the_application_looks_as_windows_is"));
             ui.add_space(-12.0);
-            widgets::segmented(ui, &mut settings.theme, &["System", "Dark", "Light"], 0.0, true);
+            widgets::segmented(ui, &mut settings.theme, &[t!("settings.system"), t!("settings.dark"), t!("settings.light")], 0.0, true);
             ui.add_space(26.0);
-            widgets::toggle_bold(ui, &mut settings.remember_position, "Remember Application Position");
-            describe(ui, "Open the application at the same position that it was closed.");
-            titled(ui, "Scale Factor", "Make the application appear larger. The NBT tree is not affected: it has its own scale in the tag bar.");
-            ui.add_space(-12.0);
-            widgets::segmented(ui, &mut settings.scale, &["100% (Normal)", "125%", "150%", "175%", "200%"], 0.0, true);
-            ui.add_space(26.0);
-            widgets::toggle_bold(ui, &mut settings.remember_dirs, "Remember Previously Visited Directories");
-            describe(ui, "Open browse dialog windows at the previously visited directories.");
-            folder_row(ui, settings, 0, "Java Worlds Folder", "The directory the world selection dialog uses to search for installed Java worlds.");
-            folder_row(ui, settings, 1, "Bedrock Worlds Folder", "The directory the world selection dialog uses to search for installed Bedrock worlds.");
-            folder_row(ui, settings, 5, "Xbox 360 Worlds Folder", "The directory (and its subfolders) the world selection dialog uses to search for Xbox 360 saves.");
-            folder_row(ui, settings, 6, "PlayStation 3 Worlds Folder", "The directory (and its subfolders) the world selection dialog uses to search for PlayStation 3 saves.");
-            folder_row(ui, settings, 2, "Wii U Worlds Folder", "The directory the world selection dialog uses to search for dumped Wii U worlds.");
-            folder_row(ui, settings, 3, "Working Directory", "The location where temporary files are stored while working within the application.");
+            widgets::toggle_bold(ui, &mut settings.remember_position, t!("settings.remember_application_position"));
+            describe(ui, t!("settings.open_the_application_at_the_same_position"));
+            widgets::toggle_bold(ui, &mut settings.remember_dirs, t!("settings.remember_previously_visited_directories"));
+            describe(ui, t!("settings.open_browse_dialog_windows_at_the"));
+            folder_row(ui, settings, 0, t!("settings.java_worlds_folder"), t!("settings.the_directory_the_world_selection_dialog"));
+            folder_row(ui, settings, 1, t!("settings.bedrock_worlds_folder"), t!("settings.the_directory_the_world_selection_dialog_2"));
+            folder_row(ui, settings, 5, t!("settings.xbox_360_worlds_folder"), t!("settings.the_directory_and_its_subfolders_the"));
+            folder_row(ui, settings, 6, t!("settings.playstation_3_worlds_folder"), t!("settings.the_directory_and_its_subfolders_the_2"));
+            folder_row(ui, settings, 2, t!("settings.wii_u_worlds_folder"), t!("settings.the_directory_the_world_selection_dialog_3"));
+            folder_row(ui, settings, 3, t!("settings.working_directory"), t!("settings.the_location_where_temporary_files_are"));
             let assets = match crate::assets::version() {
-                Some(v) => format!("Blocks, items and mobs are drawn with Minecraft {v}'s own assets, fetched from mcasset.cloud as they are needed and kept. They are fetched again only when a newer Minecraft release comes out."),
-                None => "Blocks, items and mobs are drawn with the latest Minecraft release's own assets, fetched from mcasset.cloud as they are needed and kept.".to_string(),
+                Some(v) => t!("settings.blocks_items_and_mobs_are_drawn_with", v = v),
+                None => t!("settings.blocks_items_and_mobs_are_drawn_with_the").to_string(),
             };
-            titled(ui, "Game Assets", &assets);
+            titled(ui, t!("settings.game_assets"), &assets);
             ui.add_space(20.0);
-            widgets::toggle_bold(ui, &mut settings.check_updates, "Check for Updates on Startup");
-            describe(ui, "Ask GitHub for the newest MCToolKit release when the application starts and download and install it, then restart. If it cannot be installed here (the program is in a folder that cannot be written to), a notice in the title bar opens the download page instead.");
-            widgets::toggle_bold(ui, &mut settings.hide_messages, "Hide Non-Warning Messages");
-            describe(ui, "Only show the messages in the corner that report a problem. Messages that just say what was done (saved, opened, undone...) are not shown.");
-            widgets::toggle_bold(ui, &mut settings.show_log, "Show Debug Log");
-            describe(ui, "Displays useful information for finding bugs or developing scripts.");
-            titled(ui, "Debug Log Position", "Set where the debug log should be positioned.");
+            widgets::toggle_bold(ui, &mut settings.check_updates, t!("settings.check_for_updates_on_startup"));
+            describe(ui, t!("settings.ask_github_for_the_newest_mctoolkit"));
+            widgets::toggle_bold(ui, &mut settings.hide_messages, t!("settings.hide_non_warning_messages"));
+            describe(ui, t!("settings.only_show_the_messages_in_the_corner_that"));
+            widgets::toggle_bold(ui, &mut settings.show_log, t!("settings.show_debug_log"));
+            describe(ui, t!("settings.displays_useful_information_for_finding"));
+            titled(ui, t!("settings.debug_log_position"), t!("settings.set_where_the_debug_log_should_be"));
             ui.add_space(-12.0);
             let mut pos = settings.log_right as usize;
-            if widgets::segmented(ui, &mut pos, &["Bottom", "Right"], 0.0, true) {
+            if widgets::segmented(ui, &mut pos, &[t!("settings.bottom"), t!("settings.right")], 0.0, true) {
                 settings.log_right = pos == 1;
             }
             ui.add_space(26.0);
             ui.separator();
 
-            heading(ui, "NBT Editor");
-            describe(ui, "Nothing is changed on disk until you save: edits are held in memory, so worlds are not copied when opened. When you save, every file is backed up as <name>_MCTBackup before it is first overwritten.");
-            widgets::toggle_bold(ui, &mut settings.full_precision, "Full Floating Point Precision");
-            describe(ui, "Display full floating-point precision for Float and Double NBT tags.");
+            heading(ui, t!("settings.language"));
+            describe(ui, t!("settings.the_language_the_application_is_shown"));
+            // Automatic first, then every language there is a file for.
+            let automatic = t!("settings.language_automatic", name = LANGUAGES[system_language()].name);
+            let mut names = vec![automatic.as_str()];
+            names.extend(LANGUAGES.iter().map(|l| l.name));
+            let current = LANGUAGES.iter().position(|l| l.code == settings.language).map_or(0, |i| i + 1);
+            if let Some(picked) = widgets::choice(ui, "language", current, &names) {
+                settings.language = picked.checked_sub(1).map_or(AUTOMATIC, |i| LANGUAGES[i].code).to_string();
+                set_language(&settings.language);
+            }
+            ui.add_space(26.0);
             ui.separator();
 
-            heading(ui, "Converter");
-            widgets::toggle_bold(ui, &mut settings.remember_conversion_options, "Remember Conversion Options");
-            describe(ui, "Remembers the conversion options for the next time a world is converted. The converter never modifies the input world, so it is not copied first.");
+            heading(ui, t!("common.nbt_editor"));
+            describe(ui, t!("settings.nothing_is_changed_on_disk_until_you_save"));
+            widgets::toggle_bold(ui, &mut settings.full_precision, t!("settings.full_floating_point_precision"));
+            describe(ui, t!("settings.display_full_floating_point_precision_for"));
             ui.separator();
 
-            heading(ui, "Community");
-            describe(ui, "Ask questions, share worlds and report problems with conversions or the tools on the MCToolKit Discord server.");
-            if widgets::button(ui, None, "Join the community", 0.0, true).clicked() {
+            heading(ui, t!("common.converter"));
+            widgets::toggle_bold(ui, &mut settings.remember_conversion_options, t!("settings.remember_conversion_options"));
+            describe(ui, t!("settings.remembers_the_conversion_options_for_the"));
+            ui.separator();
+
+            heading(ui, t!("settings.ai_assistant"));
+            describe(ui, t!("settings.ai_apps_that_speak_mcp_can_use_mctoolkit"));
+            ai_setup(ui);
+            ui.add_space(12.0);
+            widgets::toggle_bold(ui, &mut settings.mcp_live, t!("settings.let_ai_work_in_this_window"));
+            describe(ui, t!("settings.the_ai_opens_and_edits_worlds_here"));
+            ui.separator();
+
+            // (Long, so folded away until wanted.)
+            egui::CollapsingHeader::new(RichText::new(t!("settings.keyboard_shortcuts")).font(theme::bold(26.0)).color(theme::strong())).id_salt("settings-keys").show(ui, |ui| {
+                crate::keys::settings_ui(ui, &mut settings.keys);
+            });
+            ui.separator();
+
+            heading(ui, t!("settings.community"));
+            describe(ui, t!("settings.ask_questions_share_worlds_and_report"));
+            if widgets::button(ui, None, t!("settings.join_the_community"), 0.0, true).clicked() {
                 widgets::open_discord(ui);
             }
             ui.add_space(16.0);

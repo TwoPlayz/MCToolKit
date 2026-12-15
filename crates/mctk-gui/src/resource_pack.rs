@@ -1,6 +1,6 @@
 //! MCToolKit's own resource pack folder (`<working dir>/resource_packs/default`): the game's
 //! assets for the latest release, fetched from mcasset.cloud as they are wanted and kept here
-//! (see `assets`), and a `pack.png` as the image of worlds without one.
+//! (see `assets`), among them the game's picture for worlds without one.
 //!
 //! The textures are Mojang's artwork, so MCToolKit does not bundle them.
 
@@ -19,15 +19,18 @@ pub fn prepare(pack: &Path) {
     crate::assets::prepare();
 }
 
+/// The picture the game's world list shows for a world without an icon.
+pub const WORLD_ICON: &str = "assets/minecraft/textures/misc/unknown_server.png";
+
 /// All of it, in the background: [`prepare`], then the files the 3D view draws with, and
-/// `pack.png` if it is missing.
+/// [`WORLD_ICON`].
 pub fn ensure(pack: &Path) {
     prepare(pack);
-    fetch_rest(pack);
+    fetch_rest();
 }
 
 /// The files fetched ahead of use (see [`ensure`]), after [`prepare`].
-pub fn fetch_rest(pack: &Path) {
+pub fn fetch_rest() {
     // What the 3D view draws every block and item with, ahead of first use (not in tests,
     // which fetch only what they draw).
     #[cfg(not(test))]
@@ -39,13 +42,5 @@ pub fn fetch_rest(pack: &Path) {
         "assets/minecraft/textures/block",
         "assets/minecraft/textures/item",
     ]);
-    let png = pack.join("pack.png");
-    if !png.is_file() {
-        // The game's own pack image, where one is to be had.
-        let found = crate::assets::fetch("pack.png");
-        if let Some(bytes) = found.and_then(|f| std::fs::read(f).ok()) {
-            let _ = std::fs::create_dir_all(pack);
-            let _ = std::fs::write(png, bytes);
-        }
-    }
+    crate::assets::fetch(WORLD_ICON);
 }

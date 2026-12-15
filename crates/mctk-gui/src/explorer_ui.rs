@@ -1,19 +1,16 @@
-//! The World Explorer's toolbars, in two layouts the user is choosing between:
-//!
-//! - **Strip**: a column of tool icons down the left of the view, and one bar on top with
-//!   the block and the settings of what is being done (the selection's height, the brush's size,
-//!   the paste's turn...).
-//! - **Grouped**: small toolbars on top (select, blocks, clipboard, file, history) that wrap to
-//!   more rows and drop their names when short of room, with the same settings bar under them.
-//!
-//! Both run the same actions and show the same settings (see [`context_row`]).
+//! The World Explorer's frame around the map, laid out as an editor: the tabs on top, a rail of
+//! tools down the left, the settings of what is being done in a panel on the right (see
+//! [`context_row`]) and a status bar along the bottom. The Prune tab's shapes are in the same
+//! panel.
 
 use eframe::egui::{self, Rect, Ui, Vec2, pos2, vec2};
 
 use crate::ctx_menu;
 use crate::icons::Icon;
+use crate::keys::Cmd;
 use crate::theme;
 use crate::widgets;
+use crate::map_view::Task;
 use crate::workspace::{EditTool, Workspace};
 
 /// Something a toolbar button asks for.
@@ -65,23 +62,12 @@ fn button(ui: &mut Ui, icon: Icon, text: &str, enabled: bool, on: bool, tip: &st
     resp
 }
 
-/// How wide a toolbar button is (as [`button`] draws it).
-fn button_width(ui: &Ui, text: &str) -> f32 {
-    let k = theme::ui_scale();
-    if text.is_empty() {
-        return 36.0 * k;
-    }
-    let w = ui.painter().layout_no_wrap(text.to_string(), theme::regular(14.0 * k), theme::text()).size().x;
-    w + 26.0 * k + 24.0 * k
-}
-
-/// One button of a toolbar: what it does, its icon, its name (long and short), whether it can
+/// One button of the rail: what it does, its icon, its name, whether it can
 /// be used, whether it is lit, its tooltip.
 struct Tool {
     act: Act,
     icon: Icon,
-    long: &'static str,
-    short: &'static str,
+    name: &'static str,
     enabled: bool,
     on: bool,
     tip: &'static str,
@@ -90,50 +76,84 @@ struct Tool {
 fn tools(ws: &Workspace) -> Vec<Vec<Tool>> {
     let boxed = ws.map.sel_box.is_some();
     let m = mode(ws);
-    let t = |act: Act, icon, long, short, enabled, tip| Tool { on: act == m, act, icon, long, short, enabled, tip };
-    let open = t(Act::OpenChunks, Icon::Folder, "Open Chunks", "Open", !ws.map.selected.is_empty(), "Open the selected chunks' data in tabs");
+    let t = |act: Act, icon, name, enabled, tip| Tool { on: act == m, act, icon, name, enabled, tip };
+    let open = t(Act::OpenChunks, Icon::Folder, t!("common.open_chunks"), !ws.map.selected.is_empty(), t!("explorer_ui.open_the_selected_chunks_data_in_tabs"));
     // On the flat map only chunks are picked: the block tools come with the blocks (Top-down,
     // 3D).
+    // (Prune has its own tools, on the left, and picks no chunks by clicking.)
+    if ws.map.task == Task::Prune {
+        return Vec::new();
+    }
     if !ws.map.shows_blocks() {
         return vec![vec![open]];
     }
     vec![
-        vec![open, t(Act::Import, Icon::File, "Schematic\u{2026}", "Schematic", true, "Import a schematic to paste, or export the selection as one")],
+        vec![open, t(Act::Import, Icon::File, t!("explorer_ui.schematic"), true, t!("explorer_ui.import_a_schematic_to_paste_or_export_the"))],
         vec![
-            t(Act::Select, Icon::Pointer, "Select", "Select", true, "Select: click a block, plant or mob in 3D (Shift+click adds blocks); Esc clears"),
-            t(Act::BoxSelect, Icon::ShapeBox, "Box Select", "Box", true, "Box Select: click the first block, move for width and length and click, then move for the height and click (on the flat map: two corners, or Shift+drag)"),
+            t(Act::Select, Icon::Pointer, t!("common.select"), true, t!("explorer_ui.select_click_a_block_plant_or_mob_in_3d")),
+            t(Act::BoxSelect, Icon::ShapeBox, t!("common.box_select"), true, t!("explorer_ui.box_select_click_the_first_block_move_for")),
         ],
         vec![
-            t(Act::Fill, Icon::Plus, "Fill", "Fill", boxed, "Fill the selection with the block"),
-            t(Act::Replace(String::new()), Icon::Refresh, "Replace\u{2026}", "Replace", boxed, "Replace: pick one of the blocks in the selection to turn into the block chosen below (stairs keep facing the same way...)"),
-            t(Act::Place, Icon::Place, "Place", "Place", true, "Place one block, mob or item: choose which, then click a block to put it on top (mobs and items in Java worlds); Esc stops"),
-            t(Act::Brush, Icon::Rename, "Brush", "Brush", true, "Paint a ball or cube of the block by clicking (Alt+drag paints along); Esc stops"),
-            t(Act::Biome, Icon::Biome, "Biome", "Biome", true, "Paint a biome by clicking: the game keeps biomes in cells of 4 x 4 x 4 blocks, so whole cells are painted; choose the biome, the size and the heights (Alt+drag paints along); Esc stops"),
-            t(Act::DeleteEntities, Icon::MobRemove, "Delete Entities", "Entities", boxed, "Remove the mobs, items, minecarts, frames... in the selection"),
-            t(Act::Cloud, Icon::Particles, "Potion Cloud", "Cloud", ws.edition == crate::world_picker::UiEdition::Java, "Place a lingering potion cloud: choose its size, effects, strength, time and whether its particles show; click a block to put it there (Java worlds); Esc stops"),
+            t(Act::Fill, Icon::Plus, t!("common.fill"), boxed, t!("explorer_ui.fill_the_selection_with_the_block")),
+            t(Act::Replace(String::new()), Icon::Refresh, t!("explorer_ui.replace"), boxed, t!("explorer_ui.replace_pick_one_of_the_blocks_in_the")),
+            t(Act::Place, Icon::Place, t!("common.place"), true, t!("explorer_ui.place_one_block_mob_or_item_choose_which")),
+            t(Act::Brush, Icon::Rename, t!("common.brush"), true, t!("explorer_ui.paint_a_ball_or_cube_of_the_block_by")),
+            t(Act::Biome, Icon::Biome, t!("common.biome"), true, t!("explorer_ui.paint_a_biome_by_clicking_the_game_keeps")),
+            t(Act::DeleteEntities, Icon::MobRemove, t!("common.delete_entities"), boxed, t!("explorer_ui.remove_the_mobs_items_minecarts_frames_in")),
+            t(Act::Cloud, Icon::Particles, t!("common.potion_cloud"), ws.edition == crate::world_picker::UiEdition::Java, t!("explorer_ui.place_a_lingering_potion_cloud_choose_its")),
         ],
         vec![
-            t(Act::Copy, Icon::Copy, "Copy", "Copy", boxed, "Copy the selection (blocks, chest contents, mobs...)"),
-            t(Act::Cut, Icon::Cut, "Cut", "Cut", boxed, "Copy the selection, then clear it"),
-            t(Act::Paste, Icon::Paste, "Paste", "Paste", ws.map.clipboard.is_some(), "Place the copy: it follows the pointer, click to paste; R turns, M mirrors, arrows and Page Up/Down nudge, Esc stops"),
+            t(Act::Copy, Icon::Copy, t!("common.copy"), boxed, t!("explorer_ui.copy_the_selection_blocks_chest_contents")),
+            t(Act::Cut, Icon::Cut, t!("common.cut"), boxed, t!("explorer_ui.copy_the_selection_then_clear_it")),
+            t(Act::Paste, Icon::Paste, t!("common.paste"), ws.map.clipboard.is_some(), t!("explorer_ui.place_the_copy_it_follows_the_pointer")),
         ],
     ]
 }
-/// Draws a tool (with its menu for Replace and Schematic); gives what it asks for.
-fn tool_ui(ui: &mut Ui, ws: &Workspace, tool: &Tool, text: &str) -> Option<Act> {
-    let resp = button(ui, tool.icon, text, tool.enabled, tool.on, tool.tip);
+/// The key of a tool's button.
+fn tool_key(act: &Act) -> Option<Cmd> {
+    Some(match act {
+        Act::Select => Cmd::ToolSelect,
+        Act::BoxSelect => Cmd::ToolBox,
+        Act::Fill => Cmd::ToolFill,
+        Act::Replace(_) => Cmd::ToolReplace,
+        Act::Place => Cmd::ToolPlace,
+        Act::Brush => Cmd::ToolBrush,
+        Act::Biome => Cmd::ToolBiome,
+        Act::DeleteEntities => Cmd::ToolEntities,
+        Act::Cloud => Cmd::ToolCloud,
+        Act::Import => Cmd::ToolSchematic,
+        Act::OpenChunks => Cmd::ToolOpen,
+        _ => return None,
+    })
+}
+
+/// Draws a tool (with its menu for Replace and Schematic, opened too by `open`, its key); gives
+/// what it asks for.
+fn tool_ui(ui: &mut Ui, ws: &Workspace, tool: &Tool, open: bool) -> Option<Act> {
+    let key = tool_key(&tool.act).map(crate::keys::label).or_else(|| match tool.act {
+        Act::Copy => Some("Ctrl+C".into()),
+        Act::Cut => Some("Ctrl+X".into()),
+        Act::Paste => Some("Ctrl+V".into()),
+        _ => None,
+    }).filter(|k| !k.is_empty());
+    let tip = key.as_ref().map_or_else(|| tool.tip.to_string(), |k| format!("{} ({k})", tool.tip));
+    let resp = button(ui, tool.icon, "", tool.enabled, tool.on, &tip);
+    // A one-letter key is shown in the button's corner.
+    if let Some(k) = key.filter(|k| k.chars().count() == 1) {
+        ui.painter().text(resp.rect.right_bottom() - vec2(3.0, 1.0), egui::Align2::RIGHT_BOTTOM, k, theme::regular(9.5 * theme::ui_scale()), theme::text_muted());
+    }
     match &tool.act {
         Act::Replace(_) => {
             // The blocks in the selection (most first): the one clicked becomes the block chosen.
             let mut from = None;
             if tool.enabled {
-                ctx_menu::dropdown(ui, &resp, |ui, _| {
+                ctx_menu::dropdown_or(ui, &resp, open, |ui, _| {
                     ctx_menu::widen(ui, 280.0);
                     let into = crate::item_picker::display_name(&ws.map.block.name);
-                    ui.label(egui::RichText::new(format!("Turn which block into {into}?")).color(theme::text_muted()));
+                    ui.label(egui::RichText::new(t!("explorer_ui.turn_which_block_into", into = into)).color(theme::text_muted()));
                     let list = blocks_in_selection(ui.ctx(), ws);
                     if list.is_empty() {
-                        ui.label(egui::RichText::new("The selection is only air").color(theme::text_dim()));
+                        ui.label(egui::RichText::new(t!("explorer_ui.the_selection_is_only_air")).color(theme::text_dim()));
                     }
                     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for (name, n) in list.iter() {
@@ -148,10 +168,10 @@ fn tool_ui(ui: &mut Ui, ws: &Workspace, tool: &Tool, text: &str) -> Option<Act> 
         }
         Act::Import => {
             let (mut import, mut export) = (false, false);
-            ctx_menu::dropdown(ui, &resp, |ui, _| {
+            ctx_menu::dropdown_or(ui, &resp, open && tool.enabled, |ui, _| {
                 ctx_menu::widen(ui, 330.0);
-                import = ctx_menu::item(ui, Icon::File, "Import\u{2026}", ".schem .nbt .mcstructure .schematic", true);
-                export = ctx_menu::item(ui, Icon::Save, "Export Selection\u{2026}", "", ws.map.sel_box.is_some());
+                import = ctx_menu::item(ui, Icon::File, t!("common.import"), ".schem .nbt .mcstructure .schematic", true);
+                export = ctx_menu::item(ui, Icon::Save, t!("explorer_ui.export_selection"), "", ws.map.sel_box.is_some());
             });
             if import {
                 Some(Act::Import)
@@ -250,7 +270,7 @@ fn run(ws: &mut Workspace, act: Act, status: &mut String) {
         Act::Copy => say(status, ws.copy_box(false)),
         Act::Cut => say(status, ws.copy_box(true)),
         Act::Import => {
-            let picked = rfd::FileDialog::new().set_title("Import a schematic").add_filter("Schematics", &["schem", "nbt", "mcstructure", "schematic"]).pick_file();
+            let picked = rfd::FileDialog::new().set_title(t!("explorer_ui.import_a_schematic")).add_filter(t!("explorer_ui.schematics"), &["schem", "nbt", "mcstructure", "schematic"]).pick_file();
             if let Some(p) = picked {
                 say(status, ws.import_schematic(&p));
             }
@@ -262,7 +282,7 @@ fn run(ws: &mut Workspace, act: Act, status: &mut String) {
                 crate::world_picker::UiEdition::Bedrock => Format::McStructure,
                 _ => Format::Legacy,
             };
-            let mut d = rfd::FileDialog::new().set_title("Export the selection").set_file_name(format!("selection.{}", first.extension())).add_filter(first.name(), &[first.extension()]);
+            let mut d = rfd::FileDialog::new().set_title(t!("explorer_ui.export_the_selection")).set_file_name(format!("selection.{}", first.extension())).add_filter(first.name(), &[first.extension()]);
             for f in Format::ALL.into_iter().filter(|f| *f != first) {
                 d = d.add_filter(f.name(), &[f.extension()]);
             }
@@ -285,11 +305,11 @@ fn blocks_chosen(map: &crate::map_view::MapView) -> Vec<mctk_java::BlockState> {
 fn palette_button(ui: &mut Ui, map: &mut crate::map_view::MapView) {
     let k = theme::ui_scale();
     let n = map.block_palette.len();
-    let chip = widgets::button(ui, Some(Icon::Palette), "", 36.0 * k, true).on_hover_text(format!("The blocks put in, mixed evenly ({n}): choose them, set their properties, add more (air erases)"));
+    let chip = widgets::button(ui, Some(Icon::Palette), "", 36.0 * k, true).on_hover_text(t!("explorer_ui.the_blocks_put_in_mixed_evenly_choose", n = n));
     let palette = &mut map.block_palette;
     ctx_menu::dropdown(ui, &chip, |ui, cx| {
         ctx_menu::widen(ui, 280.0);
-        ui.label(egui::RichText::new("Mixed evenly").color(theme::text_muted()));
+        ui.label(egui::RichText::new(t!("explorer_ui.mixed_evenly")).color(theme::text_muted()));
         let last = palette.len() <= 1;
         let mut remove = None;
         for (i, s) in palette.iter_mut().enumerate() {
@@ -317,7 +337,7 @@ fn palette_button(ui: &mut Ui, map: &mut crate::map_view::MapView) {
                 if !props.is_empty() {
                     ctx_menu::separator(ui);
                 }
-                if ctx_menu::item(ui, Icon::Trash, "Remove from the palette", "", !last) {
+                if ctx_menu::item(ui, Icon::Trash, t!("explorer_ui.remove_from_the_palette"), "", !last) {
                     act = Some((None, true));
                 }
                 act
@@ -335,10 +355,10 @@ fn palette_button(ui: &mut Ui, map: &mut crate::map_view::MapView) {
         }
         ctx_menu::separator(ui);
         let air = |p: &egui::Painter, r: Rect, ink: egui::Color32| crate::icons::paint(p, r, Icon::Plus, ink);
-        if ctx_menu::painted_keep(ui, "Add Air (erases)", "", true, air) {
+        if ctx_menu::painted_keep(ui, t!("explorer_ui.add_air_erases"), "", true, air) {
             palette.push(mctk_java::BlockState::air());
         }
-        let got = ctx_menu::submenu_wide(ui, cx, Icon::Plus, "Add a block", crate::item_picker::WIDTH, crate::item_picker::HEIGHT, |ui| crate::item_picker::show_blocks(ui, ""));
+        let got = ctx_menu::submenu_wide(ui, cx, Icon::Plus, t!("explorer_ui.add_a_block"), crate::item_picker::WIDTH, crate::item_picker::HEIGHT, |ui| crate::item_picker::show_blocks(ui, ""));
         if let Some(id) = got {
             palette.push(crate::edit::states::default_state(&id));
         }
@@ -364,7 +384,7 @@ fn place_button(ui: &mut Ui, m: &mut crate::map_view::PlaceMode) {
         let short = widgets::elide(ui, &shown, &font, r.width() - 4.0);
         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, short, font, theme::text());
     }
-    let pick = pick.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{shown}: what is put down (a block, an armor stand or item frame, a mob...): click to choose"));
+    let pick = pick.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("explorer_ui.what_is_put_down_a_block_an_armor_stand", shown = shown));
     let mut picked: Option<String> = None;
     ctx_menu::dropdown(ui, &pick, |ui, _| {
         picked = crate::item_picker::show_placeable(ui, &m.pick);
@@ -392,7 +412,7 @@ fn biome_under_pointer(ui: &Ui, ws: &Workspace) -> Option<String> {
 /// and the heights it reaches.
 fn biome_row(ui: &mut Ui, biome: &mut crate::map_view::BiomeBrush, here: Option<&str>, roomy: bool) {
     let shown = crate::item_picker::display_name(&biome.id);
-    let pick = widgets::button(ui, Some(Icon::Biome), &shown, 0.0, true).on_hover_text("The biome to paint: click to choose (search by name)");
+    let pick = widgets::button(ui, Some(Icon::Biome), &shown, 0.0, true).on_hover_text(t!("explorer_ui.the_biome_to_paint_click_to_choose_search"));
     let mut picked: Option<String> = None;
     ctx_menu::dropdown(ui, &pick, |ui, _| {
         picked = crate::item_picker::show_biomes(ui, Some(&biome.id));
@@ -402,31 +422,32 @@ fn biome_row(ui: &mut Ui, biome: &mut crate::map_view::BiomeBrush, here: Option<
     }
     if roomy {
         let here = here.map_or_else(|| "-".to_string(), crate::item_picker::display_name);
-        muted(ui, format!("Here: {here}"));
+        ui.end_row();
+        muted(ui, t!("explorer_ui.here", here = here));
     }
-    ui.separator();
+    ui.end_row();
+    muted(ui, t!("explorer_ui.size_cells_of_4_blocks"));
+    ui.end_row();
     // The size in cells of 4 blocks, along each way: x, y (height) and z.
     for (i, name) in ["X", "Y", "Z"].into_iter().enumerate() {
         muted(ui, name);
         let max = if i == 1 { 96 } else { 64 };
-        let tip = format!("How many cells of 4 blocks the brush is along {}", ["x", "y (height)", "z"][i]);
-        if ui.add(egui::DragValue::new(&mut biome.size[i]).range(1..=max).suffix(" cells")).on_hover_text(tip).changed() && i == 1 {
+        let tip = t!("explorer_ui.how_many_cells_of_4_blocks_the_brush_is", value = ["x", t!("explorer_ui.y_height"), "z"][i]);
+        if ui.add(egui::DragValue::new(&mut biome.size[i]).range(1..=max)).on_hover_text(tip).changed() && i == 1 {
             biome.full = false;
         }
     }
-    if ui.selectable_label(biome.full, "Full height").on_hover_text("Every height: from the bottom of the world to the top (the Y size follows)").clicked() {
+    ui.end_row();
+    if ui.selectable_label(biome.full, t!("explorer_ui.full_height")).on_hover_text(t!("explorer_ui.every_height_from_the_bottom_of_the_world")).clicked() {
         biome.full = !biome.full;
         if biome.full {
             biome.size[1] = 96;
         } else {
             biome.size[1] = 1;
         }
-    }    ui.separator();
-    if button(ui, Icon::Check, "", true, false, "Done (Esc)").clicked() {
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("biome-done"), true));
     }
-    if roomy {
-        muted(ui, "Click paints the box shown (cells of 4 x 4 x 4 blocks) \u{b7} Alt+drag paints along");
+    if button(ui, Icon::Check, "", true, false, t!("explorer_ui.done_esc")).clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("biome-done"), true));
     }
 }
 
@@ -448,7 +469,7 @@ fn cloud_row(ui: &mut Ui, cloud: &mut crate::cloud::Cloud, roomy: bool, editing:
     if !crate::icons::item_icon(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(22.0 * k)), "minecraft:potion", egui::Color32::WHITE) {
         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, cloud.effects.len().to_string(), theme::regular(13.0 * k), theme::text());
     }
-    let bottle = bottle.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Effects ({}): what the cloud does to whoever stands in it, each with its strength and time", cloud.effects.len()));
+    let bottle = bottle.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("explorer_ui.effects_what_the_cloud_does_to_whoever", effects = cloud.effects.len()));
     ctx_menu::dropdown(ui, &bottle, |ui, cx| {
         ctx_menu::widen(ui, 300.0);
         // Every card as wide as the menu: its own width less the card's margin and edge.
@@ -465,18 +486,18 @@ fn cloud_row(ui: &mut Ui, cloud: &mut crate::cloud::Cloud, roomy: bool, editing:
                     }
                     ui.label(egui::RichText::new(crate::item_picker::display_name(&e.id)).color(theme::text()).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::button(ui, Some(Icon::Trash), "", 28.0 * k, true).on_hover_text("Remove this effect").clicked() {
+                        if widgets::button(ui, Some(Icon::Trash), "", 28.0 * k, true).on_hover_text(t!("explorer_ui.remove_this_effect")).clicked() {
                             remove = Some(i);
                         }
                     });
                 });
                 // Its strength and time, side by side.
                 ui.horizontal(|ui| {
-                    muted(ui, "Level");
-                    ui.add(egui::DragValue::new(&mut e.level).range(1..=255)).on_hover_text("Strength: I is level 1, II is level 2...");
-                    muted(ui, "Time");
-                    ui.add_enabled(!e.forever, egui::DragValue::new(&mut e.seconds).range(1..=1_000_000).suffix(" s")).on_hover_text("How long the effect lasts on whoever it touches");
-                    ui.checkbox(&mut e.forever, "Forever").on_hover_text("It never wears off");
+                    muted(ui, t!("common.level"));
+                    ui.add(egui::DragValue::new(&mut e.level).range(1..=255)).on_hover_text(t!("explorer_ui.strength_i_is_level_1_ii_is_level_2"));
+                    muted(ui, t!("common.time"));
+                    ui.add_enabled(!e.forever, egui::DragValue::new(&mut e.seconds).range(1..=1_000_000).suffix(" s")).on_hover_text(t!("explorer_ui.how_long_the_effect_lasts_on_whoever_it"));
+                    ui.checkbox(&mut e.forever, t!("explorer_ui.forever")).on_hover_text(t!("explorer_ui.it_never_wears_off"));
                 });
             });
             ui.add_space(4.0);
@@ -484,7 +505,7 @@ fn cloud_row(ui: &mut Ui, cloud: &mut crate::cloud::Cloud, roomy: bool, editing:
         if let Some(i) = remove {
             cloud.effects.remove(i);
         }
-        let got = ctx_menu::submenu_painted(ui, cx, |p, r, ink| crate::icons::paint(p, r, Icon::Plus, ink), "Add an effect", 260.0, 340.0, |ui| {
+        let got = ctx_menu::submenu_painted(ui, cx, |p, r, ink| crate::icons::paint(p, r, Icon::Plus, ink), t!("explorer_ui.add_an_effect"), 260.0, 340.0, |ui| {
             let mut pick = None;
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for id in crate::effects::cloud_effect_names() {
@@ -505,26 +526,31 @@ fn cloud_row(ui: &mut Ui, cloud: &mut crate::cloud::Cloud, roomy: bool, editing:
             cloud.effects.push(CloudEffect::new(&id));
         }
     });
-    ui.separator();
-    ui.label(egui::RichText::new(if editing { "Potion Cloud (selected)" } else { "Potion Cloud" }).color(theme::text()));
-    muted(ui, "Radius");
-    ui.add(egui::DragValue::new(&mut cloud.radius).range(0.5..=32.0).speed(0.1).fixed_decimals(1)).on_hover_text("Blocks from the middle to the edge (a thrown potion's is 3)");
-    muted(ui, "Lasts");
-    ui.add_enabled(!cloud.forever, egui::DragValue::new(&mut cloud.lasts).range(1..=36_000).suffix(" s")).on_hover_text("How long the cloud lingers");
-    ui.checkbox(&mut cloud.forever, "Forever").on_hover_text("The cloud never goes");
+    ui.end_row();
+    ui.label(egui::RichText::new(if editing { t!("explorer_ui.potion_cloud_selected") } else { t!("common.potion_cloud") }).color(theme::text()));
+    ui.end_row();
+    muted(ui, t!("common.radius"));
+    ui.add(egui::DragValue::new(&mut cloud.radius).range(0.5..=32.0).speed(0.1).fixed_decimals(1)).on_hover_text(t!("explorer_ui.blocks_from_the_middle_to_the_edge_a"));
+    ui.end_row();
+    muted(ui, t!("explorer_ui.lasts"));
+    ui.add_enabled(!cloud.forever, egui::DragValue::new(&mut cloud.lasts).range(1..=36_000).suffix(" s")).on_hover_text(t!("explorer_ui.how_long_the_cloud_lingers"));
+    ui.checkbox(&mut cloud.forever, t!("explorer_ui.forever")).on_hover_text(t!("explorer_ui.the_cloud_never_goes"));
+    ui.end_row();
     // The particles' color: the effects' own mix, or one chosen.
     let mut custom = cloud.color.is_some();
-    if ui.checkbox(&mut custom, "Color").on_hover_text("Color the particles yourself, instead of by the effects").changed() {
+    if ui.checkbox(&mut custom, t!("common.color")).on_hover_text(t!("explorer_ui.color_the_particles_yourself_instead_of")).changed() {
         cloud.color = custom.then(|| cloud.color());
     }
     if let Some(rgb) = cloud.color.as_mut() {
         ui.color_edit_button_srgb(rgb);
     }
-    ui.checkbox(&mut cloud.particles, "Particles").on_hover_text("Show the cloud's particles in the game (the effects work either way; the editor always shows them)");
-    ui.checkbox(&mut cloud.shrinks, "Shrinks").on_hover_text("As a thrown potion's cloud does, as it ages and is used");
-    let done = button(ui, Icon::Check, "", true, false, if editing { "Deselect (Esc)" } else { "Done (Esc)" }).clicked();
+    ui.end_row();
+    ui.checkbox(&mut cloud.particles, t!("explorer_ui.particles")).on_hover_text(t!("explorer_ui.show_the_clouds_particles_in_the_game_the"));
+    ui.checkbox(&mut cloud.shrinks, t!("explorer_ui.shrinks")).on_hover_text(t!("explorer_ui.as_a_thrown_potions_cloud_does_as_it_ages"));
+    ui.end_row();
+    let done = button(ui, Icon::Check, "", true, false, if editing { t!("explorer_ui.deselect_esc") } else { t!("explorer_ui.done_esc") }).clicked();
     if roomy {
-        muted(ui, if editing { "Changes are made as you set them" } else { "Click a block to place it" });
+        muted(ui, if editing { t!("explorer_ui.changes_are_made_as_you_set_them") } else { t!("explorer_ui.click_a_block_to_place_it") });
     }
     done
 }
@@ -532,14 +558,14 @@ fn cloud_row(ui: &mut Ui, cloud: &mut crate::cloud::Cloud, roomy: bool, editing:
 /// left, from the one list). Gives whether Done was clicked.
 fn place_row(ui: &mut Ui, m: &mut crate::map_view::PlaceMode, roomy: bool) -> bool {
     use crate::map_view::PlaceKind;
-    ui.label(egui::RichText::new("Place").color(theme::text()));
+    ui.label(egui::RichText::new(t!("common.place")).color(theme::text()));
     match m.kind() {
-        PlaceKind::Mob if roomy => muted(ui, "(Java worlds)"),
+        PlaceKind::Mob if roomy => muted(ui, t!("explorer_ui.java_worlds")),
         _ => {}
     }
-    let done = button(ui, Icon::Check, "", true, false, "Done (Esc)").clicked();
+    let done = button(ui, Icon::Check, "", true, false, t!("explorer_ui.done_esc")).clicked();
     if roomy {
-        muted(ui, "Click a block to put it on top");
+        muted(ui, t!("explorer_ui.click_a_block_to_put_it_on_top"));
     }
     done
 }
@@ -552,10 +578,10 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
     // the brush). The cloud's effects button takes the place in its own row.
     if let Some(m) = ws.map.place.as_mut() {
         place_button(ui, m);
-        ui.separator();
+        ui.end_row();
     } else if ws.map.cloud.is_none() && (ws.map.brush.as_ref().is_some_and(|b| b.biome.is_none()) || (ws.map.brush.is_none() && ws.map.sel_box.is_some())) {
         palette_button(ui, &mut ws.map);
-        ui.separator();
+        ui.end_row();
     }
     // The biome under the pointer (the biome tool shows it), as the world is now.
     let biome_now = if ws.map.brush.as_ref().is_some_and(|b| b.biome.is_some()) { biome_under_pointer(ui, ws) } else { None };
@@ -596,9 +622,9 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
         let pos: Vec<f64> = c.get("Pos").and_then(mctk_nbt::Tag::as_list).map(|l| l.iter().filter_map(mctk_nbt::Tag::as_f64).collect()).unwrap_or_default();
         ui.label(egui::RichText::new(match &name { Some(n) => format!("{n} ({kind})"), None => kind }).color(theme::text()));
         if pos.len() == 3 && roomy {
-            muted(ui, format!("at {:.1}, {:.1}, {:.1}", pos[0], pos[1], pos[2]));
+            muted(ui, t!("explorer_ui.at", value = format!("{:.1}", pos[0]), value2 = format!("{:.1}", pos[1]), value3 = format!("{:.1}", pos[2])));
         }
-        if ui.button("Delete").on_hover_text("Remove it (Undo brings it back)").clicked() && pos.len() == 3 {
+        if ui.button(t!("common.delete")).on_hover_text(t!("explorer_ui.remove_it_undo_brings_it_back")).clicked() && pos.len() == 3 {
             let mount = c.get("MctkMount").and_then(mctk_nbt::Tag::as_list).map(|l| l.iter().filter_map(mctk_nbt::Tag::as_f64).collect::<Vec<_>>()).filter(|v| v.len() == 3);
             run_tool = Some(match mount {
                 Some(m) => {
@@ -616,24 +642,24 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
             });
             map.sel_entity = None;
         }
-        if ui.button("Deselect").clicked() {
+        if ui.button(t!("explorer_ui.deselect")).clicked() {
             map.sel_entity = None;
         }
     } else if let (Some(p), Some(size)) = (&mut map.paste, map.clipboard.as_ref().map(|c| c.size)) {
         let s = p.place.size(size);
-        ui.label(egui::RichText::new(format!("Pasting {} \u{d7} {} \u{d7} {}", s[0], s[1], s[2])).color(theme::text()));
-        if ui.button(format!("Turn {}\u{b0}", p.place.turns as u32 * 90)).on_hover_text("R").clicked() {
+        ui.label(egui::RichText::new(t!("explorer_ui.pasting", value = s[0], value2 = s[1], value3 = s[2])).color(theme::text()));
+        if ui.button(t!("explorer_ui.turn", value = p.place.turns as u32 * 90)).on_hover_text(t!("explorer_ui.r")).clicked() {
             p.place.turns = (p.place.turns + 1) % 4;
         }
-        if ui.selectable_label(p.place.mirror, "Mirror").on_hover_text("M").clicked() {
+        if ui.selectable_label(p.place.mirror, t!("common.mirror")).on_hover_text(t!("explorer_ui.m")).clicked() {
             p.place.mirror = !p.place.mirror;
         }
-        ui.checkbox(&mut p.with_air, "Paste Air").on_hover_text("Also clear what is where the copy has air");
-        if ui.button("Done").on_hover_text("Esc").clicked() {
+        ui.checkbox(&mut p.with_air, t!("explorer_ui.paste_air")).on_hover_text(t!("explorer_ui.also_clear_what_is_where_the_copy_has_air"));
+        if ui.button(t!("explorer_ui.done")).on_hover_text(t!("explorer_ui.esc")).clicked() {
             map.paste = None;
         }
         if roomy {
-            muted(ui, "Click to place \u{b7} arrows, Page Up/Down nudge");
+            muted(ui, t!("explorer_ui.click_to_place_arrows_page_up_down_nudge"));
         }
     } else if let Some((b, biome)) = map.brush.as_mut().and_then(|b| b.biome.take().map(|bio| (b, bio))) {
         let mut biome = biome;
@@ -648,58 +674,59 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
             b.biome = Some(biome);
         }
     } else if let Some(b) = &mut map.brush {
-        muted(ui, "Size");
-        ui.add(egui::DragValue::new(&mut b.radius).range(0..=32)).on_hover_text("Blocks from the middle to the edge");
+        muted(ui, t!("explorer_ui.size"));
+        ui.add(egui::DragValue::new(&mut b.radius).range(0..=32)).on_hover_text(t!("explorer_ui.blocks_from_the_middle_to_the_edge"));
+        ui.end_row();
         // Its shape, and where it is centered: pictures, with what each is on hover.
-        if button(ui, Icon::BrushBall, "", true, b.sphere, "Ball: paint a ball around the block pointed at").clicked() {
+        if button(ui, Icon::BrushBall, "", true, b.sphere, t!("explorer_ui.ball_paint_a_ball_around_the_block")).clicked() {
             b.sphere = true;
         }
-        if button(ui, Icon::BrushCube, "", true, !b.sphere, "Cube: paint a cube around the block pointed at").clicked() {
+        if button(ui, Icon::BrushCube, "", true, !b.sphere, t!("explorer_ui.cube_paint_a_cube_around_the_block")).clicked() {
             b.sphere = false;
         }
-        if button(ui, Icon::BrushChunk, "", true, b.snap, "Chunk center: paint around the middle of the chunk pointed at").clicked() {
+        if button(ui, Icon::BrushChunk, "", true, b.snap, t!("explorer_ui.chunk_center_paint_around_the_middle_of")).clicked() {
             b.snap = !b.snap;
         }
-        ui.separator();
+        ui.end_row();
         // What it paints over.
         use crate::edit::tools::BrushOnly;
         for (only, icon, tip) in [
-            (BrushOnly::Anywhere, Icon::PaintAnywhere, "Build anywhere: paint every block in the shape, air too (it adds blocks where there is nothing)"),
-            (BrushOnly::Terrain, Icon::PaintExisting, "Existing blocks only: change only blocks that are already there (not air, water or lava): it re-skins land and adds nothing to the air"),
-            (BrushOnly::TerrainBelow, Icon::PaintBelow, "Below the pointer only: like Existing blocks, but only at and below the block pointed at, leaving what is above it"),
+            (BrushOnly::Anywhere, Icon::PaintAnywhere, t!("explorer_ui.build_anywhere_paint_every_block_in_the")),
+            (BrushOnly::Terrain, Icon::PaintExisting, t!("explorer_ui.existing_blocks_only_change_only_blocks")),
+            (BrushOnly::TerrainBelow, Icon::PaintBelow, t!("explorer_ui.below_the_pointer_only_like_existing")),
         ] {
             if button(ui, icon, "", true, b.only == only, tip).clicked() {
                 b.only = only;
             }
         }
-        ui.separator();
-        if button(ui, Icon::Check, "", true, false, "Done (Esc)").clicked() {
+        ui.end_row();
+        if button(ui, Icon::Check, "", true, false, t!("explorer_ui.done_esc")).clicked() {
             map.brush = None;
         }
-        if roomy {
-            muted(ui, "Click paints \u{b7} Alt+drag paints along");
-        }    } else if let Some((lo, hi)) = map.sel_box {
+    } else if let Some((lo, hi)) = map.sel_box {
         let size = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
         let title = if size == [1, 1, 1] {
-            format!("{} at {}, {}, {}", map.block_name_at(lo).unwrap_or_else(|| "Block".into()), lo[0], lo[1], lo[2])
+            t!("explorer_ui.at_2", value = map.block_name_at(lo).unwrap_or_else(|| t!("common.block").into()), value2 = lo[0], value3 = lo[1], value4 = lo[2])
         } else {
             format!("{} \u{d7} {} \u{d7} {}", size[0], size[1], size[2])
         };
         ui.label(egui::RichText::new(title).color(theme::text()));
+        ui.end_row();
         let (mut y0, mut y1) = (lo[1], hi[1]);
         muted(ui, "Y");
         let a = ui.add(egui::DragValue::new(&mut y0).range(-64..=y1)).changed();
-        muted(ui, "to");
+        muted(ui, t!("common.to"));
         let b = ui.add(egui::DragValue::new(&mut y1).range(y0..=320)).changed();
         if a || b {
             map.sel_box = Some(([lo[0], y0, lo[2]], [hi[0], y1, hi[2]]));
             map.box_changed();
         }
-        if ui.button("Full height").on_hover_text("From the bottom of the world to the top").clicked() {
+        ui.end_row();
+        if ui.button(t!("explorer_ui.full_height")).on_hover_text(t!("explorer_ui.from_the_bottom_of_the_world_to_the_top")).clicked() {
             map.sel_box = Some(([lo[0], -64, lo[2]], [hi[0], 319, hi[2]]));
             map.box_changed();
         }
-        if ui.button("Clear").on_hover_text("Esc").clicked() {
+        if ui.button(t!("common.clear")).on_hover_text(t!("explorer_ui.esc")).clicked() {
             map.sel_box = None;
             map.box_changed();
         }
@@ -707,7 +734,7 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
             muted(ui, h);
         }
     } else {
-        muted(ui, map.box_hint().unwrap_or("Click a block or mob to select it \u{b7} Box Select for an area"));
+        muted(ui, map.box_hint().unwrap_or(t!("explorer_ui.click_a_block_or_mob_to_select_it_box")));
     }
     if let Some(t) = run_tool {
         // (Changes to a cloud come as its settings are dragged: only what went wrong is said.)
@@ -813,7 +840,7 @@ fn run_view_requests(ws: &mut Workspace, status: &mut String) {
 pub(crate) fn beacon_submenu(ui: &mut Ui, cx: &mut ctx_menu::Cx, c: &mctk_nbt::Compound) -> Option<crate::mob_edit::MobEdit> {
     use crate::mob_edit::MobEdit;
     let (primary, secondary) = crate::mob_edit::beacon_powers(c);
-    ctx_menu::submenu_painted(ui, cx, ctx_menu::item_icon("beacon"), "Beacon", 260.0, 160.0, |ui| {
+    ctx_menu::submenu_painted(ui, cx, ctx_menu::item_icon("beacon"), t!("common.beacon"), 260.0, 160.0, |ui| {
         let old = ctx_menu::set_row_width(ui.ctx(), 260.0);
         let mut inner = ctx_menu::Cx::default();
         let mut got = None;
@@ -828,7 +855,7 @@ pub(crate) fn beacon_submenu(ui: &mut Ui, cx: &mut ctx_menu::Cx, c: &mctk_nbt::C
         // (Wrapped inside the menu's width: a long line would only make the menu wide.)
         ui.scope(|ui| {
             ui.set_max_width(236.0);
-            ui.add(egui::Label::new(egui::RichText::new("Effects are level I. The same effect as both the primary and the secondary power is level II.").size(12.0).color(theme::text_dim())).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(t!("explorer_ui.effects_are_level_i_the_same_effect_as")).size(12.0).color(theme::text_dim())).wrap());
         });
         ctx_menu::set_row_width(ui.ctx(), old);
         got
@@ -837,8 +864,8 @@ pub(crate) fn beacon_submenu(ui: &mut Ui, cx: &mut ctx_menu::Cx, c: &mctk_nbt::C
 /// `Primary Power ▸` or `Secondary Power ▸` of a beacon: every effect there is, in one list, the one it has
 /// ticked, and none. Gives the one chosen (`Some(None)`: none).
 fn beacon_power_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, secondary: bool, now: &Option<String>) -> Option<Option<String>> {
-    let shown = now.as_deref().map_or_else(|| "None".to_string(), crate::item_picker::display_name);
-    let label = format!("{}: {shown}", if secondary { "Secondary Power" } else { "Primary Power" });
+    let shown = now.as_deref().map_or_else(|| t!("explorer_ui.none").to_string(), crate::item_picker::display_name);
+    let label = format!("{}: {shown}", if secondary { t!("explorer_ui.secondary_power") } else { t!("explorer_ui.primary_power") });
     let icon_of = now.clone();
     let icon = move |p: &egui::Painter, r: Rect, ink: egui::Color32| match &icon_of {
         Some(e) => crate::effects::paint_effect(p, r, e, true, ink),
@@ -847,7 +874,7 @@ fn beacon_power_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, secondary: bool, now: &
     ctx_menu::submenu_painted(ui, cx, icon, &label, 240.0, 380.0, |ui| {
         let old = ctx_menu::set_row_width(ui.ctx(), 240.0);
         let mut got = None;
-        if ctx_menu::item(ui, Icon::Trash, "None", if now.is_none() { "\u{2713}" } else { "" }, true) && now.is_some() {
+        if ctx_menu::item(ui, Icon::Trash, t!("explorer_ui.none"), if now.is_none() { "\u{2713}" } else { "" }, true) && now.is_some() {
             got = Some(None);
         }
         ctx_menu::separator(ui);
@@ -876,7 +903,7 @@ pub fn profession_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, now: &str) -> Option<
         ui,
         cx,
         ctx_menu::item_icon(job_block),
-        &format!("Occupation: {shown}"),
+        &t!("explorer_ui.occupation", shown = shown),
         230.0,
         20.0 + crate::mob_edit::PROFESSIONS.len() as f32 * 26.0,
         |ui| {
@@ -897,16 +924,16 @@ pub fn profession_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, now: &str) -> Option<
 /// `Lock ▸` of a container: the name of the key that opens it (an item named so), and unlocking it.
 /// Gives the key typed (`""`: unlocked).
 fn lock_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, key: &str) -> Option<String> {
-    let label = if key.is_empty() { "Lock".to_string() } else { format!("Lock: {key}") };
+    let label = if key.is_empty() { t!("common.lock").to_string() } else { t!("common.lock_2", key = key) };
     ctx_menu::submenu_painted(ui, cx, ctx_menu::item_icon("tripwire_hook"), &label, 300.0, 80.0, |ui| {
         let old = ctx_menu::set_row_width(ui.ctx(), 300.0);
         let mut got = None;
-        if let Some(k) = ctx_menu::text_row(ui, Icon::Rename, "Key Name", key, "Name of the key item") {
+        if let Some(k) = ctx_menu::text_row(ui, Icon::Rename, t!("common.key_name"), key, t!("common.name_of_the_key_item")) {
             if k.trim() != key {
                 got = Some(k.trim().to_string());
             }
         }
-        if !key.is_empty() && ctx_menu::item(ui, Icon::Trash, "Unlock", "", true) {
+        if !key.is_empty() && ctx_menu::item(ui, Icon::Trash, t!("common.unlock"), "", true) {
             got = Some(String::new());
         }
         ctx_menu::set_row_width(ui.ctx(), old);
@@ -966,15 +993,15 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
         match &target {
             // A lingering cloud is not a mob: it moves and goes, and its settings are in the toolbar.
             MenuTarget::Entity(e, pos) if crate::cloud::is_cloud(e) => {
-                title(ui, "Potion cloud".into());
-                if ctx_menu::item(ui, Icon::ArrowRight, "Move", "", true) {
+                title(ui, t!("explorer_ui.potion_cloud").into());
+                if ctx_menu::item(ui, Icon::ArrowRight, t!("common.move"), "", true) {
                     start_move = Some(crate::map_view::MoveWhat::Entity(e.clone()));
                 }
-                if ctx_menu::item(ui, Icon::Folder, "Open Chunk", "", true) {
+                if ctx_menu::item(ui, Icon::Folder, t!("explorer_ui.open_chunk"), "", true) {
                     open = Some(((pos[0].floor() as i32).div_euclid(16), (pos[2].floor() as i32).div_euclid(16)));
                 }
                 ctx_menu::separator(ui);
-                if ctx_menu::item(ui, Icon::MobRemove, "Delete", "Del", true) {
+                if ctx_menu::item(ui, Icon::MobRemove, t!("common.delete"), t!("common.del"), true) {
                     tool = Some(EditTool::DeleteEntity(*pos));
                 }
             }
@@ -1000,11 +1027,11 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                 let editable = !on_mount || root.is_some();
                 if on_mount {
                     if let Some((last, parent)) = rpath.split_last() {
-                        if ctx_menu::item(ui, Icon::ArrowRight, "Unmount", "", true) {
+                        if ctx_menu::item(ui, Icon::ArrowRight, t!("common.unmount"), "", true) {
                             tool = Some(EditTool::Unmount { mount: at, path: parent.to_vec(), seat: Some(*last), delete: false });
                         }
                     }
-                } else if ctx_menu::item(ui, Icon::ArrowRight, "Move", "", true) {
+                } else if ctx_menu::item(ui, Icon::ArrowRight, t!("common.move"), "", true) {
                     start_move = Some(crate::map_view::MoveWhat::Entity(e.clone()));
                 }
                 if editable {
@@ -1012,9 +1039,9 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                     // nearest of them when it looks off at an angle.
                     let yaw = e.get("Rotation").and_then(mctk_nbt::Tag::as_list).and_then(|l| l.get(0)).and_then(mctk_nbt::Tag::as_f64).unwrap_or(0.0) as f32;
                     let yaw = yaw.rem_euclid(360.0);
-                    let facing = ctx_menu::submenu(ui, cx, Icon::Refresh, &format!("Facing: {}\u{b0}", yaw.round() as i32 % 360), |ui| {
+                    let facing = ctx_menu::submenu(ui, cx, Icon::Refresh, &t!("explorer_ui.facing", value = yaw.round() as i32 % 360), |ui| {
                         let mut pick = None;
-                        for (name, y) in [("North", 180.0f32), ("East", 270.0), ("South", 0.0), ("West", 90.0)] {
+                        for (name, y) in [(t!("common.north"), 180.0f32), (t!("common.east"), 270.0), (t!("common.south"), 0.0), (t!("common.west"), 90.0)] {
                             if ctx_menu::item(ui, Icon::ArrowRight, &format!("{name} ({}\u{b0})", y as i32), "", true) {
                                 pick = Some(y);
                             }
@@ -1022,7 +1049,7 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                         let straight = ((yaw / 90.0).round() * 90.0).rem_euclid(360.0);
                         let gap = (yaw - straight).abs().min(360.0 - (yaw - straight).abs());
                         ctx_menu::separator(ui);
-                        if ctx_menu::item(ui, Icon::Check, &format!("Straighten ({}\u{b0})", straight as i32), "", gap > 0.5) {
+                        if ctx_menu::item(ui, Icon::Check, &t!("explorer_ui.straighten", i32 = straight as i32), "", gap > 0.5) {
                             pick = Some(straight);
                         }
                         pick
@@ -1052,19 +1079,19 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                         use crate::workspace::EntityChange as Ch;
                         ctx_menu::separator(ui);
                         let hidden = crate::mob_edit::invisible(&c, &id).unwrap_or(false);
-                        if ctx_menu::item(ui, Icon::Check, if hidden { "Make visible" } else { "Make invisible" }, "", true) {
+                        if ctx_menu::item(ui, Icon::Check, if hidden { t!("explorer_ui.make_visible") } else { t!("explorer_ui.make_invisible") }, "", true) {
                             tool = Some(EditTool::Change { at, path: rpath.clone(), change: Ch::Invisible(!hidden) });
                         }
                         // Its pose, and the flags of the stand.
                         let now_pose = crate::edit::tools::stand_pose_name(&c);
-                        let pose_label = format!("Pose: {}", now_pose.unwrap_or("Custom"));
+                        let pose_label = t!("explorer_ui.pose", value = now_pose.map_or(t!("explorer_ui.custom"), stand_pose_label));
                         let posed = ctx_menu::submenu_painted(ui, cx, |p, r, ink| crate::icons::paint(p, r, Icon::Refresh, ink), &pose_label, 200.0, 20.0 + crate::edit::tools::STAND_POSES.len() as f32 * 26.0, |ui| {
                             let old = ctx_menu::set_row_width(ui.ctx(), 200.0);
                             let mut pick = None;
                             // (The one it is in is ticked.)
                             for (name, _) in crate::edit::tools::STAND_POSES {
                                 let on = now_pose == Some(*name);
-                                if ctx_menu::painted(ui, name, if on { "\u{2713}" } else { "" }, true, |p, r, ink| crate::icons::paint(p, r, Icon::ArrowRight, ink)) && !on {
+                                if ctx_menu::painted(ui, stand_pose_label(name), if on { "\u{2713}" } else { "" }, true, |p, r, ink| crate::icons::paint(p, r, Icon::ArrowRight, ink)) && !on {
                                     pick = Some((*name).to_string());
                                 }
                             }
@@ -1074,15 +1101,15 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                         if let Some(name) = posed {
                             tool = Some(EditTool::Change { at, path: rpath.clone(), change: Ch::StandPose(name) });
                         }
-                        for (key, label) in [("Small", "Small"), ("ShowArms", "Arms"), ("NoBasePlate", "No base plate")] {
+                        for (key, label) in [("Small", t!("explorer_ui.small")), ("ShowArms", t!("explorer_ui.arms")), ("NoBasePlate", t!("explorer_ui.no_base_plate"))] {
                             let on = c.get(key).and_then(mctk_nbt::Tag::as_i64).unwrap_or(0) != 0;
-                            if ctx_menu::item(ui, Icon::Check, &format!("{label}: {}", if on { "on" } else { "off" }), "", true) {
+                            if ctx_menu::item(ui, Icon::Check, &format!("{label}: {}", if on { t!("explorer_ui.on") } else { t!("explorer_ui.off") }), "", true) {
                                 tool = Some(EditTool::Change { at, path: rpath.clone(), change: Ch::Flag(key.to_string(), !on) });
                             }
                         }
                     }
                     // A mob's own inventory (a villager's, a donkey's chest): the game's inventory screen.
-                    if !on_mount && (c.contains_key("Inventory") || c.contains_key("Items")) && bare != "armor_stand" && ctx_menu::painted(ui, "Edit Inventory", "", true, ctx_menu::item_icon("chest")) {
+                    if !on_mount && (c.contains_key("Inventory") || c.contains_key("Items")) && bare != "armor_stand" && ctx_menu::painted(ui, t!("common.edit_inventory"), "", true, ctx_menu::item_icon("chest")) {
                         edit_mob_inventory = Some(*pos);
                     }
                     // An item frame: what is in it, and which way up.
@@ -1090,29 +1117,29 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                         use crate::workspace::EntityChange as Ch;
                         ctx_menu::separator(ui);
                         let now = c.get("Item").and_then(mctk_nbt::Tag::as_compound).and_then(crate::mob_edit::stack_of).map(|(i, _)| i);
-                        let label = format!("Item: {}", now.as_ref().map_or("empty".to_string(), |i| crate::item_picker::display_name(i)));
+                        let label = t!("explorer_ui.item", value = now.as_ref().map_or(t!("explorer_ui.empty").to_string(), |i| crate::item_picker::display_name(i)));
                         let got = ctx_menu::submenu_wide(ui, cx, Icon::Rename, &label, crate::item_picker::WIDTH, crate::item_picker::HEIGHT, |ui| crate::item_picker::show(ui, now.as_deref().unwrap_or(""), false));
                         if let Some(item) = got {
                             tool = Some(EditTool::Change { at, path: rpath.clone(), change: Ch::FrameItem(Some(item)) });
                         }
-                        if ctx_menu::item(ui, Icon::Refresh, "Turn the item", "", now.is_some()) {
+                        if ctx_menu::item(ui, Icon::Refresh, t!("explorer_ui.turn_the_item"), "", now.is_some()) {
                             tool = Some(EditTool::Change { at, path: rpath.clone(), change: Ch::FrameTurn });
                         }
-                        if ctx_menu::item(ui, Icon::Trash, "Take the item out", "", now.is_some()) {
+                        if ctx_menu::item(ui, Icon::Trash, t!("explorer_ui.take_the_item_out"), "", now.is_some()) {
                             tool = Some(EditTool::Change { at, path: rpath.clone(), change: Ch::FrameItem(None) });
                         }
                         let hidden = crate::mob_edit::invisible(&c, &id).unwrap_or(false);
-                        if ctx_menu::item(ui, Icon::Check, if hidden { "Make frame visible" } else { "Make frame invisible" }, "", true) {
+                        if ctx_menu::item(ui, Icon::Check, if hidden { t!("explorer_ui.make_frame_visible") } else { t!("explorer_ui.make_frame_invisible") }, "", true) {
                             tool = Some(EditTool::Change { at, path: rpath.clone(), change: Ch::Invisible(!hidden) });
                         }
                         let fixed = c.get("Fixed").and_then(mctk_nbt::Tag::as_i64).unwrap_or(0) != 0;
-                        if ctx_menu::item(ui, Icon::Check, &format!("Fixed (can't be turned or emptied): {}", if fixed { "on" } else { "off" }), "", true) {
+                        if ctx_menu::item(ui, Icon::Check, &t!("explorer_ui.fixed_cant_be_turned_or_emptied", value = if fixed { t!("explorer_ui.on") } else { t!("explorer_ui.off") }), "", true) {
                             tool = Some(EditTool::Change { at, path: rpath.clone(), change: Ch::Flag("Fixed".into(), !fixed) });
                         }
                         ctx_menu::separator(ui);
                     }
                     let riders = c.get("Passengers").and_then(mctk_nbt::Tag::as_list).map_or(0, |l| l.len());
-                    if can_ride && riders > 0 && ctx_menu::item(ui, Icon::ArrowRight, if riders > 1 { "Unmount riders" } else { "Unmount rider" }, "", true) {
+                    if can_ride && riders > 0 && ctx_menu::item(ui, Icon::ArrowRight, if riders > 1 { t!("explorer_ui.unmount_riders") } else { t!("explorer_ui.unmount_rider") }, "", true) {
                         tool = Some(EditTool::Unmount { mount: at, path: rpath.clone(), seat: None, delete: false });
                     }
                     // (A seat holds one rider: two in a boat or on a camel.) A rider can carry one too.
@@ -1120,10 +1147,10 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                         // A new mob of the kind picked, riding this one; or (first in the list) one
                         // already in the world.
                         let mut pick_one = false;
-                        let got = ctx_menu::submenu_wide(ui, cx, Icon::Plus, "Add rider", crate::item_picker::WIDTH, crate::item_picker::HEIGHT + 40.0, |ui| {
+                        let got = ctx_menu::submenu_wide(ui, cx, Icon::Plus, t!("explorer_ui.add_rider"), crate::item_picker::WIDTH, crate::item_picker::HEIGHT + 40.0, |ui| {
                             // (The header is as wide as the list under it.)
                             let old = ctx_menu::set_row_width(ui.ctx(), crate::item_picker::WIDTH);
-                            if ctx_menu::item(ui, Icon::ArrowRight, "Pick a rider in the world", "", true) {
+                            if ctx_menu::item(ui, Icon::ArrowRight, t!("explorer_ui.pick_a_rider_in_the_world"), "", true) {
                                 pick_one = true;
                             }
                             ctx_menu::separator(ui);
@@ -1143,31 +1170,31 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                     }
                     if can_retype && !bare.contains("frame") && bare != "armor_stand" && !bare.ends_with("minecart") && !bare.ends_with("boat") {
                         // Only mobs, by name (zombie to parrot...), not every item and block.
-                        let got = ctx_menu::submenu_wide(ui, cx, Icon::Rename, "Change to", crate::item_picker::WIDTH, crate::item_picker::HEIGHT, |ui| crate::item_picker::show_mobs(ui, Some(&id)));
+                        let got = ctx_menu::submenu_wide(ui, cx, Icon::Rename, t!("explorer_ui.change_to"), crate::item_picker::WIDTH, crate::item_picker::HEIGHT, |ui| crate::item_picker::show_mobs(ui, Some(&id)));
                         if let Some(m) = got {
                             tool = Some(if on_mount { EditTool::Change { at, path: rpath.clone(), change: crate::workspace::EntityChange::Retype(m) } } else { EditTool::RetypeEntity(*pos, m) });
                         }
                     }
                 }
-                if ctx_menu::item(ui, Icon::Folder, "Open Chunk", "", true) {
+                if ctx_menu::item(ui, Icon::Folder, t!("explorer_ui.open_chunk"), "", true) {
                     open = Some(((pos[0].floor() as i32).div_euclid(16), (pos[2].floor() as i32).div_euclid(16)));
                 }
                 if editable {
                     ctx_menu::separator(ui);
-                    if ctx_menu::item(ui, Icon::MobRemove, "Delete", "Del", true) {
+                    if ctx_menu::item(ui, Icon::MobRemove, t!("common.delete"), t!("common.del"), true) {
                         tool = Some(match rpath.split_last() { Some((last, parent)) if on_mount => EditTool::Unmount { mount: at, path: parent.to_vec(), seat: Some(*last), delete: true }, _ => EditTool::DeleteEntity(*pos) });
                     }
                 }
             }
             MenuTarget::Block(p, name, props) => {
-                title(ui, format!("{} at {}, {}, {}", crate::item_picker::display_name(name), p[0], p[1], p[2]));
+                title(ui, t!("explorer_ui.at_2", value = crate::item_picker::display_name(name), value2 = p[0], value3 = p[1], value4 = p[2]));
                 // (A block saved with no state is in its usual one: that is what is shown.)
                 let full = crate::edit::states::full_properties(name, props);
                 let prop = |k: &str| full.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.clone());
                 // One block follows the pointer; a box of several is placed like a paste (turn with
                 // R, mirror with M, nudge with the arrows) and cleared from where it was.
                 let single = ws.map.sel_box.is_none_or(|(lo, hi)| lo == hi);
-                if ctx_menu::item(ui, Icon::ArrowRight, "Move", "", true) {
+                if ctx_menu::item(ui, Icon::ArrowRight, t!("common.move"), "", true) {
                     if single {
                         start_move = Some(crate::map_view::MoveWhat::Block(*p));
                     } else {
@@ -1201,7 +1228,7 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                         }
                     }
                     // A container with items in it: its inventory, as the game's screen shows it.
-                    if matches!(c.get("Items"), Some(mctk_nbt::Tag::List(_))) && ctx_menu::painted(ui, "Edit Inventory", "", true, ctx_menu::item_icon("chest")) {
+                    if matches!(c.get("Items"), Some(mctk_nbt::Tag::List(_))) && ctx_menu::painted(ui, t!("common.edit_inventory"), "", true, ctx_menu::item_icon("chest")) {
                         edit_inventory = Some(*p);
                     }
                     if crate::mob_edit::lockable(c) {
@@ -1216,9 +1243,9 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                 }
                 // A group is turned as one (here, and by the handle under it).
                 if !single {
-                    let turn = ctx_menu::submenu(ui, cx, Icon::Refresh, "Turn", |ui| {
+                    let turn = ctx_menu::submenu(ui, cx, Icon::Refresh, t!("common.turn"), |ui| {
                         let mut pick = None;
-                        for (label, n) in [("90\u{b0} clockwise", 1u8), ("180\u{b0}", 2), ("90\u{b0} counter-clockwise", 3)] {
+                        for (label, n) in [(t!("explorer_ui.90_clockwise"), 1u8), ("180\u{b0}", 2), (t!("explorer_ui.90_counter_clockwise"), 3)] {
                             if ctx_menu::item(ui, Icon::Refresh, label, "", true) {
                                 pick = Some(n);
                             }
@@ -1265,15 +1292,15 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                 if !states.is_empty() {
                     ctx_menu::separator(ui);
                 }
-                let got = ctx_menu::submenu(ui, cx, Icon::Rename, "Change to", |ui| crate::item_picker::show_blocks(ui, name));
+                let got = ctx_menu::submenu(ui, cx, Icon::Rename, t!("explorer_ui.change_to"), |ui| crate::item_picker::show_blocks(ui, name));
                 if let Some(b) = got {
                     tool = Some(EditTool::SetBlock(*p, crate::edit::states::default_state(&b)));
                 }
-                if ctx_menu::item(ui, Icon::Folder, "Open Chunk", "", true) {
+                if ctx_menu::item(ui, Icon::Folder, t!("explorer_ui.open_chunk"), "", true) {
                     open = Some((p[0].div_euclid(16), p[2].div_euclid(16)));
                 }
                 ctx_menu::separator(ui);
-                if ctx_menu::item(ui, Icon::Trash, "Delete", "make it air", true) {
+                if ctx_menu::item(ui, Icon::Trash, t!("common.delete"), t!("explorer_ui.make_it_air"), true) {
                     tool = Some(EditTool::SetBlock(*p, mctk_java::BlockState::air()));
                 }
             }
@@ -1295,7 +1322,7 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                 ws.map.moving = None;
                 ws.map.box_mode = false;
                 ws.map.paste = Some(crate::map_view::PasteMode { move_from: from, ..Default::default() });
-                *status = "Click where to put it \u{b7} R turns, M mirrors, arrows and Page Up/Down nudge, Esc stops".into();
+                *status = t!("explorer_ui.click_where_to_put_it_r_turns_m_mirrors").into();
             }
             Err(m) => *status = m,
         }
@@ -1349,14 +1376,14 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
         crate::editor::open_chunks(ws, &[((p[0].floor() as i32).div_euclid(16), (p[2].floor() as i32).div_euclid(16))], status);
         let opened = ws.active.and_then(|i| ws.docs.get_mut(i)).is_some_and(|d| d.tree.open_mob_trades(p));
         if !opened {
-            *status = "That villager's trades could not be opened".into();
+            *status = t!("explorer_ui.that_villagers_trades_could_not_be_opened").into();
         }
     }
     if let Some(p) = edit_mob_inventory {
         crate::editor::open_chunks(ws, &[((p[0].floor() as i32).div_euclid(16), (p[2].floor() as i32).div_euclid(16))], status);
         let opened = ws.active.and_then(|i| ws.docs.get_mut(i)).is_some_and(|d| d.tree.open_mob_inventory(p));
         if !opened {
-            *status = "That mob's inventory could not be opened".into();
+            *status = t!("explorer_ui.that_mobs_inventory_could_not_be_opened").into();
         }
     }
     // Its chunk opens (the changes made here saved first), then the inventory in it.
@@ -1364,125 +1391,318 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
         crate::editor::open_chunks(ws, &[(p[0].div_euclid(16), p[2].div_euclid(16))], status);
         let opened = ws.active.and_then(|i| ws.docs.get_mut(i)).is_some_and(|d| d.tree.open_block_inventory(p));
         if !opened {
-            *status = "That block's inventory could not be opened".into();
+            *status = t!("explorer_ui.that_blocks_inventory_could_not_be_opened").into();
         }
     }
 }
 
 /// The World Explorer: its toolbars and the map.
+/// The tools asked for with their keys: the ones to do now, and the one whose menu to open.
+fn key_acts(ui: &Ui, ws: &Workspace) -> (Vec<Act>, Option<Act>) {
+    let (mut acts, mut menu) = (Vec::new(), None);
+    let ctx = ui.ctx();
+    if ws.map.task == Task::Prune || ctx.wants_keyboard_input() || crate::keys::capturing(ctx) {
+        return (acts, menu);
+    }
+    let tools = tools(ws);
+    // (Ctrl+C, X and V arrive as the clipboard's own events.)
+    let (copy, cut, paste) = ctx.input(|i| {
+        let has = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
+        (has(|e| matches!(e, egui::Event::Copy)), has(|e| matches!(e, egui::Event::Cut)), has(|e| matches!(e, egui::Event::Paste(_))))
+    });
+    for t in tools.iter().flatten().filter(|t| t.enabled) {
+        let asked = match t.act {
+            Act::Copy => copy,
+            Act::Cut => cut,
+            Act::Paste => paste,
+            _ => tool_key(&t.act).is_some_and(|c| crate::keys::pressed(ctx, c)),
+        };
+        if !asked {
+            continue;
+        }
+        match t.act {
+            Act::Replace(_) | Act::Import => menu = Some(t.act.clone()),
+            ref a => acts.push(a.clone()),
+        }
+    }
+    // (The system gives a paste only when its clipboard holds text, so a copy puts some there.)
+    if acts.iter().any(|a| matches!(a, Act::Copy | Act::Cut)) {
+        ctx.copy_text("MCToolKit selection".to_string());
+    }
+    (acts, menu)
+}
+
+/// What a click does now, for the status bar.
+fn click_hint(ws: &Workspace) -> &'static str {
+    if ws.map.task == Task::Prune {
+        return t!("explorer_ui.draw_shapes_with_the_tools_on_the_left_to");
+    }
+    if !ws.map.shows_blocks() {
+        return t!("explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to");
+    }
+    match mode(ws) {
+        Act::Brush | Act::Biome => t!("explorer_ui.click_paints_alt_drag_paints_along_esc"),
+        Act::Cloud => t!("explorer_ui.click_places_the_cloud_esc_stops"),
+        Act::Place => t!("explorer_ui.click_places_it_esc_stops"),
+        Act::Paste => t!("explorer_ui.click_pastes_r_turns_m_mirrors_esc_stops"),
+        Act::BoxSelect => ws.map.box_hint().unwrap_or(t!("explorer_ui.click_two_corners_then_the_height")),
+        _ => ws.map.box_hint().unwrap_or(t!("explorer_ui.click_a_block_or_mob_to_select_it")),
+    }
+}
+
+/// The status bar: what is under the pointer on the left; what is selected and what a click does
+/// on the right.
+fn status_bar(ui: &Ui, ws: &Workspace, r: Rect) {
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 0.0, theme::deep());
+    let font = theme::regular(12.5 * theme::ui_scale());
+    let chosen = match (ws.map.sel_box, ws.map.selected.len()) {
+        _ if ws.map.task == Task::Prune => String::new(),
+        (Some((lo, hi)), _) => t!("explorer_ui.selection", value = hi[0] - lo[0] + 1, value2 = hi[1] - lo[1] + 1, value3 = hi[2] - lo[2] + 1),
+        (None, 0) => String::new(),
+        (None, 1) => t!("explorer_ui.1_chunk_selected").to_string(),
+        (None, n) => t!("explorer_ui.chunks_selected", n = n),
+    };
+    let right = widgets::elide(ui, &format!("{chosen}{}", click_hint(ws)), &font, (r.width() * 0.55).max(0.0));
+    let used = p.text(pos2(r.right() - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, right, font.clone(), theme::text_muted());
+    let left = widgets::elide(ui, ws.map.info.as_deref().unwrap_or(""), &font, (used.left() - r.left() - 30.0).max(0.0));
+    p.text(pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER, left, font, theme::text());
+}
+
+/// The panel on the right: the name of the tool in hand and its settings (or those of what is
+/// selected).
+fn properties(ui: &mut Ui, ws: &mut Workspace, r: Rect, name: &str, status: &mut String) {
+    ui.painter().rect_filled(r, 0.0, theme::deep());
+    let inner = r.shrink2(vec2(10.0, 8.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    child.set_clip_rect(inner);
+    egui::ScrollArea::vertical().id_salt("explorer-properties").auto_shrink(false).show(&mut child, |ui| {
+        ui.set_width(inner.width() - 8.0);
+        ui.label(egui::RichText::new(name).font(theme::bold(16.0 * theme::ui_scale())).color(theme::strong()));
+        ui.add_space(4.0);
+        crate::grf_boxes::panel(ui, ws, status);
+        if ws.map.shows_blocks() {
+            ui.horizontal_wrapped(|ui| context_row(ui, ws, true, status));
+        } else {
+            let text = match ws.map.selected.len() {
+                0 => t!("explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to_2").to_string(),
+                1 => t!("explorer_ui.1_chunk_selected_2").to_string(),
+                n => t!("explorer_ui.chunks_selected_2", n = n),
+            };
+            ui.add(egui::Label::new(egui::RichText::new(text).color(theme::text_muted())).wrap());
+        }
+    });
+}
+
+/// The Prune tab's side of the panel: the shapes that pick chunks, their settings, and Prune,
+/// which deletes them (one step to undo, written on Save).
+fn prune_panel(ui: &mut Ui, ws: &mut Workspace, prune: &mut crate::pruner::PruneTools, r: Rect, status: &mut String) {
+    let bedrock = ws.edition == crate::world_picker::UiEdition::Bedrock;
+    prune.read_chunks(ui.ctx(), ws);
+    let inner = r.shrink2(vec2(10.0, 8.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    child.set_clip_rect(r);
+    let ui = &mut child;
+    ui.label(egui::RichText::new(t!("common.prune")).font(theme::bold(16.0 * theme::ui_scale())).color(theme::strong()));
+    // Bedrock only: the database written again, compacted, when the world is saved.
+    if bedrock {
+        ui.checkbox(&mut ws.optimize_on_save, t!("explorer_ui.optimize_on_save")).on_hover_text(t!("explorer_ui.when_the_world_is_saved_write_its"));
+    }
+    ui.add_space(4.0);
+    // Only on the flat map (zoomed out past Top-down): zoomed in, the clicks are the block
+    // tools', so the Prune tools are grayed out.
+    let flat = !ws.map.shows_blocks();
+    if !flat {
+        prune.drop_tool();
+        ui.add(egui::Label::new(egui::RichText::new(t!("explorer_ui.zoom_out_to_the_map_to_prune_chunks")).size(12.5).color(theme::text_muted())).wrap());
+        ui.add_space(4.0);
+    }
+    let pressed = ui
+        .scope(|ui| {
+            if !flat {
+                ui.disable();
+                ui.multiply_opacity(0.4);
+            }
+            prune.tool_panel(ui, inner, bedrock)
+        })
+        .inner;
+    if pressed && flat {
+        match prune.picked_chunks(bedrock) {
+            None => *status = t!("explorer_ui.still_reading_the_worlds_chunks_try_again").into(),
+            Some(v) if v.is_empty() => *status = t!("explorer_ui.draw_a_shape_over_the_chunks_to_delete").into(),
+            Some(v) => {
+                let n = v.len();
+                let picked = std::mem::replace(&mut ws.map.selected, v);
+                match ws.run_edit(EditTool::DeleteChunks) {
+                    Ok(_) => {
+                        *status = tn!("explorer_ui.pruned_chunks", n, n = n);
+                        prune.clear_layers();
+                        ws.map.selected.clear();
+                    }
+                    Err(e) => {
+                        ws.map.selected = picked;
+                        *status = e;
+                    }
+                }
+            }
+        }
+    }
+    let note = prune.take_status();
+    if !note.is_empty() {
+        *status = note;
+    }
+}
 pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut crate::pruner::PruneTools) {
     // The sky follows the biome the camera is in.
     ws.update_sky_biome();
     let full = ui.max_rect();
-    let roomy = full.width() >= 1100.0;
+    let k = theme::ui_scale();
     let row_h = 40.0;
-    let mut acts: Vec<Act> = Vec::new();
     let close_w = 44.0;
-    // Groups of tools on top, wrapping to more rows; the settings bar under them (with the
-    // blocks shown).
-    let groups = tools(ws);
-    let avail = full.width() - 16.0 - close_w;
     let gap = 10.0;
-    // Names as long as fit on one row, else short, else icons only (then wrapping).
-    // A group: its buttons, 4 between each, and 4 of margin at each end.
-    let group_w = |g: &Vec<Tool>, pick: &dyn Fn(&Tool) -> &'static str| -> f32 { g.iter().map(|t| button_width(ui, pick(t))).sum::<f32>() + 4.0 * (g.len() as f32 - 1.0) + 8.0 };
-    let total = |pick: &dyn Fn(&Tool) -> &'static str| -> f32 { groups.iter().map(|g| group_w(g, pick) + gap).sum() };
-    let level = if total(&|t| t.long) <= avail {
-        0
-    } else if total(&|t| t.short) <= avail {
-        1
-    } else {
-        2
-    };
-    let text = |t: &Tool| -> &'static str {
-        match level {
-            0 => t.long,
-            1 => t.short,
-            _ => "",
-        }
-    };
-    // Each group placed left to right, onto a new row when it does not fit.
-    let mut placed: Vec<(usize, Rect)> = Vec::new();
-    let (mut x, mut y) = (full.left() + 8.0, full.top() + 4.0);
-    for (gi, g) in groups.iter().enumerate() {
-        let w = group_w(g, &text);
-        if x + w > full.left() + 8.0 + avail && x > full.left() + 8.0 {
-            x = full.left() + 8.0;
-            y += row_h;
-        }
-        placed.push((gi, Rect::from_min_size(pos2(x, y), vec2(w, row_h - 4.0))));
-        x += w + gap;
-    }
-    let tools_bottom = y + row_h;
-    let blocks = ws.map.shows_blocks();
-    // The settings of what is being done wrap onto more rows when the window is narrow, like the
-    // tools; the bar is as tall as they were last frame.
-    let settings_id = egui::Id::new("explorer-settings-height");
-    let settings_h: f32 = ui.ctx().data(|d| d.get_temp(settings_id)).unwrap_or(row_h).max(row_h);
-    let bar = Rect::from_min_max(full.min, pos2(full.right(), tools_bottom + if blocks { settings_h } else { 0.0 }));
+    let (mut acts, menu) = key_acts(ui, ws);
+    let edit = ws.map.task != Task::Prune;
+    let bar = Rect::from_min_max(full.min, pos2(full.right(), (full.top() + row_h).min(full.bottom())));
+    let foot = Rect::from_min_max(pos2(full.left(), (full.bottom() - 24.0 * k).max(bar.bottom())), full.max);
     ui.painter().rect_filled(bar, 0.0, theme::bg());
-    for (gi, r) in placed {
-        ui.painter().rect_filled(r, theme::radius(6), theme::deep());
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(4.0, 0.0))));
-        child.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for t in &groups[gi] {
-                if let Some(a) = tool_ui(ui, ws, t, text(t)) {
-                    acts.push(a);
-                }
-            }
-        });
+
+    // The tabs: Edit or Prune, and after it which camera Edit uses.
+    let avail = (full.width() - 16.0 - close_w).max(0.0);
+    let tabs = Rect::from_min_size(pos2(full.left() + 8.0, full.top() + 4.0), vec2((170.0 * k).min(avail * 0.45), row_h - 8.0));
+    let mut page = usize::from(!edit);
+    let mut tabs_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs));
+    if widgets::segmented(&mut tabs_ui, &mut page, &[t!("explorer_ui.edit"), t!("common.prune")], tabs.width(), true) {
+        ws.map.set_task(if page == 1 { Task::Prune } else { Task::Edit });
     }
-    // On the flat map: what is picked, beside the tools.
-    if !blocks {
-        let n = ws.map.selected.len();
-        let label = match n {
-            0 => "Zoom in to select blocks and mobs (and open their chunks); draw shapes on the left to prune chunks".to_string(),
-            1 => "1 chunk selected".to_string(),
-            n => format!("{n} chunks selected"),
-        };
-        let r = Rect::from_min_max(pos2(x, full.top() + 4.0), pos2(full.right() - close_w, full.top() + row_h));
-        let font = theme::regular(13.0);
-        let label = widgets::elide(ui, &label, &font, (r.width() - 8.0).max(0.0));
-        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, font, theme::text_muted());
-    } else {
-        let ctx_rect = Rect::from_min_max(pos2(full.left() + 8.0, tools_bottom + 3.0), pos2(full.right() - 8.0, tools_bottom + 400.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ctx_rect));
-        child.set_clip_rect(ctx_rect);
-        child.horizontal_wrapped(|ui| context_row(ui, ws, roomy, status));
-        // Its height: what the rows took, with room around them.
-        let used = (child.min_rect().height() + 9.0).max(row_h);
-        if (used - settings_h).abs() > 1.0 {
-            ui.ctx().data_mut(|d| d.insert_temp(settings_id, used));
-            ui.ctx().request_repaint();
+    if edit {
+        ui.painter().text(pos2(tabs.right() + gap + 2.0, tabs.center().y), egui::Align2::CENTER_CENTER, "\u{203a}", theme::regular(20.0 * k), theme::text_dim());
+        let sub = Rect::from_min_size(pos2(tabs.right() + gap * 2.0 + 4.0, tabs.top()), vec2((200.0 * k).min((avail - tabs.width() - gap * 2.0 - 4.0).max(0.0)), tabs.height()));
+        let mut camera = usize::from(ws.map.task == Task::FreeCam);
+        let mut sub_ui = ui.new_child(egui::UiBuilder::new().max_rect(sub));
+        if widgets::segmented(&mut sub_ui, &mut camera, &[t!("explorer_ui.fixed_cam"), t!("explorer_ui.free_cam")], sub.width(), true) {
+            ws.map.set_task(if camera == 1 { Task::FreeCam } else { Task::Edit });
         }
+    }
+
+    // The tool rail and the properties panel (Edit only). Their widths stay put between the flat
+    // map and the blocks, so zooming does not shift the map.
+    let edit = ws.map.task != Task::Prune;
+    let (top, bottom) = (bar.bottom(), foot.top());
+    let button_w = 36.0 * k;
+    // (Two columns where one would not show every tool.)
+    let columns = if 14.0 * (32.0 * k + 4.0) + 36.0 > bottom - top { 2.0 } else { 1.0 };
+    let tools_w = columns * button_w + (columns - 1.0) * 4.0;
+    let rail_w = if edit { (tools_w + 12.0).min(full.width() * 0.25) } else { 0.0 };
+    // (Both tabs have the panel; in a small window it keeps room enough for its settings.)
+    let panel_w = (240.0 * k).min(full.width() * 0.32).max((200.0 * k).min(full.width() * 0.42));
+    let body = Rect::from_min_max(pos2(full.left() + rail_w, top), pos2(full.right() - panel_w, bottom.max(top)));
+    if edit {
+        let rail = Rect::from_min_max(pos2(full.left(), top), pos2(body.left(), bottom));
+        ui.painter().rect_filled(rail, 0.0, theme::deep());
+        let inner = Rect::from_min_max(pos2(rail.left() + 6.0, rail.top() + 6.0), pos2(rail.left() + 6.0 + tools_w, rail.bottom()));
+        let groups = tools(ws);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+        child.set_clip_rect(rail);
+        egui::ScrollArea::vertical()
+            .id_salt("explorer-rail")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .auto_shrink(false)
+            .show(&mut child, |ui| {
+                ui.set_width(tools_w);
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for (i, g) in groups.iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for t in g {
+                            if let Some(a) = tool_ui(ui, ws, t, menu.as_ref() == Some(&t.act)) {
+                                // (A copy by its button: see key_acts.)
+                                if matches!(a, Act::Copy | Act::Cut) {
+                                    ui.ctx().copy_text("MCToolKit selection".to_string());
+                                }
+                                acts.push(a);
+                            }
+                        }
+                    });
+                }
+            });
     }
     for a in acts {
         run(ws, a, status);
+    }
+    let mut panel = Rect::from_min_max(pos2(body.right(), top), pos2(full.right(), bottom));
+    ui.painter().rect_filled(panel, 0.0, theme::deep());
+    // The view's buttons at its foot (over the map only when there is no room).
+    let width = panel.width() - 20.0;
+    let dock_h = ((width - 16.0) / 5.0).min(36.0) + 6.0 + 30.0 * (width / 220.0).clamp(0.8, 1.0);
+    let dock = Rect::from_min_max(pos2(panel.left() + 10.0, panel.bottom() - 8.0 - dock_h), panel.max - vec2(10.0, 8.0));
+    ws.map.dock = (dock.top() > panel.top() + 120.0).then_some(dock);
+    if ws.map.dock.is_some() {
+        ui.painter().line_segment([pos2(dock.left(), dock.top() - 7.0), pos2(dock.right(), dock.top() - 7.0)], egui::Stroke::new(1.0_f32, theme::border()));
+        // (Lifted off the panel's own dark, which is the buttons' color: else they have no shape.)
+        ui.painter().rect_filled(dock.expand(4.0), theme::radius(6), theme::bg());
+        panel.max.y = dock.top() - 10.0;
+    }
+    if edit {
+        let name = if !ws.map.shows_blocks() { t!("explorer_ui.chunks") } else { tools(ws).iter().flatten().find(|t| t.on).map_or(t!("common.select"), |t| t.name) };
+        properties(ui, ws, panel, name, status);
+    } else {
+        prune_panel(ui, ws, prune, panel, status);
     }
     run_view_requests(ws, status);
     let cr = Rect::from_center_size(pos2(full.right() - 20.0, full.top() + row_h / 2.0), Vec2::splat(28.0));
     if crate::editor::close_button(ui, cr, ui.id().with("explorer-close")).clicked() {
         ws.show_explorer = false;
     }
-    // (In a window shorter than the toolbar, which wraps onto more rows when narrow, the map
-    // gets no room rather than a rect turned inside out.)
-    let body = Rect::from_min_max(pos2(full.left(), bar.bottom().min(full.bottom())), full.max);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+    // (A shape tool is the Prune tab's: put down with it, so clicks pick again.)
+    if ws.map.task != Task::Prune {
+        prune.drop_tool();
+    }
     // A Prune shape tool chosen (on the left) has the map's clicks; the shapes are drawn on the
     // flat map (only when there are any: they animate).
-    ws.map.selectable = !prune.drawing_tool();
+    ws.map.selectable = ws.map.task != Task::Prune;
     // The flat map and Top-down stay north-up (as the Pruner's); only 3D turns, and its turn
     // unwinds on the way back down.
     ws.map.can_rotate = false;
     // (A drag that starts on a shape's dot is the dot's, not the map's.)
     let on_dot = ws.map.hide_hover && !ws.map.shows_blocks();
+    let shown = ws.map.task != Task::Prune;
+    crate::grf_boxes::sync(&child, ws, shown);
     let frame = ws.map.show_map(&mut child, prune.map_pans() && !on_dot);
-    if !frame.street && !ws.map.shows_blocks() && prune.has_shapes() {
+    if ws.map.task == Task::Prune && !frame.street && !ws.map.shows_blocks() && prune.has_shapes() {
         prune.overlay(&mut child, ws, &frame);
     } else {
         ws.map.hide_hover = false;
     }
     view_menu(&child, ws, &frame.response, status);
     ws.map.show_chrome(&mut child, &frame);
+    status_bar(ui, ws, foot);
+}
+
+/// An armor stand pose's name as shown (`tools::STAND_POSES` keeps the English one).
+fn stand_pose_label(name: &str) -> &str {
+    match name {
+        "Default" => t!("pose.default"),
+        "Walking" => t!("pose.walking"),
+        "Pointing" => t!("pose.pointing"),
+        "Salute" => t!("pose.salute"),
+        "Hooray" => t!("pose.hooray"),
+        "Sitting" => t!("pose.sitting"),
+        "Looking up" => t!("pose.looking_up"),
+        "Looking down" => t!("pose.looking_down"),
+        "Looking left" => t!("pose.looking_left"),
+        "Looking right" => t!("pose.looking_right"),
+        "Head tilted" => t!("pose.head_tilted"),
+        "Arms out" => t!("pose.arms_out"),
+        "Arms forward" => t!("pose.arms_forward"),
+        "Waving" => t!("pose.waving"),
+        "Running" => t!("pose.running"),
+        "Legs apart" => t!("pose.legs_apart"),
+        "Kneeling" => t!("pose.kneeling"),
+        "Bowing" => t!("pose.bowing"),
+        "Praying" => t!("pose.praying"),
+        other => other,
+    }
 }

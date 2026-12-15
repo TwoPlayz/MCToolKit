@@ -60,7 +60,7 @@ pub fn value_row(
     ui.painter().rect_filled(button, theme::radius(3), fill);
     let ink = if remove.hovered() { theme::text() } else { theme::text_muted() };
     icons::paint(ui.painter(), Rect::from_center_size(button.center(), vec2(14.0, 14.0)), Icon::Trash, ink);
-    let remove = remove.on_hover_text("Remove");
+    let remove = remove.on_hover_text(t!("common.remove"));
     (r.changed(), r.drag_stopped() || r.lost_focus(), remove.clicked())
 }
 
@@ -447,6 +447,12 @@ pub fn is_open_for(ctx: &egui::Context, resp: &Response) -> bool {
 
 pub fn dropdown(ui: &Ui, resp: &Response, content: impl FnOnce(&mut Ui, &mut Cx)) {
     let at = resp.clicked().then(|| resp.rect.left_bottom() + vec2(0.0, 4.0));
+    menu_from(ui, resp, at, content);
+}
+
+/// [`dropdown`], opened too when `open` (by the key of its button).
+pub fn dropdown_or(ui: &Ui, resp: &Response, open: bool, content: impl FnOnce(&mut Ui, &mut Cx)) {
+    let at = (open || resp.clicked()).then(|| resp.rect.left_bottom() + vec2(0.0, 4.0));
     menu_from(ui, resp, at, content);
 }
 

@@ -45,6 +45,9 @@ pub struct ConvertOptions {
     /// With [`ConsoleFormat::Current`]: write the classic 54-chunk world (Nether 18) and leave out the
     /// chunks beyond it, as the original converter does, instead of the smallest class that holds them all.
     pub classic_world_size: bool,
+    /// Bedrock to Java: the UUID of the Java account that will play the world, so the Bedrock
+    /// player's inventory and pets are that account's.
+    pub java_account: Option<[i32; 4]>,
 }
 
 impl Default for ConvertOptions {
@@ -64,8 +67,19 @@ impl Default for ConvertOptions {
             offset: (0, 0),
             console_format: ConsoleFormat::default(),
             classic_world_size: false,
+            java_account: None,
         }
     }
+}
+
+/// Reads a player UUID, with or without its dashes.
+pub fn parse_uuid(text: &str) -> Option<[i32; 4]> {
+    let hex: String = text.trim().chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let part = |i: usize| u32::from_str_radix(&hex[i * 8..i * 8 + 8], 16).ok().map(|v| v as i32);
+    Some([part(0)?, part(1)?, part(2)?, part(3)?])
 }
 
 impl ConvertOptions {

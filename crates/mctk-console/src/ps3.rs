@@ -288,6 +288,34 @@ fn sfo_field_range(sfo: &[u8], key: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// The world's name, as a `PARAM.SFO` has it (`SUB_TITLE`).
+pub fn read_sfo_title(sfo: &[u8]) -> Option<String> {
+    let (at, max) = sfo_field_range(sfo, "SUB_TITLE")?;
+    let text = &sfo[at..at + max];
+    let text = &text[..text.iter().position(|b| *b == 0).unwrap_or(text.len())];
+    (!text.is_empty()).then(|| String::from_utf8_lossy(text).into_owned())
+}
+
+/// Writes the world's name into a `PARAM.SFO`.
+pub fn patch_sfo_title(sfo: &mut [u8], name: &str) -> Result<(), Error> {
+    let (at, max) = sfo_field_range(sfo, "SUB_TITLE").ok_or_else(|| bad("PARAM.SFO has no SUB_TITLE"))?;
+    if name.len() >= max {
+        return Err(bad("PS3 world name longer than the save has room for"));
+    }
+    sfo[at..at + max].fill(0);
+    sfo[at..at + name.len()].copy_from_slice(name.as_bytes());
+    // The index says how much of the room is used (with the closing zero).
+    let word = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    let data_table = word(sfo, 12);
+    for i in 0..word(sfo, 16) {
+        let entry = 20 + 16 * i;
+        if data_table + word(sfo, entry + 12) == at {
+            sfo[entry + 4..entry + 8].copy_from_slice(&(name.len() as u32 + 1).to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
 /// Writes `ids` into a `PARAM.SFO`.
 pub fn patch_sfo_ids(sfo: &mut [u8], ids: &Ps3Ids) -> Result<(), Error> {
     ids.check()?;

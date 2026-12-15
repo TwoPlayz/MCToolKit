@@ -6,8 +6,11 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
-use mctk_console::{Ps3Random, Ps3Region};
+use mctk_convert::route::{self, fmt_int, world_name, world_thumbnail};
 use mctk_convert::{ConvertOptions, Progress};
+pub(crate) use mctk_convert::route::{default_png, default_ps3_icon, read_case_insensitive};
+#[cfg(test)]
+use mctk_convert::route::utc_stamp;
 use mctk_registry::Registry;
 use mctk_replace::{Choice, Plan, ReplacementMap};
 
@@ -36,9 +39,13 @@ fn centered(ui: &Ui, size: Vec2) -> Rect {
     r
 }
 
-const STEPS: [&str; 5] = ["INPUT", "OUTPUT", "OPTIONS", "CONVERT", "SAVE"];
+fn steps() -> [&'static str; 5] {
+    [t!("converter.input"), t!("converter.output"), t!("converter.options"), t!("converter.convert"), t!("converter.save")]
+}
 /// Java to Java adds a step where the user reviews what the target version cannot hold.
-const STEPS_JAVA: [&str; 6] = ["INPUT", "OUTPUT", "OPTIONS", "REPLACE", "CONVERT", "SAVE"];
+fn steps_java() -> [&'static str; 6] {
+    [t!("converter.input"), t!("converter.output"), t!("converter.options"), t!("converter.replace"), t!("converter.convert"), t!("converter.save")]
+}
 
 /// A dimension's chunks, for the conversion's picture: being read, read, or not readable.
 enum Footprint {
@@ -76,6 +83,8 @@ pub struct ConverterPage {
     search: String,
     dims: [bool; 3],
     skip_partial: bool,
+    /// The Java account's UUID as typed, for Bedrock worlds converted to Java.
+    java_uuid: String,
     tiles: bool,
     mobs: bool,
     ticks: bool,
@@ -116,7 +125,9 @@ pub struct ConverterPage {
     /// When the world being converted last changed on disk (checked now and then), so a result made
     /// from it before is not taken for the world as it is.
     /// The Save dialog of a PlayStation 3 world, while it is open.
-    ps3_dialog: Option<Ps3Dialog>,
+    ps3_dialog: Option<crate::ps3_save::Ps3Dialog>,
+    xbox_dialog: Option<crate::xbox_save::XboxDialog>,
+    bedrock_dialog: Option<crate::bedrock_save::BedrockDialog>,
     /// The dialog for choosing what a block becomes, while it is open.
     replace_dialog: Option<ReplaceDialog>,
     /// How far the REPLACE list is scrolled (kept here, so the wheel works in the scaled page).
@@ -156,6 +167,7 @@ impl ConverterPage {
             search: String::new(),
             dims: [c[0] != 0, c[1] != 0, c[2] != 0],
             skip_partial: c[3] != 0,
+            java_uuid: String::new(),
             tiles: true,
             mobs: true,
             ticks: true,
@@ -183,6 +195,8 @@ impl ConverterPage {
             preview_tex: None,
             converted_for: None,
             ps3_dialog: None,
+            xbox_dialog: None,
+            bedrock_dialog: None,
             replace_dialog: None,
             replace_scroll: 0.0,
             notes_scroll: 0.0,
@@ -228,6 +242,28 @@ impl ConverterPage {
         }
     }
 
+    /// For screenshots (developer builds): a finished conversion's Save step with the save dialog
+    /// of `edition` open.
+    #[cfg(debug_assertions)]
+    pub fn dev_save(&mut self, path: PathBuf, edition: UiEdition, settings: &Settings) {
+        let name = world_name(&path);
+        self.input = Some((path, UiEdition::Java));
+        self.output = Some(edition);
+        self.step = self.convert_idx() + 1;
+        self.result = Some(Ok("4830".to_string()));
+        self.converted_for = Some(self.choice_key());
+        match edition {
+            UiEdition::Ps3 => self.ps3_dialog = Some(crate::ps3_save::Ps3Dialog::new(name)),
+            UiEdition::Xbox360 => {
+                let mut dialog = crate::xbox_save::XboxDialog::new(name, None, &settings.xbox_worlds);
+                // (The package, with what it asks for.)
+                dialog.bin = true;
+                self.xbox_dialog = Some(dialog);
+            }
+            _ => self.bedrock_dialog = Some(crate::bedrock_save::BedrockDialog::converted(name)),
+        }
+    }
+
     /// Notices when the world to convert was changed (saved in the NBT editor, played in the game)
     /// after a conversion or a scan of it: they are forgotten, so the next one is of the world as
     /// it is now.
@@ -251,7 +287,7 @@ impl ConverterPage {
                 self.scanned = None;
                 self.scan_for = None;
                 self.scan_error = None;
-                self.status = "The world changed since it was last looked at, so it will be converted as it is now".into();
+                self.status = t!("converter.the_world_changed_since_it_was_last").into();
             }
             _ => {}
         }
@@ -300,7 +336,9 @@ impl ConverterPage {
     }
 
     /// The console game version the writer produces saves for.
-    const CONSOLE_VERSION: &'static str = "TU73 (Latest)";
+    fn console_version() -> &'static str {
+    t!("converter.tu73_latest")
+}
 
     /// The Bedrock version chosen in the version list (0 is the newest).
     fn bedrock_version() -> &'static str {
@@ -325,11 +363,11 @@ impl ConverterPage {
     /// Label under the output tile: the chosen Java version, or the newest Bedrock one.
     fn version_label(&self, edition: UiEdition) -> String {
         match edition {
-            UiEdition::Java if self.java_version == 0 => format!("{} (Latest)", self.java_version_name()),
+            UiEdition::Java if self.java_version == 0 => t!("converter.latest", value = self.java_version_name()),
             UiEdition::Java => self.java_version_name().to_string(),
-            UiEdition::Bedrock if BEDROCK_INDEX.load(std::sync::atomic::Ordering::Relaxed) == 0 => format!("{} (Latest)", Self::bedrock_version()),
+            UiEdition::Bedrock if BEDROCK_INDEX.load(std::sync::atomic::Ordering::Relaxed) == 0 => t!("converter.latest", value = Self::bedrock_version()),
             UiEdition::Bedrock => Self::bedrock_version().to_string(),
-            _ => Self::CONSOLE_VERSION.to_string(),
+            _ => Self::console_version().to_string(),
         }
     }
 
@@ -344,7 +382,7 @@ impl ConverterPage {
         let mut offset = (0, 0);
         if let Some((path, ed)) = &self.input {
             let (cx, cz) = if self.center_spawn {
-                spawn_of(path, *ed).unwrap_or((0, 0))
+                route::spawn_of(path, kind(*ed)).unwrap_or((0, 0))
             } else {
                 (self.center.0 as i32, self.center.1 as i32)
             };
@@ -371,6 +409,7 @@ impl ConverterPage {
             // classic 54-chunk world.
             console_format: mctk_convert::ConsoleFormat::Current,
             classic_world_size: true,
+            java_account: mctk_convert::parse_uuid(&self.java_uuid),
         }
     }
 
@@ -387,7 +426,7 @@ impl ConverterPage {
         let out = match settings.new_workspace("CONVERTER", &name) {
             Ok(p) => p,
             Err(e) => {
-                self.status = format!("Could not create the working folder: {e}");
+                self.status = t!("converter.could_not_create_the_working_folder", e = e);
                 return;
             }
         };
@@ -408,8 +447,16 @@ impl ConverterPage {
         let target = out.clone();
         let java_version = self.java_version_name();
         let replacements =self.scanned.as_ref().map(|s| s.plan.to_map()).unwrap_or_default();
-        self.job = Some(Job::spawn_notifying("Converting", ctx, move || {
-            route_job(ed, out_ed, &src, &target, java_version, &replacements, &options, &p)
+        // The user's saves of the console converted to, for the account a player file is named after.
+        let accounts = match out_ed {
+            UiEdition::Xbox360 => &settings.xbox_worlds,
+            UiEdition::Ps3 => &settings.ps3_worlds,
+            UiEdition::WiiU => &settings.wiiu_worlds,
+            _ => "",
+        };
+        let accounts = Some(PathBuf::from(accounts)).filter(|p| p.is_dir());
+        self.job = Some(Job::spawn_notifying(t!("converter.converting"), ctx, move || {
+            route_job(ed, out_ed, &src, &target, java_version, &replacements, &options, accounts.as_deref(), &p)
         }));
         self.converted_for = Some(self.choice_key());
         self.progress = Some(progress);
@@ -472,7 +519,7 @@ impl ConverterPage {
         let convert_idx = self.convert_idx();
         // The REPLACE step is shown from the start (every input but a console save has one).
         let input_ed = self.input.as_ref().map(|i| i.1);
-        let labels: &[&str] = if matches!(input_ed, None | Some(UiEdition::Java | UiEdition::Bedrock)) { &STEPS_JAVA } else { &STEPS };
+        let labels: &[&str] = if matches!(input_ed, None | Some(UiEdition::Java | UiEdition::Bedrock)) { &steps_java() } else { &steps() };
         // Once the conversion has started the steps before it are closed (Start Over begins again).
         let locked = running || matches!(self.result, Some(Ok(_)));
         // On the Save step the Convert step is closed too.
@@ -532,8 +579,7 @@ impl ConverterPage {
         }
         // Conversion is new and has not been tried in the games yet. The banner sits in its
         // own strip under the stepper, so it never covers the step's content.
-        let text = "Early and untested: world conversion has not been verified in Minecraft. \
-                    Keep a backup of your world, and expect missing or broken parts.";
+        let text = t!("converter.early_and_untested_world_conversion_has");
         let font = theme::regular(13.0 * k);
         let invite = vec2(150.0, 26.0) * k;
         let margin = 16.0 * k;
@@ -613,7 +659,7 @@ impl ConverterPage {
                         match self.step {
                             0 => {
                                 if let Some(e) =
-                                    edition_chooser(&mut page, "Select a World to Convert", None)
+                                    edition_chooser(&mut page, t!("converter.select_a_world_to_convert"), None)
                                 {
                                     request = ConverterRequest::PickWorld(e);
                                 }
@@ -633,6 +679,8 @@ impl ConverterPage {
         widgets::set_page_transform(&ctx, None);
         // (Outside the scaled page, or its drop-down lists would be placed as if it were scaled.)
         self.ps3_dialog_ui(&ctx, settings);
+        self.xbox_dialog_ui(&ctx, settings);
+        self.bedrock_dialog_ui(&ctx, settings);
         self.replace_dialog_ui(&ctx);
         if let Some((step, height)) = measured {
             self.real_height[step.min(5)] = height;
@@ -659,7 +707,7 @@ impl ConverterPage {
         let resp = ui
             .interact(button, ui.id().with("discord"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Join the MCToolKit Discord to report problems");
+            .on_hover_text(t!("converter.join_the_mctoolkit_discord_to_report"));
         ui.painter().rect_filled(
             button,
             theme::radius(4),
@@ -668,7 +716,7 @@ impl ConverterPage {
         ui.painter().text(
             button.center(),
             Align2::CENTER_CENTER,
-            "Report on Discord",
+            t!("converter.report_on_discord"),
             theme::regular(13.0 * k),
             theme::text(),
         );
@@ -698,91 +746,21 @@ impl ConverterPage {
         };
         // A console save holds only the classic 54-chunk world (moved to the new center, in the
         // dimensions chosen), so only those chunks are scanned: what lies beyond is left out.
-        let offset = self.options().offset;
-        let dims = self.dims;
+        let options = self.options();
         let console = matches!(mode, 3 | 5);
-        let area = if console { format!("{offset:?}{dims:?}") } else { String::new() };
+        let area = if console { format!("{:?}{:?}", options.offset, self.dims) } else { String::new() };
         let key = (src.clone(), self.java_version + 1000 * BEDROCK_INDEX.load(std::sync::atomic::Ordering::Relaxed), mode, area);
         if self.scan_for.as_ref() == Some(&key) {
             return;
         }
-        let keep = move |dim: i32, cx: i32, cz: i32| {
-            !console
-                || (dims[match dim { 0 => 0, -1 => 1, _ => 2 }] && mctk_convert::classic_keeps(dim, cx, cz, offset))
-        };
         self.scan_for = Some(key);
         self.scanned = None;
         self.scan_error = None;
-        // Bedrock worlds are scanned against the newest Java; an older one is reached from it.
-        let version = if matches!(mode, 2 | 3 | 5) { Self::java_versions()[0] } else { self.java_version_name() };
-        self.scan_job = Some(Job::spawn("Scanning", ctx, move || {
-            let bedrock = || mctk_registry::builtin::bedrock(Self::bedrock_version()).ok_or("unknown Bedrock version");
-            // A Bedrock world being read is read as the newest version of the game.
-            let newest_bedrock = || {
-                mctk_registry::builtin::bedrock(mctk_registry::builtin::bedrock_versions()[0]).ok_or("unknown Bedrock version")
-            };
-            let java = || mctk_registry::builtin::java(version).ok_or("unknown output version");
-            // The Java world a Bedrock world goes through on its way to a Bedrock version or a
-            // console game: made here, only to be scanned.
-            let through_java = || -> Result<mctk_replace::Scan, String> {
-                let stage = std::env::temp_dir().join(format!("mctk-scan-{}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&stage);
-                let made = bedrock_to_java_job(
-                    &src,
-                    &stage,
-                    &ReplacementMap::default(),
-                    &ConvertOptions::default(),
-                    &Progress::default(),
-                );
-                let scan = made.and_then(|_| mctk_replace::Scan::java_world_where(&stage, keep).map_err(|e| e.to_string()));
-                let _ = std::fs::remove_dir_all(&stage);
-                scan
-            };
-            // The registry is what the target can hold, in the source's ids: for Bedrock output
-            // the Java-side view of the game, for Bedrock input the Bedrock-side view of Java.
-            let (registry, scan, renames) = match mode {
-                1 => (
-                    mctk_convert::bedrock_view(&bedrock()?),
-                    mctk_replace::Scan::java_world(&src).map_err(|e| e.to_string())?,
-                    mctk_registry::Renames::java_blocks(),
-                ),
-                2 => (
-                    mctk_convert::java_view(&java()?, &newest_bedrock()?),
-                    mctk_replace::Scan::bedrock_world(&src).map_err(|e| e.to_string())?,
-                    mctk_registry::Renames::default(),
-                ),
-                4 => (
-                    mctk_convert::bedrock_view(&bedrock()?),
-                    through_java()?,
-                    mctk_registry::Renames::java_blocks(),
-                ),
-                5 => (
-                    mctk_convert::legacy_registry_in(&java()?, true),
-                    through_java()?,
-                    mctk_registry::Renames::java_blocks(),
-                ),
-                // What a console game can hold, in Java's names (the console game's own source
-                // says which blocks exist).
-                3 => (
-                    mctk_convert::legacy_registry_in(&java()?, true),
-                    mctk_replace::Scan::java_world_where(&src, keep).map_err(|e| e.to_string())?,
-                    mctk_registry::Renames::java_blocks(),
-                ),
-                _ => (
-                    java()?,
-                    mctk_replace::Scan::java_world(&src).map_err(|e| e.to_string())?,
-                    mctk_registry::Renames::java_blocks(),
-                ),
-            };
-            // A console game also has blocks its registry does not describe (ones the conversion
-            // writes itself): they are not listed.
-            let plan = if console {
-                let reg = java()?;
-                Plan::build_where(&scan, &registry, &renames, |s| mctk_convert::console_supports(&reg, s, true))
-            } else {
-                Plan::build(&scan, &registry, &renames)
-            };
-            Ok(Scanned { plan, registry })
+        let (Some(from), Some(to)) = (self.input.as_ref().map(|i| i.1), self.output.or(Some(UiEdition::Java))) else { return };
+        let version = self.java_version_name();
+        self.scan_job = Some(Job::spawn(t!("converter.scanning"), ctx, move || {
+            let found = route::replace_plan(kind(from), kind(to), &src, version, Self::bedrock_version(), &options)?;
+            found.map(|(plan, registry)| Scanned { plan, registry }).ok_or_else(|| t!("converter.nothing_to_replace_in_a_console_save").into())
         }));
     }
 
@@ -792,9 +770,9 @@ impl ConverterPage {
         let card = vec2(self.card_w, 470.0);
         let rect = centered(ui, card);
         let version: String = if self.output == Some(UiEdition::Bedrock) {
-            format!("Bedrock {}", Self::bedrock_version())
+            t!("converter.bedrock", value = Self::bedrock_version())
         } else if matches!(self.output, Some(UiEdition::Xbox360 | UiEdition::Ps3 | UiEdition::WiiU)) {
-            "the console game".to_string()
+            t!("converter.the_console_game").to_string()
         } else if self.input.as_ref().map(|i| i.1) == Some(UiEdition::Bedrock) {
             Self::java_versions()[0].to_string()
         } else {
@@ -807,20 +785,20 @@ impl ConverterPage {
             widgets::card(ui, 19, |ui| {
                 ui.set_width(card.x - 40.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Blocks to Replace").size(20.0).color(theme::strong()))
+                    ui.label(RichText::new(t!("converter.blocks_to_replace")).size(20.0).color(theme::strong()))
                 });
                 ui.add_space(8.0);
                 match (&mut scanned, &self.scan_error) {
                     (None, Some(err)) => {
-                        ui.label(RichText::new(format!("Scan failed: {err}")).color(theme::YELLOW));
+                        ui.label(RichText::new(t!("converter.scan_failed", err = err)).color(theme::YELLOW));
                         ui.add_space(12.0);
-                        retry = widgets::big_button(ui, "Try Again", vec2(160.0, 40.0)).clicked();
+                        retry = widgets::big_button(ui, t!("converter.try_again"), vec2(160.0, 40.0)).clicked();
                     }
                     (None, None) => {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
-                                RichText::new(format!("Scanning the world for blocks {version} cannot hold\u{2026}"))
+                                RichText::new(t!("converter.scanning_the_world_for_blocks_cannot_hold", version = version))
                                     .color(theme::text_muted()),
                             );
                         });
@@ -830,24 +808,19 @@ impl ConverterPage {
                         ui.add_space(40.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new(format!("Every block in this world exists in {version}."))
+                                RichText::new(t!("converter.every_block_in_this_world_exists_in", version = version))
                                     .size(15.0)
                                     .color(theme::text()),
                             );
-                            ui.label(RichText::new("Nothing needs to be replaced.").color(theme::text_muted()));
+                            ui.label(RichText::new(t!("converter.nothing_needs_to_be_replaced")).color(theme::text_muted()));
                             ui.add_space(40.0);
-                            next = widgets::primary(ui, "Next", vec2(160.0, 50.0), true).clicked();
+                            next = widgets::primary(ui, t!("converter.next"), vec2(160.0, 50.0), true).clicked();
                         });
                     }
                     (Some(s), _) => {
                         let total: u64 = s.plan.groups.iter().map(|g| g.total()).sum();
                         ui.label(
-                            RichText::new(format!(
-                                "{} kinds of blocks ({} blocks) don't exist in {version} as they are. \
-                                 Each has a suggested replacement; change any you like.",
-                                s.plan.groups.len(),
-                                fmt_int(total as usize)
-                            ))
+                            RichText::new(t!("converter.kinds_of_blocks_blocks_dont_exist_in_as", groups = s.plan.groups.len(), value = fmt_int(total as usize), version = version))
                             .size(14.5)
                             .color(theme::text_muted()),
                         );
@@ -887,10 +860,10 @@ impl ConverterPage {
                                     let (icon, label) = match &g.choice {
                                         Choice::Suggested => match suggested_block(g) {
                                             Some(b) => (RowIcon::Block(b.clone()), b.trim_start_matches("minecraft:").to_string()),
-                                            None => (RowIcon::Glyph(Icon::Trash), "Remove".to_string()),
+                                            None => (RowIcon::Glyph(Icon::Trash), t!("common.remove").to_string()),
                                         },
-                                        Choice::Air => (RowIcon::Glyph(Icon::Trash), "Remove".into()),
-                                        Choice::Keep => (RowIcon::Block(g.name.clone()), "Keep as is".into()),
+                                        Choice::Air => (RowIcon::Glyph(Icon::Trash), t!("common.remove").into()),
+                                        Choice::Keep => (RowIcon::Block(g.name.clone()), t!("converter.keep_as_is").into()),
                                         Choice::Block(b) => (RowIcon::Block(b.clone()), b.trim_start_matches("minecraft:").to_string()),
                                     };
                                     block_icon(ui, &icon, 26.0);
@@ -909,45 +882,45 @@ impl ConverterPage {
                         ui.add_space(8.0);
                         let removed = plan.blocks_removed();
                         let line = if removed > 0 {
-                            format!("{} blocks will be removed.", fmt_int(removed as usize))
+                            t!("converter.blocks_will_be_removed", value = fmt_int(removed as usize))
                         } else {
-                            "No blocks will be removed.".to_string()
+                            t!("converter.no_blocks_will_be_removed").to_string()
                         };
                         ui.label(RichText::new(line).size(14.0).color(theme::text_muted()));
                         ui.add_space(6.0);
                         // The choices' buttons share a row with Next, which sits at its right.
                         ui.horizontal(|ui| {
-                            if widgets::button(ui, None, "Accept All Suggestions", 0.0, plan.changed() > 0).clicked() {
+                            if widgets::button(ui, None, t!("converter.accept_all_suggestions"), 0.0, plan.changed() > 0).clicked() {
                                 plan.reset();
                             }
-                            if widgets::button(ui, None, "Save Choices\u{2026}", 0.0, true).clicked() {
+                            if widgets::button(ui, None, t!("converter.save_choices"), 0.0, true).clicked() {
                                 if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Replacement choices", &["tsv"])
+                                    .add_filter(t!("converter.replacement_choices"), &["tsv"])
                                     .set_file_name("replacements.tsv")
                                     .save_file()
                                 {
                                     self.status = match std::fs::write(&path, plan.to_map().to_text()) {
-                                        Ok(()) => format!("Saved choices to {}", path.display()),
-                                        Err(e) => format!("Could not save: {e}"),
+                                        Ok(()) => t!("converter.saved_choices_to", path = path.display()),
+                                        Err(e) => t!("converter.could_not_save", e = e),
                                     };
                                 }
                             }
-                            if widgets::button(ui, None, "Load Choices\u{2026}", 0.0, true).clicked() {
-                                if let Some(path) = rfd::FileDialog::new().add_filter("Replacement choices", &["tsv"]).pick_file() {
+                            if widgets::button(ui, None, t!("converter.load_choices"), 0.0, true).clicked() {
+                                if let Some(path) = rfd::FileDialog::new().add_filter(t!("converter.replacement_choices"), &["tsv"]).pick_file() {
                                     self.status = match std::fs::read_to_string(&path)
                                         .map_err(|e| e.to_string())
                                         .and_then(|t| ReplacementMap::from_text(&t).map_err(|e| e.to_string()))
                                     {
                                         Ok(map) => {
                                             plan.apply_map(&map);
-                                            format!("Loaded choices from {}", path.display())
+                                            t!("converter.loaded_choices_from", path = path.display())
                                         }
-                                        Err(e) => format!("Could not load: {e}"),
+                                        Err(e) => t!("converter.could_not_load", e = e),
                                     };
                                 }
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                next = widgets::primary(ui, "Next", vec2(120.0, 36.0), true).clicked();
+                                next = widgets::primary(ui, t!("converter.next"), vec2(120.0, 36.0), true).clicked();
                             });
                         });
                     }
@@ -991,7 +964,7 @@ impl ConverterPage {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = vec2(6.0, 10.0);
             let (bar, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
-            ui.painter().text(bar.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, "Replace Block", theme::regular(16.0), theme::text());
+            ui.painter().text(bar.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, t!("converter.replace_block"), theme::regular(16.0), theme::text());
             let cross = Rect::from_center_size(bar.right_center() - vec2(22.0, 0.0), Vec2::splat(28.0));
             if crate::editor::close_button(ui, cross, egui::Id::new("replace-close")).clicked() {
                 close = true;
@@ -1009,33 +982,33 @@ impl ConverterPage {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(RichText::new(g.name.trim_start_matches("minecraft:")).size(18.0).color(theme::strong()));
                             ui.label(
-                                RichText::new(format!("{} blocks in {} kinds of state", fmt_int(g.total() as usize), g.states.len()))
+                                RichText::new(t!("converter.blocks_in_kinds_of_state", value = fmt_int(g.total() as usize), states = g.states.len()))
                                     .size(13.0)
                                     .color(theme::text_muted()),
                             );
                         });
                     });
-                    ui.label(RichText::new("Replace with").size(13.0).color(theme::text_muted()));
+                    ui.label(RichText::new(t!("converter.replace_with")).size(13.0).color(theme::text_muted()));
                     let (sug_icon, sug_label) = match &suggested {
-                        Some(b) => (RowIcon::Block(b.clone()), format!("Suggested: {}", b.trim_start_matches("minecraft:"))),
-                        None => (RowIcon::Glyph(Icon::Trash), "Suggested: remove".to_string()),
+                        Some(b) => (RowIcon::Block(b.clone()), t!("converter.suggested", value = b.trim_start_matches("minecraft:"))),
+                        None => (RowIcon::Glyph(Icon::Trash), t!("converter.suggested_remove").to_string()),
                     };
                     if choice_row(ui, inner, &sug_icon, &sug_label, "", d.sel == Choice::Suggested).clicked() {
                         d.sel = Choice::Suggested;
                     }
-                    if choice_row(ui, inner, &RowIcon::Glyph(Icon::Trash), "Remove (leave air)", "", d.sel == Choice::Air).clicked() {
+                    if choice_row(ui, inner, &RowIcon::Glyph(Icon::Trash), t!("converter.remove_leave_air"), "", d.sel == Choice::Air).clicked() {
                         d.sel = Choice::Air;
                     }
-                    if choice_row(ui, inner, &RowIcon::Block(g.name.clone()), "Keep as is", "may not load", d.sel == Choice::Keep).clicked() {
+                    if choice_row(ui, inner, &RowIcon::Block(g.name.clone()), t!("converter.keep_as_is"), t!("converter.may_not_load"), d.sel == Choice::Keep).clicked() {
                         d.sel = Choice::Keep;
                     }
                     ui.add_space(2.0);
-                    widgets::labeled_text(ui, "Search", &mut self.search, 80.0, inner, "another block");
+                    widgets::labeled_text(ui, t!("converter.search"), &mut self.search, 80.0, inner, t!("converter.another_block"));
                     let found = mctk_replace::candidates(registry, &self.search, 80);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     widgets::scroll_list(ui, "replace-candidates", list_h, &mut d.scroll, |ui| {
                         if found.is_empty() {
-                            ui.label(RichText::new("No block matches").size(13.5).color(theme::text_dim()));
+                            ui.label(RichText::new(t!("converter.no_block_matches")).size(13.5).color(theme::text_dim()));
                         }
                         for c in found {
                             let short = c.trim_start_matches("minecraft:").to_string();
@@ -1048,11 +1021,11 @@ impl ConverterPage {
                     // The two buttons side by side, centered under the list.
                     ui.horizontal(|ui| {
                         ui.add_space(((inner - 306.0) / 2.0).max(0.0));
-                        if widgets::big_button(ui, "Cancel", vec2(150.0, 38.0)).clicked() {
+                        if widgets::big_button(ui, t!("common.cancel"), vec2(150.0, 38.0)).clicked() {
                             close = true;
                         }
                         ui.add_space(6.0);
-                        if widgets::primary(ui, "Apply", vec2(150.0, 38.0), true).clicked() {
+                        if widgets::primary(ui, t!("common.apply"), vec2(150.0, 38.0), true).clicked() {
                             apply = true;
                         }
                     });
@@ -1077,7 +1050,7 @@ impl ConverterPage {
                 ui.set_width(card.x - 40.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("Select an Output Version")
+                        RichText::new(t!("converter.select_an_output_version"))
                             .size(20.0)
                             .color(theme::strong()),
                     )
@@ -1107,7 +1080,7 @@ impl ConverterPage {
                             let resp = if ok {
                                 resp
                             } else {
-                                resp.on_hover_text("Not available in MCToolKit yet")
+                                resp.on_hover_text(t!("converter.not_available_in_mctoolkit_yet"))
                             };
                             if resp.clicked() {
                                 self.output = Some(e);
@@ -1220,7 +1193,7 @@ impl ConverterPage {
                                             UiEdition::Bedrock => {
                                                 let count = mctk_registry::builtin::bedrock_versions().len();
                                                 for (i, v) in mctk_registry::builtin::bedrock_versions().iter().enumerate() {
-                                                    let label = if i == 0 { format!("{v} (Latest)") } else { v.to_string() };
+                                                    let label = if i == 0 { t!("converter.latest_2", v = v) } else { v.to_string() };
                                                     let chosen = BEDROCK_INDEX.load(std::sync::atomic::Ordering::Relaxed) == i;
                                                     if widgets::dropdown_item(ui, chosen, i + 1 == count, tint, &label).clicked() {
                                                         BEDROCK_INDEX.store(i, std::sync::atomic::Ordering::Relaxed);
@@ -1228,7 +1201,7 @@ impl ConverterPage {
                                                 }
                                             }
                                             _ => {
-                                                widgets::dropdown_item(ui, true, true, tint, Self::CONSOLE_VERSION);
+                                                widgets::dropdown_item(ui, true, true, tint, Self::console_version());
                                             }
                                         }
                                     },
@@ -1238,7 +1211,7 @@ impl ConverterPage {
                 });
                 ui.add_space(20.0);
                 ui.vertical_centered(|ui| {
-                    if widgets::primary(ui, "Next", vec2(160.0, 50.0), self.output.is_some())
+                    if widgets::primary(ui, t!("converter.next"), vec2(160.0, 50.0), self.output.is_some())
                         .clicked()
                     {
                         self.step = 2;
@@ -1256,7 +1229,7 @@ impl ConverterPage {
                 ui.set_width(card.x - 40.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("Conversion Options")
+                        RichText::new(t!("converter.conversion_options"))
                             .size(20.0)
                             .color(theme::strong()),
                     )
@@ -1270,42 +1243,42 @@ impl ConverterPage {
                     ui.vertical(|ui| {
                         ui.set_width(col);
                         ui.horizontal(|ui| {
-                            widgets::toggle(ui, &mut self.dims[0], "Overworld", true);
-                            widgets::toggle(ui, &mut self.dims[1], "Nether", true);
-                            widgets::toggle(ui, &mut self.dims[2], "The End", true);
+                            widgets::toggle(ui, &mut self.dims[0], t!("common.overworld"), true);
+                            widgets::toggle(ui, &mut self.dims[1], t!("common.nether"), true);
+                            widgets::toggle(ui, &mut self.dims[2], t!("common.the_end"), true);
                         });
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            widgets::toggle(ui, &mut self.tiles, "Tile Entities", true)
-                                .on_hover_text("Chests, signs, furnaces and the other blocks that hold data. Off leaves them empty");
-                            widgets::toggle(ui, &mut self.mobs, "Entities", true)
-                                .on_hover_text("Mobs, paintings, items on the ground and the like. Off leaves them out");
-                            widgets::toggle(ui, &mut self.ticks, "Ticks", true)
-                                .on_hover_text("Keep scheduled block and fluid ticks (Java to Java; other targets work them out again)");
+                            widgets::toggle(ui, &mut self.tiles, t!("converter.tile_entities"), true)
+                                .on_hover_text(t!("converter.chests_signs_furnaces_and_the_other"));
+                            widgets::toggle(ui, &mut self.mobs, t!("converter.entities"), true)
+                                .on_hover_text(t!("converter.mobs_paintings_items_on_the_ground_and"));
+                            widgets::toggle(ui, &mut self.ticks, t!("converter.ticks"), true)
+                                .on_hover_text(t!("converter.keep_scheduled_block_and_fluid_ticks_java"));
                         });
                         ui.add_space(10.0);
                         ui.label(
-                            RichText::new("Game Mode")
+                            RichText::new(t!("converter.game_mode"))
                                 .size(15.0)
                                 .color(theme::text_muted()),
                         );
                         widgets::segmented(
                             ui,
                             &mut self.game_mode,
-                            &["No Change", "Survival", "Creative", "Adventure"],
+                            &[t!("converter.no_change"), t!("common.survival"), t!("common.creative"), t!("common.adventure")],
                             col,
                             true,
                         );
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new("Difficulty")
+                            RichText::new(t!("converter.difficulty"))
                                 .size(15.0)
                                 .color(theme::text_muted()),
                         );
                         widgets::segmented(
                             ui,
                             &mut self.difficulty,
-                            &["No Change", "Peaceful", "Easy", "Normal", "Hard"],
+                            &[t!("converter.no_change"), t!("common.peaceful"), t!("common.easy"), t!("common.normal"), t!("common.hard")],
                             col,
                             true,
                         );
@@ -1324,43 +1297,48 @@ impl ConverterPage {
                         widgets::toggle(
                             ui,
                             &mut self.skip_partial,
-                            "Skip Partially-Generated Chunks",
+                            t!("converter.skip_partially_generated_chunks"),
                             true,
                         )
-                        .on_hover_text("Leave out chunks the game had not finished generating");
+                        .on_hover_text(t!("converter.leave_out_chunks_the_game_had_not"));
                         ui.add_space(6.0);
-                        widgets::toggle(ui, &mut self.older_chunks, "Allow Older Chunk Versions", true)
-                            .on_hover_text("Off leaves out chunks saved by a version older than the world's own (Java sources)");
+                        widgets::toggle(ui, &mut self.older_chunks, t!("converter.allow_older_chunk_versions"), true)
+                            .on_hover_text(t!("converter.off_leaves_out_chunks_saved_by_a_version"));
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             // The label itself explains the option when hovered.
-                            ui.label(RichText::new("Depth Fixer").size(15.0).color(theme::text_muted())).on_hover_text(
-                                "Worlds built for the newer game versions reach below y 0 (down to -64). Older Java and Bedrock versions and the console games start at y 0, so what is below has to go somewhere.\n\n\
-                                 Clip + Bedrock: cut everything below y 0 and make y 0 a layer of bedrock.\n\
-                                 Clip: cut everything below y 0.\n\
-                                 Raise: move the whole world up by 64 blocks so the deep layers survive (what then rises above y 255 is cut).",
+                            ui.label(RichText::new(t!("converter.depth_fixer")).size(15.0).color(theme::text_muted())).on_hover_text(
+                                t!("converter.worlds_built_for_the_newer_game_versions"),
                             );
                         });
-                        widgets::segmented(ui, &mut self.depth, &["Clip + Bedrock", "Clip", "Raise"], col - 20.0, true);
+                        widgets::segmented(ui, &mut self.depth, &[t!("converter.clip_bedrock"), t!("converter.clip"), t!("converter.raise")], col - 20.0, true);
+                        if self.input.as_ref().is_some_and(|(_, ed)| *ed == UiEdition::Bedrock) && self.output == Some(UiEdition::Java) {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(t!("converter.your_java_uuid_optional")).size(15.0).color(theme::text_muted())).on_hover_text(
+                                t!("converter.makes_the_bedrock_players_inventory_and"),
+                            );
+                            ui.add(egui::TextEdit::singleline(&mut self.java_uuid).desired_width(col - 20.0));
+                            if !self.java_uuid.trim().is_empty() && mctk_convert::parse_uuid(&self.java_uuid).is_none() {
+                                ui.label(RichText::new(t!("converter.that_is_not_a_uuid_32_hex_digits")).size(12.0).color(theme::text_muted()));
+                            }
+                        }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("New World Center").size(15.0).color(theme::text_muted())).on_hover_text(
-                                "Moves the converted world so that this point becomes 0, 0 (snapped to a chunk). Useful when the part of the world you care about is far from the origin, or to fit a console world, which only holds a limited area around 0, 0.\n\n\
-                                 Coords: use the X and Z you type.\n\
-                                 Spawn Point: use the world's spawn point.",
+                            ui.label(RichText::new(t!("converter.new_world_center")).size(15.0).color(theme::text_muted())).on_hover_text(
+                                t!("converter.moves_the_converted_world_so_that_this"),
                             );
                         });
                         ui.horizontal(|ui| {
                             // The typed coordinates only count in Coords mode.
                             ui.add_enabled_ui(!self.center_spawn, |ui| {
-                                widgets::labeled_number(ui, "X", &mut self.center.0, 40.0, 1.0);
-                                widgets::labeled_number(ui, "Z", &mut self.center.1, 40.0, 1.0);
+                                widgets::labeled_number(ui, t!("converter.x"), &mut self.center.0, 40.0, 1.0);
+                                widgets::labeled_number(ui, t!("converter.z"), &mut self.center.1, 40.0, 1.0);
                             });
                             let mut mode = self.center_spawn as usize;
                             if widgets::segmented(
                                 ui,
                                 &mut mode,
-                                &["Coords", "Spawn Point"],
+                                &[t!("converter.coords"), t!("converter.spawn_point")],
                                 150.0,
                                 true,
                             ) {
@@ -1372,7 +1350,7 @@ impl ConverterPage {
                 ui.add_space(18.0);
                 ui.vertical_centered(|ui| {
                     let any = self.dims.iter().any(|d| *d);
-                    if widgets::primary(ui, "Next", vec2(160.0, 50.0), any).clicked() {
+                    if widgets::primary(ui, t!("converter.next"), vec2(160.0, 50.0), any).clicked() {
                         self.step = 3;
                     }
                 });
@@ -1453,15 +1431,12 @@ impl ConverterPage {
                     )
                 });
                 let headline = match (&self.result, running) {
-                    (_, true) if total > 0 => format!("Converted {} of {} Chunks", fmt_int(n), fmt_int(total)),
-                    (_, true) => "Reading the World...".into(),
-                    (Some(Ok(c)), _) => format!(
-                        "Conversion Successful! {} Chunks Converted",
-                        fmt_int(c.lines().next().unwrap_or("").parse().unwrap_or(n))
-                    ),
-                    (Some(Err(e)), _) if e.contains("conversion stopped") => "Conversion Stopped".into(),
-                    (Some(Err(e)), _) => format!("Conversion Failed: {e}"),
-                    (None, false) => "Ready to Convert".into(),
+                    (_, true) if total > 0 => t!("converter.converted_of_chunks", value = fmt_int(n), value2 = fmt_int(total)),
+                    (_, true) => t!("converter.reading_the_world").into(),
+                    (Some(Ok(c)), _) => t!("converter.conversion_successful_chunks_converted", value = fmt_int(c.lines().next().unwrap_or("").parse().unwrap_or(n))),
+                    (Some(Err(e)), _) if e.contains("conversion stopped") => t!("converter.conversion_stopped").into(),
+                    (Some(Err(e)), _) => t!("converter.conversion_failed", e = e),
+                    (None, false) => t!("converter.ready_to_convert").into(),
                 };
                 // Lines after the count: what could not be carried over (Java to Java).
                 let notes: Vec<String> = match &self.result {
@@ -1511,7 +1486,7 @@ impl ConverterPage {
                 }
                 ui.vertical_centered(|ui| {
                     if running {
-                        if widgets::stop_button(ui, "Stop Conversion", vec2(200.0, 50.0)).clicked() {
+                        if widgets::stop_button(ui, t!("converter.stop_conversion"), vec2(200.0, 50.0)).clicked() {
                             if let Some(p) = &self.progress {
                                 p.cancel();
                             }
@@ -1519,21 +1494,29 @@ impl ConverterPage {
                         ctx.request_repaint_after(std::time::Duration::from_millis(200));
                     } else if done && !save_step {
                         // The conversion is finished; the Save step is next.
-                        if widgets::primary(ui, "Next", vec2(160.0, 50.0), true).clicked() {
+                        if widgets::primary(ui, t!("converter.next"), vec2(160.0, 50.0), true).clicked() {
                             self.step = save_idx;
                         }
                     } else if done {
                         ui.horizontal(|ui| {
                             ui.add_space((card.x - 40.0 - 420.0) / 2.0);
-                            if widgets::big_button(ui, "Start Over", vec2(200.0, 50.0)).clicked() {
+                            if widgets::big_button(ui, t!("converter.start_over"), vec2(200.0, 50.0)).clicked() {
                                 self.reset();
                             }
                             ui.add_space(20.0);
-                            if widgets::primary(ui, "Save World", vec2(200.0, 50.0), true).clicked()
+                            if widgets::primary(ui, t!("converter.save_world"), vec2(200.0, 50.0), true).clicked()
                             {
+                                let name = self.input.as_ref().map_or(t!("converter.my_converted_world").into(), |i| world_name(&i.0));
                                 if self.output == Some(UiEdition::Ps3) {
-                                    let name = self.input.as_ref().map_or("My Converted World".into(), |i| world_name(&i.0));
-                                    self.ps3_dialog = Some(Ps3Dialog::new(name));
+                                    self.ps3_dialog = Some(crate::ps3_save::Ps3Dialog::new(name));
+                                } else if self.output == Some(UiEdition::Xbox360) {
+                                    let package = self.input.as_ref().and_then(|i| mctk_console::package_of(&i.0));
+                                    self.xbox_dialog = Some(crate::xbox_save::XboxDialog::new(name, package.as_deref(), &settings.xbox_worlds));
+                                } else if self.output == Some(UiEdition::Bedrock) {
+                                    // (The converted world has a name of its own; the input's is the fallback.)
+                                    let own = self.out_dir.as_ref().and_then(|o| std::fs::read_to_string(o.join("levelname.txt")).ok());
+                                    let name = own.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or(name);
+                                    self.bedrock_dialog = Some(crate::bedrock_save::BedrockDialog::converted(name));
                                 } else {
                                     self.save(settings);
                                 }
@@ -1541,10 +1524,10 @@ impl ConverterPage {
                         });
                     } else if matches!(self.result, Some(Err(_))) {
                         // Stopped or failed: back to the start, as the Save step has.
-                        if widgets::big_button(ui, "Start Over", vec2(200.0, 50.0)).clicked() {
+                        if widgets::big_button(ui, t!("converter.start_over"), vec2(200.0, 50.0)).clicked() {
                             self.reset();
                         }
-                    } else if widgets::primary(ui, "Start Conversion", vec2(200.0, 50.0), true)
+                    } else if widgets::primary(ui, t!("converter.start_conversion"), vec2(200.0, 50.0), true)
                         .clicked()
                     {
                         self.start(&ctx, settings);
@@ -1584,7 +1567,7 @@ impl ConverterPage {
             "minecraft:the_end" => 1,
             _ => 0,
         };
-        let job = Job::spawn("Reading the world's chunks", ctx, move || {
+        let job = Job::spawn(t!("converter.reading_the_worlds_chunks"), ctx, move || {
             let chunks = match edition {
                 UiEdition::Java => mctk_prune::chunk_times_java(&path, java_dim, false),
                 UiEdition::Bedrock => mctk_prune::chunk_times_bedrock(&path, if java_dim == 0 { 0 } else if java_dim == -1 { 1 } else { 2 }),
@@ -1671,7 +1654,7 @@ impl ConverterPage {
         };
         let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
         let ram = if running {
-            memory_mb().map_or("—".into(), |m| format!("{m}MB"))
+            memory_mb().map_or("—".into(), |m| t!("converter.mb", m = m))
         } else {
             String::new()
         };
@@ -1686,35 +1669,35 @@ impl ConverterPage {
         };
         let cols = [
             [
-                ("Elapsed time:", clock(elapsed)),
-                ("Remaining time:", remaining),
-                ("Avg. chunks/sec:", format!("{}", rate.round() as i64)),
+                (t!("converter.elapsed_time"), clock(elapsed)),
+                (t!("converter.remaining_time"), remaining),
+                (t!("converter.avg_chunks_sec"), format!("{}", rate.round() as i64)),
             ],
             [
                 (
-                    "Sections:",
+                    t!("converter.sections"),
                     format!(
                         "{}/{}",
                         prog.regions_done.load(Ordering::Relaxed),
                         prog.regions_total.load(Ordering::Relaxed)
                     ),
                 ),
-                ("RAM usage:", ram),
+                (t!("converter.ram_usage"), ram),
                 (
-                    "Invalid chunks:",
+                    t!("converter.invalid_chunks"),
                     prog.invalid_chunks.load(Ordering::Relaxed).to_string(),
                 ),
             ],
             [
-                ("Core count:", cores.to_string()),
-                ("Dimension:", title_case(&dim)),
+                (t!("converter.core_count"), cores.to_string()),
+                (t!("converter.dimension"), title_case(&dim)),
                 // Java and Bedrock worlds are lit by the game as they load (Java's chunks are
                 // marked for it); a console save's light is worked out in the conversion.
                 (
-                    "Relighting:",
+                    t!("converter.relighting"),
                     match self.output {
-                        Some(UiEdition::Java | UiEdition::Bedrock) => "No".into(),
-                        Some(_) => "Yes".into(),
+                        Some(UiEdition::Java | UiEdition::Bedrock) => t!("converter.no").into(),
+                        Some(_) => t!("converter.yes").into(),
                         None => String::new(),
                     },
                 ),
@@ -1740,193 +1723,102 @@ impl ConverterPage {
         }
     }
 
-    /// The Save dialog of a PlayStation 3 world: its name, the game it is for (Region, which names the
-    /// save folder), the account, console and user it belongs to (Account ID, PSID, User ID, which can
-    /// be imported from a save of the game), and how it is saved. Signed on the way out unless it is
-    /// saved unencrypted for an emulator.
     fn ps3_dialog_ui(&mut self, ctx: &egui::Context, settings: &mut Settings) {
         let Some(mut d) = self.ps3_dialog.take() else { return };
-        let (mut close, mut save) = (false, false);
-        // The frame, title bar and close cross of the open-a-world dialogs.
-        let modal = egui::Modal::new(egui::Id::new("ps3-save-dialog")).frame(
-            egui::Frame::new()
-                .fill(theme::card())
-                .stroke(egui::Stroke::new(1.0_f32, theme::border()))
-                .corner_radius(theme::radius(6)),
-        );
-        let width = 420.0;
-        modal.show(ctx, |ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing = vec2(6.0, 10.0);
-            let (bar, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
-            ui.painter().text(
-                bar.left_center() + vec2(16.0, 0.0),
-                Align2::LEFT_CENTER,
-                "Save PlayStation 3 World",
-                theme::regular(16.0),
-                theme::text(),
-            );
-            let cross = Rect::from_center_size(bar.right_center() - vec2(22.0, 0.0), Vec2::splat(28.0));
-            if crate::editor::close_button(ui, cross, egui::Id::new("ps3-save-close")).clicked() {
-                close = true;
+        match d.show(ctx, settings) {
+            crate::ps3_save::Answer::Open => self.ps3_dialog = Some(d),
+            crate::ps3_save::Answer::Cancel => {}
+            crate::ps3_save::Answer::Save => {
+                if !self.save_ps3(&d, settings) {
+                    self.ps3_dialog = Some(d);
+                }
             }
-            let label_w = 100.0;
-            let inner = width - 32.0;
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 10.0;
-                    widgets::labeled_text(ui, "World Name", &mut d.world_name, label_w, inner, "");
-                    // The console's sub-title holds at most 127 UTF-8 bytes.
-                    while d.world_name.len() > 127 {
-                        d.world_name.pop();
-                    }
-                    let imported = widgets::primary(ui, "Import Metadata\u{2026}", vec2(inner, 38.0), true)
-                        .on_hover_text("Fill in Region, Account ID, PSID and User ID from a save of the game that you have (a folder under PS3/SAVEDATA), and take its icon for this save.");
-                    if imported.clicked() {
-                        let mut dialog = rfd::FileDialog::new().set_title("Pick a PlayStation 3 save folder of the game");
-                        if std::path::Path::new(&settings.ps3_worlds).is_dir() {
-                            dialog = dialog.set_directory(&settings.ps3_worlds);
-                        }
-                        if let Some(folder) = dialog.pick_folder() {
-                            match read_case_insensitive(&folder, "PARAM.SFO") {
-                                Some(sfo) => {
-                                    let ids = mctk_console::read_sfo_ids(&sfo);
-                                    d.account_id = if ids.account_id.is_empty() { "0".repeat(16) } else { ids.account_id };
-                                    d.psid = if ids.psid.is_empty() { "0".repeat(32) } else { ids.psid };
-                                    d.user_id = format!("{:08}", ids.user_id);
-                                    let title = folder.file_name().and_then(|n| n.to_str()).and_then(|n| n.split("--").next()).and_then(Ps3Region::from_title_id);
-                                    if let Some(i) = title.and_then(|r| Ps3Region::ALL.iter().position(|x| *x == r)) {
-                                        d.region = i;
-                                    }
-                                    d.error = None;
-                                }
-                                None => d.error = Some("That folder has no PARAM.SFO".into()),
-                            }
-                            d.metadata = Some(folder);
-                        }
-                    }
-                    if let Some(n) = d.metadata.as_ref().and_then(|m| m.file_name()).map(|n| n.to_string_lossy().to_string()) {
-                        ui.label(RichText::new(format!("Imported from: {n}")).size(12.5).color(theme::text_muted()));
-                    }
-                    // One tab for each thing the save records; the field of the one chosen shows below.
-                    widgets::segmented(ui, &mut d.tab, &["Region", "Account ID", "PSID", "User ID"], inner, true);
-                    match d.tab {
-                        0 => {
-                            let names: Vec<String> = PS3_REGION_NAMES.iter().zip(Ps3Region::ALL).map(|(n, r)| format!("{n} ({})", r.title_id())).collect();
-                            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                            if let Some(i) = widgets::choice_wide(ui, "ps3-region", d.region, &refs, inner) {
-                                d.region = i;
-                            }
-                        }
-                        1 => {
-                            widgets::labeled_text(ui, "Account ID", &mut d.account_id, label_w, inner, &"0".repeat(16));
-                            d.account_id.retain(|c| c.is_ascii_hexdigit());
-                            d.account_id.truncate(16);
-                        }
-                        2 => {
-                            widgets::labeled_text(ui, "PSID", &mut d.psid, label_w, inner, &"0".repeat(32));
-                            d.psid.retain(|c| c.is_ascii_hexdigit());
-                            d.psid.truncate(32);
-                        }
-                        _ => {
-                            widgets::labeled_text(ui, "User ID", &mut d.user_id, label_w, inner, "00000001");
-                            d.user_id.retain(|c| c.is_ascii_digit());
-                            d.user_id.truncate(8);
-                        }
-                    }
-                    widgets::toggle(ui, &mut d.unencrypted, "Save unencrypted (for emulators)", !d.gamedata_only)
-                        .on_hover_text("For an emulator such as RPCS3, which cannot read a console's protected files: METADATA is plain and there is no PARAM.PFD. Pick the emulator's dev_hdd0/home/00000001/savedata folder. A real PlayStation 3 will not accept it.");
-                    widgets::toggle(ui, &mut d.gamedata_only, "Save GAMEDATA only", true)
-                        .on_hover_text("Save just the GAMEDATA file, not a whole save folder.");
-                    if let Some(e) = &d.error {
-                        ui.label(RichText::new(e).size(12.5).color(theme::YELLOW));
-                    }
-                    if widgets::primary(ui, "Save", vec2(inner, 38.0), true).clicked() {
-                        match d.ids().check() {
-                            Ok(()) => save = true,
-                            Err(e) => d.error = Some(e.to_string()),
-                        }
-                    }
-                    ui.add_space(6.0);
-                });
-            });
-        });
-        if close {
-            return;
         }
-        if save && self.save_ps3(&d, settings) {
-            return;
-        }
-        self.ps3_dialog = Some(d);
     }
 
-    /// Writes the converted PlayStation 3 world: its GAMEDATA alone, or a save folder (named for the
-    /// game and the time, as the console names them), signed or unencrypted. Whether it was saved
-    /// (not when the folder to save into was not picked).
-    fn save_ps3(&mut self, d: &Ps3Dialog, settings: &mut Settings) -> bool {
+    /// Writes the converted PlayStation 3 world. Whether the dialog is done with (not when the place to save
+    /// into was not picked).
+    fn save_ps3(&mut self, d: &crate::ps3_save::Ps3Dialog, settings: &Settings) -> bool {
         let Some(out) = self.out_dir.clone() else { return false };
         let gamedata = out.join("GAMEDATA");
         if !gamedata.is_file() {
-            self.status = "The converted world has no GAMEDATA".into();
+            self.status = t!("converter.the_converted_world_has_no_gamedata").into();
             return false;
         }
-        if d.gamedata_only {
-            let Some(path) = rfd::FileDialog::new().set_title("Save GAMEDATA as").set_file_name("GAMEDATA").save_file() else { return false };
-            return match std::fs::copy(&gamedata, &path) {
-                Ok(_) => {
-                    self.saved = true;
-                    self.status = format!("Saved GAMEDATA to {}", path.display());
-                    true
-                }
-                Err(e) => {
-                    self.status = format!("Save failed: {e}");
-                    false
-                }
-            };
-        }
-        let mut dialog = rfd::FileDialog::new().set_title("Save the PlayStation 3 save into\u{2026}");
-        if std::path::Path::new(&settings.ps3_worlds).is_dir() {
-            dialog = dialog.set_directory(&settings.ps3_worlds);
-        }
-        let Some(parent) = dialog.pick_folder() else { return false };
-        // The folder is named for the game and the time; PARAM.SFO, METADATA and PARAM.PFD are
-        // generated and signed here, so no save of the game is needed to copy them from.
-        let region = Ps3Region::ALL[d.region.min(Ps3Region::ALL.len() - 1)];
-        let name = if d.world_name.trim().is_empty() { "My Converted World" } else { d.world_name.trim() };
-        // The menu icon (320x176) and the world thumbnail (64x64) are two images; take both from the
-        // save imported, else the default logo image at each size.
-        let icon = d.metadata.as_ref().and_then(|m| read_case_insensitive(m, "ICON0.png")).unwrap_or_else(default_ps3_icon);
-        let thumb = d.metadata.as_ref().and_then(|m| read_case_insensitive(m, "THUMB")).unwrap_or_else(|| default_png(64, 64));
-        let ids = d.ids();
-        let result = std::fs::read(&gamedata).map_err(mctk_console::Error::from).and_then(|bytes| {
-            let stamp = utc_stamp(std::time::SystemTime::now());
-            let folder = if d.unencrypted {
-                let mut f = mctk_console::build_save_folder_unencrypted(bytes, icon, thumb, region, name, &stamp)?;
-                mctk_console::apply_ids(&mut f, &ids, None)?;
-                f
-            } else {
-                let random = Ps3Random::generate();
-                let mut f = mctk_console::build_save_folder(bytes, icon, thumb, region, name, &stamp, &random)?;
-                mctk_console::apply_ids(&mut f, &ids, Some(&random))?;
-                f
-            };
-            mctk_console::write_save_folder(&parent, &folder)
-        });
-        crate::jobs::finished();
-        match result {
-            Ok(dest) => {
+        match std::fs::read(&gamedata).map_err(|e| e.to_string()).and_then(|bytes| d.write_new(bytes, settings)) {
+            Ok(None) => false,
+            Ok(Some(done)) => {
                 self.saved = true;
-                self.status = if d.unencrypted {
-                    format!("Saved an unencrypted save for an emulator to {}", dest.display())
-                } else {
-                    format!("Saved a signed save to {}", dest.display())
-                };
+                self.status = done;
                 true
             }
             Err(e) => {
-                self.status = format!("Save failed: {e}");
+                self.status = t!("converter.save_failed", e = e);
                 false
+            }
+        }
+    }
+    fn xbox_dialog_ui(&mut self, ctx: &egui::Context, settings: &mut Settings) {
+        let Some(mut d) = self.xbox_dialog.take() else { return };
+        match d.show(ctx, settings, None) {
+            crate::xbox_save::Answer::Open => self.xbox_dialog = Some(d),
+            crate::xbox_save::Answer::Cancel => {}
+            crate::xbox_save::Answer::Save if !d.bin => self.save(settings),
+            crate::xbox_save::Answer::Save => {
+                if !self.save_bin(&d, settings) {
+                    self.xbox_dialog = Some(d);
+                }
+            }
+        }
+    }
+
+    /// Writes the converted Xbox 360 world as a `.bin` package. Whether the dialog is done with (not when no
+    /// file to save as was picked).
+    fn save_bin(&mut self, d: &crate::xbox_save::XboxDialog, settings: &Settings) -> bool {
+        let Some(out) = self.out_dir.clone() else { return false };
+        let name = self.input.as_ref().map_or(t!("converter.converted_world").into(), |i| world_name(&i.0));
+        let mut dialog = rfd::FileDialog::new().set_title(t!("common.save_the_bin_as")).set_file_name(t!("converter.bin", name = name)).add_filter(t!("common.xbox_360_package"), &["bin"]);
+        if std::path::Path::new(&settings.xbox_worlds).is_dir() {
+            dialog = dialog.set_directory(&settings.xbox_worlds);
+        }
+        let Some(path) = dialog.save_file() else { return false };
+        // The console's picture of it: the world's own, if it has one.
+        let picture = self.input.as_ref().map(|i| world_thumbnail(&i.0));
+        let result = d.details().and_then(|details| {
+            let keyvault = crate::xbox_save::keyvault().map_err(|e| t!("common.keyvault", e = e))?;
+            let keys = keyvault.as_deref().map(|b| mctk_console::KeyVault::parse(b).map_err(|e| e.to_string())).transpose()?;
+            let bytes = std::fs::read(out.join("savegame.dat")).map_err(|e| e.to_string())?;
+            mctk_console::write_package(&path, &bytes, &details, picture.as_deref(), keys.as_ref()).map_err(|e| e.to_string())?;
+            Ok(if keys.is_some() { t!("common.signed") } else { t!("common.unsigned") })
+        });
+        crate::jobs::finished();
+        self.status = match result {
+            Ok(how) => {
+                self.saved = true;
+                t!("converter.saved_a_bin_to", how = how, path = path.display())
+            }
+            Err(e) => t!("converter.save_failed", e = e),
+        };
+        true
+    }
+
+    fn bedrock_dialog_ui(&mut self, ctx: &egui::Context, settings: &mut Settings) {
+        let Some(mut d) = self.bedrock_dialog.take() else { return };
+        match d.show(ctx, None) {
+            crate::bedrock_save::Answer::Open => self.bedrock_dialog = Some(d),
+            crate::bedrock_save::Answer::Cancel => {}
+            crate::bedrock_save::Answer::Save => {
+                let Some(out) = self.out_dir.clone() else { return };
+                match crate::bedrock_save::set_world_name(&out, d.name()).and_then(|()| d.export(&out, settings)) {
+                    Ok(Some(done)) => {
+                        self.saved = true;
+                        self.status = done;
+                        crate::jobs::finished();
+                    }
+                    // No place picked: the dialog stays.
+                    Ok(None) => self.bedrock_dialog = Some(d),
+                    Err(e) => self.status = t!("converter.save_failed", e = e),
+                }
             }
         }
     }
@@ -1938,9 +1830,10 @@ impl ConverterPage {
         let Some(out_ed) = self.output else { return };
         let default_dir = match out_ed {
             UiEdition::Java => &settings.java_worlds,
+            UiEdition::Xbox360 => &settings.xbox_worlds,
             _ => &settings.bedrock_worlds,
         };
-        let mut dialog = rfd::FileDialog::new().set_title("Save the converted world into…");
+        let mut dialog = rfd::FileDialog::new().set_title(t!("converter.save_the_converted_world_into"));
         if std::path::Path::new(default_dir).is_dir() {
             dialog = dialog.set_directory(default_dir);
         }
@@ -1950,7 +1843,7 @@ impl ConverterPage {
         let name = self
             .input
             .as_ref()
-            .map_or("Converted World".into(), |i| world_name(&i.0));
+            .map_or(t!("converter.converted_world").into(), |i| world_name(&i.0));
         let mut dest = dest_parent.join(&name);
         let mut n = 2;
         while dest.exists() {
@@ -1960,144 +1853,26 @@ impl ConverterPage {
         self.status = match copy_dir(&out, &dest) {
             Ok(()) => {
                 self.saved = true;
-                format!("Saved to {}", dest.display())
+                t!("converter.saved_to", dest = dest.display())
             }
-            Err(e) => format!("Save failed: {e}"),
+            Err(e) => t!("converter.save_failed", e = e),
         };
         crate::jobs::finished();
     }
 }
 
-/// The PlayStation 3 Save dialog (see `ConverterPage::ps3_dialog_ui`).
-struct Ps3Dialog {
-    region: usize,
-    /// The tab shown: Region, Account ID, PSID or User ID.
-    tab: usize,
-    /// A save of the game imported from: its `ICON0.png` and `THUMB` become the new save's images.
-    metadata: Option<PathBuf>,
-    /// Shown by the console as the save's sub-title.
-    world_name: String,
-    account_id: String,
-    psid: String,
-    user_id: String,
-    /// For an emulator: plain `METADATA`, no `PARAM.PFD`.
-    unencrypted: bool,
-    /// Only the `GAMEDATA` file, not a save folder.
-    gamedata_only: bool,
-    error: Option<String>,
-}
-
-impl Ps3Dialog {
-    fn new(world_name: String) -> Self {
-        Ps3Dialog {
-            region: 0,
-            tab: 0,
-            metadata: None,
-            world_name,
-            account_id: "0".repeat(16),
-            psid: "0".repeat(32),
-            user_id: "00000001".into(),
-            unencrypted: false,
-            gamedata_only: false,
-            error: None,
-        }
-    }
-
-    fn ids(&self) -> mctk_console::Ps3Ids {
-        // All zeros is no account or console at all.
-        let none = |s: &str| if s.bytes().all(|b| b == b'0') { String::new() } else { s.to_string() };
-        mctk_console::Ps3Ids { account_id: none(&self.account_id), psid: none(&self.psid), user_id: self.user_id.parse().unwrap_or(0) }
+/// The app's edition as the shared conversion routes name it.
+fn kind(e: UiEdition) -> route::Edition {
+    match e {
+        UiEdition::Java => route::Edition::Java,
+        UiEdition::Bedrock => route::Edition::Bedrock,
+        UiEdition::Xbox360 => route::Edition::Xbox360,
+        UiEdition::Ps3 => route::Edition::Ps3,
+        UiEdition::WiiU => route::Edition::WiiU,
     }
 }
 
-/// Names of the regions, in the order of `mctk_console::Ps3Region::ALL`.
-const PS3_REGION_NAMES: [&str; 5] = ["US Digital", "US Disc", "EU Digital", "EU Disc", "JP Digital"];
-
-/// The app's logo on a dark card of this size, as an 8-bit RGB PNG (what the converter writes for
-/// thumbnails).
-fn default_png(width: u32, height: u32) -> Vec<u8> {
-    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-    let mut canvas = RgbaImage::from_pixel(width, height, Rgba([29, 33, 40, 255]));
-    if let Ok(logo) = image::load_from_memory_with_format(include_bytes!("../assets/logo.png"), ImageFormat::Png) {
-        let logo = logo.to_rgba8();
-        let room = width.min(height) as f32 * 0.82;
-        let scale = (room / logo.width() as f32).min(room / logo.height() as f32);
-        let (w, h) = (((logo.width() as f32 * scale) as u32).max(1), ((logo.height() as f32 * scale) as u32).max(1));
-        let small = image::imageops::resize(&logo, w, h, image::imageops::FilterType::Lanczos3);
-        image::imageops::overlay(&mut canvas, &small, i64::from((width - w) / 2), i64::from((height - h) / 2));
-    }
-    let mut out = std::io::Cursor::new(Vec::new());
-    let _ = DynamicImage::ImageRgba8(canvas).to_rgb8().write_to(&mut out, ImageFormat::Png);
-    out.into_inner()
-}
-
-/// The icon of a PlayStation 3 save when none is picked: 320x176, the size of the console's own.
-fn default_ps3_icon() -> Vec<u8> {
-    default_png(320, 176)
-}
-
-/// A world's thumbnail, 64x64 RGB: the world's own `icon.png` scaled down (as the original converter
-/// does), else the default image.
-fn world_thumbnail(world: &std::path::Path) -> Vec<u8> {
-    use image::{DynamicImage, ImageFormat};
-    let scaled = std::fs::read(world.join("icon.png")).ok().and_then(|b| image::load_from_memory(&b).ok()).and_then(|img| {
-        let small = image::imageops::resize(&img.to_rgba8(), 64, 64, image::imageops::FilterType::Lanczos3);
-        let mut out = std::io::Cursor::new(Vec::new());
-        DynamicImage::ImageRgba8(small).to_rgb8().write_to(&mut out, ImageFormat::Png).ok()?;
-        Some(out.into_inner())
-    });
-    scaled.unwrap_or_else(|| default_png(64, 64))
-}
-
-/// A file of a genuine save folder, whose names are not consistently cased (`ICON0.PNG`).
-fn read_case_insensitive(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
-        .and_then(|e| std::fs::read(e.path()).ok())
-}
-
-/// A time as the console names its saves: UTC, `YYMMDDHHMMSS`.
-fn utc_stamp(t: std::time::SystemTime) -> String {
-    let secs = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Civil date from days since 1970 (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{:02}{:02}{:02}{:02}{:02}{:02}", year.rem_euclid(100), month, day, rem / 3600, rem % 3600 / 60, rem % 60)
-}
-
-/// What a world is called: the folder for Java and Bedrock worlds (`.mcworld` files without
-/// the extension), and for the console saves whose file is named alike in every save (a PS3
-/// `GAMEDATA`, an Xbox 360 `savegame.dat`) the folder the file sits in.
-fn world_name(path: &std::path::Path) -> String {
-    let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let alike = file == "GAMEDATA" || file.eq_ignore_ascii_case("savegame.dat");
-    let named = if alike && path.is_file() {
-        path.parent().and_then(|p| p.file_name())
-    } else if path.is_file() {
-        path.file_stem()
-    } else {
-        path.file_name()
-    };
-    named
-        .map(|n| n.to_string_lossy().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "Converted World".into())
-}
-
-/// Converts `src` to `out_ed`, going through a temporary Java world (in the newest version, next to
-/// the output) wherever no converter goes straight there: a console save or a Bedrock world to an
-/// older Java version, a console save to Bedrock, a Bedrock world to a Bedrock world. The user
-/// picks the edition and version; the steps in between are not their business.
+/// [`route::route`] to the Bedrock version picked in the version list.
 #[allow(clippy::too_many_arguments)]
 fn route_job(
     ed: UiEdition,
@@ -2107,248 +1882,11 @@ fn route_job(
     java_version: &str,
     replacements: &ReplacementMap,
     options: &ConvertOptions,
+    accounts: Option<&std::path::Path>,
     p: &Progress,
 ) -> Result<String, String> {
-    let newest = mctk_registry::builtin::java_versions()[0];
-    let none = ReplacementMap::default();
-    // What the first leg's output is passed on with: the offset was applied there already.
-    let pass = ConvertOptions { offset: (0, 0), ..options.clone() };
-    let stage = target.with_extension("java-stage");
-    let console = !matches!(ed, UiEdition::Java | UiEdition::Bedrock);
-    let result = (|| -> Result<String, String> {
-        // A console save as the output: a Java world in the newest version first, then the
-        // console writer. The file is named as the game names it.
-        if let UiEdition::Xbox360 | UiEdition::Ps3 | UiEdition::WiiU = out_ed {
-            let platform = match out_ed {
-                UiEdition::Xbox360 => mctk_console::Platform::Xbox360,
-                UiEdition::WiiU => mctk_console::Platform::WiiU,
-                _ => mctk_console::Platform::Ps3,
-            };
-            let reg = mctk_registry::builtin::java(newest).ok_or("unknown Java version")?;
-            let last = match ed {
-                UiEdition::Java => {
-                    java_to_java_job(src, &stage, newest, replacements, options, p)?;
-                    options.clone()
-                }
-                UiEdition::Bedrock => {
-                    bedrock_to_java_job(src, &stage, &none, options, p)?;
-                    pass.clone()
-                }
-                _ => {
-                    let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
-                    mctk_convert::console_to_modern(&save, &stage, &reg, options, p).map_err(|e| e.to_string())?;
-                    pass.clone()
-                }
-            };
-            // A Java world's choices were applied on the way to the Java stage; a Bedrock world's
-            // were made against that stage, so the console writer applies them.
-            let choices = if ed == UiEdition::Bedrock { replacements } else { &none };
-            std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
-            let file = target.join(match out_ed {
-                UiEdition::Xbox360 => "savegame.dat".to_string(),
-                UiEdition::WiiU => format!("{}.wii", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into())),
-                _ => "GAMEDATA".to_string(),
-            });
-            let report = java_to_console_job(&stage, &file, platform, choices, &last, p)?;
-            if out_ed == UiEdition::WiiU {
-                // The Wii U companion: the world's name and a 64x64 thumbnail (its own icon, if it has one),
-                // beside the save (`<name>.wii` gets `<name>.ext`).
-                let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into());
-                mctk_console::write_wiiu_ext(&file, &name, &world_thumbnail(&stage)).map_err(|e| e.to_string())?;
-            }
-            return Ok(report);
-        }
-        match (ed, out_ed) {
-            (UiEdition::Java, UiEdition::Java) => java_to_java_job(src, target, java_version, replacements, options, p),
-            (UiEdition::Java, UiEdition::Bedrock) => java_to_bedrock_job(src, target, replacements, options, p),
-            (UiEdition::Bedrock, UiEdition::Java) if java_version == newest => bedrock_to_java_job(src, target, replacements, options, p),
-            (UiEdition::Bedrock, UiEdition::Java) => {
-                bedrock_to_java_job(src, &stage, replacements, options, p)?;
-                java_to_java_job(&stage, target, java_version, &none, &pass, p)
-            }
-            // The choices were made against the Java world in between (see `ensure_scan`).
-            (UiEdition::Bedrock, UiEdition::Bedrock) => {
-                bedrock_to_java_job(src, &stage, &none, options, p)?;
-                java_to_bedrock_job(&stage, target, replacements, &pass, p)
-            }
-            (_, UiEdition::Java | UiEdition::Bedrock) if console => {
-                let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
-                let reg = mctk_registry::builtin::java(newest).ok_or("unknown Java version")?;
-                // A console world to the newest Java is the first leg alone.
-                let first = if out_ed == UiEdition::Java && java_version == newest { target } else { &stage };
-                let r = mctk_convert::console_to_modern(&save, first, &reg, options, p).map_err(|e| e.to_string())?;
-                let mut text = r.chunks.to_string();
-                if r.players > 0 {
-                    text += &format!("\n{} player(s) carried over", r.players);
-                }
-                if r.maps > 0 {
-                    text += &format!("\n{} map(s) carried over", r.maps);
-                }
-                let mut notes: Vec<_> = r.notes.0.iter().collect();
-                notes.sort_by(|a, b| b.1.cmp(a.1));
-                for (what, n) in notes.iter().take(4) {
-                    text += &format!("\n{n}\u{00D7} {what}");
-                }
-                match out_ed {
-                    UiEdition::Bedrock => java_to_bedrock_job(&stage, target, &none, &pass, p),
-                    _ if java_version == newest => Ok(text),
-                    _ => java_to_java_job(&stage, target, java_version, &none, &pass, p),
-                }
-            }
-            _ => Err("this conversion is not available".into()),
-        }
-    })();
-    let _ = std::fs::remove_dir_all(&stage);
-    result
+    route::route(kind(ed), kind(out_ed), src, target, java_version, ConverterPage::bedrock_version(), replacements, options, accounts, p)
 }
-
-/// Writes a Java world as a console save. The result is the chunk count on the first line, then a
-/// line for each kind of thing that changed or was left out.
-fn java_to_console_job(
-    src: &std::path::Path,
-    file: &std::path::Path,
-    platform: mctk_console::Platform,
-    replacements: &ReplacementMap,
-    options: &ConvertOptions,
-    progress: &Progress,
-) -> Result<String, String> {
-    let report = mctk_convert::java_to_console(src, file, platform, replacements, options, progress).map_err(|e| e.to_string())?;
-    let mut text = report.chunks.to_string();
-    let mut lines: Vec<(u64, String)> = Vec::new();
-    for (what, (to, n)) in &report.replaced {
-        lines.push((*n, format!("{} blocks replaced: {what} -> {to}", fmt_int(*n as usize))));
-    }
-    if report.outside > 0 {
-        lines.push((report.outside, format!("{} chunks outside the largest console world (320 chunks across) left out", report.outside)));
-    }
-    for (what, n) in &report.notes.0 {
-        lines.push((*n, format!("{n}\u{00D7} {what}")));
-    }
-    lines.push((0, "player data is not written: console player files belong to a console profile".to_string()));
-    lines.sort_by_key(|l| std::cmp::Reverse(l.0));
-    for (_, line) in lines.iter().take(6) {
-        text += &format!("\n{line}");
-    }
-    Ok(text)
-}
-
-/// Runs a Java to Java conversion. The result is the chunk count on the first line, then one
-/// line for each thing that could not be carried over.
-fn java_to_java_job(
-    src: &std::path::Path,
-    dst: &std::path::Path,
-    version: &str,
-    replacements: &ReplacementMap,
-    options: &ConvertOptions,
-    progress: &Progress,
-) -> Result<String, String> {
-    let registry = mctk_registry::builtin::java(version).ok_or("unknown output version")?;
-    let target = mctk_convert::JavaTarget::for_version(registry).map_err(|e| e.to_string())?;
-    let report = mctk_convert::java_to_java(src, dst, &target, replacements, options, progress)
-        .map_err(|e| e.to_string())?;
-    let mut text = report.chunks.to_string();
-    if report.players > 0 {
-        text += &format!(
-            "\n{} player(s) carried over (inventory, ender chest, health, hunger, XP, spawn point, advancements, statistics)",
-            report.players
-        );
-    }
-    if report.saved_data_files > 0 {
-        text += &format!("\n{} saved-data files copied (scoreboard, maps, ...)", report.saved_data_files);
-    }
-    if report.unsupported_chunks > 0 {
-        text += &format!(
-            "\n{} chunks left out: they could not be read",
-            fmt_int(report.unsupported_chunks as usize)
-        );
-    }
-    for (what, n) in report.biomes_replaced.iter().take(3) {
-        text += &format!("\n{} biome cells replaced: {what}", fmt_int(*n as usize));
-    }
-    let mut notes: Vec<_> = report.notes.0.iter().collect();
-    notes.sort_by(|a, b| b.1.cmp(a.1));
-    for (what, n) in notes.iter().take(6) {
-        text += &format!("\n{n}\u{00D7} {what}");
-    }
-    if notes.len() > 6 {
-        text += &format!("\nand {} more kinds", notes.len() - 6);
-    }
-    Ok(text)
-}
-
-/// Runs a Bedrock to Java conversion with the user's replacement choices. The result is the chunk
-/// count on the first line, then a line for each kind of thing that changed or was left out.
-fn bedrock_to_java_job(
-    src: &std::path::Path,
-    dst: &std::path::Path,
-    replacements: &ReplacementMap,
-    options: &ConvertOptions,
-    progress: &Progress,
-) -> Result<String, String> {
-    let java = mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0]).ok_or("unknown Java version")?;
-    // A Bedrock world being read is read as the newest version of the game, whatever Bedrock
-    // version may have been picked for an output.
-    let bedrock = mctk_registry::builtin::bedrock(mctk_registry::builtin::bedrock_versions()[0]).ok_or("unknown Bedrock version")?;
-    mctk_convert::set_bedrock_target(&bedrock);
-    let replace = mctk_convert::JavaReplacements::new(replacements.clone(), &java, &bedrock);
-    let report = mctk_convert::bedrock_to_java_replacing(src, dst, options, progress, Some(&replace))
-        .map_err(|e| e.to_string())?;
-    let mut text = report.chunks.values().sum::<usize>().to_string();
-    let mut lines: Vec<(usize, String)> = Vec::new();
-    for (what, n) in &report.replaced {
-        lines.push((*n, format!("{} blocks replaced: {what}", fmt_int(*n))));
-    }
-    for (what, n) in &report.unmapped {
-        lines.push((*n, format!("{n}\u{00D7} no Java equivalent, left as air: {what}")));
-    }
-    for (what, n) in &report.skipped {
-        lines.push((*n, skipped_line(*n, what)));
-    }
-    lines.sort_by_key(|l| std::cmp::Reverse(l.0));
-    for (_, line) in lines.iter().take(6) {
-        text += &format!("\n{line}");
-    }
-    if lines.len() > 6 {
-        text += &format!("\nand {} more kinds", lines.len() - 6);
-    }
-    Ok(text)
-}
-
-/// Runs a Java to Bedrock conversion with the user's replacement choices. The result is the chunk
-/// count on the first line, then a line for each kind of thing that changed or was left out.
-fn java_to_bedrock_job(
-    src: &std::path::Path,
-    dst: &std::path::Path,
-    replacements: &ReplacementMap,
-    options: &ConvertOptions,
-    progress: &Progress,
-) -> Result<String, String> {
-    let bedrock = mctk_registry::builtin::bedrock(ConverterPage::bedrock_version()).ok_or("unknown Bedrock version")?;
-    mctk_convert::set_bedrock_target(&bedrock);
-    let replace = mctk_convert::BedrockReplacements::new(replacements.clone(), &bedrock);
-    let report = mctk_convert::java_to_bedrock_replacing(src, dst, options, progress, Some(&replace))
-        .map_err(|e| e.to_string())?;
-    let mut text = report.chunks.values().sum::<usize>().to_string();
-    let mut lines: Vec<(usize, String)> = Vec::new();
-    for (what, n) in &report.replaced {
-        lines.push((*n, format!("{} blocks replaced: {what}", fmt_int(*n))));
-    }
-    for (what, n) in &report.unmapped {
-        lines.push((*n, format!("{n}\u{00D7} no Bedrock equivalent, left as air: {what}")));
-    }
-    for (what, n) in &report.skipped {
-        lines.push((*n, skipped_line(*n, what)));
-    }
-    lines.sort_by_key(|l| std::cmp::Reverse(l.0));
-    for (_, line) in lines.iter().take(6) {
-        text += &format!("\n{line}");
-    }
-    if lines.len() > 6 {
-        text += &format!("\nand {} more kinds", lines.len() - 6);
-    }
-    Ok(text)
-}
-
 /// The choice dialog of the REPLACE step (see `ConverterPage::replace_dialog_ui`).
 struct ReplaceDialog {
     /// Which group of the plan it is for.
@@ -2406,34 +1944,12 @@ fn choice_row(ui: &mut Ui, width: f32, icon: &RowIcon, label: &str, note: &str, 
     resp
 }
 
-fn fmt_int(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 fn clock(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     } else {
         format!("{}:{:02}", s / 60, s % 60)
-    }
-}
-
-/// A line of the report for something not carried over, saying why where it is on purpose:
-/// unfinished chunks at the edge of what was explored are skipped (the option), and the game
-/// makes them again; the rest is what the target has no form for.
-fn skipped_line(n: usize, what: &str) -> String {
-    match what {
-        "partially generated chunks" => format!("{n} unfinished chunks at the explored edge skipped (the game generates them again)"),
-        _ => format!("{n}\u{00D7} left out: {what}"),
     }
 }
 
@@ -2447,29 +1963,6 @@ fn title_case(s: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn spawn_of(path: &std::path::Path, ed: UiEdition) -> Option<(i32, i32)> {
-    match ed {
-        UiEdition::Java => mctk_java::JavaWorld::open(path)
-            .ok()?
-            .level
-            .spawn
-            .map(|s| (s.x, s.z)),
-        UiEdition::Bedrock => {
-            let w = mctk_bedrock::BedrockWorld::open(path).ok()?;
-            let g = |k: &str| {
-                w.level
-                    .root
-                    .tag
-                    .get(k)
-                    .and_then(mctk_nbt::Tag::as_i64)
-                    .unwrap_or(0) as i32
-            };
-            Some((g("SpawnX"), g("SpawnZ")))
-        }
-        _ => None,
-    }
 }
 
 /// Working set of this process in MB (Windows).
@@ -2533,6 +2026,7 @@ mod tests {
                 version,
                 &ReplacementMap::default(),
                 &ConvertOptions::default(),
+                None,
                 &Progress::default(),
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2659,6 +2153,7 @@ mod tests {
                 "26.3",
                 &page.scanned.as_ref().unwrap().plan.to_map(),
                 &ConvertOptions::default(),
+                None,
                 &Progress::default(),
             )
             .unwrap_or_else(|e| panic!("{out:?}: {e}"));
@@ -2705,7 +2200,7 @@ mod tests {
         let map = page.scanned.as_ref().unwrap().plan.to_map();
         let dst = std::env::temp_dir().join(format!("mctk-gui-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dst);
-        let text = java_to_java_job(
+        let text = route::java_to_java_job(
             std::path::Path::new(&world),
             &dst,
             "1.20.1",
@@ -2762,7 +2257,7 @@ mod tests {
         let map = page.scanned.as_ref().unwrap().plan.to_map();
         let dst = std::env::temp_dir().join(format!("mctk-gui-bedrock-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dst);
-        let text = java_to_bedrock_job(std::path::Path::new(&world), &dst, &map, &ConvertOptions::default(), &Progress::default()).unwrap();
+        let text = route::java_to_bedrock_job(std::path::Path::new(&world), &dst, ConverterPage::bedrock_version(), &map, &ConvertOptions::default(), &Progress::default()).unwrap();
         assert!(text.lines().next().unwrap().parse::<usize>().unwrap() > 0, "{text}");
         assert!(text.contains("replaced: minecraft:black_wool_slab"), "{text}");
 
@@ -2817,7 +2312,7 @@ mod tests {
         let count_bedrock = |map: &ReplacementMap, tag: &str| -> u64 {
             let dst = std::env::temp_dir().join(format!("mctk-gui-b2j-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dst);
-            let text = bedrock_to_java_job(std::path::Path::new(&world), &dst, map, &ConvertOptions::default(), &Progress::default()).unwrap();
+            let text = route::bedrock_to_java_job(std::path::Path::new(&world), &dst, map, &ConvertOptions::default(), &Progress::default()).unwrap();
             assert!(text.lines().next().unwrap().parse::<usize>().unwrap() > 0, "{text}");
             let scan = mctk_replace::Scan::java_world(&dst).unwrap();
             let _ = std::fs::remove_dir_all(&dst);
@@ -2848,7 +2343,7 @@ mod tests {
         let settings = crate::settings::Settings::default();
         let convert = |tag: &str| -> Vec<((i32, i32), usize)> {
             let dst = base.join(tag);
-            bedrock_to_java_job(&bedrock, &dst, &ReplacementMap::default(), &ConvertOptions::default(), &Progress::default()).unwrap();
+            route::bedrock_to_java_job(&bedrock, &dst, &ReplacementMap::default(), &ConvertOptions::default(), &Progress::default()).unwrap();
             let mut found = Vec::new();
             for cx in -40..40 {
                 for cz in -40..40 {

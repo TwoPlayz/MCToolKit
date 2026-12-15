@@ -229,7 +229,7 @@ pub fn item_mappings() -> &'static ItemMappings {
             to_java: HashMap::new(),
             bedrock_names: HashMap::new(),
         };
-        for line in ITEMS.lines() {
+        for line in mctk_registry::updates::text("crates/mctk-mapping/data/items.tsv", ITEMS).lines() {
             let mut f = line.split('\t');
             let (Some(java), Some(bedrock), Some(data)) = (f.next(), f.next(), f.next()) else {
                 continue;
@@ -284,7 +284,7 @@ pub fn bedrock_entity_definitions(identifier: &str, baby: bool) -> Option<Vec<St
     type Row = (&'static str, &'static str);
     static T: OnceLock<HashMap<&'static str, Row>> = OnceLock::new();
     let table = T.get_or_init(|| {
-        ENTITIES
+        mctk_registry::updates::text("crates/mctk-mapping/data/entities.tsv", ENTITIES)
             .lines()
             .filter_map(|l| {
                 let mut f = l.split('\t');
@@ -304,7 +304,7 @@ pub fn bedrock_entity_definitions(identifier: &str, baby: bool) -> Option<Vec<St
 /// The built-in tables, decoded on first use.
 pub fn mappings() -> &'static Mappings {
     static M: OnceLock<Mappings> = OnceLock::new();
-    M.get_or_init(|| Mappings::decode(DATA).expect("built-in mapping table is valid"))
+    M.get_or_init(|| Mappings::decode(mctk_registry::updates::bytes("crates/mctk-mapping/data/mappings.nbt.gz", DATA)).expect("built-in mapping table is valid"))
 }
 
 impl Mappings {

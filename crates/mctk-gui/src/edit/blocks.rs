@@ -405,6 +405,29 @@ impl ChunkEdit {
         }
         done
     }
+    /// Sets a Bedrock block by its own name and states, for blocks Java has no equal of (item
+    /// frames). False elsewhere, or where the chunk cannot be changed.
+    pub fn set_bedrock_named(&mut self, x: usize, y: i32, z: usize, name: &str, states: Compound) -> bool {
+        if y < self.ylo || y > self.yhi {
+            return false;
+        }
+        let Kind::Bedrock { subs, dirty, old, .. } = &mut self.kind else { return false };
+        if *old {
+            return false;
+        }
+        let mut block = bedrock_air();
+        let Tag::Compound(c) = &mut block.tag else { return false };
+        c.insert("name".into(), Tag::String(name.into()));
+        c.insert("states".into(), Tag::Compound(states));
+        let sy = y.div_euclid(16) as i8;
+        let sub = subs.entry(sy).or_insert_with(|| SubChunk::filled(sy, bedrock_air()));
+        let SubChunkBody::Palettized(st) = &mut sub.body else { return false };
+        st[0].set(mctk_bedrock::block_index(x, y.rem_euclid(16) as usize, z), &block);
+        dirty.insert(sy);
+        self.changed = true;
+        true
+    }
+
     /// Puts `be` (as the edition keeps it, its `x`, `y`, `z` set) in place of the block entity at its position.
     pub fn replace_block_entity(&mut self, be: Compound) {
         let n = |k: &str| be.get(k).and_then(Tag::as_i64).map(|v| v as i32);

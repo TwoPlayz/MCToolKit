@@ -48,6 +48,12 @@ pub fn full_properties(name: &str, props: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether there is a block of this name.
+pub fn exists(name: &str) -> bool {
+    let full = if name.contains(':') { name.to_string() } else { format!("minecraft:{name}") };
+    table().contains_key(&full)
+}
+
 /// A block in its usual state (every property at the game's default).
 pub fn default_state(name: &str) -> BlockState {
     let full = if name.contains(':') { name.to_string() } else { format!("minecraft:{name}") };

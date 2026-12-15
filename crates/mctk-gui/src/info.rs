@@ -146,10 +146,10 @@ impl Styler {
         let bedrock = self.edition == edition::BEDROCK;
         if let Some(Tag::Int(v)) = c.get("GameType") {
             let name = match v {
-                0 => Some(("Survival", "lime")),
-                1 => Some(("Creative", "gold")),
-                2 => Some(("Adventure", "cyan")),
-                3 if self.edition == edition::JAVA => Some(("Spectator", "white")),
+                0 => Some((t!("common.survival"), "lime")),
+                1 => Some((t!("common.creative"), "gold")),
+                2 => Some((t!("common.adventure"), "cyan")),
+                3 if self.edition == edition::JAVA => Some((t!("common.spectator"), "white")),
                 _ => None,
             };
             if let Some((n, col)) = name {
@@ -163,10 +163,10 @@ impl Styler {
         };
         if let Some(v) = difficulty {
             let name = match v {
-                0 => Some(("Peaceful", "cyan")),
-                1 => Some(("Easy", "lime")),
-                2 => Some(("Normal", "gold")),
-                3 => Some(("Hard", "red")),
+                0 => Some((t!("common.peaceful"), "cyan")),
+                1 => Some((t!("common.easy"), "lime")),
+                2 => Some((t!("common.normal"), "gold")),
+                3 => Some((t!("common.hard"), "red")),
                 _ => None,
             };
             if let Some((n, col)) = name {
@@ -183,13 +183,13 @@ impl Styler {
                 self.put(key(&at, "currentTick"), long_time(*v / 20), Some(DIM));
             }
             if let Some(Tag::Int(v)) = c.get("rainTime") {
-                self.put(key(&at, "rainTime"), format!("Rain toggles in {}", long_time(*v as i64 / 20)), Some(DIM));
+                self.put(key(&at, "rainTime"), t!("info.rain_toggles_in", value = long_time(*v as i64 / 20)), Some(DIM));
             }
             if let Some(Tag::Int(v)) = c.get("Generator") {
                 let name = match v {
-                    0 => Some("Old"),
-                    1 => Some("Infinite"),
-                    2 => Some("Flat"),
+                    0 => Some(t!("info.old")),
+                    1 => Some(t!("common.infinite")),
+                    2 => Some(t!("info.flat")),
                     _ => None,
                 };
                 if let Some(n) = name {
@@ -209,8 +209,8 @@ impl Styler {
             }
         }
         for (time, flag, stops, starts) in [
-            ("rainTime", "raining", "Rain stops in ", "Rain starts in "),
-            ("thunderTime", "thundering", "Thunder stops in ", "Thunder starts in "),
+            ("rainTime", "raining", t!("info.rain_stops_in"), t!("info.rain_starts_in")),
+            ("thunderTime", "thundering", t!("info.thunder_stops_in"), t!("info.thunder_starts_in")),
         ] {
             if let Some(Tag::Int(v)) = c.get(time) {
                 if *v >= 20 {
@@ -225,12 +225,12 @@ impl Styler {
         if self.edition == edition::CONSOLE {
             if let Some(Tag::Long(v)) = c.get("SizeOnDisk") {
                 let mb = (*v as f64 / 1_000_000.0 * 100.0 + 0.5).floor() / 100.0;
-                self.put(key(&at, "SizeOnDisk"), format!("{mb}MB"), Some(DIM));
+                self.put(key(&at, "SizeOnDisk"), t!("info.mb", mb = mb), Some(DIM));
             }
             if let Some(Tag::Int(v)) = c.get("generatorVersion") {
                 match v {
-                    0 => self.put(key(&at, "generatorVersion"), "Flat", Some(DIM)),
-                    1 => self.put(key(&at, "generatorVersion"), "Normal", Some(DIM)),
+                    0 => self.put(key(&at, "generatorVersion"), t!("info.flat"), Some(DIM)),
+                    1 => self.put(key(&at, "generatorVersion"), t!("common.normal"), Some(DIM)),
                     _ => {}
                 }
             }
@@ -269,12 +269,12 @@ impl Styler {
         if let Some(Tag::Int(v)) = c.get(name) {
             let java = self.edition != edition::BEDROCK;
             let mode = match (java, v) {
-                (_, 0) => Some(("Survival", "lime")),
-                (_, 1) => Some(("Creative", "gold")),
-                (_, 2) => Some(("Adventure", "cyan")),
-                (true, 3) => Some(("Spectator", "white")),
-                (false, 5) => Some(("Using world default", "white")),
-                (false, 6) => Some(("Spectator", "white")),
+                (_, 0) => Some((t!("common.survival"), "lime")),
+                (_, 1) => Some((t!("common.creative"), "gold")),
+                (_, 2) => Some((t!("common.adventure"), "cyan")),
+                (true, 3) => Some((t!("common.spectator"), "white")),
+                (false, 5) => Some((t!("info.using_world_default"), "white")),
+                (false, 6) => Some((t!("common.spectator"), "white")),
                 _ => None,
             };
             if let Some((n, col)) = mode {
@@ -287,9 +287,9 @@ impl Styler {
     fn common_player(&mut self, c: &Compound, at: &TagPath) {
         if let Some(Tag::Short(v)) = c.get("SleepTimer") {
             let text = match v {
-                0 => "Not in bed",
-                1..=100 => "In bed",
-                101..=109 => "Just woke up",
+                0 => t!("info.not_in_bed"),
+                1..=100 => t!("info.in_bed"),
+                101..=109 => t!("info.just_woke_up"),
                 _ => "",
             };
             if !text.is_empty() {
@@ -298,14 +298,14 @@ impl Styler {
         }
         if let Some(Tag::Float(v)) = c.get("FallDistance") {
             let mut text = if *v == 0.0 {
-                "Blocks fallen".to_string()
+                t!("info.blocks_fallen").to_string()
             } else if *v > 0.0 {
-                format!("{} blocks fallen", v.floor() as i64)
+                t!("info.blocks_fallen_2", i64 = v.floor() as i64)
             } else {
                 String::new()
             };
             if *v > 3.0 {
-                text += &format!(" ({} hearts of damage)", trim_zero((*v - 3.0) / 2.0));
+                text += &t!("info.hearts_of_damage", value = trim_zero((*v - 3.0) / 2.0));
             }
             self.put(key(at, "FallDistance"), text, None);
         }
@@ -316,23 +316,23 @@ impl Styler {
             self.put(key(at, "XpLevel"), level_note, None);
         }
         if let Some(Tag::Float(v)) = c.get("XpP") {
-            self.put(key(at, "XpP"), format!("{}% to next XP level", (v * 100.0).floor() as i64), None);
+            self.put(key(at, "XpP"), t!("info.to_next_xp_level", i64 = (v * 100.0).floor() as i64), None);
         }
         if c.get("XpTotal").is_some_and(|t| matches!(t, Tag::Int(_))) {
-            self.put(key(at, "XpTotal"), "Total lifetime XP. Usually the same as Score", None);
+            self.put(key(at, "XpTotal"), t!("info.total_lifetime_xp_usually_the_same_as"), None);
         }
         if c.get("Score").is_some_and(|t| matches!(t, Tag::Int(_))) {
-            self.put(key(at, "Score"), "Score shown on death", None);
+            self.put(key(at, "Score"), t!("info.score_shown_on_death"), None);
         }
     }
 
     fn food(&mut self, c: &Compound, at: &TagPath) {
         if let Some(Tag::Int(v)) = c.get("foodLevel") {
-            let mut text = format!("{} Food", trim_zero(*v as f32 / 2.0));
+            let mut text = t!("info.food", value = trim_zero(*v as f32 / 2.0));
             match v {
-                0 => text += " (Starving)",
-                10 => text += " (Half)",
-                20 => text += " (Full)",
+                0 => text += t!("info.starving"),
+                10 => text += t!("info.half"),
+                20 => text += t!("info.full"),
                 _ => {}
             }
             self.put(key(at, "foodLevel"), text, None);
@@ -343,7 +343,7 @@ impl Styler {
     fn java_player(&mut self, c: &Compound, at: &TagPath) {
         self.game_mode(c, at, "playerGameType");
         self.game_mode(c, at, "previousPlayerGameType");
-        self.xp(c, at, "Level shown on the XP bar");
+        self.xp(c, at, t!("info.level_shown_on_the_xp_bar"));
         self.food(c, at);
         if let Some(Tag::Compound(death)) = c.get("LastDeathLocation") {
             if let Some(Tag::IntArray(pos)) = death.get("pos") {
@@ -351,9 +351,9 @@ impl Styler {
                     let mut text = format!("X:{}, Y:{}, Z:{}", pos[0], pos[1], pos[2]);
                     if let Some(Tag::String(dim)) = death.get("dimension") {
                         match dim.as_str() {
-                            "minecraft:overworld" => text += " in the Overworld",
-                            "minecraft:nether" => text += " in the Nether",
-                            "minecraft:end" => text += " in the End",
+                            "minecraft:overworld" => text += t!("info.in_the_overworld"),
+                            "minecraft:nether" => text += t!("info.in_the_nether"),
+                            "minecraft:end" => text += t!("info.in_the_end"),
                             _ => {}
                         }
                     }
@@ -368,9 +368,9 @@ impl Styler {
         self.game_mode(c, at, "PlayerGameMode");
         self.common_player(c, at);
         let dimension = |v: i32| match v {
-            0 => Some("Overworld"),
-            1 => Some("Nether"),
-            2 => Some("The End"),
+            0 => Some(t!("common.overworld")),
+            1 => Some(t!("common.nether")),
+            2 => Some(t!("common.the_end")),
             _ => None,
         };
         if let Some(Tag::Int(v)) = c.get("DeathDimension") {
@@ -380,9 +380,9 @@ impl Styler {
         }
         if let Some(Tag::Int(v)) = c.get("DimensionId") {
             let named = match v {
-                0 => Some(("Overworld", "lime")),
-                1 => Some(("Nether", "red")),
-                2 => Some(("The End", "magenta")),
+                0 => Some((t!("common.overworld"), "lime")),
+                1 => Some((t!("common.nether"), "red")),
+                2 => Some((t!("common.the_end"), "magenta")),
                 _ => None,
             };
             if let Some((n, col)) = named {
@@ -391,18 +391,18 @@ impl Styler {
         }
         if let Some(Tag::Int(v)) = c.get("SpawnDimension") {
             // 3 probably means the world default, shown as the Overworld.
-            let n = if *v == 3 { Some("Overworld") } else { dimension(*v) };
+            let n = if *v == 3 { Some(t!("common.overworld")) } else { dimension(*v) };
             if let Some(n) = n {
                 self.put(key(at, "SpawnDimension"), n, None);
             }
         }
         if c.get("PlayerLevel").is_some_and(|t| matches!(t, Tag::Int(_))) {
-            self.put(key(at, "PlayerLevel"), "Level shown on the XP bar", None);
+            self.put(key(at, "PlayerLevel"), t!("info.level_shown_on_the_xp_bar"), None);
         }
         if let Some(Tag::Float(v)) = c.get("PlayerLevelProgress") {
             self.put(
                 key(at, "PlayerLevelProgress"),
-                format!("{}% to next XP level", (v * 100.0).floor() as i64),
+                t!("info.to_next_xp_level", i64 = (v * 100.0).floor() as i64),
                 None,
             );
         }
@@ -413,11 +413,11 @@ impl Styler {
             for (i, a) in list.iter().enumerate() {
                 if let Some(Tag::String(name)) = compound(a).and_then(|a| a.get("Name")) {
                     let text = match name.as_str() {
-                        "minecraft:player.hunger" => "Hunger",
-                        "minecraft:player.exhaustion" => "Exhaustion",
-                        "minecraft:player.saturation" => "Saturation",
-                        "minecraft:player.level" => "Level",
-                        "minecraft:player.experience" => "Experience",
+                        "minecraft:player.hunger" => t!("common.hunger"),
+                        "minecraft:player.exhaustion" => t!("info.exhaustion"),
+                        "minecraft:player.saturation" => t!("common.saturation"),
+                        "minecraft:player.level" => t!("common.level"),
+                        "minecraft:player.experience" => t!("info.experience"),
                         _ => "",
                     };
                     if !text.is_empty() {
@@ -429,12 +429,12 @@ impl Styler {
     }
 
     fn console_player(&mut self, c: &Compound, at: &TagPath) {
-        self.xp(c, at, "The level shown on the XP bar");
+        self.xp(c, at, t!("info.the_level_shown_on_the_xp_bar"));
         if let Some(Tag::Int(v)) = c.get("Dimension") {
             let named = match v {
-                0 => Some(("Overworld", "lime")),
-                1 => Some(("Nether", "red")),
-                2 => Some(("The End", "magenta")),
+                0 => Some((t!("common.overworld"), "lime")),
+                1 => Some((t!("common.nether"), "red")),
+                2 => Some((t!("common.the_end"), "magenta")),
                 _ => None,
             };
             if let Some((n, col)) = named {
@@ -450,7 +450,7 @@ impl Styler {
     /// The player is shown like an entity: a picture, a name, where it is and which way it faces.
     fn entity(&mut self, c: &Compound, at: &TagPath) {
         let custom = custom_name(c);
-        let mut text = "Player".to_string();
+        let mut text = t!("common.player").to_string();
         if !custom.is_empty() {
             text += &format!(" \"{custom}\"");
         }
@@ -473,15 +473,18 @@ impl Styler {
         if let Some(Tag::List(rot)) = c.get("Rotation") {
             let v: Vec<f64> = rot.iter().filter_map(|t| as_f64(t, true)).collect();
             if v.len() >= 2 {
-                const YAW: [&str; 8] =
-                    ["North", "North-West", "West", "South-West", "South", "South-East", "East", "North-East"];
-                const PITCH: [&str; 5] = ["Up", "Slighty Up", "Out", "Slighty Down", "Down"];
-                let yaw = format!("Facing {}", YAW[(((v[0].rem_euclid(360.0) + 22.5) / 45.0).floor() as i64).rem_euclid(8) as usize]);
-                let pitch = format!("Looking {}", PITCH[(((v[1].rem_euclid(180.0) + 60.0) / 30.0).floor() as i64).rem_euclid(5) as usize]);
+                fn yaw() -> [&'static str; 8] {
+    [t!("common.north"), t!("info.north_west"), t!("common.west"), t!("info.south_west"), t!("common.south"), t!("info.south_east"), t!("common.east"), t!("info.north_east")]
+}
+                fn pitch() -> [&'static str; 5] {
+    [t!("info.up"), t!("info.slighty_up"), t!("info.out"), t!("info.slighty_down"), t!("info.down")]
+}
+                let yaw = t!("info.facing", value = yaw()[(((v[0].rem_euclid(360.0) + 22.5) / 45.0).floor() as i64).rem_euclid(8) as usize]);
+                let pitch = t!("info.looking", value = pitch()[(((v[1].rem_euclid(180.0) + 60.0) / 30.0).floor() as i64).rem_euclid(5) as usize]);
                 let p = key(at, "Rotation");
-                self.put(index(&p, 0), format!("Yaw: {yaw}"), None);
-                self.put(index(&p, 1), format!("Pitch: {pitch}"), None);
-                self.put(p.clone(), format!("{yaw} and {pitch}"), Some(GRAY));
+                self.put(index(&p, 0), t!("info.yaw", yaw = yaw), None);
+                self.put(index(&p, 1), t!("info.pitch", pitch = pitch), None);
+                self.put(p.clone(), t!("info.and", yaw = yaw, pitch = pitch), Some(GRAY));
                 self.icon(p, NoteIcon::Image("ROT"));
             }
         }
@@ -489,7 +492,7 @@ impl Styler {
             let v: Vec<f64> = motion.iter().filter_map(|t| as_f64(t, false)).collect();
             if v.len() == 3 {
                 let p = key(at, "Motion");
-                let axes = [("X", "West", "East"), ("Y", "Down", "Up"), ("Z", "South", "North")];
+                let axes = [("X", t!("common.west"), t!("common.east")), ("Y", t!("info.down"), t!("info.up")), ("Z", t!("common.south"), t!("common.north"))];
                 for (i, (axis, neg, pos)) in axes.into_iter().enumerate() {
                     let mut label = axis.to_string();
                     if v[i] != 0.0 {
@@ -509,22 +512,22 @@ impl Styler {
             _ => None,
         };
         if let Some(h) = health {
-            self.put(key(at, "Health"), format!("{} Hearts", trim_zero(h / 2.0)), None);
+            self.put(key(at, "Health"), t!("info.hearts", value = trim_zero(h / 2.0)), None);
             self.icon(key(at, "Health"), HEART);
         }
         if let Some(Tag::Short(v)) = c.get("Fire") {
             if *v <= 0 {
-                self.put(key(at, "Fire"), "Not on fire", None);
+                self.put(key(at, "Fire"), t!("info.not_on_fire"), None);
             } else {
-                self.put(key(at, "Fire"), format!("Fire extinguishes in {}", ticks_to_time(*v as f64, true)), None);
+                self.put(key(at, "Fire"), t!("info.fire_extinguishes_in", value = ticks_to_time(*v as f64, true)), None);
                 self.icon(key(at, "Fire"), FIRE);
             }
         }
         if let Some(Tag::Short(v)) = c.get("Air") {
             if *v <= 0 {
-                self.put(key(at, "Air"), "Drowning", None);
+                self.put(key(at, "Air"), t!("info.drowning"), None);
             } else {
-                self.put(key(at, "Air"), format!("{} of air", ticks_to_time(*v as f64, true)), None);
+                self.put(key(at, "Air"), t!("info.of_air", value = ticks_to_time(*v as f64, true)), None);
             }
         }
         if let Some(Tag::Int(v)) = c.get("PortalCooldown") {
@@ -534,7 +537,7 @@ impl Styler {
         }
         if let Some(Tag::Float(v)) = c.get("AbsorptionAmount") {
             if *v > 0.0 {
-                self.put(key(at, "AbsorptionAmount"), format!("{} Hearts", trim_zero(v / 2.0)), None);
+                self.put(key(at, "AbsorptionAmount"), t!("info.hearts", value = trim_zero(v / 2.0)), None);
                 self.icon(key(at, "AbsorptionAmount"), GOLD_HEART);
             }
         }
@@ -597,13 +600,13 @@ fn ticks_to_time(ticks: f64, plural_aware: bool) -> String {
     let unit = |n: i64, one: &str, many: &str| if plural_aware && n == 1 { one.to_string() } else { many.to_string() };
     let mut out = String::new();
     if days > 0 {
-        out += &format!("{days}{}", unit(days, " day, ", " days, "));
+        out += &format!("{days}{}", unit(days, t!("info.day"), t!("info.days")));
     }
     if hours > 0 {
-        out += &format!("{}{}", hours % 24, unit(hours % 24, " hour, ", " hours, "));
+        out += &format!("{}{}", hours % 24, unit(hours % 24, t!("info.hour"), t!("info.hours")));
     }
     if mins > 0 {
-        out += &format!("{}{}", mins % 60, unit(mins % 60, " minute, ", " minutes, "));
+        out += &format!("{}{}", mins % 60, unit(mins % 60, t!("info.minute"), t!("info.minutes")));
     }
     if secs > 0.0 {
         let s = secs.rem_euclid(60.0);
@@ -614,7 +617,7 @@ fn ticks_to_time(ticks: f64, plural_aware: bool) -> String {
         } else {
             trim_zero(s as f32)
         };
-        out += &format!("{text}{}", if plural_aware && s <= 1.0 { " second" } else { " seconds" });
+        out += &format!("{text}{}", if plural_aware && s <= 1.0 { t!("info.second") } else { t!("info.seconds") });
     }
     out
 }
@@ -625,16 +628,16 @@ fn long_time(secs: i64) -> String {
     let days = hours / 24;
     let mut out = String::new();
     if days > 0 {
-        out += &format!("{days} days, ");
+        out += &t!("info.days_2", days = days);
     }
     if hours > 0 {
-        out += &format!("{} hours, ", hours % 24);
+        out += &t!("info.hours_2", value = hours % 24);
     }
     if mins > 0 {
-        out += &format!("{} minutes, ", mins % 60);
+        out += &t!("info.minutes_2", value = mins % 60);
     }
     if secs > 0 {
-        out += &format!("{} seconds", secs % 60);
+        out += &t!("info.seconds_2", value = secs % 60);
     }
     out
 }
@@ -646,32 +649,34 @@ fn day_time(ticks: i64) -> String {
     if hour >= 24 {
         hour -= 24;
     }
-    let mut ampm = "AM";
+    let mut ampm = t!("common.am");
     if hour >= 12 {
-        ampm = "PM";
+        ampm = t!("common.pm");
         hour -= 12;
     }
     if hour == 0 {
         hour = 12;
     }
     let part = if t > 3000 && t <= 9000 {
-        "Noon"
+        t!("info.noon")
     } else if t > 9000 && t <= 15000 {
-        "Sunset"
+        t!("info.sunset")
     } else if t > 15000 && t <= 21000 {
-        "Midnight"
+        t!("info.midnight")
     } else {
-        "Sunrise"
+        t!("info.sunrise")
     };
     format!("{part} {hour}{ampm}")
 }
 
 /// A time in seconds since 1970 as "October 29, 2026, 03:36AM" (UTC).
 fn format_time(secs: i64) -> String {
-    const MONTHS: [&str; 12] = [
-        "January", "February", "March", "April", "May", "June", "July", "August", "September",
-        "October", "November", "December",
-    ];
+    fn months() -> [&'static str; 12] {
+    [
+        t!("common.january"), t!("common.february"), t!("common.march"), t!("common.april"), t!("common.may"), t!("common.june"), t!("common.july"), t!("common.august"), t!("common.september"),
+        t!("common.october"), t!("common.november"), t!("common.december"),
+    ]
+}
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     // Days since 1970 as a calendar date (Howard Hinnant's algorithm).
@@ -686,12 +691,12 @@ fn format_time(secs: i64) -> String {
     let year = yoe + era * 400 + (month <= 2) as i64;
     let (h, m) = (rem / 3600, (rem % 3600) / 60);
     let (h12, ampm) = match h {
-        0 => (12, "AM"),
-        1..=11 => (h, "AM"),
-        12 => (12, "PM"),
-        _ => (h - 12, "PM"),
+        0 => (12, t!("common.am")),
+        1..=11 => (h, t!("common.am")),
+        12 => (12, t!("common.pm")),
+        _ => (h - 12, t!("common.pm")),
     };
-    format!("{} {day:02}, {year}, {h12:02}:{m:02}{ampm}", MONTHS[(month - 1) as usize])
+    format!("{} {day:02}, {year}, {h12:02}:{m:02}{ampm}", months()[(month - 1) as usize])
 }
 
 /// The name of the game version a `DataVersion` belongs to, for those the table knows.

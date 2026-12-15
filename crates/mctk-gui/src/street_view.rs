@@ -1600,6 +1600,14 @@ impl Street {
         }
     }
 
+    /// Where chunk borders reach down to instead of the land, when the lines are drawn among the
+    /// blocks (which hide the buried part, so they show in caves and never through the ground):
+    /// the bottom of the world whose top is top. Painted over everything, none.
+    fn buried(top: f32) -> Option<f32> {
+        LINES.with(|l| l.borrow().is_some()).then_some(if top >= 320.0 { -64.0 } else { 0.0 })
+    }
+
+    /// (Drawn among the blocks, the walls go on down to the bottom: see [Self::buried].)
     /// A chunk drawn as the game draws the chunk you stand in (F3+G): its four walls rising from
     /// the land to `top`, lined every `across` blocks along and every `up` blocks up. Nothing is
     /// drawn below the land, so the lines never show through the ground. With `land`, also the
@@ -1607,6 +1615,7 @@ impl Street {
     #[allow(clippy::too_many_arguments)]
     pub fn chunk_walls(&mut self, painter: &egui::Painter, img: &MapImage, cam: &Camera, cx: i32, cz: i32, stroke: egui::Stroke, across: i32, up: i32, top: f32, land: bool) {
         let view = cam.view();
+        let bottom = Self::buried(top);
         let top = Self::wall_top(cam, top);
         let (x0, z0) = (cx * 16, cz * 16);
         // Each side: where its line starts, the way it runs, and (from a point on the line) the
@@ -1625,7 +1634,7 @@ impl Street {
             let ground: Vec<Option<f32>> = (0..16)
                 .map(|k| {
                     let (x, z) = (start.0 + dir.0 * k, start.1 + dir.1 * k);
-                    self.edge_ground(img, (x + inside.0, z + inside.1), (x + outside.0, z + outside.1))
+                    self.edge_ground(img, (x + inside.0, z + inside.1), (x + outside.0, z + outside.1)).map(|g| bottom.unwrap_or(g))
                 })
                 .collect();
             let low = ground.iter().flatten().fold(f32::MAX, |m, g| m.min(*g));
@@ -1647,7 +1656,8 @@ impl Street {
             // unbroken line (drawn inverted, pieces overlapping at their ends cancelled out and
             // left gaps).
             let mut y = (low / up as f32).ceil() * up as f32;
-            while y <= top {
+            // (Far chunks ask for no level lines, with a step taller than the world.)
+            while y <= top && !(bottom.is_some() && up > 1000) {
                 let mut run: Option<i32> = None;
                 for k in 0..=16 {
                     let open = k < 16 && ground[k as usize].is_some_and(|g| y >= g);
@@ -1672,6 +1682,7 @@ impl Street {
     /// Chunk borders around the camera in 3D, as the game marks the chunks around the one you
     /// stand in: an upright line at each chunk corner, rising from the land to `top`.
     pub fn chunk_grid(&mut self, painter: &egui::Painter, img: &MapImage, cam: &Camera, top: f32) {
+        let bottom = Self::buried(top);
         let top = Self::wall_top(cam, top);
         let r = Self::radius(cam).min(160.0);
         let t = cam.target;
@@ -1688,6 +1699,7 @@ impl Street {
                     .filter_map(|(a, b)| self.land_top(img, *a, *b))
                     .fold(None, |m: Option<f32>, v| Some(m.map_or(v, |m| m.max(v))));
                 if let Some(g) = g {
+                    let g = bottom.unwrap_or(g);
                     segment(painter, &view, [x as f32, g, z as f32], [x as f32, top, z as f32], stroke);
                 }
             }

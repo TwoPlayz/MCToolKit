@@ -5,6 +5,8 @@
 // Tuples of a few fields and UI helpers with many parameters read better here than a type alias or a parameter struct for each.
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
+#[macro_use]
+mod i18n;
 mod array_view;
 mod atlas;
 mod cleanup;
@@ -15,15 +17,20 @@ mod info;
 mod chunk_preview;
 mod cloud;
 mod converter;
+mod db_browser;
 mod ctx_menu;
 mod edit;
 mod effects;
 mod explorer_ui;
 mod enchant;
 mod assets;
+mod bedrock_save;
 mod entities;
 mod mobs;
 mod gpu_world;
+mod grf_boxes;
+mod grf_icons;
+mod grf_view;
 mod models;
 mod naming;
 mod mob_edit;
@@ -31,12 +38,18 @@ mod item_edit;
 mod trades;
 mod inventory;
 mod item_picker;
+#[cfg(debug_assertions)]
+mod dev_shot;
 mod editor;
 mod icons;
 mod jobs;
+mod keys;
 mod map_view;
+mod mapping_update;
+mod mcp;
 mod nbt_view;
 mod pruner;
+mod ps3_save;
 mod resource_pack;
 mod settings;
 #[cfg(test)]
@@ -48,6 +61,7 @@ mod update;
 mod widgets;
 mod workspace;
 mod world;
+mod xbox_save;
 mod world_picker;
 
 use eframe::egui::{
@@ -86,6 +100,8 @@ struct App {
     editor: editor::EditorPage,
     converter: converter::ConverterPage,
     picker: Option<(WorldPicker, Purpose)>,
+    /// The list of keyboard shortcuts is showing.
+    keys_sheet: bool,
     log: Vec<String>,
     /// The messages in the corner for the pages other than the NBT editor (which has its own).
     toasts: toasts::Toasts,
@@ -97,6 +113,11 @@ struct App {
     /// Asking whether to save before closing; and the answer was to close (no asking again).
     confirm_quit: bool,
     quitting: bool,
+    /// The AI server's way into this window (see `mcp::live`).
+    ai: mcp::live::Live,
+    /// Developer builds: a picture of the window asked for (`MCTK_DEV_SHOT`).
+    #[cfg(debug_assertions)]
+    shot: Option<dev_shot::Shot>,
 }
 
 impl App {
@@ -124,6 +145,10 @@ impl App {
         assets::set_root(pack.clone());
         let developing = std::env::vars().any(|(k, _)| k.starts_with("MCTK_DEV_"));
         let splash = (!developing).then(|| splash::Splash::new(&cc.egui_ctx, &settings, pack.clone()));
+        // Downloaded mappings, before anything reads a table (the splash screen may fetch newer ones).
+        if developing {
+            use_mappings(&settings);
+        }
         if developing {
             std::thread::spawn(move || resource_pack::ensure(&pack));
         }
@@ -133,7 +158,7 @@ impl App {
             _ => None,
         };
         let update_check = (settings.check_updates && developing)
-            .then(|| jobs::Job::spawn("Update check", &cc.egui_ctx, update::check));
+            .then(|| jobs::Job::spawn(t!("common.update_check"), &cc.egui_ctx, update::check));
         let mut app = App {
             page,
             update_check,
@@ -142,23 +167,27 @@ impl App {
             settings,
             editor: Default::default(),
             picker: None,
-            log: vec![format!("MCToolKit {} started", env!("CARGO_PKG_VERSION"))],
+            keys_sheet: false,
+            log: vec![t!("main.mctoolkit_started", value = env!("CARGO_PKG_VERSION"))],
             last_statuses: Default::default(),
             toasts: Default::default(),
             zoom: 0.0,
             confirm_quit: false,
             quitting: false,
+            ai: mcp::live::Live::new(settings::app_dir()),
+            #[cfg(debug_assertions)]
+            shot: dev_shot::Shot::from_env(),
         };
         // It closed by crashing last time: say so, and where the details are.
         if std::env::args().any(|a| a == "--updated") {
-            let text = format!("MCToolKit was updated to version {}", env!("CARGO_PKG_VERSION"));
+            let text = t!("main.mctoolkit_was_updated_to_version", value = env!("CARGO_PKG_VERSION"));
             app.log.push(text.clone());
             app.toasts.push(&cc.egui_ctx, text);
         }
         let (log, pending) = crash_files();
         if pending.exists() {
             let _ = std::fs::remove_file(&pending);
-            let text = format!("MCToolKit closed unexpectedly last time. What happened is in {}", log.display());
+            let text = t!("main.mctoolkit_closed_unexpectedly_last_time", log = log.display());
             app.log.push(text.clone());
             app.toasts.push(&cc.egui_ctx, text);
         }
@@ -186,6 +215,31 @@ impl App {
                 app.page = Some(Page::Converter);
             }
         }
+        // Developer builds, for screenshots. MCTK_DEV_SAVE=<java world>;xbox|ps3|bedrock: the
+        // converter's save dialog for that edition. MCTK_DEV_GRF=<console save>;xbox|ps3: that
+        // world's game rules in the GRF editor.
+        #[cfg(debug_assertions)]
+        {
+            let spec = |name: &str| {
+                let value = std::env::var(name).ok()?;
+                let (path, edition) = value.split_once(';')?;
+                let edition = match edition {
+                    "xbox" => world_picker::UiEdition::Xbox360,
+                    "ps3" => world_picker::UiEdition::Ps3,
+                    _ => world_picker::UiEdition::Bedrock,
+                };
+                Some((std::path::PathBuf::from(path), edition))
+            };
+            if let Some((path, edition)) = spec("MCTK_DEV_SAVE") {
+                app.converter.dev_save(path, edition, &app.settings);
+                app.page = Some(Page::Converter);
+            }
+            if let Some((path, edition)) = spec("MCTK_DEV_GRF") {
+                app.page = Some(Page::Editor);
+                app.editor.open_world(&path, edition, &app.settings);
+                app.editor.dev_show_grf();
+            }
+        }
         // MCTK_DEV_PAGE=home|settings|converter|editor: the page shown at start.
         if let Ok(p) = std::env::var("MCTK_DEV_PAGE") {
             app.page = match p.as_str() {
@@ -205,8 +259,8 @@ impl App {
             (edition.subject(&name), p.clone())
         });
         let tools: [(Purpose, &'static str, Vec<(String, std::path::PathBuf)>); 2] = [
-            (Purpose::Editor, "NBT editor", self.editor.open_worlds()),
-            (Purpose::Converter, "converter", converter.collect()),
+            (Purpose::Editor, t!("main.nbt_editor"), self.editor.open_worlds()),
+            (Purpose::Converter, t!("main.converter"), converter.collect()),
         ];
         tools
             .into_iter()
@@ -217,6 +271,44 @@ impl App {
                     .find(|(_, open)| editor::same_path(open, path))
                     .map(|(name, _)| (name, tool))
             })
+    }
+
+    /// Does what an AI connected over MCP has asked of this window, and says what it changed.
+    fn serve_ai(&mut self, ctx: &egui::Context) {
+        if let Some(e) = self.ai.keep(ctx, self.settings.mcp_live, &self.editor) {
+            let text = t!("main.ai_link_could_not_start", e = e);
+            self.log.push(text.clone());
+            self.toasts.push(ctx, text);
+        }
+        // (Not before the start-up screen is done with the block tables.)
+        if self.splash.is_some() {
+            return;
+        }
+        let converter = &self.converter;
+        let shown = self.ai.run(&mut self.editor, &mut self.settings, |editor, settings, path, edition| {
+            if converter.input.iter().any(|(p, _)| editor::same_path(p, &path)) {
+                return Err("the app's Converter page has this world; close it there first".into());
+            }
+            editor.open_world(&path, mcp::edition_named(edition)?, settings);
+            Ok(())
+        });
+        for what in shown {
+            let text = match what {
+                mcp::live::Shown::Opened => {
+                    self.page = Some(Page::Editor);
+                    self.picker = None;
+                    continue;
+                }
+                mcp::live::Shown::Changed(tool, world) => t!("main.ai_changed", tool = tool, world = world),
+                mcp::live::Shown::Saved(world) => t!("main.ai_saved", world = world),
+                mcp::live::Shown::Settings => {
+                    i18n::set_language(&self.settings.language);
+                    continue;
+                }
+            };
+            self.log.push(text.clone());
+            self.toasts.push(ctx, text);
+        }
     }
 
     fn open_picker(&mut self, ctx: &egui::Context, edition: UiEdition, purpose: Purpose) {
@@ -393,17 +485,17 @@ impl App {
         for (i, (icon, label, page, accent, _)) in [
             (
                 Icon::AppEditor,
-                "NBT Editor",
+                t!("common.nbt_editor"),
                 Page::Editor,
                 theme::EDITOR_ACCENT,
-                "View and edit the raw saved data of a Minecraft world in NBT format.",
+                t!("main.view_and_edit_the_raw_saved_data_of_a"),
             ),
             (
                 Icon::AppConverter,
-                "Converter",
+                t!("common.converter"),
                 Page::Converter,
                 theme::CONVERTER_ACCENT,
-                "Convert a Minecraft world to a different edition and/or version.",
+                t!("main.convert_a_minecraft_world_to_a_different"),
             ),
         ]
         .into_iter()
@@ -426,7 +518,7 @@ impl App {
             ui,
             bottom - 64.0,
             Icon::Gear,
-            "Settings",
+            t!("main.settings"),
             Page::Settings,
             theme::strong(),
             current,
@@ -447,7 +539,7 @@ impl App {
         ui.painter().text(
             c - vec2(0.0, 128.0),
             Align2::CENTER_CENTER,
-            "Select an App",
+            t!("main.select_an_app"),
             theme::regular(20.0),
             theme::strong(),
         );
@@ -456,17 +548,17 @@ impl App {
         for (i, (icon, label, page, accent, about)) in [
             (
                 Icon::AppEditor,
-                "NBT Editor",
+                t!("common.nbt_editor"),
                 Page::Editor,
                 theme::EDITOR_ACCENT,
-                "View and edit the raw saved data of a Minecraft world in NBT format.",
+                t!("main.view_and_edit_the_raw_saved_data_of_a"),
             ),
             (
                 Icon::AppConverter,
-                "Converter",
+                t!("common.converter"),
                 Page::Converter,
                 theme::CONVERTER_ACCENT,
-                "Convert a Minecraft world to a different edition and/or version.",
+                t!("main.convert_a_minecraft_world_to_a_different"),
             ),
         ]
         .into_iter()
@@ -547,22 +639,23 @@ impl App {
         let which = match names.as_slice() {
             [] => String::new(),
             [one] => one.clone(),
-            many => format!("{} worlds ({})", many.len(), many.join(", ")),
+            many => t!("main.worlds", many = many.len(), value = many.join(", ")),
         };
         let answer = editor::dialog(
             ctx,
             "confirm-quit",
-            "Save changes before closing?",
-            &[(format!("{which} has changes that are not saved."), false), ("Closing without saving loses them.".into(), true)],
-            &[(Some(Icon::Save), "Save"), (None, "Don't Save"), (None, "Cancel")],
+            t!("main.save_changes_before_closing"),
+            &[(t!("main.has_changes_that_are_not_saved", which = which), false), (t!("main.closing_without_saving_loses_them").into(), true)],
+            &[(Some(Icon::Save), t!("common.save")), (None, t!("common.dont_save")), (None, t!("common.cancel"))],
             true,
         );
         match answer {
             Some(Some(0)) => {
                 let mut failed = None;
-                for ws in self.editor.workspaces.iter_mut().filter(|w| w.dirty()) {
+                // (Worlds saved through a dialog are asked about one by one, after the others.)
+                for ws in self.editor.workspaces.iter_mut().filter(|w| w.dirty() && !w.asks_how_to_save()) {
                     if let Err(e) = ws.save() {
-                        failed = Some(format!("Could not save {}: {e}", ws.name));
+                        failed = Some(t!("common.could_not_save", name = ws.name, e = e));
                         break;
                     }
                 }
@@ -572,10 +665,7 @@ impl App {
                         self.log.push(e.clone());
                         self.toasts.push(ctx, e);
                     }
-                    None => {
-                        self.quitting = true;
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
+                    None => self.quit_after_saving(ctx),
                 }
             }
             Some(Some(1)) => {
@@ -585,6 +675,16 @@ impl App {
             }
             Some(_) => self.confirm_quit = false,
             None => {}
+        }
+    }
+
+    /// Closes the app, once every world that asks how to save it has been through its save dialog.
+    fn quit_after_saving(&mut self, ctx: &egui::Context) {
+        if self.editor.save_before_quit() {
+            self.page = Some(Page::Editor);
+        } else {
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
 
@@ -610,6 +710,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(debug_assertions)]
+        if let Some(shot) = &mut self.shot {
+            shot.tick(ctx);
+        }
         if self.zoom == 0.0 {
             round_corners(frame);
         }
@@ -622,6 +726,21 @@ impl eframe::App for App {
         });
         if over_button {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        // (A key being chosen is given up on leaving Settings.)
+        if !matches!(self.page, Some(Page::Settings)) {
+            keys::stop_capture(ctx);
+        }
+        // The shortcut sheet: its key opens and closes it, Esc closes it.
+        if !ctx.wants_keyboard_input() && !keys::capturing(ctx) {
+            if keys::pressed(ctx, keys::Cmd::Help) {
+                self.keys_sheet = !self.keys_sheet;
+            } else if self.keys_sheet && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.keys_sheet = false;
+            }
+        }
+        if self.keys_sheet && keys::sheet(ctx, &mut self.keys_sheet) {
+            self.page = Some(Page::Settings);
         }
         // Each page has its own accent color for highlights, buttons and switches.
         let accent = match self.page {
@@ -640,8 +759,9 @@ impl eframe::App for App {
         if light != theme::is_light() {
             theme::set_light(ctx, light);
         }
-        if self.zoom != self.settings.zoom() {
-            self.zoom = self.settings.zoom();
+        // (The app is drawn at one size.)
+        if self.zoom != 1.0 {
+            self.zoom = 1.0;
             ctx.set_zoom_factor(self.zoom);
         }
         // Closing with unsaved changes in a world: not yet, first ask (from the taskbar too, so
@@ -651,6 +771,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             self.confirm_quit = true;
         }
+        self.serve_ai(ctx);
         // Minimized: nothing to draw (and the window's place and size then are Windows' own,
         // far off screen and of no size, not to be remembered).
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
@@ -681,18 +802,18 @@ impl eframe::App for App {
                     std::process::exit(0);
                 }
                 splash::Outcome::Ready(found, notes) => {
+                    use_mappings(&self.settings);
                     self.log.extend(notes);
                     // One that could not be installed here (not Windows, a folder that cannot be
                     // written to): said, with where to get it.
                     if let Some(u) = found {
-                        let text = format!("MCToolKit {} is available but could not be installed here. Download it from {}", u.version, u.url);
+                        let text = t!("main.mctoolkit_is_available_but_could_not_be", version = u.version, url = u.url);
                         self.log.push(text.clone());
                         self.toasts.push(ctx, text);
                     }
                     self.splash = None;
                     // The rest of the game files, fetched ahead of use in the background.
-                    let pack = resource_pack::default_dir(&self.settings.working_dir());
-                    std::thread::spawn(move || resource_pack::fetch_rest(&pack));
+                    std::thread::spawn(resource_pack::fetch_rest);
                 }
             }
         }
@@ -700,10 +821,10 @@ impl eframe::App for App {
             self.update_check = None;
             match r {
                 Ok(Some(u)) => {
-                    self.log.push(format!("MCToolKit {} is available: {}", u.version, u.url));
+                    self.log.push(t!("main.mctoolkit_is_available", version = u.version, url = u.url));
                 }
-                Ok(None) => self.log.push("MCToolKit is up to date".into()),
-                Err(e) => self.log.push(format!("Update check failed: {e}")),
+                Ok(None) => self.log.push(t!("common.mctoolkit_is_up_to_date").into()),
+                Err(e) => self.log.push(t!("common.update_check_failed", e = e)),
             }
         }
         // A finished conversion, prune or save blinks the taskbar button when the window is
@@ -715,6 +836,10 @@ impl eframe::App for App {
         }
         Self::resize_edges(ctx);
         self.quit_dialog(ctx);
+        // (Cancelled or failed: the app stays open.)
+        if self.editor.quit_answer.take() == Some(true) {
+            self.quit_after_saving(ctx);
+        }
         self.collect_log(ctx);
         self.toasts.show(ctx);
         egui::CentralPanel::default()
@@ -805,11 +930,11 @@ impl eframe::App for App {
                         // The converter gives way: a conversion is a series of steps that can be
                         // started again, and the NBT editor and the pruner are for working on a
                         // world. (Not while it is being converted.)
-                        let converter_lets_go = tool == "converter" && purpose != Purpose::Converter && self.converter.reset();
+                        let converter_lets_go = tool == t!("main.converter") && purpose != Purpose::Converter && self.converter.reset();
                         let text = if converter_lets_go {
-                            format!("{name} was closed in the converter.")
+                            t!("main.was_closed_in_the_converter", name = name)
                         } else {
-                            format!("{name} is already open in the {tool}, so it was not opened again.")
+                            t!("main.is_already_open_in_the_so_it_was_not", name = name, tool = tool)
                         };
                         self.log.push(text.clone());
                         self.toasts.push(ctx, text);
@@ -817,7 +942,7 @@ impl eframe::App for App {
                             return;
                         }
                     }
-                    self.log.push(format!("Opening {}", path.display()));
+                    self.log.push(t!("main.opening", path = path.display()));
                     match purpose {
                         Purpose::Editor => self.editor.open_world(&path, edition, &self.settings),
                         Purpose::Converter => self.converter.set_input(path, edition),
@@ -911,9 +1036,42 @@ fn install_crash_log() {
     }));
 }
 
-fn main() -> eframe::Result<()> {
+/// Reads tables from the downloaded mappings from now on, if there are newer ones.
+fn use_mappings(settings: &Settings) {
+    let root = settings.working_dir().join("mappings");
+    let folder = mapping_update::installed(&root);
+    // What earlier downloads left is removed now, while nothing is reading it.
+    mapping_update::clean_up(&root, folder.as_deref());
+    if let Some(folder) = folder {
+        mctk_registry::updates::use_folder(folder);
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    match args.next() {
+        // The AI server, on standard input and output: no window (see `mcp`).
+        Some(a) if a == "--mcp" => {
+            mcp::run(Settings::load());
+            return std::process::ExitCode::SUCCESS;
+        }
+        // The command line, as `mctk` takes it (the AI server runs it this way).
+        Some(a) if a == "--cli" => return mctk_cli::main_from(std::iter::once("mctk".into()).chain(args)),
+        _ => {}
+    }
+    match window() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn window() -> eframe::Result<()> {
     install_crash_log();
     let settings = Settings::load();
+    i18n::set_language(&settings.language);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MCToolKit")
         .with_icon(window_icon())
@@ -929,6 +1087,12 @@ fn main() -> eframe::Result<()> {
     // For development: MCTK_DEV_SIZE=w,h opens the window that size (for screenshots).
     if let Some((w, h)) = std::env::var("MCTK_DEV_SIZE").ok().and_then(|s| s.split_once(',').and_then(|(w, h)| Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?)))) {
         viewport = viewport.with_position([0.0, 0.0]).with_inner_size([w, h]);
+    }
+    // Developer builds, for screenshots: MCTK_DEV_POS=x,y puts the window there (another monitor,
+    // say), and it opens without taking the keyboard from what is being worked on.
+    #[cfg(debug_assertions)]
+    if let Some((x, y)) = std::env::var("MCTK_DEV_POS").ok().and_then(|s| s.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)))) {
+        viewport = viewport.with_position([x, y]).with_active(false);
     }
     // Drawn with wgpu (Vulkan or Direct3D 12) so the world viewer's 3D runs on the GPU, with a
     // depth buffer for it; OpenGL if wgpu cannot start (MCTK_RENDERER=gl forces it).

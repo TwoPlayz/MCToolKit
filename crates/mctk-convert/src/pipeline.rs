@@ -12,8 +12,9 @@
 //! over starting new chunks, which keeps the number of chunks in flight (and so memory)
 //! small.
 
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::sync_channel;
 use std::sync::{Condvar, Mutex};
 
 use crate::Error;
@@ -111,6 +112,23 @@ pub fn run_pipeline<S: ChunkStages>(
     threads: usize,
     progress: &Progress,
 ) -> Result<Vec<Option<S::Output>>, Error> {
+    let mut results: Vec<Option<S::Output>> = (0..count).map(|_| None).collect();
+    run_pipeline_into(stages, count, threads, progress, |index, output| {
+        results[index] = Some(output);
+        Ok(())
+    })?;
+    Ok(results)
+}
+
+/// [`run_pipeline`] that hands each result to `sink` on the calling thread as soon as it and
+/// all chunks before it are done, so finished chunks need not be kept.
+pub fn run_pipeline_into<S: ChunkStages>(
+    stages: &S,
+    count: usize,
+    threads: usize,
+    progress: &Progress,
+    mut sink: impl FnMut(usize, S::Output) -> Result<(), Error>,
+) -> Result<(), Error> {
     let threads = if threads == 0 {
         std::thread::available_parallelism().map_or(1, |n| n.get())
     } else {
@@ -119,7 +137,6 @@ pub fn run_pipeline<S: ChunkStages>(
     .min(count.max(1));
 
     let slots: Vec<Mutex<S::Slot>> = (0..count).map(|_| Mutex::default()).collect();
-    let results: Vec<Mutex<Option<S::Output>>> = (0..count).map(|_| Mutex::new(None)).collect();
     let queue = Mutex::new(Queue {
         ready: BinaryHeap::new(),
         next_chunk: 0,
@@ -127,10 +144,14 @@ pub fn run_pipeline<S: ChunkStages>(
         failed: None,
     });
     let wake = Condvar::new();
+    // Bounded, so a slow sink holds the workers back.
+    let (send, receive) = sync_channel::<(usize, Option<S::Output>)>(threads * 4);
 
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            scope.spawn(|| {
+            let send = send.clone();
+            let (slots, queue, wake) = (&slots, &queue, &wake);
+            scope.spawn(move || {
                 loop {
                     // Take the next task, or wait until one appears or the run is over.
                     let (index, stage) = {
@@ -163,8 +184,8 @@ pub fn run_pipeline<S: ChunkStages>(
                         Stage::Render => stages.render(index, &mut slot),
                         Stage::Convert => stages.convert(index, &mut slot),
                         Stage::Clean => {
-                            *results[index].lock().expect("chunk result") =
-                                stages.clean(index, &mut slot);
+                            // Fails only when the run has already failed.
+                            let _ = send.send((index, stages.clean(index, &mut slot)));
                             Ok(Flow::Continue)
                         }
                     };
@@ -195,18 +216,34 @@ pub fn run_pipeline<S: ChunkStages>(
                 }
             });
         }
+        drop(send);
+
+        // Chunks finish out of order; the sink gets them in order.
+        let mut waiting = BTreeMap::new();
+        let mut next = 0;
+        for (index, output) in receive {
+            waiting.insert(index, output);
+            while let Some(output) = waiting.remove(&next) {
+                if let Some(output) = output {
+                    let mut failed = queue.lock().expect("pipeline queue").failed.is_some();
+                    if !failed && let Err(e) = sink(next, output) {
+                        queue.lock().expect("pipeline queue").failed = Some(e);
+                        failed = true;
+                    }
+                    if failed {
+                        wake.notify_all();
+                    }
+                }
+                next += 1;
+            }
+        }
     });
 
-    let q = queue.into_inner().expect("pipeline queue");
-    if let Some(e) = q.failed {
-        return Err(e);
+    match queue.into_inner().expect("pipeline queue").failed {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    Ok(results
-        .into_iter()
-        .map(|r| r.into_inner().expect("chunk result"))
-        .collect())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

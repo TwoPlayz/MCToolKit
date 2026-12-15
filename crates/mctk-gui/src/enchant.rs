@@ -87,7 +87,7 @@ fn from_number(n: i64, bedrock: bool) -> Option<String> {
     ALL.iter().find(|e| i64::from(e.2) == n && e.2 >= 0).map(|e| format!("minecraft:{}", e.0))
 }
 
-fn to_number(id: &str, bedrock: bool) -> Option<i16> {
+pub(crate) fn to_number(id: &str, bedrock: bool) -> Option<i16> {
     if bedrock {
         return bedrock_number(short(id));
     }
@@ -253,9 +253,9 @@ pub enum EnchantEdit {
 impl EnchantEdit {
     pub fn note(&self, current: &[(String, i64)]) -> String {
         match self {
-            EnchantEdit::Add(id) => format!("Gave {} {}", name(id), level_text(1)),
-            EnchantEdit::Level(i, l) => format!("Gave {} {}", current.get(*i).map_or_else(String::new, |e| name(&e.0)), level_text(*l)),
-            EnchantEdit::Remove(i) => format!("Removed {}", current.get(*i).map_or_else(String::new, |e| name(&e.0))),
+            EnchantEdit::Add(id) => t!("common.gave", value = name(id), value2 = level_text(1)),
+            EnchantEdit::Level(i, l) => t!("common.gave", value = current.get(*i).map_or_else(String::new, |e| name(&e.0)), value2 = level_text(*l)),
+            EnchantEdit::Remove(i) => t!("common.removed", value = current.get(*i).map_or_else(String::new, |e| name(&e.0))),
         }
     }
 }
@@ -375,13 +375,13 @@ pub fn menu(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, current: &[(String,
     let w_current = (34.0 + widest(&current_names) + 10.0 + 60.0 + 34.0).clamp(190.0, 300.0);
     let w_add = (34.0 + widest(&free_names) + 24.0).clamp(170.0, 260.0);
     let rows = current.len().max(1) as f32 + 1.0;
-    crate::ctx_menu::submenu_painted(ui, cx, paint_icon_gray, "Enchantments", w_current, 50.0 + rows * ROW, |ui| {
+    crate::ctx_menu::submenu_painted(ui, cx, paint_icon_gray, t!("enchant.enchantments"), w_current, 50.0 + rows * ROW, |ui| {
         ui.set_min_width(w_current);
         let ctx = ui.ctx().clone();
         let old = crate::ctx_menu::set_row_width(&ctx, w_current);
         let mut out: Option<EnchantEdit> = None;
         if current.is_empty() {
-            ui.label(egui::RichText::new("No enchantments").color(crate::theme::text_dim()));
+            ui.label(egui::RichText::new(t!("enchant.no_enchantments")).color(crate::theme::text_dim()));
         }
         for (i, (id, level)) in current.iter().enumerate() {
             // A level being dragged is kept until it is let go (each by its place: two of the
@@ -407,7 +407,7 @@ pub fn menu(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, current: &[(String,
         let mut inner = crate::ctx_menu::Cx::default();
         let free: Vec<&(&str, i64, i16)> = ALL.iter().collect();
         let list_height = 40.0 + free.len().min(9) as f32 * ROW;
-        let added = crate::ctx_menu::submenu_wide(ui, &mut inner, Icon::Plus, "Add Enchantment", w_add, list_height + 8.0, |ui| {
+        let added = crate::ctx_menu::submenu_wide(ui, &mut inner, Icon::Plus, t!("enchant.add_enchantment"), w_add, list_height + 8.0, |ui| {
             let old = crate::ctx_menu::set_row_width(ui.ctx(), w_add);
             let r = add_list(ui, &free, w_add);
             crate::ctx_menu::set_row_width(ui.ctx(), old);
@@ -430,7 +430,7 @@ fn add_list(ui: &mut egui::Ui, free: &[&(&str, i64, i16)], w: f32) -> Option<(St
     let mut query: String = if fresh { String::new() } else { ctx.data(|d| d.get_temp(text_id)).unwrap_or_default() };
     ui.set_width(w);
     ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-    let search = ui.add_sized([w, 28.0], egui::TextEdit::singleline(&mut query).hint_text("Search enchantments").margin(egui::Margin::symmetric(8, 5)));
+    let search = ui.add_sized([w, 28.0], egui::TextEdit::singleline(&mut query).hint_text(t!("enchant.search_enchantments")).margin(egui::Margin::symmetric(8, 5)));
     if fresh {
         search.request_focus();
     }
@@ -438,7 +438,7 @@ fn add_list(ui: &mut egui::Ui, free: &[&(&str, i64, i16)], w: f32) -> Option<(St
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     let shown: Vec<&&(&str, i64, i16)> = free.iter().filter(|e| words.iter().all(|w| e.0.replace('_', " ").contains(w.as_str()))).collect();
     if shown.is_empty() {
-        ui.label(egui::RichText::new("No enchantment matches.").color(crate::theme::text_dim()));
+        ui.label(egui::RichText::new(t!("enchant.no_enchantment_matches")).color(crate::theme::text_dim()));
         return None;
     }
     let mut pick = None;

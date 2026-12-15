@@ -29,7 +29,7 @@ impl Renames {
 
     /// The renames recorded for Java blocks.
     pub fn java_blocks() -> Self {
-        Self::from_text(include_str!("../data/java/block_renames.tsv"))
+        Self::from_text(crate::updates::text("crates/mctk-registry/data/java/block_renames.tsv", include_str!("../data/java/block_renames.tsv")))
             .expect("built-in rename table is valid")
     }
 

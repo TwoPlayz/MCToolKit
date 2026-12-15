@@ -151,6 +151,16 @@ impl RawConsoleChunk {
         Ok(RawConsoleChunk { rle: true, decompressed_len: raw.len() as u32, payload, timestamp, v12_layout: false })
     }
 
+    /// The same chunk compressed with `codec`, its layout untouched.
+    pub fn recompressed(&self, codec: ChunkCodec) -> Result<Self, Error> {
+        if self.codec() == codec {
+            return Ok(self.clone());
+        }
+        let mut chunk = Self::from_stream(&self.decompress()?, codec, self.timestamp)?;
+        chunk.v12_layout = self.v12_layout;
+        Ok(chunk)
+    }
+
     /// The chunk in the Version 12 layout, if it is one (see [`ChunkV12`](crate::ChunkV12)), with every
     /// field as stored (the liquid layer and ids above 255 included).
     pub fn v12(&self) -> Result<Option<crate::ChunkV12>, Error> {
@@ -161,7 +171,12 @@ impl RawConsoleChunk {
     /// A chunk of the Version 12 layout, built from a `Level` tree of 256-tall blocks and stored with
     /// `codec` (run-length encoding first, then the codec) and record bit 30 set.
     pub fn encode_v12(tag: &NamedTag, codec: ChunkCodec, timestamp: u32) -> Result<Self, Error> {
-        let raw = crate::ChunkV12::from_level_tree(tag)?.to_bytes()?;
+        Self::from_v12(&crate::ChunkV12::from_level_tree(tag)?, codec, timestamp)
+    }
+
+    /// A parsed Version 12 chunk stored with `codec`, everything it holds kept.
+    pub fn from_v12(v12: &crate::ChunkV12, codec: ChunkCodec, timestamp: u32) -> Result<Self, Error> {
+        let raw = v12.to_bytes()?;
         let mut chunk = Self::from_stream(&raw, codec, timestamp)?;
         chunk.v12_layout = true;
         Ok(chunk)

@@ -4,19 +4,28 @@
 
 mod bedrock_view;
 pub mod bedrock_layout;
+pub mod console_light;
+pub mod console_player;
 pub mod depth;
 mod block_entities;
 mod block_entities_more;
 mod frames;
 mod block_entity;
+mod console_move;
 mod console_out;
 mod console_to_java;
+/// The conversion routes the app and the command line share.
+pub mod route;
 mod entity;
+mod entity_detail;
+mod entity_links;
 mod item_codec;
 mod java_bedrock;
 mod java_entities;
 mod java_era;
 mod java_items;
+pub use java_items::Notes;
+pub use console_move::{Moved, console_to_console};
 mod java_java;
 mod java_level;
 mod java_numeric;
@@ -29,6 +38,8 @@ mod legacy_tables;
 mod legacy_up;
 mod options;
 mod paintings;
+/// One entity or block entity from Java's form into another edition's (for the editing tools).
+pub mod single;
 mod text_codec;
 pub mod pipeline;
 pub mod view;
@@ -50,7 +61,12 @@ pub fn old_java_biome_id(name: &str) -> i32 {
 
 /// The Java biome a console game's biome number stands for.
 pub fn console_biome_name(id: u8) -> String {
-    legacy_tables::LegacyTables::get().biome(id).to_string()
+    console_biome_str(id).to_string()
+}
+
+/// [`console_biome_name`] without making a copy.
+pub fn console_biome_str(id: u8) -> &'static str {
+    legacy_tables::LegacyTables::get().biome(id)
 }
 
 /// The number the console games save a biome as.
@@ -62,7 +78,7 @@ pub use console_out::{ConsoleReport, classic_keeps, console_supports, current_it
 pub use legacy_up::{LegacyReport, console_to_modern};
 pub use java_java::{JavaReport, JavaTarget, ReplacedBlock, java_to_java};
 pub use java_level::{LevelData, RuleValue};
-pub use options::{ConsoleFormat, ConvertOptions, Progress};
+pub use options::{ConsoleFormat, ConvertOptions, Progress, parse_uuid};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

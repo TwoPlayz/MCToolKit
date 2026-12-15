@@ -74,9 +74,19 @@ pub fn raise_entities(list: &mut [Tag], by: i32) {
 
 /// Moves one entity or tile entity up by `by` blocks.
 pub fn raise(c: &mut Compound, by: i32) {
+    if let Some(Tag::List(riders)) = c.get_mut("Passengers") {
+        for rider in riders.iter_mut().filter_map(Tag::as_compound_mut) {
+            raise(rider, by);
+        }
+    }
     if let Some(Tag::List(pos)) = c.get_mut("Pos") {
         if let Some(Tag::Double(y)) = pos.iter_mut().nth(1) {
             *y += by as f64;
+        }
+    }
+    if let Some(Tag::IntArray(at)) = c.get_mut("block_pos") {
+        if at.len() == 3 {
+            at[1] += by;
         }
     }
     for key in ["y", "TileY", "tileY"] {

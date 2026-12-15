@@ -147,7 +147,7 @@ fn show_list(ui: &mut Ui, current: &str, numeric: bool, blocks_only: bool, count
     let search = ui.add_sized(
         [WIDTH, 30.0],
         egui::TextEdit::singleline(&mut query)
-            .hint_text("Search by name or id")
+            .hint_text(t!("item_picker.search_by_name_or_id"))
             .margin(egui::Margin::symmetric(8, 6)),
     );
     if fresh {
@@ -165,14 +165,14 @@ fn show_list(ui: &mut Ui, current: &str, numeric: bool, blocks_only: bool, count
     let mut chosen_count = count.map(|(c, _)| c).unwrap_or(1);
     let mut count_done = None;
     ui.horizontal(|ui| {
-        if widgets::segmented(ui, &mut by_name, &["Id", "Name"], 0.0, true) {
+        if widgets::segmented(ui, &mut by_name, &[t!("item_picker.id"), t!("common.name")], 0.0, true) {
             ctx.data_mut(|d| d.insert_temp(sort_id, by_name));
         }
         if let Some((start, most)) = count {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut v: i64 = if fresh { start } else { ctx.data(|d| d.get_temp(count_id)).unwrap_or(start) };
                 let r = ui.add(egui::DragValue::new(&mut v).range(1..=most));
-                ui.label(egui::RichText::new("Count").color(theme::text_muted()));
+                ui.label(egui::RichText::new(t!("common.count")).color(theme::text_muted()));
                 ctx.data_mut(|d| d.insert_temp(count_id, v));
                 chosen_count = v;
                 if (r.drag_stopped() || r.lost_focus()) && v != start {
@@ -198,7 +198,7 @@ fn show_list(ui: &mut Ui, current: &str, numeric: bool, blocks_only: bool, count
     let mut picked = None;
     if shown.is_empty() {
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("No item matches.").color(theme::text_dim()));
+        ui.label(egui::RichText::new(t!("item_picker.no_item_matches")).color(theme::text_dim()));
         ui.add_space(8.0);
         return count_done.map(|c| (None, c));
     }
@@ -351,7 +351,7 @@ pub fn loot_tables() -> &'static [LootTable] {
             let search = format!("{} {}", name.to_lowercase(), id);
             out.push(LootTable { id, name, icon, search });
         };
-        push("empty".into(), "No Loot".into(), "barrier".into());
+        push("empty".into(), t!("item_picker.no_loot").into(), "barrier".into());
         let mut mobs: Vec<String> = items().iter().filter_map(|i| i.id.strip_prefix("minecraft:")?.strip_suffix("_spawn_egg").map(str::to_string)).collect();
         for m in ["ender_dragon", "wither", "iron_golem", "snow_golem", "giant", "illusioner"] {
             if !mobs.iter().any(|x| x == m) {
@@ -365,12 +365,12 @@ pub fn loot_tables() -> &'static [LootTable] {
             push(format!("entities/{m}"), display_name(&m), icon);
             if m == "sheep" {
                 for c in COLORS {
-                    push(format!("entities/sheep/{c}"), format!("Sheep ({})", display_name(c)), format!("{c}_wool"));
+                    push(format!("entities/sheep/{c}"), t!("item_picker.sheep", value = display_name(c)), format!("{c}_wool"));
                 }
             }
         }
         for (t, icon) in CHEST_TABLES {
-            push(format!("chests/{t}"), format!("Chest: {}", display_name(t.rsplit('/').next().unwrap_or(t))), (*icon).into());
+            push(format!("chests/{t}"), t!("item_picker.chest", value = display_name(t.rsplit('/').next().unwrap_or(t))), (*icon).into());
         }
         for (t, icon) in GAMEPLAY_TABLES {
             push(format!("gameplay/{t}"), display_name(&t.replace('/', "_")), (*icon).into());
@@ -382,7 +382,7 @@ pub fn loot_tables() -> &'static [LootTable] {
 /// The search box and the list of loot tables, with "Default" (the mob's own, `own`) at the top.
 /// Gives the table picked (`None`: the default) and closes the menu.
 pub fn show_loot_tables(ui: &mut Ui, current: Option<&str>, own: &str) -> Option<Option<String>> {
-    let default_name = format!("Default ({})", display_name(own.rsplit('/').next().unwrap_or(own)));
+    let default_name = t!("item_picker.default", value = display_name(own.rsplit('/').next().unwrap_or(own)));
     let entries: Vec<(&str, &str, &str, &str)> = loot_tables().iter().map(|t| (t.id.as_str(), t.name.as_str(), t.icon.as_str(), t.search.as_str())).collect();
     show_choices(ui, "loot", current, &entries, Some((default_name.as_str(), own)))
 }
@@ -463,7 +463,7 @@ pub fn show_placeable(ui: &mut Ui, current: &str) -> Option<String> {
             })
             .collect();
         for (id, name, icon, search) in mobs() {
-            v.push((format!("mob:{id}"), format!("{name} (mob)"), icon.clone(), format!("{search} mob")));
+            v.push((format!("mob:{id}"), t!("item_picker.mob", name = name), icon.clone(), format!("{search} mob")));
         }
         v
     });
@@ -515,7 +515,7 @@ fn show_choices(ui: &mut Ui, key: &str, current: Option<&str>, entries: &[(&str,
     let mut query: String = if fresh { String::new() } else { ctx.data(|d| d.get_temp(text_id)).unwrap_or_default() };
     ui.set_width(WIDTH);
     ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
-    let search = ui.add_sized([WIDTH, 30.0], egui::TextEdit::singleline(&mut query).hint_text("Search by name or id").margin(egui::Margin::symmetric(8, 6)));
+    let search = ui.add_sized([WIDTH, 30.0], egui::TextEdit::singleline(&mut query).hint_text(t!("item_picker.search_by_name_or_id")).margin(egui::Margin::symmetric(8, 6)));
     if fresh {
         search.request_focus();
     }
@@ -527,7 +527,7 @@ fn show_choices(ui: &mut Ui, key: &str, current: Option<&str>, entries: &[(&str,
     let total = shown.len() + usize::from(default_shown);
     if total == 0 {
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("Nothing matches.").color(theme::text_dim()));
+        ui.label(egui::RichText::new(t!("item_picker.nothing_matches")).color(theme::text_dim()));
         ui.add_space(8.0);
         return None;
     }

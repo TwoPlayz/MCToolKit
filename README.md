@@ -16,13 +16,17 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 
 ## Screenshots
 
-| NBT Editor | Chunk Locator |
+| World Explorer | Map |
 |:---:|:---:|
-| ![NBT Editor showing a world's level.dat](docs/screenshots/nbt-editor.png) | ![Chunk Locator map of a Java world](docs/screenshots/chunk-locator.png) |
-| **Converter** | **Pruner** |
-| ![The converter's Replace step listing blocks an older version cannot hold](docs/screenshots/converter.png) | ![Pruner with a world map and a box selected](docs/screenshots/pruner.png) |
-| **World Explorer** | |
-| ![The World Explorer in 3D](docs/screenshots/world-explorer.png) | |
+| ![The World Explorer in 3D, with its tools and the Edit and Prune tabs](docs/screenshots/world-explorer.png) | ![The World Explorer's flat map of a Java world](docs/screenshots/chunk-locator.png) |
+| **Prune** | **NBT Editor** |
+| ![The Prune tab with a box picking chunks on the map](docs/screenshots/pruner.png) | ![NBT Editor showing a world's level.dat](docs/screenshots/nbt-editor.png) |
+| **Converter** | **GRF Editor** |
+| ![The converter's Replace step listing blocks an older version cannot hold](docs/screenshots/converter.png) | ![The GRF Editor showing a PlayStation 3 world's game rules](docs/screenshots/grf-editor.png) |
+| **Saving for Xbox 360** | **Saving for PlayStation 3** |
+| ![The Xbox 360 save window with a .bin package's details](docs/screenshots/xbox-save.png) | ![The PlayStation 3 save window](docs/screenshots/ps3-save.png) |
+| **Saving for Bedrock** | |
+| ![The Bedrock save window: world folder, .mcworld file or both](docs/screenshots/bedrock-save.png) | |
 
 > **Early and untested.** World conversion has been checked against sample worlds on disk, but
 > converted worlds have **not** been opened in Minecraft yet. Keep a backup of your world and
@@ -33,15 +37,22 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 
 | Tool | What you can do |
 |---|---|
-| **Converter** | Java 1.8 – 26.3 (every release, as source and target) ↔ Bedrock 1.26.60, and Legacy Console (Xbox 360, PS3) ↔ Java, with a replace step for blocks the target cannot hold. Also reads older Java worlds (before 1.13, with numeric block ids) and older Bedrock worlds (from 1.2.13) when converting. |
-| **Pruner** | Remove chunks (or keep only some) by Box, Circle, Split, Polygon or Time layers, working on a copy and writing back with a backup. |
-| **NBT Editor** | Open worlds, players, maps and single NBT files; typed tree with undo; chunk locator. |
-| **World Explorer** | A 3D view of a world (Java, Bedrock and Console) with real blocks, lighting, mobs, particles and a time of day, and the tools to change it, below. |
+| **Converter** | Java 1.8 – 26.3 (every release, as source and target) ↔ Bedrock (writes 1.17.41 to 1.26.60), and Legacy Console (Xbox 360, PS3; Wii U untested) ↔ Java, with a replace step for blocks the target cannot hold. Also reads older Java worlds (before 1.13, with numeric block ids) and older Bedrock worlds (from 1.2.13) when converting. |
+| **World Explorer** | A 3D view and flat map of a world (Java, Bedrock and Console) with real blocks, lighting, mobs, particles and a time of day, and the tools to change it, below. |
+| **Prune** | A tab of the World Explorer: remove chunks (or keep only some) by Box, Circle, Polygon, Split or Time shapes drawn on the map, with a backup. |
+| **NBT Editor** | Open worlds, players, maps and single NBT files; typed tree with undo; a hex editor for byte, int and long arrays; find by name or value (Ctrl+F, then Enter); tags copy and paste as SNBT text; search every record of a Bedrock database by text or hex. |
+| **GRF Editor** | Read, edit and create console game rules files (`.grf`): their rules, boxes, schematics and files, and add one to a console world. |
+| **AI (MCP)** | Let an AI app such as Claude Code or Claude Desktop use all of this: [Using it with an AI](#using-it-with-an-ai-mcp). |
+
+The app's shortcuts are listed by pressing `?` and can be changed in Settings, Keyboard Shortcuts.
 
 ### World Explorer
 
-Fly or orbit through the world and edit what you see; every change can be undone (Ctrl+Z, or
-right-click Undo for the list of steps) and is written back, with a backup, when you save.
+The **Edit** tab changes the world, the **Prune** tab removes chunks. Orbit a point with **Fixed
+Cam** or fly with **Free Cam**, and drop back to the flat map with **Top-down**. The tools are down
+the left of the view and the chosen tool's settings on the right. Every change can be undone
+(Ctrl+Z, or right-click Undo for the list of steps) and is written back, with a backup, when you
+save.
 
 - **Select and edit.** Click a block, a mob or a box of blocks. The right-click menu moves it,
   turns it (or drag the turn handle), sets block states (a stair's shape, a door's hinge...),
@@ -66,15 +77,18 @@ right-click Undo for the list of steps) and is written back, with a backup, when
   on Java (every era), Bedrock and Console worlds.
 - **Potion clouds and effects.** Place and edit lingering clouds (effects, strength, time or
   for ever, radius, colour, particles); mobs with effects show their particles.
+- **Schematics.** Import a `.schem`, `.schematic`, Java structure `.nbt` or Bedrock `.mcstructure`
+  file and place it, or export the selection as one.
 - **Find.** Search a world for blocks and mobs by name and fly to them.
 - **View.** Day or night, full bright, render distance, slicer, the free camera, a map overview.
 
 Changes made in the explorer are shown in the NBT tree and chunk tabs without saving first
 (marked edited, added or deleted), and share one undo history with the tree.
 
-Editing Java worlds is the most complete; Bedrock and Console editions support the block,
-mob move/turn/change, box and biome tools, but riders, clouds, armor stands and item frames
-are Java only for now.
+Editing Java worlds is the most complete. Bedrock and Console worlds support the block, mob
+move/turn/change, box, biome and prune tools, but in the app's World Explorer, placing mobs, items,
+riders and potion clouds is Java only for now ([the MCP tools](#using-it-with-an-ai-mcp) do these
+on every edition).
 
 ### What the converter carries over
 
@@ -89,9 +103,17 @@ both games have go across: enchantments, names and lore, armor trims, the blocks
 placed on or break, fireworks and firework stars, a loaded crossbow's arrow, books, potions,
 colors and container contents.
 
-Not converted: entity details beyond type, position, motion, rotation, health, age, name and a
-few mob-specific fields (villager trades, owners, equipment, variants), and item details with no
-equivalent in the other game (Bedrock's item lock and keep-on-death, Java's attribute
+Between Java and Bedrock, mobs also keep what they wear and hold, saddles and chests, tameness,
+sitting and collar color, their coat or other variant, a villager's job, biome, level and trades,
+status effects, riders and leashes (including to fence posts, and a vehicle the player sits in).
+
+A Bedrock world does not know your Java account. Going to Java, give your account's UUID (in the
+converter's options, or `--java-uuid` on the command line) and the Bedrock player's inventory and
+pets become yours; without it pets are tied to an ID no account has.
+
+Not converted: mob AI state (targets, paths, memories, and Java's `NoAI`), effects the other
+game does not have (such as Glowing and Luck), pets owned by other players, and item details with
+no equivalent in the other game (Bedrock's item lock and keep-on-death, Java's attribute
 modifiers on Bedrock items). The report at the end of a conversion lists what was left out.
 
 How it was checked, on sample worlds only:
@@ -104,10 +126,23 @@ How it was checked, on sample worlds only:
 - Pruner: each shape selection and its inverse keep exactly the expected chunks, byte for byte.
 - Older Bedrock worlds (`{name, val}` blocks and numeric ids) are covered by unit tests only.
 
-Console limits: the converter can write a PS3 save folder signed for an account (region,
-Account ID, PSID, User ID) or unencrypted, but none of it has been tried on a real console; a
-modified Xbox 360 `savegame.dat` needs re-packing into its STFS container before a console
-accepts it. Wii U saves are untested (no sample). Java to console conversion runs on all cores.
+A Bedrock world is saved as a world folder, a `.mcworld` file or both.
+
+Console saves: a PlayStation 3 world is saved as a save folder signed for your account (region,
+Account ID, PSID, User ID), unencrypted for emulators such as RPCS3, or as its `GAMEDATA` alone. An
+Xbox 360 world is saved as a `savegame.dat` or a `.bin` package for your profile and console; a
+`.bin` that could not be signed is rejected by a retail console. None of it has been tried on a real
+console. Wii U saves are untested (no sample). Java to console conversion runs on all cores.
+
+## Mapping updates
+
+The block and version tables are built into the app, and it also checks this repository for
+newer ones on the splash screen (with the update check). Pushing a change under
+`crates/mctk-registry/data`, `crates/mctk-mapping/data` or `crates/mctk-convert/data` to `main`
+is all it takes: apps built before that commit download the changed files, and new version tables
+appear in the converter's version lists. If a change to a table's layout needs new code, raise the
+number in `crates/mctk-registry/data/format.txt`; older apps then wait for a release. The
+command-line tool uses the built-in tables only.
 
 ## Building from source
 
@@ -140,9 +175,9 @@ are quick. Build only what you need with `-p`:
 ```
 cargo build --release -p mctk-gui   # the desktop app
 cargo build --release -p mctk-cli   # the command-line tool
+```
 
 Release builds use thin link-time optimisation, so the first one takes a few minutes longer.
-```
 
 The programs are written to `target/release/`: `MCToolKit.exe` (the app) and `mctk.exe`
 (the command-line tool); on Linux and macOS there is no `.exe`. The app is a single file that
@@ -159,20 +194,136 @@ Use `--release`: world conversion and map rendering are many times slower in a d
 
 ## Command line
 
-The `mctk` tool covers the same conversions, pruning and NBT tasks without the window. Examples:
+The `mctk` tool covers the same conversions (every route, option and save setting of the Converter, through the same
+code), pruning, and NBT and game rule editing, without the window. The World Explorer is in the app only. Examples:
 
 ```
-mctk convert java-to-bedrock "New World" out-bedrock
+mctk convert java-to-bedrock "New World" out-bedrock --mcworld
 mctk convert bedrock-to-java "My World.mcworld" out-java
-mctk convert console-to-java savegame.dat out-java
+mctk convert console-to-java savegame.dat out-java --java-version 1.21.1
+mctk convert java-to-console "New World" out-ps3 --platform ps3 --account-id 0123456789abcdef
+mctk convert java-to-bedrock "New World" out --list-replacements
 mctk prune java world pruned --circle 0,0,500 --time ">=1200"
 mctk world info "path/to/world"
 mctk nbt dump level.dat
+mctk nbt set level.dat Data/LevelName '"New name"'
+mctk nbt set my-ps3-save Rules/0/Name '"MapOptions"' --entry requiredGameRules.grf
+mctk nbt get my-ps3-save Level/InhabitedTime --chunk "9,0"
 ```
 
+`mctk convert <route> --help` lists a route's options. `mctk nbt set`, `remove` and `rename` change the file where it
+is and keep what was there first as `..._MCTBackup`. Like the app, it uses newer block tables the app has
+downloaded.
 Settings are stored under `%APPDATA%\MCToolKit` (`~/.config/MCToolKit`
 elsewhere). Working copies and unsaved conversion results are removed after a week, and stale
 `mctk-...` folders in the system temp folder a day after a run that did not finish.
+
+## Using it with an AI (MCP)
+
+MCToolKit is also an [MCP](https://modelcontextprotocol.io) server, so an AI app such as Claude Code or Claude
+Desktop can use it: "build a stone watchtower at 120 70 -40 in my survival world", "fill that room with chests of
+food", "convert this PS3 world to Java". `MCToolKit.exe --mcp` runs the server on standard input and output, with no
+window.
+
+### Set up
+
+In the app, Settings, AI Assistant has buttons that copy either of these with your path filled in.
+
+Claude Code:
+
+```powershell
+claude mcp add mctoolkit -- "C:\path\to\MCToolKit.exe" --mcp
+```
+
+Claude Desktop (Settings, Developer, Edit Config), then restart it:
+
+```json
+{
+  "mcpServers": {
+    "mctoolkit": { "command": "C:\\path\\to\\MCToolKit.exe", "args": ["--mcp"] }
+  }
+}
+```
+
+### The `mctk` skill
+
+[skills/mctk/SKILL.md](skills/mctk/SKILL.md) tells an AI how to use these tools well: the order to work in,
+coordinates, how to build and check a structure, and each edition's limits. In the app, Settings, AI Assistant, **Add
+the MCToolKit skill to Claude Code** saves it to `~/.claude/skills/mctk/` (click again after an update). By hand:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.claude\skills\mctk"; Copy-Item skills\mctk\SKILL.md "$env:USERPROFILE\.claude\skills\mctk\"
+```
+
+For Claude on the web or desktop, upload the `skills/mctk` folder as a zip in the Skills settings. Other AI apps can be
+given the file as instructions.
+
+### Watching the AI work
+
+By default the AI works on world files by itself. Turn on **Settings, AI Assistant, Let AI work in this window**, and
+it opens and edits worlds in the running app instead: you see each change and can undo it with Ctrl+Z. The app listens
+on this computer only, and only to a program that reads the token it keeps in `%APPDATA%\MCToolKit`. Keep the window
+open (not minimized) while the AI works.
+
+### What the AI can do
+
+| Area | Tools |
+|---|---|
+| Worlds | `list_worlds`, `open_world` (optionally on a copy), `open_worlds`, `close_world`, `save_world`, `undo`, `redo`, `list_backups`, `restore_backup` |
+| Look | `world_info`, `get_block`, `get_region`, `get_surface`, `map_image` (a top-down picture), `view_3d` (a 3D picture from any angle), `show_3d` (point the app's 3D view), `find`, `get_entities`, `get_block_entities` |
+| Build | `build` (blocks, boxes, walls, outlines, spheres, cylinders, lines, layer-by-layer plans, up to 500,000 blocks a call), `replace_blocks`, `set_block_properties`, `set_biome`, `delete_chunks` |
+| Move around | `copy`, `cut`, `paste`, `move_box`, `turn_box` (with rotating and mirroring), `create_chunks` (new chunks to build in), `import_schematic`, `export_schematic` |
+| Entities and containers | `spawn_entity`, `update_entity`, `delete_entities`, `set_block_entity` (chest items, signs...) |
+| Mobs and special blocks | `get_mob`, `edit_mob` (equipment, effects, villager jobs and trades, armor stand poses, item frames), `ride`, `potion_cloud`, `edit_block` (spawners, locks, beacons, gateways, Bedrock item frames) |
+| NBT | `nbt_documents`, `nbt_get`, `nbt_set`, `nbt_remove`, `nbt_revert` (level.dat, game rules, players and inventories, chunks, database records) |
+| Hex editor | `hex_read`, `hex_write` (byte, int and long arrays) |
+| Names | `list_blocks`, `block_info`, `list_items`, `list_entities`, `list_biomes` |
+| Whole worlds and files | `run_command`: the converter, the pruner, NBT and `.grf` files and console saves, as the `mctk` command line has them |
+| App | `get_settings`, `set_setting` (world folders, working folder, language, theme, log, update check, key bindings), `check_for_updates`, `install_update`, `update_mappings`, `resource_pack` |
+
+### Safety
+
+- Changes are held until `save_world`; the whole world is copied to `%APPDATA%\MCToolKit\mcp-backups` before the
+  first save. These backups are not removed automatically.
+- Nothing is written while a game has the world open, or if the world changed on disk since it was read. Seeing a
+  game's lock works on Windows only, and some emulators take none: close the game first anyway.
+- Converting, pruning, copying and restoring never write over an existing world. `nbt` and console commands that
+  change a file in place back it up first.
+- The AI never uses the Xbox 360 signing keyvault: it cannot write or edit a `.bin`. For a world opened from a
+  `.bin` it saves a `savegame.dat` to a new file, which you put into the `.bin` with the app's Save dialog.
+- Whatever the AI reads from a world (signs, books, names) is sent to the AI app you connected.
+
+### What the AI cannot do
+
+- Create a new world. It can add empty or layered chunks to an existing one (`create_chunks`), but not generate
+  natural terrain.
+- Do anything inside a running game or on a server: it works on saved worlds.
+- Click the app's own screens or menus. The tools do the same work another way; `view_3d` draws blocks in their map
+  colors with simple shapes and shows entities as colored boxes, not with the game's textures and models.
+- Hide a potion cloud's particles in Bedrock, or write an Xbox 360 `.bin` (it signs with a private key).
+- Pose armor stands limb by limb on Bedrock and the newer console games: those games store one of 13 numbered poses
+  and nothing else.
+- On Bedrock and console worlds, carry every Java detail of an entity or block entity: what that edition has no
+  place for is dropped.
+- On Java 1.20.5 to 1.21.4 worlds, translate item data to those versions' exact form: what it gives is written as
+  given.
+- Edit worlds of editions the app cannot open (Switch, Vita, PS4 and so on).
+
+## Languages
+
+The app's text is in `crates/mctk-gui/lang`, one JSON file per language. It ships with US English
+(`en_US.json`). By default the app follows the system's language (the Windows display language,
+or `LANGUAGE`/`LC_ALL`/`LANG` elsewhere) and uses US English when there is no file for it; Settings,
+Language picks one instead. To add a language:
+
+1. Copy `en_US.json` to `<code>.json` (for example `de_DE.json`) and translate the values. Leave the
+   keys and the `{placeholders}` as they are; a placeholder may move within its sentence.
+2. Add a line to `LANGUAGES` in `crates/mctk-gui/src/i18n.rs` with the code, the language's own name,
+   the file and its plural rule (`one_or_other` fits English; write another function if the language
+   counts differently, with the forms in the file: `{"one": .., "few": .., "other": ..}`).
+
+Anything a file does not have is shown in English. `cargo test -p mctk-gui i18n` checks the file.
+The command line, and messages and report lines from the conversion libraries, are in English only.
 
 ## Crates
 
@@ -194,7 +345,9 @@ elsewhere). Working copies and unsaved conversion results are removed after a we
 | `mctk-cli` | The `mctk` command-line tool |
 | `mctk-gui` | The desktop app |
 
-Updates: a start-up screen checks GitHub for a newer release and the game assets for the newest
+## Updates
+
+A start-up screen checks GitHub for a newer release and the game assets for the newest
 Minecraft. On Windows a newer release is downloaded, put in place of the running program and
 started (the old file is removed on the next start); elsewhere, or if the program's folder is
 not writable, a message says where to download it. Turn it off in Settings →
@@ -207,8 +360,10 @@ and Rust dependencies with their licences is in
 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md), and in the app under
 **Settings → About & Licenses**. Per-source details:
 
-- [`crates/mctk-mapping/data/NOTICE.md`](crates/mctk-mapping/data/NOTICE.md): block, item and
-  tables generated from the games themselves (see the notice).
+- [Project Lodestone's documentation](https://github.com/Team-Lodestone/Documentation) (CC BY 4.0):
+  documentation of the console `.grf` game rules format, which helped bring GRF support to the tool.
+- [`crates/mctk-mapping/data/NOTICE.md`](crates/mctk-mapping/data/NOTICE.md): the block, biome,
+  item and entity tables, generated from the games themselves.
 
 Minecraft is a trademark of Mojang Synergies AB. MCToolKit is not affiliated with Mojang or
 Microsoft.

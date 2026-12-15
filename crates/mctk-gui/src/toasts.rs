@@ -39,9 +39,11 @@ const CLOSE_SECS: f64 = 0.35;
 /// Whether a message reports something that went wrong, which is shown in red.
 fn is_error(text: &str) -> bool {
     let t = text.to_lowercase();
-    ["could not", "invalid", "fail", "error", "cannot", "can't", " not ", "no longer", "already"]
+    // Messages from the libraries stay English, so the English words count in every language.
+    [crate::i18n::english("toasts.problem_words"), t!("toasts.problem_words")]
         .iter()
-        .any(|w| t.contains(w))
+        .flat_map(|words| words.split('|'))
+        .any(|w| !w.is_empty() && t.contains(w))
 }
 
 /// Set from the settings: only messages about something that went wrong are shown.

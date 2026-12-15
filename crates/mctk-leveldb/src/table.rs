@@ -174,7 +174,6 @@ pub struct TableBuilder {
     out: Vec<u8>,
     block: BlockBuilder,
     index: BlockBuilder,
-    raw_size: usize,
 }
 
 impl TableBuilder {
@@ -184,20 +183,14 @@ impl TableBuilder {
             out: Vec::new(),
             block: BlockBuilder::new(),
             index: BlockBuilder::new(),
-            raw_size: 0,
         }
     }
 
     pub fn add(&mut self, key: &[u8], value: &[u8]) {
         self.block.add(key, value);
-        self.raw_size += key.len() + value.len();
         if self.block.buf.len() >= self.options.block_size {
             self.flush_block();
         }
-    }
-
-    pub fn estimated_size(&self) -> usize {
-        self.raw_size
     }
 
     fn write_block(&mut self, contents: &[u8], compression: BlockCompression) -> (usize, usize) {

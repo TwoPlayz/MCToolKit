@@ -48,7 +48,7 @@ pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
                 .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
                 .min_by_key(|a| (rank(a), backend(a)))
                 .cloned()
-                .ok_or_else(|| format!("none of the {} graphics adapters can draw to the window", adapters.len()))
+                .ok_or_else(|| t!("gpu_world.none_of_the_graphics_adapters_can_draw_to", adapters = adapters.len()))
         }));
     }
     options
@@ -68,7 +68,7 @@ pub fn install(cc: &eframe::CreationContext) {
     // not take) is written down, not the end of the app (wgpu's own handler panics).
     rs.device.on_uncaptured_error(Box::new(|e| {
         eprintln!("GPU error (frame skipped): {e}");
-        crate::crash_note(&format!("GPU error (frame skipped): {e}"));
+        crate::crash_note(&t!("gpu_world.gpu_error_frame_skipped", e = e));
     }));
     let res = Res::new(&rs.device, rs.target_format);
     rs.renderer.write().callback_resources.insert(res);
@@ -98,13 +98,15 @@ pub fn world_time(path: &std::path::Path, edition: Edition) -> Option<i64> {
             let level = mctk_bedrock::LevelDat::parse(&bytes).ok()?;
             day(level.root.tag.get("Time")?)
         }
-        Edition::Console => {
-            let save = mctk_console::ConsoleSave::open(path).ok()?;
-            let entry = save.archive.get("level.dat")?;
-            let root = mctk_nbt::from_bytes(&entry.data, mctk_nbt::Flavor::Java).ok()?;
-            day(root.tag.get("Data")?.get("DayTime")?)
-        }
+        Edition::Console => console_time(&mctk_console::ConsoleSave::open(path).ok()?),
     }
+}
+
+/// [`world_time`] of a console save already open.
+pub fn console_time(save: &mctk_console::ConsoleSave) -> Option<i64> {
+    let entry = save.archive.get("level.dat")?;
+    let root = mctk_nbt::from_bytes(&entry.data, mctk_nbt::Flavor::Java).ok()?;
+    root.tag.get("Data")?.get("DayTime")?.as_i64()
 }
 
 /// How bright the sky's light is at a time of day (1 by day, about a quarter at night, as the
@@ -215,7 +217,7 @@ fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Res
     match edition {
         Edition::Java => {
             let w = mctk_java::JavaWorld::open(path).map_err(|e| e.to_string())?;
-            let dim = w.dimension(dimension).ok_or("no such dimension")?;
+            let dim = w.dimension(dimension).ok_or(t!("common.no_such_dimension"))?;
             Ok(Source::Java { dir: dim.region_dir(), regions: Mutex::new(HashMap::new()), ent_dir: dim.entities_dir(), ent_regions: Mutex::new(HashMap::new()) })
         }
         Edition::Bedrock => {
@@ -307,6 +309,9 @@ fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk
                     // Each palette entry named once; grass and leaves take their biome,
                     // so those are named per biome cell.
                     let plain: Vec<u16> = p.palette.iter().map(|b| if b.is_air() { 0 } else { id_of_state(&world::java_map_name(b, None), &state_props(b)) }).collect();
+                    // Whether a biome colors it: once an entry, not once a block (naming every
+                    // block was most of the time a chunk took to read).
+                    let tinted: Vec<bool> = p.palette.iter().map(|b| world::java_map_name(b, Some("x")).contains('@')).collect();
                     let mut by_biome: HashMap<(u16, usize), u16> = HashMap::new();
                     let mut out = vec![0u16; 4096];
                     for (i, slot) in out.iter_mut().enumerate() {
@@ -319,8 +324,7 @@ fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk
                         if !keep(sy * 16 + y as i32) {
                             continue;
                         }
-                        let named = world::java_map_name(&p.palette[k], Some("x"));
-                        *slot = if named.contains('@') {
+                        *slot = if tinted[k] {
                             let (x, z) = (i % 16, (i / 16) % 16);
                             let cell = (y / 4) * 16 + (z / 4) * 4 + x / 4;
                             *by_biome.entry((k as u16, cell)).or_insert_with(|| {
@@ -530,6 +534,8 @@ fn bedrock_blocks<'a>(get: &dyn Fn(&[u8]) -> Option<&'a [u8]>, dim: mctk_bedrock
         let Some(sec) = sec else { continue };
         let sy = lo + si as i32;
         let mut ids: HashMap<(u16, bool, Option<&str>), u16> = HashMap::new();
+        // Whether a biome colors each palette entry (once an entry, not once a block).
+        let tinted: Vec<bool> = sec.states.iter().map(|s| world::java_map_name(s, Some("x")).contains('@')).collect();
         let mut out = vec![0u16; 4096];
         for (i, slot) in out.iter_mut().enumerate() {
             let (x, y, z) = (i % 16, (i / 256) as i32, (i / 16) % 16);
@@ -557,7 +563,7 @@ fn bedrock_blocks<'a>(get: &dyn Fn(&[u8]) -> Option<&'a [u8]>, dim: mctk_bedrock
                 continue;
             }
             let soaked = sec.wet.get(i).copied().unwrap_or(false) && state.properties.get("waterlogged").is_some_and(|v| v == "false");
-            let biome = if world::java_map_name(state, Some("x")).contains('@') {
+            let biome = if tinted[k as usize] {
                 d3.as_ref().and_then(|d| world::bedrock_biome_name(d, biome_floor, x, z, wy))
             } else {
                 None
@@ -794,7 +800,7 @@ pub fn search(
             break;
         }
         let b = {
-            let layer = edits.read().map_err(|_| "the edits are locked")?;
+            let layer = edits.read().map_err(|_| t!("common.the_edits_are_locked"))?;
             load(&source, cx, cz, None, &layer, dim)
         };
         progress.fetch_add(1, Ordering::Relaxed);
@@ -2288,6 +2294,8 @@ pub struct World {
     pub rev: u64,
     absent: HashSet<Key>,
     loading: HashSet<Key>,
+    /// Some chunk in range is not drawn yet (see [`World::unfinished`]).
+    unfinished: bool,
     /// Chunks waiting to be meshed (until their neighbors are read).
     pending: HashSet<Key>,
     gens: HashMap<Key, u32>,
@@ -2337,7 +2345,7 @@ impl World {
         let (tx, jobs) = channel::<Job>();
         let (done, rx) = channel::<Done>();
         let jobs = Arc::new(Mutex::new(jobs));
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(1, 6);
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(1, 12);
         for _ in 0..workers {
             let (jobs, done, shared) = (jobs.clone(), done.clone(), shared.clone());
             std::thread::spawn(move || {
@@ -2383,6 +2391,7 @@ impl World {
             rev: 0,
             absent: HashSet::new(),
             loading: HashSet::new(),
+            unfinished: true,
             pending: HashSet::new(),
             gens: HashMap::new(),
             busy: 0,
@@ -2498,6 +2507,12 @@ impl World {
         self.send(Job::Mesh { key, version, me, near });
     }
 
+    /// Some chunk in range is still to be read or meshed (the flat map is left under the view
+    /// till then, so it never shows holes).
+    pub fn unfinished(&self) -> bool {
+        self.unfinished
+    }
+
     /// Takes in what the workers finished and asks for the chunks within `radius` of `at` (in
     /// blocks) not read yet, nearest first; drops those well out of range. Asks egui to draw
     /// again while there is work going on.
@@ -2599,7 +2614,12 @@ impl World {
             }
         }
         wanted.sort_unstable();
-        let room = (self.workers * 3).saturating_sub(self.busy);
+        self.unfinished = !wanted.is_empty()
+            || !self.loading.is_empty()
+            || !self.pending.is_empty()
+            || self.loaded.keys().any(|k| !self.shown.contains_key(k));
+        // Enough in hand that no worker runs dry before the next frame hands out more.
+        let room = (self.workers * 6).saturating_sub(self.busy);
         for (_, key) in wanted.into_iter().take(room) {
             self.loading.insert(key);
             self.send(Job::Load(key));

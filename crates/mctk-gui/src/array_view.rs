@@ -78,10 +78,10 @@ enum View {
 impl View {
     fn label(self) -> &'static str {
         match self {
-            View::Grid => "Grid",
-            View::Hex => "Hex",
-            View::Map => "Map image",
-            View::Nibbles => "Light layers",
+            View::Grid => t!("array_view.grid"),
+            View::Hex => t!("common.hex"),
+            View::Map => t!("array_view.map_image"),
+            View::Nibbles => t!("array_view.light_layers"),
             View::Plane => "16 x 16",
         }
     }
@@ -228,8 +228,8 @@ pub enum Picture {
 impl Picture {
     pub fn label(self) -> &'static str {
         match self {
-            Picture::Map => "Map",
-            Picture::Light => "Light layers",
+            Picture::Map => t!("array_view.map"),
+            Picture::Light => t!("array_view.light_layers"),
             Picture::Plane => "16 x 16",
         }
     }
@@ -255,15 +255,15 @@ pub fn show_picture<E: Elem>(ui: &mut Ui, p: &Panel, values: &mut [E], picture: 
     let mut out = Outcome::default();
     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
     if values.is_empty() {
-        ui.label(egui::RichText::new("Empty array").color(theme::text_dim()));
+        ui.label(egui::RichText::new(t!("array_view.empty_array")).color(theme::text_dim()));
     } else {
         match picture {
             Picture::Map => map(ui, p, &mut st, values, &mut out),
             Picture::Light => {
                 ui.horizontal(|ui| {
-                    ui.label("Layer (Y)");
+                    ui.label(t!("array_view.layer_y"));
                     ui.add(egui::Slider::new(&mut st.layer, 0..=15));
-                    ui.label(egui::RichText::new("columns are X, rows are Z").color(theme::text_dim()));
+                    ui.label(egui::RichText::new(t!("array_view.columns_are_x_rows_are_z")).color(theme::text_dim()));
                 });
                 let base = st.layer.min(15) * 256;
                 plane(ui, p, values, Packing::Nibble, base, 15, &mut out);
@@ -271,7 +271,7 @@ pub fn show_picture<E: Elem>(ui: &mut Ui, p: &Panel, values: &mut [E], picture: 
             Picture::Plane => {
                 let pk = if E::WIDTH == 8 { Packing::Height9 } else { Packing::Direct };
                 let max = if E::WIDTH == 8 { 511 } else { E::HI };
-                ui.label(egui::RichText::new("columns are X, rows are Z").color(theme::text_dim()));
+                ui.label(egui::RichText::new(t!("array_view.columns_are_x_rows_are_z")).color(theme::text_dim()));
                 plane(ui, p, values, pk, 0, max, &mut out);
             }
         }
@@ -322,7 +322,7 @@ fn body<E: Elem>(
             }
             ui.separator();
         }
-        if ui.selectable_label(st.tools, "Tools").clicked() {
+        if ui.selectable_label(st.tools, t!("common.tools")).clicked() {
             st.tools = !st.tools;
         }
     });
@@ -330,7 +330,7 @@ fn body<E: Elem>(
         tools(ui, p, st, values, out);
     }
     if values.is_empty() {
-        ui.label(egui::RichText::new("Empty array").color(theme::text_dim()));
+        ui.label(egui::RichText::new(t!("array_view.empty_array")).color(theme::text_dim()));
         return;
     }
     match view {
@@ -341,9 +341,9 @@ fn body<E: Elem>(
         View::Map => map(ui, p, st, values, out),
         View::Nibbles => {
             ui.horizontal(|ui| {
-                ui.label("Layer (Y)");
+                ui.label(t!("array_view.layer_y"));
                 ui.add(egui::Slider::new(&mut st.layer, 0..=15));
-                ui.label(egui::RichText::new("columns are X, rows are Z").color(theme::text_dim()));
+                ui.label(egui::RichText::new(t!("array_view.columns_are_x_rows_are_z")).color(theme::text_dim()));
             });
             let base = st.layer.min(15) * 256;
             plane(ui, p, values, Packing::Nibble, base, 15, out);
@@ -352,7 +352,7 @@ fn body<E: Elem>(
             let pk = if E::WIDTH == 8 { Packing::Height9 } else { Packing::Direct };
             let max = if E::WIDTH == 8 { 511 } else { E::HI };
             ui.label(
-                egui::RichText::new("columns are X, rows are Z")
+                egui::RichText::new(t!("array_view.columns_are_x_rows_are_z"))
                     .color(theme::text_dim()),
             );
             plane(ui, p, values, pk, 0, max, out);
@@ -368,14 +368,14 @@ fn paging<E: Elem>(ui: &mut Ui, st: &mut State, len: usize) {
         if ui.add_enabled(st.page > 0, egui::Button::new("\u{2039}")).clicked() {
             st.page -= 1;
         }
-        ui.label(format!("{start}\u{2013}{} of {len}", end.saturating_sub(1)));
+        ui.label(t!("array_view.of", start = start, value = end.saturating_sub(1), len = len));
         if ui.add_enabled(st.page + 1 < pages, egui::Button::new("\u{203A}")).clicked() {
             st.page += 1;
         }
         ui.separator();
-        ui.label("Go to");
+        ui.label(t!("array_view.go_to"));
         ui.add(egui::DragValue::new(&mut st.goto).range(0..=len.saturating_sub(1)));
-        if ui.button("Go").clicked() {
+        if ui.button(t!("array_view.go")).clicked() {
             st.page = st.goto / E::PAGE;
         }
     });
@@ -638,13 +638,7 @@ fn map<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut [E], out: &
     if draft.is_none() {
         if let Some(i) = resp.hover_pos().and_then(at) {
             let id = values[i].get() as u8;
-            resp.clone().on_hover_text(format!(
-                "x {}, z {}: id {id} (color {}, shade {})",
-                i % 128,
-                i / 128,
-                id >> 2,
-                id & 3
-            ));
+            resp.clone().on_hover_text(t!("array_view.x_z_id_color_shade", value = i % 128, value2 = i / 128, id = id, value3 = id >> 2, value4 = id & 3));
         }
     } else if let Some(d) = draft.as_ref() {
         outline(ui, rect, scale, d);
@@ -655,7 +649,7 @@ fn map<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut [E], out: &
         for v in values.iter_mut() {
             *v = E::make(0);
         }
-        out.note = Some("Map cleared".into());
+        out.note = Some(t!("array_view.map_cleared").into());
     }
     if apply {
         if let Some((_, ids, _)) = draft.as_ref().and_then(|d| d.result.as_ref()) {
@@ -664,7 +658,7 @@ fn map<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut [E], out: &
             for (v, id) in values.iter_mut().zip(ids.iter()) {
                 *v = E::make(*id as i8 as i64);
             }
-            out.note = Some("Picture imported as map colors".into());
+            out.note = Some(t!("array_view.picture_imported_as_map_colors").into());
         }
         draft = None;
     } else if cancel {
@@ -683,14 +677,14 @@ pub fn map_bar(ui: &mut Ui, p: &Panel, blank: bool) {
     let id = egui::Id::new(("array-view", p.key));
     let mut st: State = ui.data(|d| d.get_temp(id)).unwrap_or_default();
     if st.draft.is_none() {
-        if crate::widgets::compact_button(ui, "Import image\u{2026}", !p.read_only)
-            .on_hover_text("Turn a PNG or JPEG into map colors, previewed right here")
+        if crate::widgets::compact_button(ui, t!("array_view.import_image"), !p.read_only)
+            .on_hover_text(t!("array_view.turn_a_png_or_jpeg_into_map_colors"))
             .clicked()
         {
             st.import = true;
         }
-        if crate::widgets::compact_button(ui, "Clear map", !p.read_only && !blank)
-            .on_hover_text("Erase the whole map to transparent")
+        if crate::widgets::compact_button(ui, t!("array_view.clear_map"), !p.read_only && !blank)
+            .on_hover_text(t!("array_view.erase_the_whole_map_to_transparent"))
             .clicked()
         {
             st.clear = true;
@@ -709,14 +703,14 @@ fn draft_controls(ui: &mut Ui, d: &mut Draft, apply: &mut bool, cancel: &mut boo
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
             ui.spacing_mut().slider_width = 130.0;
-            ui.label("Fit");
+            ui.label(t!("array_view.fit"));
             let labels = Fit::ALL.map(Fit::label);
             let now = Fit::ALL.iter().position(|f| *f == a.fit).unwrap_or(0);
             if let Some(i) = crate::widgets::choice(ui, "array-fit", now, &labels) {
                 a.fit = Fit::ALL[i];
             }
             ui.end_row();
-            ui.label("Zoom");
+            ui.label(t!("common.zoom"));
             ui.add(
                 egui::Slider::new(&mut a.zoom, 0.1..=8.0)
                     .logarithmic(true)
@@ -727,21 +721,21 @@ fn draft_controls(ui: &mut Ui, d: &mut Draft, apply: &mut bool, cancel: &mut boo
             );
             ui.end_row();
             for (label, v) in [
-                ("Brightness", &mut a.brightness),
-                ("Contrast", &mut a.contrast),
-                ("Saturation", &mut a.saturation),
+                (t!("array_view.brightness"), &mut a.brightness),
+                (t!("array_view.contrast"), &mut a.contrast),
+                (t!("common.saturation"), &mut a.saturation),
             ] {
                 ui.label(label);
                 ui.add(egui::Slider::new(v, -100.0..=100.0).fixed_decimals(0));
                 ui.end_row();
             }
             ui.label("");
-            ui.checkbox(&mut a.dither, "Dither")
-                .on_hover_text("Blend neighboring colors to approximate shades the map lacks");
+            ui.checkbox(&mut a.dither, t!("array_view.dither"))
+                .on_hover_text(t!("array_view.blend_neighboring_colors_to_approximate"));
             ui.end_row();
             ui.label("");
-            ui.checkbox(&mut a.smooth, "Smoothing")
-                .on_hover_text("Smooth the picture when it is resized; off keeps hard pixel edges");
+            ui.checkbox(&mut a.smooth, t!("array_view.smoothing"))
+                .on_hover_text(t!("array_view.smooth_the_picture_when_it_is_resized_off"));
             ui.end_row();
         });
     if a.fit != fit {
@@ -753,19 +747,19 @@ fn draft_controls(ui: &mut Ui, d: &mut Draft, apply: &mut bool, cancel: &mut boo
         a.oy = 0.0;
     }
     ui.horizontal_wrapped(|ui| {
-        *apply = ui.button("Apply").clicked();
-        *cancel = ui.button("Cancel").clicked();
-        *other = ui.button("Choose another\u{2026}").clicked();
+        *apply = ui.button(t!("common.apply")).clicked();
+        *cancel = ui.button(t!("common.cancel")).clicked();
+        *other = ui.button(t!("array_view.choose_another")).clicked();
         if ui
-            .button("Reset")
-            .on_hover_text("Zoom, shape, position and color adjustments")
+            .button(t!("common.reset"))
+            .on_hover_text(t!("array_view.zoom_shape_position_and_color_adjustments"))
             .clicked()
         {
             *a = Adjust { fit: a.fit, dither: a.dither, smooth: a.smooth, ..Adjust::default() };
         }
     });
     ui.label(
-        egui::RichText::new("Drag to move \u{b7} drag an edge to stretch \u{b7} scroll to zoom")
+        egui::RichText::new(t!("array_view.drag_to_move_drag_an_edge_to_stretch"))
             .small()
             .color(theme::text_dim()),
     );
@@ -1013,9 +1007,9 @@ impl Fit {
 
     fn label(self) -> &'static str {
         match self {
-            Fit::Stretch => "Stretch",
-            Fit::Fit => "Fit (keep proportions)",
-            Fit::Fill => "Fill (crop)",
+            Fit::Stretch => t!("array_view.stretch"),
+            Fit::Fit => t!("array_view.fit_keep_proportions"),
+            Fit::Fill => t!("array_view.fill_crop"),
         }
     }
 }
@@ -1103,8 +1097,8 @@ fn place(img: &image::DynamicImage, a: &Adjust) -> Vec<u8> {
 /// Asks for a picture to import; large ones are shrunk first, since the map is only 128 x 128.
 fn pick_image(p: &Panel) -> Option<Draft> {
     let path = rfd::FileDialog::new()
-        .set_title("Import image")
-        .add_filter("Pictures", &["png", "jpg", "jpeg"])
+        .set_title(t!("array_view.import_image_2"))
+        .add_filter(t!("array_view.pictures"), &["png", "jpg", "jpeg"])
         .pick_file()?;
     let img = match image::open(&path) {
         Ok(i) => i,
@@ -1240,9 +1234,9 @@ fn parse_numbers<E: Elem>(text: &str) -> Result<Vec<E>, String> {
             Some(h) => i64::from_str_radix(h, 16),
             None => tok.parse::<i64>(),
         }
-        .map_err(|_| format!("Could not read \"{tok}\" as a number"))?;
+        .map_err(|_| t!("array_view.could_not_read_as_a_number", tok = tok))?;
         if !(E::LO..=E::HI).contains(&n) {
-            return Err(format!("{n} does not fit ({} to {})", E::LO, E::HI));
+            return Err(t!("array_view.does_not_fit_to", n = n, lo = E::LO, hi = E::HI));
         }
         out.push(E::make(n));
     }
@@ -1260,26 +1254,26 @@ fn tools<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut Vec<E>, o
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Range");
+                ui.label(t!("array_view.range"));
                 ui.add(egui::DragValue::new(&mut st.from).range(0..=to));
-                ui.label("to");
+                ui.label(t!("common.to"));
                 ui.add(egui::DragValue::new(&mut to).range(st.from..=len));
                 st.to = (to != len).then_some(to);
-                if ui.small_button("All").clicked() {
+                if ui.small_button(t!("array_view.all")).clicked() {
                     st.from = 0;
                     st.to = None;
                 }
             });
             let (from, to) = range(st, len);
             ui.horizontal_wrapped(|ui| {
-                ui.label("Value");
+                ui.label(t!("array_view.value"));
                 ui.add(egui::DragValue::new(&mut st.fill).range(E::LO..=E::HI));
-                if ui.add_enabled(editable, egui::Button::new("Fill range")).clicked() {
+                if ui.add_enabled(editable, egui::Button::new(t!("array_view.fill_range"))).clicked() {
                     out.snapshot = true;
                     out.changed = true;
                     values[from..to].fill(E::make(st.fill));
                 }
-                if ui.add_enabled(editable, egui::Button::new("Zero all")).clicked() {
+                if ui.add_enabled(editable, egui::Button::new(t!("array_view.zero_all"))).clicked() {
                     out.snapshot = true;
                     out.changed = true;
                     values.fill(E::make(0));
@@ -1287,12 +1281,12 @@ fn tools<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut Vec<E>, o
             });
             ui.horizontal_wrapped(|ui| {
                 let mut n = st.new_len.unwrap_or(len);
-                ui.label("Length");
+                ui.label(t!("array_view.length"));
                 ui.add(egui::DragValue::new(&mut n).range(0..=u32::MAX as usize));
                 st.new_len = (n != len).then_some(n);
                 if ui
-                    .add_enabled(editable && n != len, egui::Button::new("Resize"))
-                    .on_hover_text("New values are zero; a shorter array drops the end")
+                    .add_enabled(editable && n != len, egui::Button::new(t!("array_view.resize")))
+                    .on_hover_text(t!("array_view.new_values_are_zero_a_shorter_array_drops"))
                     .clicked()
                 {
                     out.snapshot = true;
@@ -1304,29 +1298,23 @@ fn tools<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut Vec<E>, o
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Edit as text\u{2026}").clicked() {
+                if ui.button(t!("array_view.edit_as_text")).clicked() {
                     st.text = Some(text_of(&values[from..to]));
                 }
-                if ui.button("Copy").on_hover_text("The range as numbers").clicked() {
+                if ui.button(t!("common.copy")).on_hover_text(t!("array_view.the_range_as_numbers")).clicked() {
                     ui.ctx().copy_text(text_of(&values[from..to]));
-                    out.note = Some(format!("Copied {} values", to - from));
+                    out.note = Some(t!("array_view.copied_values", from = to - from));
                 }
                 if ui
-                    .add_enabled(editable, egui::Button::new("Import\u{2026}"))
-                    .on_hover_text(format!(
-                        "Replace the array with a file of {}-byte big-endian values",
-                        E::WIDTH
-                    ))
+                    .add_enabled(editable, egui::Button::new(t!("common.import")))
+                    .on_hover_text(t!("array_view.replace_the_array_with_a_file_of_byte_big", width = E::WIDTH))
                     .clicked()
                 {
                     import(p, values, st, out);
                 }
                 if ui
-                    .button("Export\u{2026}")
-                    .on_hover_text(format!(
-                        "Save the array as {}-byte big-endian values",
-                        E::WIDTH
-                    ))
+                    .button(t!("array_view.export"))
+                    .on_hover_text(t!("array_view.save_the_array_as_byte_big_endian_values", width = E::WIDTH))
                     .clicked()
                 {
                     export(p, values, out);
@@ -1337,23 +1325,19 @@ fn tools<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut Vec<E>, o
 }
 
 fn import<E: Elem>(p: &Panel, values: &mut Vec<E>, st: &mut State, out: &mut Outcome) {
-    let Some(path) = rfd::FileDialog::new().set_title("Import array").pick_file() else {
+    let Some(path) = rfd::FileDialog::new().set_title(t!("array_view.import_array")).pick_file() else {
         return;
     };
     match std::fs::read(&path) {
-        Err(e) => out.note = Some(format!("Could not read the file: {e}")),
+        Err(e) => out.note = Some(t!("common.could_not_read_the_file", e = e)),
         Ok(b) if b.len() % E::WIDTH != 0 => {
-            out.note = Some(format!(
-                "The file is {} bytes, not a whole number of {}-byte values",
-                b.len(),
-                E::WIDTH
-            ));
+            out.note = Some(t!("common.the_file_is_bytes_not_a_whole_number_of", b = b.len(), width = E::WIDTH));
         }
         Ok(b) => {
             out.snapshot = true;
             out.changed = true;
             *values = b.chunks_exact(E::WIDTH).map(E::from_be).collect();
-            out.note = Some(format!("Imported {} values into {}", values.len(), p.name));
+            out.note = Some(t!("array_view.imported_values_into", values = values.len(), name = p.name));
             st.page = 0;
             st.to = None;
             st.new_len = None;
@@ -1364,7 +1348,7 @@ fn import<E: Elem>(p: &Panel, values: &mut Vec<E>, st: &mut State, out: &mut Out
 fn export<E: Elem>(p: &Panel, values: &[E], out: &mut Outcome) {
     let name = if p.name.is_empty() { "array" } else { p.name };
     let Some(path) = rfd::FileDialog::new()
-        .set_title("Export array")
+        .set_title(t!("array_view.export_array"))
         .set_file_name(format!("{name}.bin"))
         .save_file()
     else {
@@ -1375,8 +1359,8 @@ fn export<E: Elem>(p: &Panel, values: &[E], out: &mut Outcome) {
         v.push_be(&mut bytes);
     }
     out.note = Some(match std::fs::write(&path, &bytes) {
-        Ok(()) => format!("Exported {} values", values.len()),
-        Err(e) => format!("Could not write the file: {e}"),
+        Ok(()) => t!("array_view.exported_values", values = values.len()),
+        Err(e) => t!("common.could_not_write_the_file", e = e),
     });
 }
 
@@ -1394,16 +1378,14 @@ fn text_window<E: Elem>(
     p.typing.set(true);
     let (from, to) = range(st, values.len());
     let (mut open, mut apply, mut cancel) = (true, false, false);
-    egui::Window::new(format!("{} as text", p.name))
+    egui::Window::new(t!("array_view.as_text", name = p.name))
         .id(egui::Id::new(("array-text", p.key)))
         .open(&mut open)
         .default_width(560.0)
         .collapsible(false)
         .show(ui.ctx(), |ui| {
             ui.label(
-                egui::RichText::new(format!(
-                    "Values {from} to {to}. Numbers separated by spaces, commas or new lines; 0x for hex."
-                ))
+                egui::RichText::new(t!("array_view.values_to_numbers_separated_by_spaces", from = from, to = to))
                 .color(theme::text_muted()),
             );
             egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
@@ -1416,9 +1398,9 @@ fn text_window<E: Elem>(
             });
             ui.horizontal(|ui| {
                 apply = ui
-                    .add_enabled(!p.read_only, egui::Button::new("Apply"))
+                    .add_enabled(!p.read_only, egui::Button::new(t!("common.apply")))
                     .clicked();
-                cancel = ui.button("Cancel").clicked();
+                cancel = ui.button(t!("common.cancel")).clicked();
             });
         });
     if apply {
@@ -1428,7 +1410,7 @@ fn text_window<E: Elem>(
                 out.changed = true;
                 let n = new.len();
                 values.splice(from..to, new);
-                out.note = Some(format!("{n} values written"));
+                out.note = Some(t!("array_view.values_written", n = n));
                 st.to = None;
                 st.new_len = None;
                 return;

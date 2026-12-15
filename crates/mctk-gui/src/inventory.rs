@@ -64,9 +64,18 @@ pub enum Edit {
 #[derive(Default)]
 pub struct State {
     pub selected: Option<i8>,
+    /// Drawn inside another screen: no bar of its own across the top.
+    pub bare: bool,
     dragging: Option<i8>,
     pending_count: Option<i64>,
     pending_damage: Option<i64>,
+}
+
+impl State {
+    /// A screen drawn inside another one.
+    pub fn bare() -> State {
+        State { bare: true, ..Default::default() }
+    }
 }
 
 pub(crate) const SLOT: f32 = 44.0;
@@ -174,13 +183,13 @@ impl Kind {
 
     pub fn title(self) -> &'static str {
         match self {
-            Kind::Player => "Inventory",
-            Kind::Ender => "Ender Chest",
-            Kind::Chest => "Chest",
-            Kind::DoubleChest => "Large Chest",
-            Kind::Hopper => "Hopper",
-            Kind::Dispenser => "Dispenser",
-            Kind::Furnace => "Furnace",
+            Kind::Player => t!("common.inventory"),
+            Kind::Ender => t!("inventory.ender_chest"),
+            Kind::Chest => t!("common.chest"),
+            Kind::DoubleChest => t!("common.large_chest"),
+            Kind::Hopper => t!("inventory.hopper"),
+            Kind::Dispenser => t!("inventory.dispenser"),
+            Kind::Furnace => t!("common.furnace"),
         }
     }
 
@@ -271,13 +280,13 @@ fn empty_picture(slot: i8) -> Option<&'static str> {
 
 fn slot_name(slot: i8) -> String {
     match slot {
-        103 => "Head".into(),
-        102 => "Chest".into(),
-        101 => "Legs".into(),
-        100 => "Feet".into(),
-        -106 => "Offhand".into(),
-        0..=8 => format!("Hotbar {}", slot + 1),
-        s => format!("Slot {s}"),
+        103 => t!("common.head").into(),
+        102 => t!("common.chest").into(),
+        101 => t!("common.legs").into(),
+        100 => t!("common.feet").into(),
+        -106 => t!("inventory.offhand").into(),
+        0..=8 => t!("inventory.hotbar", value = slot + 1),
+        s => t!("inventory.slot", s = s),
     }
 }
 
@@ -318,6 +327,12 @@ pub(crate) fn paint_stack(p: &egui::Painter, r: Rect, s: &SlotInfo) {
     }
 }
 
+/// How tall the screen needs to be to fit `width` without its own bar.
+pub(crate) fn height_for(kind: Kind, width: f32) -> f32 {
+    let k = ((width - 16.0) / PANEL).clamp(0.4, 1.0);
+    24.0 + 116.0 + (kind.body() + 4.0) * (k * 20.0).floor() / 20.0
+}
+
 /// Draws the screen as a window. Gives what the user asked for and whether it is still open.
 pub fn show(
     ui: &mut Ui,
@@ -334,7 +349,8 @@ pub fn show(
     {
         {
             // The bar across the top, as the hex editor has: its name, and the way back.
-            let bar = Rect::from_min_size(full.min, vec2(full.width(), 40.0));
+            let bar = Rect::from_min_size(full.min, vec2(full.width(), if state.bare { 0.0 } else { 40.0 }));
+            if !state.bare {
             ui.painter().rect_filled(bar, 0.0, crate::theme::bg());
             ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], egui::Stroke::new(1.0_f32, crate::theme::border()));
             ui.painter().text(bar.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, title, crate::theme::bold(15.0), ink());
@@ -343,8 +359,9 @@ pub fn show(
                     .max_rect(bar.shrink2(vec2(8.0, 5.0)))
                     .layout(egui::Layout::right_to_left(egui::Align::Center)),
             );
-            if crate::widgets::square_icon_button(&mut right, Icon::Close, "Back to the tags").clicked() {
+            if crate::widgets::square_icon_button(&mut right, Icon::Close, t!("common.back_to_the_tags")).clicked() {
                 open = false;
+            }
             }
             // The screen itself, in the middle of what is left.
             // The screen shrinks to fit a short window instead of scrolling.
@@ -431,9 +448,9 @@ pub fn show(
                                     let ink = if enchanted { Color32::from_rgb(0xCF, 0xA8, 0xFF) } else { crate::theme::text() };
                                     label(ui, item_picker::display_name(&s.id), ink, 14.0);
                                     label(ui, format!("{}  |  {}", s.number.map_or(s.id.clone(), |n| n.to_string()), slot_name(slot)), crate::theme::text_muted(), 12.0);
-                                    let mut line = format!("Count {}", s.count);
+                                    let mut line = t!("inventory.count", count = s.count);
                                     if let (Some(d), Some(max)) = (s.damage, s.durability) {
-                                        line.push_str(&format!("   Durability {} / {}", max - d, max));
+                                        line.push_str(&t!("inventory.durability", d = max - d, max = max));
                                     }
                                     label(ui, line, crate::theme::text_muted(), 12.0);
                                     for (id, level) in &s.enchants {
@@ -456,7 +473,7 @@ pub fn show(
                 ctx_menu::context(ui, &resp, |ui, cx| match stack {
                     None => {
                         // The item, and how many at the top of the list.
-                        let picked = ctx_menu::submenu_wide(ui, cx, Icon::Plus, "Add Item", item_picker::WIDTH, item_picker::HEIGHT + 30.0, |ui| {
+                        let picked = ctx_menu::submenu_wide(ui, cx, Icon::Plus, t!("common.add_item"), item_picker::WIDTH, item_picker::HEIGHT + 30.0, |ui| {
                             item_picker::show_counted(ui, "", numeric, 1, if numeric { 127 } else { 99 })
                         });
                         if let Some((Some(id), count)) = picked {
@@ -464,7 +481,7 @@ pub fn show(
                         }
                         // What was copied in a tree, when that is an item.
                         let copied = crate::nbt_view::clipboard_stack();
-                        if ctx_menu::item(ui, Icon::Paste, "Paste Item", "", copied.is_some()) {
+                        if ctx_menu::item(ui, Icon::Paste, t!("inventory.paste_item"), "", copied.is_some()) {
                             if let Some(stack) = copied {
                                 edits.push(Edit::Paste { slot, stack });
                             }
@@ -473,7 +490,7 @@ pub fn show(
                     Some(s) => {
                         ctx_menu::widen(ui, 232.0);
                         // The item, and how many at the top of the list (the count on its own too).
-                        let picked = ctx_menu::submenu_wide(ui, cx, Icon::Refresh, "Change Item", item_picker::WIDTH, item_picker::HEIGHT + 30.0, |ui| {
+                        let picked = ctx_menu::submenu_wide(ui, cx, Icon::Refresh, t!("common.change_item"), item_picker::WIDTH, item_picker::HEIGHT + 30.0, |ui| {
                             item_picker::show_counted(ui, &s.id, numeric, s.count, s.max_count)
                         });
                         if let Some((id, count)) = picked {
@@ -486,7 +503,7 @@ pub fn show(
                         }
                         if let (Some(damage), Some(max)) = (s.damage, s.durability) {
                             let mut left = state.pending_damage.map_or((max - damage).max(0), |d| (max - d).max(0));
-                            let (changed, done) = ctx_menu::number_row(ui, Icon::Rename, "Durability", &mut left, (max - 32767)..=(max + 32767), &format!(" / {max}"));
+                            let (changed, done) = ctx_menu::number_row(ui, Icon::Rename, t!("inventory.durability_2"), &mut left, (max - 32767)..=(max + 32767), &format!(" / {max}"));
                             if changed {
                                 state.pending_damage = Some(max - left);
                             }
@@ -504,12 +521,12 @@ pub fn show(
                         }
                         ctx_menu::separator(ui);
                         let copied = crate::nbt_view::clipboard_stack();
-                        if ctx_menu::item(ui, Icon::Paste, "Paste Item", "replaces this one", copied.is_some()) {
+                        if ctx_menu::item(ui, Icon::Paste, t!("inventory.paste_item"), t!("inventory.replaces_this_one"), copied.is_some()) {
                             if let Some(stack) = copied {
                                 edits.push(Edit::Paste { slot, stack });
                             }
                         }
-                        if ctx_menu::item(ui, Icon::Trash, "Remove", "", true) {
+                        if ctx_menu::item(ui, Icon::Trash, t!("common.remove"), "", true) {
                             edits.push(Edit::Delete(s.index));
                         }
                     }
@@ -555,9 +572,9 @@ pub fn show(
                     paint_slot(ui.painter(), pic);
                     paint_stack(ui.painter(), pic, &SlotInfo { count: 1, damage: None, ..s.clone() });
                     let id = s.number.map_or(s.id.clone(), |n| n.to_string());
-                    let mut line = format!("Count {}", s.count);
+                    let mut line = t!("inventory.count", count = s.count);
                     if let (Some(d), Some(max)) = (s.damage, s.durability) {
-                        line.push_str(&format!("   Durability {} / {}", (max - d).max(0), max));
+                        line.push_str(&t!("inventory.durability_3", value = (max - d).max(0), max = max));
                     }
                     let p = ui.painter();
                     p.text(card.left_top() + vec2(64.0, 12.0), Align2::LEFT_TOP, item_picker::display_name(&s.id), crate::theme::bold(14.0), ink());
@@ -574,7 +591,7 @@ pub fn show(
                     ui.painter().text(
                         card.left_center() + vec2(14.0, 0.0),
                         Align2::LEFT_CENTER,
-                        "Click a slot. Drag a stack to move or swap it; right-click for more.",
+                        t!("inventory.click_a_slot_drag_a_stack_to_move_or_swap"),
                         crate::theme::regular(12.0),
                         crate::theme::text_muted(),
                     );

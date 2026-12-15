@@ -45,9 +45,33 @@ pub struct ConsoleSave {
 }
 
 impl ConsoleSave {
-    /// Opens a PS3 save folder, a PS3 `GAMEDATA` file, or an Xbox 360 `savegame.dat`.
+    /// Opens a PS3 save folder, a PS3 `GAMEDATA` file, an Xbox 360 `savegame.dat`, or the package (`.bin`)
+    /// holding one, whose `savegame.dat` is unpacked to the temporary folder first (see
+    /// [`crate::stfs::extract_savegame`]): writing the save changes that copy, not the package.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
+        if is_package_file(path) {
+            return Self::read(&crate::stfs::extract_savegame(path)?);
+        }
+        Self::read(path)
+    }
+
+    /// Like [`open`](Self::open), but writes nothing: a package is read in memory.
+    pub fn peek(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref();
+        if is_package_file(path) {
+            let data = crate::stfs::package_file(&std::fs::read(path)?, "savegame.dat")?;
+            return Ok(ConsoleSave {
+                platform: Platform::Xbox360,
+                archive: SaveArchive::parse(&decompress_xbox360(&data)?)?,
+                source: path.to_path_buf(),
+                gamedata_compressed: false,
+            });
+        }
+        Self::read(path)
+    }
+
+    fn read(path: &Path) -> Result<Self, Error> {
         let file = if path.is_dir() {
             path.join("GAMEDATA")
         } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ext")) {
@@ -103,6 +127,12 @@ impl ConsoleSave {
             Platform::WiiU => compress_wiiu(&archive)?,
         })
     }
+}
+
+/// Whether the file is an Xbox 360 content package.
+fn is_package_file(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic)).is_ok() && crate::stfs::is_package(&magic)
 }
 
 fn adler32(data: &[u8]) -> u32 {

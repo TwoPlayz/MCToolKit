@@ -210,13 +210,14 @@ pub fn item_icon(p: &Painter, r: Rect, id: &str, tint: Color32) -> bool {
         let mut drawn = false;
         for (k, layer) in layers.iter().enumerate() {
             if let Some(f) = pack_texture(layer) {
-                // Dyed layers (leather, potions) as the plain undyed color the game shows.
+                // Dyed layers (leather, potions) as the plain undyed color the game shows. Leather
+                // armor's first layer is the leather; the one over it is the stitching, never dyed.
                 // A potion's liquid layer (its "overlay": the first layer, under the glass; a tipped
                 // arrow's "head") is the color of water in a bottle; leather and the like undyed brown.
                 let is_potion = id.contains("potion") || id.ends_with("tipped_arrow");
                 let color = if is_potion {
                     if layer.contains("overlay") || layer.contains("head") { Color32::from_rgb(0x38, 0x5D, 0xC6) } else { tint }
-                } else if k > 0 && layer_tinted(id, k) {
+                } else if layer_tinted(id, k) {
                     Color32::from_rgb(0xA0, 0x65, 0x40)
                 } else {
                     tint
@@ -315,7 +316,10 @@ type IconQuad = ([[f32; 3]; 4], [[f32; 2]; 4], Arc<str>, [f32; 3]);
 /// Whether an item's layer `k` takes a dye color (left at a plain one here).
 fn layer_tinted(id: &str, k: usize) -> bool {
     let n = id.trim_start_matches("minecraft:");
-    k == 1 && (n.starts_with("leather_") || n.contains("potion") || n == "tipped_arrow" || n.ends_with("firework_star"))
+    if n.starts_with("leather_") {
+        return k == 0;
+    }
+    k == 1 && (n.contains("potion") || n == "tipped_arrow" || n.ends_with("firework_star"))
 }
 
 /// A picture of the pack as pixels (for drawing icons), read once.
@@ -348,10 +352,24 @@ pub(crate) fn render_quads(quads: &[crate::entities::EQuad], px: usize) -> Optio
     render_icon_sized(&q, true, px)
 }
 
+/// Faces seen straight on at a fixed size (a block is about 5/8 of `px`), so a thing being
+/// turned keeps its size.
+pub(crate) fn render_fixed(quads: &[crate::entities::EQuad], px: usize) -> Option<egui::ColorImage> {
+    let q: Vec<IconQuad> = quads.iter().map(|q| (q.pos, q.uv, q.tex.clone(), q.tint)).collect();
+    render_view(&q, false, px, (0.0, 0.0))
+}
+
 fn render_icon_sized(quads: &[IconQuad], fit: bool, icon: usize) -> Option<egui::ColorImage> {
+    render_view(quads, fit, icon, (225.0, 30.0))
+}
+
+/// `quads` seen from `angle` (turned about the upright, then tipped), in degrees.
+fn render_view(quads: &[IconQuad], fit: bool, icon: usize, angle: (f32, f32)) -> Option<egui::ColorImage> {
     let n = icon * 2;
-    let (sy, cy) = (225f32.to_radians().sin(), 225f32.to_radians().cos());
-    let (sx, cx) = (30f32.to_radians().sin(), 30f32.to_radians().cos());
+    let (sy, cy) = angle.0.to_radians().sin_cos();
+    let (sx, cx) = angle.1.to_radians().sin_cos();
+    // Straight on, the face in front is the lit one.
+    let straight = angle == (0.0, 0.0);
     // Into the view: about y, then x; x right, y up, z towards the viewer.
     let view = |q: [f32; 3]| {
         let (x, y, z) = (q[0] - 0.5, q[1] - 0.5, q[2] - 0.5);
@@ -396,7 +414,15 @@ fn render_icon_sized(quads: &[IconQuad], fit: bool, icon: usize) -> Option<egui:
             let l = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt().max(1e-6);
             [m[0] / l, m[1] / l, m[2] / l]
         };
-        let light = if normal[1].abs() > 0.7 { 1.0 } else if normal[0] < 0.0 { 0.8 } else { 0.6 };
+        let light = if straight {
+            0.6 + 0.4 * normal[2].abs()
+        } else if normal[1].abs() > 0.7 {
+            1.0
+        } else if normal[0] < 0.0 {
+            0.8
+        } else {
+            0.6
+        };
         let screen = v.map(|p| [c[0] + p[0] * s, c[1] - p[1] * s, p[2]]);
         for tri in [[0, 1, 2], [0, 2, 3]] {
             let [p0, p1, p2] = tri.map(|i| screen[i]);
@@ -552,7 +578,7 @@ fn find_item_texture(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// A file at MCToolKit's own resource pack's root, such as `pack.png`.
+/// A file at MCToolKit's own resource pack's root, or deeper by its path in a resource pack.
 pub fn pack_file(name: &str) -> Option<PathBuf> {
     let p = crate::assets::root()?.join(name);
     p.is_file().then_some(p).or_else(|| crate::assets::fetch(name))

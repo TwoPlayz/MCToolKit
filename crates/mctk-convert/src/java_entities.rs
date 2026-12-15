@@ -9,7 +9,7 @@ use mctk_nbt::{Compound, List, Tag, TagType};
 use mctk_registry::Registry;
 
 use crate::java_items::{
-    DYES, Notes, attribute_down, attribute_up, effect_down, effect_up, id_to_uuid, item_down,
+    DYES, Notes, attribute_down, attribute_of, effect_down, effect_up, id_to_uuid, item_down,
     item_up, s, uuid_to_id,
 };
 use crate::java_era::era_up_item;
@@ -473,9 +473,10 @@ fn entity_up(e: &mut Compound, id: &str, items: bool, notes: &mut Notes) {
         let attrs = l
             .iter()
             .filter_map(Tag::as_compound)
-            .map(|a| {
+            .filter_map(|a| Some((attribute_of(a)?, a)))
+            .map(|(name, a)| {
                 let mut o = Compound::new();
-                o.insert("id".into(), Tag::String(attribute_up(a.get("Name").and_then(Tag::as_str).unwrap_or(""))));
+                o.insert("id".into(), Tag::String(name));
                 o.insert("base".into(), Tag::Double(a.get("Base").and_then(Tag::as_f64).unwrap_or(0.0)));
                 if let Some(Tag::List(mods)) = a.get("Modifiers") {
                     let mods = mods
