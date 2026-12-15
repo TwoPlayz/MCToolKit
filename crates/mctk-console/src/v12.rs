@@ -57,6 +57,11 @@ pub const IN_WATER_KEY: &str = "MctkInWater";
 /// is written as it is (with its liquid layer when it has bit 15 set).
 pub const EXTENDED_KEY: &str = "MctkExtended";
 
+/// Optional `Level` key [`ChunkV12::to_level_tree`] adds: an `IntArray` of (tree index, value) pairs for the
+/// blocks the one-byte tree cannot hold (ids above 255, and blocks in water, bit 15 set), with the value as
+/// the file has it. For the viewer; writing a tree back ignores it.
+pub const VIEW_KEY: &str = "MctkView";
+
 /// What a cell becomes in the one-byte-id `Level` tree: its own block if the id is 1..=255; a block in
 /// water keeps the block (the water cannot be kept as well: the tree has one layer); otherwise its
 /// liquid layer if that fits (an unmapped extended id is underwater, so this keeps the water); otherwise
@@ -293,7 +298,26 @@ impl ChunkV12 {
             }
         }
         let signed = |v: Vec<u8>| Tag::ByteArray(v.into_iter().map(|b| b as i8).collect());
+        // What the tree cannot hold, for a reader that wants it (the viewer): (tree index, value) pairs of the
+        // blocks that have an id above 255 or sit in water. The writer ignores this key.
+        let mut view = Vec::new();
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 0..256 {
+                    let c = cell(x, y, z);
+                    let b = self.blocks[c];
+                    let base = b & !IN_WATER;
+                    if base != 0 && (base >> 4 > 255 || base >> 4 == 257 || b & IN_WATER != 0) {
+                        view.push(console_block_index(x, y, z) as i32);
+                        view.push(i32::from(b));
+                    }
+                }
+            }
+        }
         let mut level = Compound::new();
+        if !view.is_empty() {
+            level.insert(VIEW_KEY.into(), Tag::IntArray(view));
+        }
         level.insert("xPos".into(), Tag::Int(self.x));
         level.insert("zPos".into(), Tag::Int(self.z));
         level.insert("LastUpdate".into(), Tag::Long(self.last_update));

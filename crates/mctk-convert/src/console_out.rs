@@ -1930,6 +1930,58 @@ fn extended_family(name: &str, state: &BlockState) -> Option<u16> {
     Some(if wet { value | 0x8000 } else { value })
 }
 
+/// The Java block a value the console games hold under an id above 255 stands for: the inverse of
+/// [`extended_value`] (found by running it over every state of the blocks it knows). A value with bit 15 set
+/// (the block sits in water) gives the block waterlogged when it can be. `None` for a value it does not know.
+pub(crate) fn state_from_extended(value: u16, reg: &Registry) -> Option<BlockState> {
+    static TABLE: std::sync::OnceLock<HashMap<u16, BlockState>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut map: HashMap<u16, BlockState> = HashMap::new();
+        // The plant before the head: both are 0x9020, and the plant is the plain one.
+        let mut names: Vec<&String> = reg.blocks.keys().collect();
+        names.sort_by_key(|n| (n.as_str() != "minecraft:kelp_plant", n.as_str().to_string()));
+        for name in names {
+            let def = &reg.blocks[name];
+            let mut base = BlockState::new(name.clone());
+            for (k, v) in &def.defaults {
+                base.properties.insert(k.clone(), v.clone());
+            }
+            if extended_value(&base).is_none() {
+                continue;
+            }
+            // every combination of the block's properties (the few that matter come out the same value)
+            let mut states = vec![base];
+            for (k, values) in &def.properties {
+                states = states
+                    .iter()
+                    .flat_map(|s| {
+                        values.iter().map(move |v| {
+                            let mut n = s.clone();
+                            n.properties.insert(k.clone(), v.clone());
+                            n
+                        })
+                    })
+                    .collect();
+                if states.len() > 4096 {
+                    break;
+                }
+            }
+            for s in states {
+                if let Some(v) = extended_value(&s) {
+                    map.entry(v).or_insert(s);
+                }
+            }
+        }
+        map
+    });
+    let wet = value & 0x8000 != 0;
+    let mut state = table.get(&value).or_else(|| table.get(&(value & 0x7FFF)))?.clone();
+    if wet && reg.blocks.get(&state.name).is_some_and(|d| d.properties.contains_key("waterlogged")) {
+        state.properties.insert("waterlogged".into(), "true".into());
+    }
+    Some(state)
+}
+
 fn region_name(dim: i32, rx: i32, rz: i32) -> String {
     match dim {
         -1 => format!("DIM-1r.{rx}.{rz}.mcr"),
@@ -2419,6 +2471,23 @@ mod tests {
         assert_eq!(t.console_block(&magma), None, "the legacy format keeps to the ids every game build has");
         let white_concrete = BlockState::new("minecraft:white_concrete");
         assert_eq!(t.console_block_in(&white_concrete, true), Some((251, 0)));
+    }
+
+    #[test]
+    fn console_values_above_255_read_back_as_java_blocks() {
+        let reg = mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0]).unwrap();
+        let name = |v: u16| state_from_extended(v, &reg).map(|s| s.name);
+        assert_eq!(name(0x90E0).as_deref(), Some("minecraft:seagrass"));
+        assert_eq!(name(0x90E1).as_deref(), Some("minecraft:tall_seagrass"));
+        assert_eq!(name(0x9020).as_deref(), Some("minecraft:kelp_plant"));
+        assert_eq!(name(0x9023).as_deref(), Some("minecraft:kelp"));
+        assert_eq!(name(0x1110).as_deref(), Some("minecraft:blue_ice"));
+        assert_eq!(name(0x1030).as_deref(), Some("minecraft:tube_coral_block"));
+        assert_eq!(name(0x1010).as_deref(), Some("minecraft:pumpkin"));
+        // a trapdoor in water comes back waterlogged
+        let wet = state_from_extended(0x9121, &reg).unwrap();
+        assert_eq!((wet.name.as_str(), wet.properties.get("waterlogged").map(String::as_str)), ("minecraft:spruce_trapdoor", Some("true")));
+        assert!(state_from_extended(0x0000, &reg).is_none());
     }
 
     #[test]

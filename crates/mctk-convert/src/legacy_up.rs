@@ -1037,6 +1037,12 @@ pub(crate) fn chunk(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Registry, n
         Some(Tag::ByteArray(b)) if b.len() == 256 => b.iter().map(|&v| v as u8).collect(),
         _ => vec![1; 256],
     };
+    // The blocks a Version 12 chunk holds that the one-byte tree could not: ids above 255 (seagrass, kelp,
+    // corals...) and blocks in water.
+    let view: HashMap<usize, u16> = match level.get(mctk_console::V12_VIEW_KEY) {
+        Some(Tag::IntArray(p)) => p.chunks_exact(2).map(|p| (p[0] as usize, p[1] as u16)).collect(),
+        _ => HashMap::new(),
+    };
     let mut sections = Vec::new();
     for sy in 0..height / 16 {
         let mut palette: IndexMap<BlockState, u16> = IndexMap::new();
@@ -1069,6 +1075,17 @@ pub(crate) fn chunk(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Registry, n
                         }
                     }
                     let _ = d;
+                    if let Some(&value) = view.get(&mctk_console::console_block_index(x, sy * 16 + y, z)) {
+                        let wet = value & mctk_console::V12_IN_WATER != 0;
+                        if (value & !mctk_console::V12_IN_WATER) >> 4 <= 255 && (value >> 4) != 257 {
+                            // an ordinary block that sits in water: the block, waterlogged
+                            if wet && id != 0 && reg.blocks.get(&st.name).is_some_and(|b| b.properties.contains_key("waterlogged")) {
+                                st.properties.insert("waterlogged".into(), "true".into());
+                            }
+                        } else if let Some(s) = crate::console_out::state_from_extended(value, reg) {
+                            st = s;
+                        }
+                    }
                     let st = crate::java_java::finalize_state(reg, PaletteStyle::IdString, st);
                     let next = palette.len() as u16;
                     indices.push(*palette.entry(st).or_insert(next));
