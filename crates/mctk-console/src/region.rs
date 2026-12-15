@@ -55,10 +55,11 @@ pub struct RawConsoleChunk {
     pub decompressed_len: u32,
     pub payload: Vec<u8>,
     pub timestamp: u32,
-    /// Record flag bit 30: the chunk is in the Version 12 layout (it starts with `u16 BE 12`, not an NBT
-    /// compound). Measured on a genuine Wii U save, which mixes 1,770 unflagged NBT chunks with 599
-    /// flagged Version 12 ones, and on a converter's saves, where every chunk is flagged. Kept as read so
-    /// a rewritten region keeps it.
+    /// Record flag bit 30, set on some chunks in the Version 12 layout (it starts with `u16 BE 12`, not an
+    /// NBT compound). It is not a reliable marker: one PS3 save flags every Version 12 chunk, another flags
+    /// 493 of 2,922 and stores the rest unflagged (a Tutorial world the current Wii U game made in Cemu
+    /// flags 493 of 3,024), and the older Wii U and Xbox 360 saves checked hold only unflagged NBT chunks. The layout is read from the decompressed bytes. Kept as read so a rewritten
+    /// region keeps it.
     pub v12_layout: bool,
 }
 

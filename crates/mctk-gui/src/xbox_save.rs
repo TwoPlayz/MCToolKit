@@ -163,12 +163,13 @@ impl XboxDialog {
                         if let Some(name) = &self.imported {
                             ui.label(RichText::new(t!("xbox_save.imported_from", name = name)).size(12.5).color(theme::text_muted()));
                         }
-                        let signing = if mctk_console::keyvault::exists() {
-                            t!("xbox_save.signed_with_the_built_in_keyvault")
-                        } else {
-                            t!("xbox_save.no_keyvault_available_the_bin_is_left")
-                        };
-                        ui.label(RichText::new(signing).size(12.5).color(theme::text_muted()));
+                        if !mctk_console::keyvault::exists() {
+                            ui.label(
+                                RichText::new(t!("xbox_save.no_keyvault_available_the_bin_is_left"))
+                                    .size(12.5)
+                                    .color(theme::text_muted()),
+                            );
+                        }
                     }
                     if let Some(note) = note {
                         ui.label(RichText::new(note).size(12.5).color(theme::text_muted()));

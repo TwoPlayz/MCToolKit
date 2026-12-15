@@ -16,8 +16,9 @@
 //! `loc_size: u32`, the pack's language file (see `loc`), an 11 byte inner header and then the
 //! body above. The tree keeps that language file in `Words`.
 //!
-//! Only the PS3 wrapping has been checked against real files. What the game computes the `crc`
-//! over is not known (it is not a CRC-32 of any part of the file), so a file keeps its own.
+//! The PS3, Xbox 360 and Wii U wrappings of a world's file, and the shipped `GameRules.grf` files, were
+//! checked against real files. The `crc` is zero in every one of them, so a new file writes zero and a file
+//! that carried a value keeps it.
 
 use std::io::{Read, Write};
 
@@ -500,24 +501,18 @@ pub fn grf_write(packing: GrfPacking, root: &NamedTag) -> Result<Vec<u8>, Error>
     let mut out = vec![0, 1, packing.level];
     out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(&packing.reserved);
-    let crc = if packing.level == 0 {
+    if packing.level == 0 {
         out.extend_from_slice(&body);
-        packing.crc
     } else {
         let raw = if packing.level >= 2 { rle_encode(&body) } else { body.clone() };
         let payload = compress(packing.codec, packing.sized, &raw)?;
         out.extend_from_slice(&(body.len() as u32).to_be_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         out.extend_from_slice(&payload);
-        if packing.crc != 0 {
-            packing.crc
-        } else {
-            let mut crc = flate2::Crc::new();
-            crc.update(&payload);
-            crc.sum()
-        }
-    };
-    out[3..7].copy_from_slice(&crc.to_be_bytes());
+    }
+    // Genuine files keep zero here (every shipped GameRules.grf and the one in each saved world checked); a
+    // file that carried a value keeps it.
+    out[3..7].copy_from_slice(&packing.crc.to_be_bytes());
     Ok(out)
 }
 
