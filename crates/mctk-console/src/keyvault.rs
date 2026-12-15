@@ -1,6 +1,6 @@
-//! Xbox 360 keyvault, built into the program from `KV.bin` (in this folder).
+//! Xbox 360 keyvault, built into the program from `kv.bin` (in this folder).
 
-static KV: &[u8] = include_bytes!("KV.bin");
+static KV: &[u8] = include_bytes!("kv.bin");
 
 pub fn exists() -> bool {
     true
