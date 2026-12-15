@@ -5,6 +5,8 @@
 // Tuples of a few fields and UI helpers with many parameters read better here than a type alias or a parameter struct for each.
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
+#[macro_use]
+mod i18n;
 mod array_view;
 mod atlas;
 mod cleanup;
@@ -42,6 +44,7 @@ mod jobs;
 mod keys;
 mod map_view;
 mod mapping_update;
+mod mcp;
 mod nbt_view;
 mod pruner;
 mod ps3_save;
@@ -108,6 +111,8 @@ struct App {
     /// Asking whether to save before closing; and the answer was to close (no asking again).
     confirm_quit: bool,
     quitting: bool,
+    /// The AI server's way into this window (see `mcp::live`).
+    ai: mcp::live::Live,
 }
 
 impl App {
@@ -148,7 +153,7 @@ impl App {
             _ => None,
         };
         let update_check = (settings.check_updates && developing)
-            .then(|| jobs::Job::spawn("Update check", &cc.egui_ctx, update::check));
+            .then(|| jobs::Job::spawn(t!("common.update_check"), &cc.egui_ctx, update::check));
         let mut app = App {
             page,
             update_check,
@@ -158,23 +163,24 @@ impl App {
             editor: Default::default(),
             picker: None,
             keys_sheet: false,
-            log: vec![format!("MCToolKit {} started", env!("CARGO_PKG_VERSION"))],
+            log: vec![t!("main.mctoolkit_started", value = env!("CARGO_PKG_VERSION"))],
             last_statuses: Default::default(),
             toasts: Default::default(),
             zoom: 0.0,
             confirm_quit: false,
             quitting: false,
+            ai: mcp::live::Live::new(settings::app_dir()),
         };
         // It closed by crashing last time: say so, and where the details are.
         if std::env::args().any(|a| a == "--updated") {
-            let text = format!("MCToolKit was updated to version {}", env!("CARGO_PKG_VERSION"));
+            let text = t!("main.mctoolkit_was_updated_to_version", value = env!("CARGO_PKG_VERSION"));
             app.log.push(text.clone());
             app.toasts.push(&cc.egui_ctx, text);
         }
         let (log, pending) = crash_files();
         if pending.exists() {
             let _ = std::fs::remove_file(&pending);
-            let text = format!("MCToolKit closed unexpectedly last time. What happened is in {}", log.display());
+            let text = t!("main.mctoolkit_closed_unexpectedly_last_time", log = log.display());
             app.log.push(text.clone());
             app.toasts.push(&cc.egui_ctx, text);
         }
@@ -221,8 +227,8 @@ impl App {
             (edition.subject(&name), p.clone())
         });
         let tools: [(Purpose, &'static str, Vec<(String, std::path::PathBuf)>); 2] = [
-            (Purpose::Editor, "NBT editor", self.editor.open_worlds()),
-            (Purpose::Converter, "converter", converter.collect()),
+            (Purpose::Editor, t!("main.nbt_editor"), self.editor.open_worlds()),
+            (Purpose::Converter, t!("main.converter"), converter.collect()),
         ];
         tools
             .into_iter()
@@ -233,6 +239,44 @@ impl App {
                     .find(|(_, open)| editor::same_path(open, path))
                     .map(|(name, _)| (name, tool))
             })
+    }
+
+    /// Does what an AI connected over MCP has asked of this window, and says what it changed.
+    fn serve_ai(&mut self, ctx: &egui::Context) {
+        if let Some(e) = self.ai.keep(ctx, self.settings.mcp_live, &self.editor) {
+            let text = t!("main.ai_link_could_not_start", e = e);
+            self.log.push(text.clone());
+            self.toasts.push(ctx, text);
+        }
+        // (Not before the start-up screen is done with the block tables.)
+        if self.splash.is_some() {
+            return;
+        }
+        let converter = &self.converter;
+        let shown = self.ai.run(&mut self.editor, &mut self.settings, |editor, settings, path, edition| {
+            if converter.input.iter().any(|(p, _)| editor::same_path(p, &path)) {
+                return Err("the app's Converter page has this world; close it there first".into());
+            }
+            editor.open_world(&path, mcp::edition_named(edition)?, settings);
+            Ok(())
+        });
+        for what in shown {
+            let text = match what {
+                mcp::live::Shown::Opened => {
+                    self.page = Some(Page::Editor);
+                    self.picker = None;
+                    continue;
+                }
+                mcp::live::Shown::Changed(tool, world) => t!("main.ai_changed", tool = tool, world = world),
+                mcp::live::Shown::Saved(world) => t!("main.ai_saved", world = world),
+                mcp::live::Shown::Settings => {
+                    i18n::set_language(&self.settings.language);
+                    continue;
+                }
+            };
+            self.log.push(text.clone());
+            self.toasts.push(ctx, text);
+        }
     }
 
     fn open_picker(&mut self, ctx: &egui::Context, edition: UiEdition, purpose: Purpose) {
@@ -409,17 +453,17 @@ impl App {
         for (i, (icon, label, page, accent, _)) in [
             (
                 Icon::AppEditor,
-                "NBT Editor",
+                t!("common.nbt_editor"),
                 Page::Editor,
                 theme::EDITOR_ACCENT,
-                "View and edit the raw saved data of a Minecraft world in NBT format.",
+                t!("main.view_and_edit_the_raw_saved_data_of_a"),
             ),
             (
                 Icon::AppConverter,
-                "Converter",
+                t!("common.converter"),
                 Page::Converter,
                 theme::CONVERTER_ACCENT,
-                "Convert a Minecraft world to a different edition and/or version.",
+                t!("main.convert_a_minecraft_world_to_a_different"),
             ),
         ]
         .into_iter()
@@ -442,7 +486,7 @@ impl App {
             ui,
             bottom - 64.0,
             Icon::Gear,
-            "Settings",
+            t!("main.settings"),
             Page::Settings,
             theme::strong(),
             current,
@@ -463,7 +507,7 @@ impl App {
         ui.painter().text(
             c - vec2(0.0, 128.0),
             Align2::CENTER_CENTER,
-            "Select an App",
+            t!("main.select_an_app"),
             theme::regular(20.0),
             theme::strong(),
         );
@@ -472,17 +516,17 @@ impl App {
         for (i, (icon, label, page, accent, about)) in [
             (
                 Icon::AppEditor,
-                "NBT Editor",
+                t!("common.nbt_editor"),
                 Page::Editor,
                 theme::EDITOR_ACCENT,
-                "View and edit the raw saved data of a Minecraft world in NBT format.",
+                t!("main.view_and_edit_the_raw_saved_data_of_a"),
             ),
             (
                 Icon::AppConverter,
-                "Converter",
+                t!("common.converter"),
                 Page::Converter,
                 theme::CONVERTER_ACCENT,
-                "Convert a Minecraft world to a different edition and/or version.",
+                t!("main.convert_a_minecraft_world_to_a_different"),
             ),
         ]
         .into_iter()
@@ -563,14 +607,14 @@ impl App {
         let which = match names.as_slice() {
             [] => String::new(),
             [one] => one.clone(),
-            many => format!("{} worlds ({})", many.len(), many.join(", ")),
+            many => t!("main.worlds", many = many.len(), value = many.join(", ")),
         };
         let answer = editor::dialog(
             ctx,
             "confirm-quit",
-            "Save changes before closing?",
-            &[(format!("{which} has changes that are not saved."), false), ("Closing without saving loses them.".into(), true)],
-            &[(Some(Icon::Save), "Save"), (None, "Don't Save"), (None, "Cancel")],
+            t!("main.save_changes_before_closing"),
+            &[(t!("main.has_changes_that_are_not_saved", which = which), false), (t!("main.closing_without_saving_loses_them").into(), true)],
+            &[(Some(Icon::Save), t!("common.save")), (None, t!("common.dont_save")), (None, t!("common.cancel"))],
             true,
         );
         match answer {
@@ -579,7 +623,7 @@ impl App {
                 // (Worlds saved through a dialog are asked about one by one, after the others.)
                 for ws in self.editor.workspaces.iter_mut().filter(|w| w.dirty() && !w.asks_how_to_save()) {
                     if let Err(e) = ws.save() {
-                        failed = Some(format!("Could not save {}: {e}", ws.name));
+                        failed = Some(t!("common.could_not_save", name = ws.name, e = e));
                         break;
                     }
                 }
@@ -691,6 +735,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             self.confirm_quit = true;
         }
+        self.serve_ai(ctx);
         // Minimized: nothing to draw (and the window's place and size then are Windows' own,
         // far off screen and of no size, not to be remembered).
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
@@ -726,7 +771,7 @@ impl eframe::App for App {
                     // One that could not be installed here (not Windows, a folder that cannot be
                     // written to): said, with where to get it.
                     if let Some(u) = found {
-                        let text = format!("MCToolKit {} is available but could not be installed here. Download it from {}", u.version, u.url);
+                        let text = t!("main.mctoolkit_is_available_but_could_not_be", version = u.version, url = u.url);
                         self.log.push(text.clone());
                         self.toasts.push(ctx, text);
                     }
@@ -740,10 +785,10 @@ impl eframe::App for App {
             self.update_check = None;
             match r {
                 Ok(Some(u)) => {
-                    self.log.push(format!("MCToolKit {} is available: {}", u.version, u.url));
+                    self.log.push(t!("main.mctoolkit_is_available", version = u.version, url = u.url));
                 }
-                Ok(None) => self.log.push("MCToolKit is up to date".into()),
-                Err(e) => self.log.push(format!("Update check failed: {e}")),
+                Ok(None) => self.log.push(t!("common.mctoolkit_is_up_to_date").into()),
+                Err(e) => self.log.push(t!("common.update_check_failed", e = e)),
             }
         }
         // A finished conversion, prune or save blinks the taskbar button when the window is
@@ -849,11 +894,11 @@ impl eframe::App for App {
                         // The converter gives way: a conversion is a series of steps that can be
                         // started again, and the NBT editor and the pruner are for working on a
                         // world. (Not while it is being converted.)
-                        let converter_lets_go = tool == "converter" && purpose != Purpose::Converter && self.converter.reset();
+                        let converter_lets_go = tool == t!("main.converter") && purpose != Purpose::Converter && self.converter.reset();
                         let text = if converter_lets_go {
-                            format!("{name} was closed in the converter.")
+                            t!("main.was_closed_in_the_converter", name = name)
                         } else {
-                            format!("{name} is already open in the {tool}, so it was not opened again.")
+                            t!("main.is_already_open_in_the_so_it_was_not", name = name, tool = tool)
                         };
                         self.log.push(text.clone());
                         self.toasts.push(ctx, text);
@@ -861,7 +906,7 @@ impl eframe::App for App {
                             return;
                         }
                     }
-                    self.log.push(format!("Opening {}", path.display()));
+                    self.log.push(t!("main.opening", path = path.display()));
                     match purpose {
                         Purpose::Editor => self.editor.open_world(&path, edition, &self.settings),
                         Purpose::Converter => self.converter.set_input(path, edition),
@@ -966,9 +1011,31 @@ fn use_mappings(settings: &Settings) {
     }
 }
 
-fn main() -> eframe::Result<()> {
+fn main() -> std::process::ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    match args.next() {
+        // The AI server, on standard input and output: no window (see `mcp`).
+        Some(a) if a == "--mcp" => {
+            mcp::run(Settings::load());
+            return std::process::ExitCode::SUCCESS;
+        }
+        // The command line, as `mctk` takes it (the AI server runs it this way).
+        Some(a) if a == "--cli" => return mctk_cli::main_from(std::iter::once("mctk".into()).chain(args)),
+        _ => {}
+    }
+    match window() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn window() -> eframe::Result<()> {
     install_crash_log();
     let settings = Settings::load();
+    i18n::set_language(&settings.language);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MCToolKit")
         .with_icon(window_icon())

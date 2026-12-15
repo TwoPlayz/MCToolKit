@@ -215,16 +215,20 @@ fn number_box(ui: &mut Ui, rule: &mut Compound, key: &str, label: &str, range: s
 /// Which items count for a message: every type of the item, or only the ones carrying a tag (the
 /// number an `AddItem` rule puts on what it hands out, as the tutorial's goals do).
 fn collect_match(ui: &mut Ui, item: &mut Compound, row: usize) {
-    const ANY: &str = "Any type";
-    const TAGGED: &str = "Only with tag";
+    fn any_type() -> &'static str {
+    t!("grf_view.any_type")
+}
+    fn only_tagged() -> &'static str {
+    t!("grf_view.only_with_tag")
+}
     let was = get(item, "dataTag").is_some();
     let mut tagged = was;
     egui::ComboBox::from_id_salt(("grf-match", row))
         .width(110.0)
-        .selected_text(if tagged { TAGGED } else { ANY })
+        .selected_text(if tagged { only_tagged() } else { any_type() })
         .show_ui(ui, |ui| {
-            ui.selectable_value(&mut tagged, false, ANY).on_hover_text("Every type of this item counts");
-            ui.selectable_value(&mut tagged, true, TAGGED).on_hover_text("Only the item carrying this tag number counts");
+            ui.selectable_value(&mut tagged, false, any_type()).on_hover_text(t!("grf_view.every_type_of_this_item_counts"));
+            ui.selectable_value(&mut tagged, true, only_tagged()).on_hover_text(t!("grf_view.only_the_item_carrying_this_tag_number"));
         });
     if tagged != was {
         set(item, "dataTag", tagged.then(|| "1".to_string()));
@@ -233,7 +237,7 @@ fn collect_match(ui: &mut Ui, item: &mut Compound, row: usize) {
         }
     }
     if tagged {
-        number_box(ui, item, "dataTag", "tag", 0.0..=32767.0, 1.0);
+        number_box(ui, item, "dataTag", t!("grf_view.tag"), 0.0..=32767.0, 1.0);
     }
 }
 
@@ -293,9 +297,9 @@ pub fn show(ui: &mut Ui, root: &mut Tag, state: &mut State, title: &str) -> bool
 
     let bar = Rect::from_min_size(full.min, vec2(full.width(), 38.0));
     ui.painter().rect_filled(bar, 0.0, theme::deep());
-    ui.painter().text(bar.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, format!("GRF Editor \u{2014} {title}"), theme::bold(15.0), theme::strong());
+    ui.painter().text(bar.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, t!("grf_view.grf_editor", title = title), theme::bold(15.0), theme::strong());
     let cross = Rect::from_center_size(bar.right_center() - vec2(22.0, 0.0), Vec2::splat(28.0));
-    if crate::editor::close_button(ui, cross, ui.id().with("grf-close")).on_hover_text("Back to the tags").clicked() {
+    if crate::editor::close_button(ui, cross, ui.id().with("grf-close")).on_hover_text(t!("common.back_to_the_tags")).clicked() {
         open = false;
     }
 
@@ -303,7 +307,7 @@ pub fn show(ui: &mut Ui, root: &mut Tag, state: &mut State, title: &str) -> bool
     let nav = Rect::from_min_max(pos2(full.left(), bar.bottom()), pos2(full.left() + if narrow { 46.0 } else { 160.0 }, full.bottom()));
     ui.painter().rect_filled(nav, 0.0, theme::deep());
     let mut y = nav.top() + 6.0;
-    for (page, icon, label) in [(Page::World, Icon::ChunkGrid, "World"), (Page::Player, Icon::User, "Player Defaults"), (Page::Messages, Icon::File, "Messages"), (Page::Advanced, Icon::Level, "Advanced")] {
+    for (page, icon, label) in [(Page::World, Icon::ChunkGrid, t!("grf_view.world")), (Page::Player, Icon::User, t!("grf_view.player_defaults")), (Page::Messages, Icon::File, t!("grf_view.messages")), (Page::Advanced, Icon::Level, t!("grf_view.advanced"))] {
         let row = Rect::from_min_size(pos2(nav.left() + 6.0, y), vec2(nav.width() - 12.0, 34.0));
         let resp = ui.interact(row, ui.id().with(("grf-nav", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         if state.page == page || resp.hovered() {
@@ -342,8 +346,8 @@ pub fn show(ui: &mut Ui, root: &mut Tag, state: &mut State, title: &str) -> bool
 
 fn world_page(ui: &mut Ui, root: &mut Compound) {
     if find(root, "MapOptions").is_none() {
-        muted(ui, "This file has no MapOptions rule: the world's own spawn and names are used.");
-        if widgets::button(ui, Some(Icon::Plus), "Add MapOptions", 0.0, true).clicked() {
+        muted(ui, t!("grf_view.this_file_has_no_mapoptions_rule_the"));
+        if widgets::button(ui, Some(Icon::Plus), t!("grf_view.add_mapoptions"), 0.0, true).clicked() {
             child_or_new(root, "MapOptions");
         }
         return;
@@ -351,38 +355,38 @@ fn world_page(ui: &mut Ui, root: &mut Compound) {
     let player = spawn_of(child(root, "LevelRules").and_then(|l| child(l, "UpdatePlayer")));
     let Some(rule) = child_or_new(root, "MapOptions") else { return };
     card(ui, |ui| {
-        if group_switch(ui, rule, "World spawn", &SPAWN) {
+        if group_switch(ui, rule, t!("grf_view.world_spawn"), &SPAWN) {
             spawn_boxes(ui, rule);
             if let Some(at) = player.clone() {
-                if ui.button("Copy the player start").clicked() {
+                if ui.button(t!("grf_view.copy_the_player_start")).clicked() {
                     set_spawn(rule, at);
                 }
             }
         }
-        muted(ui, "The world's own spawn point (compasses point to it, and players come back to it). Player Defaults has where a player is first put; they do not cancel out, and are usually the same.");
+        muted(ui, t!("grf_view.the_worlds_own_spawn_point_compasses"));
     });
     card(ui, |ui| {
-        heading(ui, "World");
-        text_row(ui, rule, "seed", "Seed", "The number the world was generated from.");
+        heading(ui, t!("grf_view.world"));
+        text_row(ui, rule, "seed", t!("grf_view.seed"), t!("grf_view.the_number_the_world_was_generated_from"));
         let mut flat = get(rule, "flatworld").is_some_and(|v| v == "true");
-        if widgets::toggle(ui, &mut flat, "Flat world", true).changed() {
+        if widgets::toggle(ui, &mut flat, t!("grf_view.flat_world"), true).changed() {
             set(rule, "flatworld", Some(flat.to_string()));
         }
     });
-    egui::CollapsingHeader::new("Pack settings (only for texture, mash-up and minigame packs)").id_salt("grf-pack").show(ui, |ui| {
+    egui::CollapsingHeader::new(t!("grf_view.pack_settings_only_for_texture_mash_up")).id_salt("grf-pack").show(ui, |ui| {
         card(ui, |ui| {
-            text_row(ui, rule, "baseSaveName", "Base world", "The .mcs world file in the pack that new worlds start from.");
-            text_row(ui, rule, "texturePackId", "Texture pack ID", "The number of the texture pack the world uses.");
-            text_row(ui, rule, "themeId", "Theme ID", "The minigame map's theme number.");
-            text_row(ui, rule, "mapSize", "Map size", "The minigame map's size number (0 is small).");
+            text_row(ui, rule, "baseSaveName", t!("grf_view.base_world"), t!("grf_view.the_mcs_world_file_in_the_pack_that_new"));
+            text_row(ui, rule, "texturePackId", t!("grf_view.texture_pack_id"), t!("grf_view.the_number_of_the_texture_pack_the_world"));
+            text_row(ui, rule, "themeId", t!("grf_view.theme_id"), t!("grf_view.the_minigame_maps_theme_number"));
+            text_row(ui, rule, "mapSize", t!("grf_view.map_size"), t!("grf_view.the_minigame_maps_size_number_0_is_small"));
         });
         card(ui, |ui| {
-            muted(ui, "These are keys into the pack's language file, not the words themselves.");
-            text_row(ui, rule, "worldName", "World name", "");
-            text_row(ui, rule, "displayName", "Display name", "");
-            text_row(ui, rule, "worldDescription", "Description", "");
-            text_row(ui, rule, "saveName", "Save name", "");
-            text_row(ui, rule, "worldPreviewImage", "Preview picture", "Where the menu's picture of the map is inside the pack, such as WorldSave/BirthdayArena.png.");
+            muted(ui, t!("grf_view.these_are_keys_into_the_packs_language"));
+            text_row(ui, rule, "worldName", t!("grf_view.world_name"), "");
+            text_row(ui, rule, "displayName", t!("grf_view.display_name"), "");
+            text_row(ui, rule, "worldDescription", t!("grf_view.description"), "");
+            text_row(ui, rule, "saveName", t!("grf_view.save_name"), "");
+            text_row(ui, rule, "worldPreviewImage", t!("grf_view.preview_picture"), t!("grf_view.where_the_menus_picture_of_the_map_is"));
         });
     });
 }
@@ -391,7 +395,7 @@ fn world_page(ui: &mut Ui, root: &mut Compound) {
 
 fn player_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
     let mut on = child(root, "LevelRules").is_some_and(|l| find(l, "UpdatePlayer").is_some());
-    if widgets::toggle_bold(ui, &mut on, "Player Defaults").changed() {
+    if widgets::toggle_bold(ui, &mut on, t!("grf_view.player_defaults")).changed() {
         if on {
             if let Some(level) = child_or_new(root, "LevelRules") {
                 child_or_new(level, "UpdatePlayer");
@@ -402,7 +406,7 @@ fn player_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
     }
     ui.add_space(6.0);
     if !on {
-        muted(ui, "Turn on to set what a player starts with.");
+        muted(ui, t!("grf_view.turn_on_to_set_what_a_player_starts_with"));
         return;
     }
     let world = spawn_of(child(root, "MapOptions"));
@@ -410,17 +414,17 @@ fn player_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
 
     let left = |ui: &mut Ui, player: &mut Compound| {
         card(ui, |ui| {
-            if group_switch(ui, player, "Player start", &SPAWN) {
+            if group_switch(ui, player, t!("grf_view.player_start"), &SPAWN) {
                 spawn_boxes(ui, player);
                 if let Some(at) = world.clone() {
-                    if ui.button("Same as world spawn").clicked() {
+                    if ui.button(t!("grf_view.same_as_world_spawn")).clicked() {
                         set_spawn(player, at);
                     }
                 }
             }
         });
         card(ui, |ui| {
-            if group_switch(ui, player, "Health and food", &[("health", "20"), ("food", "20")]) {
+            if group_switch(ui, player, t!("grf_view.health_and_food"), &[("health", "20"), ("food", "20")]) {
                 meter(ui, player, "health", "gui/sprites/hud/heart/", ["container", "half", "full"]);
                 meter(ui, player, "food", "gui/sprites/hud/", ["food_empty", "food_half", "food_full"]);
             }
@@ -428,11 +432,11 @@ fn player_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
     };
     let right = |ui: &mut Ui, player: &mut Compound| {
         card(ui, |ui| {
-            if group_switch(ui, player, "Facing", &[("yRot", "0"), ("xRot", "0")]) {
+            if group_switch(ui, player, t!("grf_view.facing"), &[("yRot", "0"), ("xRot", "0")]) {
                 head(ui, player);
                 ui.horizontal_wrapped(|ui| {
-                    number_box(ui, player, "yRot", "Turn", -360.0..=360.0, 0.0);
-                    number_box(ui, player, "xRot", "Tilt", -90.0..=90.0, 0.0);
+                    number_box(ui, player, "yRot", t!("common.turn"), -360.0..=360.0, 0.0);
+                    number_box(ui, player, "xRot", t!("grf_view.tilt"), -90.0..=90.0, 0.0);
                 });
             }
         });
@@ -500,10 +504,10 @@ fn head(ui: &mut Ui, rule: &mut Compound) {
     }
     ui.painter().rect_filled(r, theme::radius(4), theme::deep());
     paint_head(ui, r, yaw as f32, pitch as f32);
-    let side = ["south", "south-west", "west", "north-west", "north", "north-east", "east", "south-east"];
+    let side = [t!("grf_view.south"), t!("grf_view.south_west"), t!("grf_view.west"), t!("grf_view.north_west"), t!("grf_view.north"), t!("grf_view.north_east"), t!("grf_view.east"), t!("grf_view.south_east")];
     let facing = side[((yaw.rem_euclid(360.0) / 45.0).round() as usize) % 8];
-    ui.painter().text(r.center_bottom() - vec2(0.0, 4.0), Align2::CENTER_BOTTOM, format!("Facing {facing}"), theme::regular(12.0), theme::text_muted());
-    resp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to turn and tilt the head");
+    ui.painter().text(r.center_bottom() - vec2(0.0, 4.0), Align2::CENTER_BOTTOM, t!("grf_view.facing_2", facing = facing), theme::regular(12.0), theme::text_muted());
+    resp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text(t!("grf_view.drag_to_turn_and_tilt_the_head"));
 }
 
 /// The game's own player head item, turned `yaw` and tipped `pitch` degrees.
@@ -624,7 +628,7 @@ fn inventory(ui: &mut Ui, player: &mut Compound, state: &mut State) {
         state.inventory = Some((now.clone(), Box::new(tree)));
     }
     let Some((from, tree)) = state.inventory.as_mut() else { return };
-    heading(ui, "Inventory");
+    heading(ui, t!("common.inventory"));
     let width = ui.available_width().min(520.0);
     let height = crate::inventory::height_for(crate::inventory::Kind::Player, width);
     let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
@@ -647,7 +651,7 @@ fn inventory(ui: &mut Ui, player: &mut Compound, state: &mut State) {
     }
     let loose = children(player).map_or(0, |l| l.iter().filter_map(Tag::as_compound).filter(|r| name_of(r) == "AddItem" && get(r, "slot").is_none()).count());
     if loose > 0 {
-        muted(ui, format!("{loose} more given without a slot (see Advanced)."));
+        muted(ui, t!("grf_view.more_given_without_a_slot_see_advanced", loose = loose));
     }
 }
 
@@ -662,61 +666,67 @@ fn said(rule: &Compound) -> Option<(&'static str, String)> {
 /// A rule's name as the message list calls it.
 fn kind_of(label: &str) -> &str {
     match label.split(':').next().unwrap_or("") {
-        "CompleteAll" => "Goal",
-        "CollectItem" => "Collect",
-        "Killbox" => "Kill zone",
-        "UpdatePlayer" => "Player start",
-        "NamedArea" => "Area",
+        "CompleteAll" => t!("grf_view.goal"),
+        "CollectItem" => t!("grf_view.collect"),
+        "Killbox" => t!("common.kill_zone"),
+        "UpdatePlayer" => t!("grf_view.player_start"),
+        "NamedArea" => t!("common.area"),
         other => other,
     }
 }
 
 /// The pictures the game's own messages show by name, with the item each one looks like.
 /// (`StructuresIcon` and `ToolsIcon` have no item of their own: stand-ins.)
-const PICTURES: [(&str, &str, &str); 23] = [
-    ("CraftingTableIcon", "Crafting table", "crafting_table"),
-    ("FurnaceIcon", "Furnace", "furnace"),
-    ("SticksIcon", "Sticks", "stick"),
-    ("PlanksIcon", "Planks", "oak_planks"),
-    ("StoneIcon", "Stone", "stone"),
-    ("WoodenShovelIcon", "Wooden shovel", "wooden_shovel"),
-    ("WoodenHatchetIcon", "Wooden axe", "wooden_axe"),
-    ("WoodenPickaxeIcon", "Wooden pickaxe", "wooden_pickaxe"),
-    ("WoodenDoorIcon", "Wooden door", "oak_door"),
-    ("TorchIcon", "Torch", "torch"),
-    ("BoatIcon", "Boat", "oak_boat"),
-    ("MinecartIcon", "Minecart", "minecart"),
-    ("RailIcon", "Rail", "rail"),
-    ("PoweredRailIcon", "Powered rail", "powered_rail"),
-    ("FishingRodIcon", "Fishing rod", "fishing_rod"),
-    ("FishIcon", "Fish", "cod"),
-    ("PistonIcon", "Piston", "piston"),
-    ("SlimeBlockIcon", "Slime block", "slime_block"),
-    ("BlazePowderIcon", "Blaze powder", "blaze_powder"),
-    ("BannerIcon", "Banner", "white_banner"),
-    ("ElytraIcon", "Elytra", "elytra"),
-    ("StructuresIcon", "Structures", "bricks"),
-    ("ToolsIcon", "Tools", "iron_pickaxe"),
-];
+fn pictures() -> [(&'static str, &'static str, &'static str); 23] {
+    [
+    ("CraftingTableIcon", t!("grf_view.crafting_table"), "crafting_table"),
+    ("FurnaceIcon", t!("common.furnace"), "furnace"),
+    ("SticksIcon", t!("grf_view.sticks"), "stick"),
+    ("PlanksIcon", t!("grf_view.planks"), "oak_planks"),
+    ("StoneIcon", t!("grf_view.stone"), "stone"),
+    ("WoodenShovelIcon", t!("grf_view.wooden_shovel"), "wooden_shovel"),
+    ("WoodenHatchetIcon", t!("grf_view.wooden_axe"), "wooden_axe"),
+    ("WoodenPickaxeIcon", t!("grf_view.wooden_pickaxe"), "wooden_pickaxe"),
+    ("WoodenDoorIcon", t!("grf_view.wooden_door"), "oak_door"),
+    ("TorchIcon", t!("grf_view.torch"), "torch"),
+    ("BoatIcon", t!("grf_view.boat"), "oak_boat"),
+    ("MinecartIcon", t!("grf_view.minecart"), "minecart"),
+    ("RailIcon", t!("grf_view.rail"), "rail"),
+    ("PoweredRailIcon", t!("grf_view.powered_rail"), "powered_rail"),
+    ("FishingRodIcon", t!("grf_view.fishing_rod"), "fishing_rod"),
+    ("FishIcon", t!("grf_view.fish"), "cod"),
+    ("PistonIcon", t!("grf_view.piston"), "piston"),
+    ("SlimeBlockIcon", t!("grf_view.slime_block"), "slime_block"),
+    ("BlazePowderIcon", t!("grf_view.blaze_powder"), "blaze_powder"),
+    ("BannerIcon", t!("grf_view.banner"), "white_banner"),
+    ("ElytraIcon", t!("grf_view.elytra"), "elytra"),
+    ("StructuresIcon", t!("grf_view.structures"), "bricks"),
+    ("ToolsIcon", t!("common.tools"), "iron_pickaxe"),
+]
+}
 
 /// The symbols the game draws among a message's words: code, the character standing for it in
 /// the preview, its name, its picture.
-const SYMBOLS: [(&str, char, &str, &str); 3] = [
-    ("ICON_SHANK_01", '\u{E000}', "Hunger", "gui/sprites/hud/food_full.png"),
-    ("ICON_SHANK_03", '\u{E001}', "Hunger (second kind)", "gui/sprites/hud/food_full.png"),
-    ("ICON_ARMOR_01", '\u{E002}', "Armor", "gui/sprites/hud/armor_full.png"),
-];
+fn symbols() -> [(&'static str, char, &'static str, &'static str); 3] {
+    [
+    ("ICON_SHANK_01", '\u{E000}', t!("common.hunger"), "gui/sprites/hud/food_full.png"),
+    ("ICON_SHANK_03", '\u{E001}', t!("grf_view.hunger_second_kind"), "gui/sprites/hud/food_full.png"),
+    ("ICON_ARMOR_01", '\u{E002}', t!("grf_view.armor"), "gui/sprites/hud/armor_full.png"),
+]
+}
 
 /// Text colors (`{*C0*}` to `{*CF*}` are the game's sixteen), headings, and their ends. The
 /// heading colors are only near what the game shows.
-const COLORS: [(&str, &str, u32); 23] = [
-    ("C0", "Black", 0x000000), ("C1", "Dark blue", 0x0000AA), ("C2", "Dark green", 0x00AA00), ("C3", "Dark aqua", 0x00AAAA),
-    ("C4", "Dark red", 0xAA0000), ("C5", "Dark purple", 0xAA00AA), ("C6", "Orange", 0xFFAA00), ("C7", "Gray", 0xAAAAAA),
-    ("C8", "Dark gray", 0x555555), ("C9", "Blue", 0x5555FF), ("CA", "Green", 0x55FF55), ("CB", "Light blue", 0x55FFFF),
-    ("CC", "Red", 0xFF5555), ("CD", "Pink", 0xFF55FF), ("CE", "Yellow", 0xFFFF55), ("CF", "White", 0xFFFFFF),
-    ("T1", "Heading 1", 0xFFFF55), ("T2", "Heading 2", 0xFFAA00), ("T3", "Heading 3", 0x55FFFF), ("COLOR_0", "Color 0", 0xFFFFFF),
-    ("COLOR_1", "Color 1", 0xFFFFFF), ("ETW", "Back to white", 0xFFFFFF), ("EF", "End of color", 0xFFFFFF),
-];
+fn colors() -> [(&'static str, &'static str, u32); 23] {
+    [
+    ("C0", t!("grf_view.black"), 0x000000), ("C1", t!("grf_view.dark_blue"), 0x0000AA), ("C2", t!("grf_view.dark_green"), 0x00AA00), ("C3", t!("grf_view.dark_aqua"), 0x00AAAA),
+    ("C4", t!("grf_view.dark_red"), 0xAA0000), ("C5", t!("grf_view.dark_purple"), 0xAA00AA), ("C6", t!("grf_view.orange"), 0xFFAA00), ("C7", t!("grf_view.gray"), 0xAAAAAA),
+    ("C8", t!("grf_view.dark_gray"), 0x555555), ("C9", t!("grf_view.blue"), 0x5555FF), ("CA", t!("grf_view.green"), 0x55FF55), ("CB", t!("grf_view.light_blue"), 0x55FFFF),
+    ("CC", t!("grf_view.red"), 0xFF5555), ("CD", t!("grf_view.pink"), 0xFF55FF), ("CE", t!("grf_view.yellow"), 0xFFFF55), ("CF", t!("grf_view.white"), 0xFFFFFF),
+    ("T1", t!("grf_view.heading_1"), 0xFFFF55), ("T2", t!("grf_view.heading_2"), 0xFFAA00), ("T3", t!("grf_view.heading_3"), 0x55FFFF), ("COLOR_0", t!("grf_view.color_0"), 0xFFFFFF),
+    ("COLOR_1", t!("grf_view.color_1"), 0xFFFFFF), ("ETW", t!("grf_view.back_to_white"), 0xFFFFFF), ("EF", t!("grf_view.end_of_color"), 0xFFFFFF),
+]
+}
 
 /// Controller buttons, by the button or by what it does.
 const BUTTONS: [&str; 40] = [
@@ -739,7 +749,7 @@ const VALUES: [&str; 38] = [
 
 /// A code's name in words.
 fn code_name(code: &str) -> String {
-    let ps3 = [("A", "Cross"), ("B", "Circle"), ("X", "Square"), ("Y", "Triangle"), ("LB", "L1"), ("RB", "R1"), ("LT", "L2"), ("RT", "R2"), ("LS", "L3"), ("RS", "R3"), ("BACK", "Select"), ("START", "Start")];
+    let ps3 = [("A", t!("grf_view.cross")), ("B", t!("common.circle")), ("X", t!("grf_view.square")), ("Y", t!("grf_view.triangle")), ("LB", "L1"), ("RB", "R1"), ("LT", "L2"), ("RT", "R2"), ("LS", "L3"), ("RS", "R3"), ("BACK", t!("common.select")), ("START", t!("grf_view.start"))];
     if let Some(button) = code.strip_prefix("CONTROLLER_VK_") {
         return ps3.iter().find(|p| p.0 == button).map_or(button, |p| p.1).to_string();
     }
@@ -772,11 +782,11 @@ fn shown(text: &str) -> (String, Option<&'static str>) {
                 picture = picture.or_else(|| numbered_item(&rest[..end]));
                 rest = &rest[end + "{*/ICON*}".len()..];
             }
-        } else if let Some((_, _, item)) = PICTURES.iter().find(|p| p.0 == code) {
+        } else if let Some((_, _, item)) = pictures().iter().find(|p| p.0 == code) {
             picture = picture.or(Some(*item));
-        } else if let Some(symbol) = SYMBOLS.iter().find(|s| s.0 == code) {
+        } else if let Some(symbol) = symbols().iter().find(|s| s.0 == code) {
             out.push(symbol.1);
-        } else if let Some(i) = COLORS.iter().position(|c| c.0 == code) {
+        } else if let Some(i) = colors().iter().position(|c| c.0 == code) {
             out.push(char::from_u32(0xE100 + i as u32).unwrap_or(' '));
         } else if code == "B" {
             out.push('\n');
@@ -808,7 +818,7 @@ fn plain(text: &str) -> String {
 
 /// The codes for a picture under the message: a named one, or an item by its number.
 fn without_pictures(text: &str) -> String {
-    let mut out = PICTURES.iter().fold(text.to_string(), |t, p| t.replace(&format!("{{*{}*}}", p.0), ""));
+    let mut out = pictures().iter().fold(text.to_string(), |t, p| t.replace(&format!("{{*{}*}}", p.0), ""));
     while let Some(start) = out.find("{*ICON*}") {
         let Some(end) = out[start..].find("{*/ICON*}") else { break };
         out.replace_range(start..start + end + "{*/ICON*}".len(), "");
@@ -827,14 +837,14 @@ enum Insert {
 /// The menus that put a code into the message.
 fn insert_menus(ui: &mut Ui) -> Option<Insert> {
     let mut picked = None;
-    muted(ui, "Add to the text");
+    muted(ui, t!("grf_view.add_to_the_text"));
     ui.horizontal_wrapped(|ui| {
         let tag = |code: &str| format!("{{*{code}*}}");
         let groups: [(&str, Vec<(String, String)>); 4] = [
-            ("Color", COLORS.iter().map(|c| (c.1.to_string(), tag(c.0))).collect()),
-            ("Symbol", SYMBOLS.iter().map(|s| (s.2.to_string(), tag(s.0))).collect()),
-            ("Button", BUTTONS.iter().map(|b| (code_name(b), tag(b))).collect()),
-            ("Game value", VALUES.iter().map(|v| (code_name(v), tag(v))).collect()),
+            (t!("common.color"), colors().iter().map(|c| (c.1.to_string(), tag(c.0))).collect()),
+            (t!("grf_view.symbol"), symbols().iter().map(|s| (s.2.to_string(), tag(s.0))).collect()),
+            (t!("grf_view.button"), BUTTONS.iter().map(|b| (code_name(b), tag(b))).collect()),
+            (t!("grf_view.game_value"), VALUES.iter().map(|v| (code_name(v), tag(v))).collect()),
         ];
         for (group, entries) in &groups {
             let open = widgets::button(ui, None, group, 0.0, true);
@@ -850,13 +860,13 @@ fn insert_menus(ui: &mut Ui) -> Option<Insert> {
                 });
             });
         }
-        let open = widgets::button(ui, None, "Picture", 0.0, true);
+        let open = widgets::button(ui, None, t!("grf_view.picture"), 0.0, true);
         ctx_menu::dropdown(ui, &open, |ui, _| {
             ui.set_width(250.0);
-            muted(ui, "The game's own");
+            muted(ui, t!("grf_view.the_games_own"));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-                for (name, label, id) in PICTURES {
+                for (name, label, id) in pictures() {
                     let (r, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
                     if resp.hovered() {
                         ui.painter().rect_filled(r, theme::radius(4), theme::button_hover());
@@ -868,11 +878,11 @@ fn insert_menus(ui: &mut Ui) -> Option<Insert> {
                     }
                 }
             });
-            if ui.button("No picture").clicked() {
+            if ui.button(t!("grf_view.no_picture")).clicked() {
                 picked = Some(Insert::Picture(None));
                 ui.memory_mut(|m| m.close_popup());
             }
-            muted(ui, "Or any item");
+            muted(ui, t!("grf_view.or_any_item"));
             if let Some((id, data)) = crate::item_picker::show(ui, "", true).and_then(|m| mctk_mapping::legacy::legacy().numeric_item(&m)) {
                 let data = if data == 0 { String::new() } else { format!(":{data}") };
                 picked = Some(Insert::Picture(Some(format!("{{*ICON*}}{id}{data}{{*/ICON*}}"))));
@@ -1043,9 +1053,10 @@ fn popup(ui: &mut Ui, text: &str, item: Option<&str>) {
     let scale = (2.0 * pixels).round().max(1.0) / pixels;
     let line_height = 10.0 * scale;
     let widths = font.as_ref().map_or([6u8; 256], |(_, w)| *w);
+    let (symbols, colors) = (symbols(), colors());
     let code = |c: char| if (c as u32) < 128 { c as usize } else { usize::from(b'?') };
-    let symbol = |c: char| SYMBOLS.iter().find(|s| s.1 == c);
-    let color = |c: char| (c as u32).checked_sub(0xE100).and_then(|i| COLORS.get(i as usize)).map(|c| Color32::from_rgb((c.2 >> 16) as u8, (c.2 >> 8) as u8, c.2 as u8));
+    let symbol = |c: char| symbols.iter().find(|s| s.1 == c);
+    let color = |c: char| (c as u32).checked_sub(0xE100).and_then(|i| colors.get(i as usize)).map(|c| Color32::from_rgb((c.2 >> 16) as u8, (c.2 >> 8) as u8, c.2 as u8));
     let button = |c: char| (c as u32).checked_sub(0xE200).and_then(|i| BUTTONS.get(i as usize));
     let wide = |c: char| if button(c).is_some() { 11.0 * scale } else if color(c).is_some() { 0.0 } else if symbol(c).is_some() { 10.0 * scale } else { f32::from(widths[code(c)]) * scale };
     let length = |s: &str| s.chars().map(wide).sum::<f32>();
@@ -1171,11 +1182,11 @@ fn messages_body(ui: &mut Ui, root: &mut Compound, state: &mut State) {
     }
     if let Some(words) = state.words.as_mut().filter(|w| w.embedded.is_none()) {
         ui.horizontal_wrapped(|ui| {
-            muted(ui, format!("Words from {}", words.path.file_name().unwrap_or_default().to_string_lossy()));
-            if widgets::button(ui, Some(Icon::Save), "Save words", 0.0, words.changed).on_hover_text("Writes the language file (the first time, a _MCTBackup copy is kept)").clicked() {
+            muted(ui, t!("grf_view.words_from", value = words.path.file_name().unwrap_or_default().to_string_lossy()));
+            if widgets::button(ui, Some(Icon::Save), t!("grf_view.save_words"), 0.0, words.changed).on_hover_text(t!("grf_view.writes_the_language_file_the_first_time_a")).clicked() {
                 state.note = match save_words(words) {
-                    Ok(()) => "Words saved".into(),
-                    Err(e) => format!("Could not save the words: {e}"),
+                    Ok(()) => t!("grf_view.words_saved").into(),
+                    Err(e) => t!("grf_view.could_not_save_the_words", e = e),
                 };
             }
         });
@@ -1192,7 +1203,7 @@ fn messages_body(ui: &mut Ui, root: &mut Compound, state: &mut State) {
     let mut remove = false;
     card(ui, |ui| {
         ui.set_width(ui.available_width());
-        heading(ui, "Message");
+        heading(ui, t!("grf_view.message"));
         // A short list that scrolls, so the preview stays in sight under it.
         egui::ScrollArea::vertical().id_salt("grf-message-list").max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
         for (path, label) in &list {
@@ -1200,21 +1211,21 @@ fn messages_body(ui: &mut Ui, root: &mut Compound, state: &mut State) {
             let shown = at(root, path)
                 .and_then(said)
                 .map(|(_, key)| state.words.as_ref().and_then(|w| w.loc.text(state.language, &key)).map_or_else(|| key.clone(), plain))
-                .map_or_else(|| format!("{} (empty)", kind_of(label)), |text| format!("{}: {text}", kind_of(label)));
+                .map_or_else(|| t!("grf_view.empty", value = kind_of(label)), |text| format!("{}: {text}", kind_of(label)));
             if ui.add(egui::SelectableLabel::new(state.message == *path, shown)).clicked() {
                 state.message = path.clone();
             }
         }
         });
         if list.is_empty() {
-            muted(ui, "No messages yet.");
+            muted(ui, t!("grf_view.no_messages_yet"));
         }
-        let new = widgets::button(ui, Some(Icon::Plus), "New Message", 0.0, true);
+        let new = widgets::button(ui, Some(Icon::Plus), t!("grf_view.new_message"), 0.0, true);
         ctx_menu::dropdown(ui, &new, |ui, _| {
-            if ctx_menu::item(ui, Icon::File, "Goal message (collect items)", "", true) {
+            if ctx_menu::item(ui, Icon::File, t!("grf_view.goal_message_collect_items"), "", true) {
                 add = Some("CompleteAll");
             }
-            if ctx_menu::item(ui, Icon::File, "Kill zone warning", "", true) {
+            if ctx_menu::item(ui, Icon::File, t!("grf_view.kill_zone_warning"), "", true) {
                 add = Some("Killbox");
             }
         });
@@ -1233,7 +1244,7 @@ fn messages_body(ui: &mut Ui, root: &mut Compound, state: &mut State) {
     let mut preview = |ui: &mut Ui, state: &mut State, rule: &mut Compound| {
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            heading(ui, "Message Preview");
+            heading(ui, t!("grf_view.message_preview"));
             if let Some(words) = &state.words {
                 let names: Vec<&str> = words.loc.languages.iter().map(|l| l.name.as_str()).collect();
                 if names.len() > 1 {
@@ -1256,7 +1267,7 @@ fn messages_body(ui: &mut Ui, root: &mut Compound, state: &mut State) {
             // The game breaks a line at {*B*}; the box shows that as a new line.
             let mut edited = text.replace("{*B*}", "\n");
             let id = ui.make_persistent_id(("grf-words", state.language, &state.message));
-            let boxed = egui::TextEdit::multiline(&mut edited).id(id).desired_rows(3).desired_width(f32::INFINITY).hint_text("Type your message...");
+            let boxed = egui::TextEdit::multiline(&mut edited).id(id).desired_rows(3).desired_width(f32::INFINITY).hint_text(t!("grf_view.type_your_message"));
             let mut changed = ui.add(boxed).changed();
             if let Some(insert) = insert_menus(ui) {
                 match insert {
@@ -1273,7 +1284,7 @@ fn messages_body(ui: &mut Ui, root: &mut Compound, state: &mut State) {
                 }
                 changed = true;
             }
-            if !crate::grf_icons::found() && text.contains("{*CONTROLLER") && ui.small_button("Show button images (choose the game's MediaPS3.arc)...").clicked() {
+            if !crate::grf_icons::found() && text.contains("{*CONTROLLER") && ui.small_button(t!("grf_view.show_button_images_choose_the_games")).clicked() {
                 if let Some(path) = rfd::FileDialog::new().add_filter("MediaPS3.arc", &["arc"]).pick_file() {
                     crate::grf_icons::hint(&path);
                 }
@@ -1290,7 +1301,7 @@ fn messages_body(ui: &mut Ui, root: &mut Compound, state: &mut State) {
                     }
                     // A world's own words are filed under names the editor makes up.
                     if words.embedded.is_none() {
-                        text_row(ui, rule, key_name, "Key", "The name the words are filed under in the language file.");
+                        text_row(ui, rule, key_name, t!("grf_view.key"), t!("grf_view.the_name_the_words_are_filed_under_in_the"));
                     }
                 }
                 None => {
@@ -1298,11 +1309,11 @@ fn messages_body(ui: &mut Ui, root: &mut Compound, state: &mut State) {
                     if changed {
                         set(rule, key_name, Some(edited));
                     }
-                    muted(ui, "No pack language file, so the text is saved in the GRF itself. Check in game that it shows.");
+                    muted(ui, t!("grf_view.no_pack_language_file_so_the_text_is"));
                 }
             }
-            if state.words.as_ref().is_none_or(|w| w.embedded.is_none()) && ui.small_button("Use a pack's language file...").clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("Pack words", &["pck", "loc"]).pick_file() {
+            if state.words.as_ref().is_none_or(|w| w.embedded.is_none()) && ui.small_button(t!("grf_view.use_a_packs_language_file")).clicked() {
+                if let Some(path) = rfd::FileDialog::new().add_filter(t!("grf_view.pack_words"), &["pck", "loc"]).pick_file() {
                     match load_words(&path) {
                         Ok(w) => {
                             state.language = english(&w.loc);
@@ -1313,7 +1324,7 @@ fn messages_body(ui: &mut Ui, root: &mut Compound, state: &mut State) {
                     }
                 }
             }
-            remove = widgets::button(ui, Some(Icon::Trash), "Delete message", 0.0, true).clicked();
+            remove = widgets::button(ui, Some(Icon::Trash), t!("grf_view.delete_message"), 0.0, true).clicked();
         });
     };
     let items = |ui: &mut Ui, rule: &mut Compound| {
@@ -1322,7 +1333,7 @@ fn messages_body(ui: &mut Ui, root: &mut Compound, state: &mut State) {
         }
         card(ui, |ui| {
             ui.set_width(ui.available_width());
-            heading(ui, "Message Items");
+            heading(ui, t!("grf_view.message_items"));
             let inside: Vec<usize> = children(rule).map(|l| l.iter().enumerate().filter(|(_, r)| r.as_compound().is_some_and(|r| name_of(r) == "CollectItem")).map(|(i, _)| i).collect()).unwrap_or_default();
             let mut gone = None;
             for i in inside {
@@ -1336,7 +1347,7 @@ fn messages_body(ui: &mut Ui, root: &mut Compound, state: &mut State) {
                     }
                     number_box(ui, item, "quantity", "x", 1.0..=64.0, 1.0);
                     collect_match(ui, item, i);
-                    if widgets::square_icon_button(ui, Icon::Trash, "Remove").clicked() {
+                    if widgets::square_icon_button(ui, Icon::Trash, t!("common.remove")).clicked() {
                         gone = Some(i);
                     }
                 });
@@ -1345,7 +1356,7 @@ fn messages_body(ui: &mut Ui, root: &mut Compound, state: &mut State) {
                 if let Some(i) = gone {
                     list.remove(i);
                 }
-                if widgets::button(ui, Some(Icon::Plus), "New Item", 0.0, true).clicked() {
+                if widgets::button(ui, Some(Icon::Plus), t!("grf_view.new_item"), 0.0, true).clicked() {
                     let _ = list.push(new_rule("CollectItem", &[("itemId", "1"), ("quantity", "1")]));
                 }
             }
@@ -1377,7 +1388,7 @@ fn item_picker(ui: &mut Ui, rule: &mut Compound, salt: impl std::hash::Hash) {
     ui.push_id(salt, |ui| {
         let (id, aux) = (number(rule, "itemId", 0.0) as u16, number(rule, "auxValue", 0.0) as u16);
         let modern = mctk_mapping::legacy::legacy().item(id, aux);
-        let label = modern.map_or_else(|| format!("Item {id}"), crate::item_picker::display_name);
+        let label = modern.map_or_else(|| t!("grf_view.item", id = id), crate::item_picker::display_name);
         let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
         if let Some(m) = modern {
             icons::item_icon(ui.painter(), r, m, Color32::WHITE);
@@ -1437,18 +1448,20 @@ struct Preset {
 
 const BOX: [(&str, &str); 6] = [("x0", "-10"), ("x1", "10"), ("y0", "0"), ("y1", "10"), ("z0", "-10"), ("z1", "10")];
 
-const PRESETS: &[Preset] = &[
-    Preset { group: "World", label: "World settings", rule: "MapOptions", inside: &[], with: &[("spawnX", "0"), ("spawnY", "64"), ("spawnZ", "0"), ("flatworld", "false")] },
-    Preset { group: "World", label: "Structure at a chunk", rule: "StartFeature", inside: &["MapOptions"], with: &[("chunkX", "0"), ("chunkZ", "0"), ("feature", "1")] },
-    Preset { group: "Player", label: "Player start", rule: "UpdatePlayer", inside: &["LevelRules"], with: &[("spawnX", "0"), ("spawnY", "64"), ("spawnZ", "0"), ("yRot", "0")] },
-    Preset { group: "Player", label: "Starting item", rule: "AddItem", inside: &["LevelRules", "UpdatePlayer"], with: &[("itemId", "1"), ("quantity", "1"), ("slot", "0")] },
-    Preset { group: "Player", label: "Enchantment (inside a picked item)", rule: "AddEnchantment", inside: &["LevelRules", "UpdatePlayer", "AddItem"], with: &[("enchantmentId", "16"), ("enchantmentLevel", "1")] },
-    Preset { group: "Goals", label: "Collect goal", rule: "CompleteAll", inside: &["LevelRules"], with: &[("goalType", "1"), ("descriptionName", "IDS_MCTK_GOAL")] },
-    Preset { group: "Goals", label: "Item to collect", rule: "CollectItem", inside: &["LevelRules", "CompleteAll"], with: &[("itemId", "1"), ("quantity", "1")] },
-    Preset { group: "Areas", label: "Keep players inside (used by the lobby)", rule: "PlayerBoundsVolume", inside: &["LevelRules"], with: &[BOX[0], BOX[1], BOX[2], BOX[3], BOX[4], BOX[5]] },
-    Preset { group: "Areas", label: "Kill zone", rule: "Killbox", inside: &["LevelRules"], with: &[("name", "Killbox"), BOX[0], BOX[1], BOX[2], BOX[3], BOX[4], BOX[5]] },
-    Preset { group: "Areas", label: "Named area", rule: "NamedArea", inside: &["LevelRules"], with: &[("name", "Area"), BOX[0], BOX[1], BOX[2], BOX[3], BOX[4], BOX[5]] },
-];
+fn presets() -> [Preset; 10] {
+    [
+    Preset { group: t!("grf_view.world"), label: t!("grf_view.world_settings"), rule: "MapOptions", inside: &[], with: &[("spawnX", "0"), ("spawnY", "64"), ("spawnZ", "0"), ("flatworld", "false")] },
+    Preset { group: t!("grf_view.world"), label: t!("grf_view.structure_at_a_chunk"), rule: "StartFeature", inside: &["MapOptions"], with: &[("chunkX", "0"), ("chunkZ", "0"), ("feature", "1")] },
+    Preset { group: t!("common.player"), label: t!("grf_view.player_start"), rule: "UpdatePlayer", inside: &["LevelRules"], with: &[("spawnX", "0"), ("spawnY", "64"), ("spawnZ", "0"), ("yRot", "0")] },
+    Preset { group: t!("common.player"), label: t!("grf_view.starting_item"), rule: "AddItem", inside: &["LevelRules", "UpdatePlayer"], with: &[("itemId", "1"), ("quantity", "1"), ("slot", "0")] },
+    Preset { group: t!("common.player"), label: t!("grf_view.enchantment_inside_a_picked_item"), rule: "AddEnchantment", inside: &["LevelRules", "UpdatePlayer", "AddItem"], with: &[("enchantmentId", "16"), ("enchantmentLevel", "1")] },
+    Preset { group: t!("grf_view.goals"), label: t!("grf_view.collect_goal"), rule: "CompleteAll", inside: &["LevelRules"], with: &[("goalType", "1"), ("descriptionName", "IDS_MCTK_GOAL")] },
+    Preset { group: t!("grf_view.goals"), label: t!("grf_view.item_to_collect"), rule: "CollectItem", inside: &["LevelRules", "CompleteAll"], with: &[("itemId", "1"), ("quantity", "1")] },
+    Preset { group: t!("grf_view.areas"), label: t!("grf_view.keep_players_inside_used_by_the_lobby"), rule: "PlayerBoundsVolume", inside: &["LevelRules"], with: &[BOX[0], BOX[1], BOX[2], BOX[3], BOX[4], BOX[5]] },
+    Preset { group: t!("grf_view.areas"), label: t!("common.kill_zone"), rule: "Killbox", inside: &["LevelRules"], with: &[("name", "Killbox"), BOX[0], BOX[1], BOX[2], BOX[3], BOX[4], BOX[5]] },
+    Preset { group: t!("grf_view.areas"), label: t!("grf_view.named_area"), rule: "NamedArea", inside: &["LevelRules"], with: &[("name", "Area"), BOX[0], BOX[1], BOX[2], BOX[3], BOX[4], BOX[5]] },
+]
+}
 
 /// Puts a ready-made rule where it belongs: in the picked rule when that is the right kind,
 /// else in the first such one, made when there is none.
@@ -1486,63 +1499,64 @@ fn add_preset(root: &mut Compound, state: &mut State, preset: &Preset) {
 /// A parameter in words: its name and what it does.
 fn about(key: &str) -> (&str, &'static str) {
     match key {
-        "spawnX" => ("Spawn X", "East-west position, in blocks"),
-        "spawnY" => ("Spawn Y", "Height, in blocks"),
-        "spawnZ" => ("Spawn Z", "North-south position, in blocks"),
-        "yRot" => ("Turn", "Which way the player faces: 0 south, 90 west, 180 north, -90 east"),
-        "xRot" => ("Tilt", "Looking up (negative) or down (positive)"),
-        "health" => ("Health", "Half hearts, 20 is full"),
-        "food" => ("Food", "Half drumsticks, 20 is full"),
-        "seed" => ("Seed", "The number the world was generated from"),
-        "flatworld" => ("Flat world", "true or false"),
-        "itemId" => ("Item", "The item"),
-        "quantity" => ("Count", "How many"),
-        "auxValue" => ("Data value", "The variant or wear of the item"),
-        "slot" => ("Slot", "0-8 hotbar, 9-35 inventory, 36-39 armor"),
-        "dataTag" => ("Tag number", "A number the game tells this rule apart by"),
-        "enchantmentId" => ("Enchantment", "The enchantment's number (16 is Sharpness)"),
-        "enchantmentLevel" => ("Level", "The enchantment's level"),
-        "goalType" => ("Goal type", "The kind of goal (1 is collecting)"),
-        "descriptionName" => ("Message key", "Where the words are in the language file"),
-        "promptName" => ("Prompt key", "Where the prompt's words are in the language file"),
-        "x0" => ("From X", "One corner of the box"),
-        "y0" => ("From Y", "One corner of the box"),
-        "z0" => ("From Z", "One corner of the box"),
-        "x1" => ("To X", "The other corner"),
-        "y1" => ("To Y", "The other corner"),
-        "z1" => ("To Z", "The other corner"),
-        "name" => ("Name", "What the area or layer is called"),
-        "chunkX" => ("Chunk X", "The chunk the structure starts in"),
-        "chunkZ" => ("Chunk Z", "The chunk the structure starts in"),
-        "feature" => ("Structure", "The structure's number"),
-        "filename" => ("File", "A file packed in this GRF"),
-        "blockId" => ("Block", "The block's number"),
-        "blockAux" => ("Block data", "The block's variant"),
+        "spawnX" => (t!("grf_view.spawn_x"), t!("grf_view.east_west_position_in_blocks")),
+        "spawnY" => (t!("grf_view.spawn_y"), t!("grf_view.height_in_blocks")),
+        "spawnZ" => (t!("grf_view.spawn_z"), t!("grf_view.north_south_position_in_blocks")),
+        "yRot" => (t!("common.turn"), t!("grf_view.which_way_the_player_faces_0_south_90")),
+        "xRot" => (t!("grf_view.tilt"), t!("grf_view.looking_up_negative_or_down_positive")),
+        "health" => (t!("grf_view.health"), t!("grf_view.half_hearts_20_is_full")),
+        "food" => (t!("grf_view.food"), t!("grf_view.half_drumsticks_20_is_full")),
+        "seed" => (t!("grf_view.seed"), t!("grf_view.the_number_the_world_was_generated_from_2")),
+        "flatworld" => (t!("grf_view.flat_world"), t!("grf_view.true_or_false")),
+        "itemId" => (t!("common.item"), t!("grf_view.the_item")),
+        "quantity" => (t!("common.count"), t!("grf_view.how_many")),
+        "auxValue" => (t!("grf_view.data_value"), t!("grf_view.the_variant_or_wear_of_the_item")),
+        "slot" => (t!("grf_view.slot"), t!("grf_view.0_8_hotbar_9_35_inventory_36_39_armor")),
+        "dataTag" => (t!("grf_view.tag_number"), t!("grf_view.a_number_the_game_tells_this_rule_apart")),
+        "enchantmentId" => (t!("grf_view.enchantment"), t!("grf_view.the_enchantments_number_16_is_sharpness")),
+        "enchantmentLevel" => (t!("common.level"), t!("grf_view.the_enchantments_level")),
+        "goalType" => (t!("grf_view.goal_type"), t!("grf_view.the_kind_of_goal_1_is_collecting")),
+        "descriptionName" => (t!("grf_view.message_key"), t!("grf_view.where_the_words_are_in_the_language_file")),
+        "promptName" => (t!("grf_view.prompt_key"), t!("grf_view.where_the_prompts_words_are_in_the")),
+        "x0" => (t!("grf_view.from_x"), t!("grf_view.one_corner_of_the_box")),
+        "y0" => (t!("grf_view.from_y"), t!("grf_view.one_corner_of_the_box")),
+        "z0" => (t!("grf_view.from_z"), t!("grf_view.one_corner_of_the_box")),
+        "x1" => (t!("grf_view.to_x"), t!("grf_view.the_other_corner")),
+        "y1" => (t!("grf_view.to_y"), t!("grf_view.the_other_corner")),
+        "z1" => (t!("grf_view.to_z"), t!("grf_view.the_other_corner")),
+        "name" => (t!("common.name"), t!("grf_view.what_the_area_or_layer_is_called")),
+        "chunkX" => (t!("grf_view.chunk_x"), t!("grf_view.the_chunk_the_structure_starts_in")),
+        "chunkZ" => (t!("grf_view.chunk_z"), t!("grf_view.the_chunk_the_structure_starts_in")),
+        "feature" => (t!("grf_view.structure"), t!("grf_view.the_structures_number")),
+        "filename" => (t!("grf_view.file"), t!("grf_view.a_file_packed_in_this_grf")),
+        "blockId" => (t!("common.block"), t!("grf_view.the_blocks_number")),
+        "blockAux" => (t!("grf_view.block_data"), t!("grf_view.the_blocks_variant")),
         _ => (key, ""),
     }
 }
 
 fn add_menu(ui: &mut Ui, root: &mut Compound, state: &mut State) {
-    let add = widgets::button(ui, Some(Icon::Plus), "Add rule", 0.0, true);
+    let add = widgets::button(ui, Some(Icon::Plus), t!("grf_view.add_rule"), 0.0, true);
     let mut preset = None;
     let mut any = None;
     ctx_menu::dropdown(ui, &add, |ui, _| {
         ui.set_min_width(230.0);
         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
             let mut group = "";
-            for p in PRESETS {
+            let presets = presets();
+    for (i, p) in presets.iter().enumerate() {
                 if p.group != group {
                     group = p.group;
                     muted(ui, group);
                 }
                 if ui.selectable_label(false, p.label).clicked() {
-                    preset = Some(p);
+                    preset = Some(i);
                     ui.memory_mut(|m| m.close_popup());
                 }
             }
             ui.separator();
-            egui::CollapsingHeader::new("Any other rule").id_salt("grf-any-rule").show(ui, |ui| {
-                muted(ui, "Added empty, inside the picked rule.");
+            egui::CollapsingHeader::new(t!("grf_view.any_other_rule")).id_salt("grf-any-rule").show(ui, |ui| {
+                muted(ui, t!("grf_view.added_empty_inside_the_picked_rule"));
                 for name in RULES.iter() {
                     if ui.selectable_label(false, *name).clicked() {
                         any = Some(*name);
@@ -1552,8 +1566,8 @@ fn add_menu(ui: &mut Ui, root: &mut Compound, state: &mut State) {
             });
         });
     });
-    if let Some(p) = preset {
-        add_preset(root, state, p);
+    if let Some(i) = preset {
+        add_preset(root, state, &presets()[i]);
     }
     if let Some(name) = any {
         if let Some(list) = at_mut(root, &state.picked).and_then(children_mut) {
@@ -1571,10 +1585,10 @@ fn advanced_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
         state.picked.clear();
     }
     let tree = |ui: &mut Ui, root: &mut Compound, state: &mut State| {
-        heading(ui, "Rules");
+        heading(ui, t!("grf_view.rules"));
         ui.horizontal_wrapped(|ui| {
             add_menu(ui, root, state);
-            if widgets::button(ui, Some(Icon::Trash), "Delete", 0.0, !state.picked.is_empty()).clicked() {
+            if widgets::button(ui, Some(Icon::Trash), t!("common.delete"), 0.0, !state.picked.is_empty()).clicked() {
                 if let Some(i) = state.picked.pop() {
                     if let Some(list) = at_mut(root, &state.picked).and_then(children_mut) {
                         list.remove(i);
@@ -1582,7 +1596,7 @@ fn advanced_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
                     state.open.clear();
                 }
             }
-            if !state.picked.is_empty() && ui.small_button("Unpick").clicked() {
+            if !state.picked.is_empty() && ui.small_button(t!("grf_view.unpick")).clicked() {
                 state.picked.clear();
             }
         });
@@ -1592,9 +1606,9 @@ fn advanced_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
         });
     };
     let settings = |ui: &mut Ui, root: &mut Compound, state: &mut State| {
-        heading(ui, "Details");
+        heading(ui, t!("grf_view.details"));
         if state.picked.is_empty() {
-            muted(ui, "Pick a rule to see its settings.");
+            muted(ui, t!("grf_view.pick_a_rule_to_see_its_settings"));
         } else {
             let picked = state.picked.clone();
             if let Some(rule) = at_mut(root, &picked) {
@@ -1625,7 +1639,7 @@ fn details(ui: &mut Ui, rule: &mut Compound, state: &mut State) {
     card(ui, |ui| {
         ui.set_width(ui.available_width());
         if keys.is_empty() {
-            muted(ui, "No settings.");
+            muted(ui, t!("grf_view.no_settings"));
         }
         for key in &keys {
             let (label, hint) = about(key);
@@ -1635,7 +1649,7 @@ fn details(ui: &mut Ui, rule: &mut Compound, state: &mut State) {
                 // The bin first, at the right, and the value in what is left: a row never
                 // asks for more than the column has.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::square_icon_button(ui, Icon::Trash, "Remove the setting").clicked() {
+                    if widgets::square_icon_button(ui, Icon::Trash, t!("grf_view.remove_the_setting")).clicked() {
                         set(rule, key, None);
                     } else if key == "itemId" {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| item_picker(ui, rule, ("grf-detail", &state.picked)));
@@ -1657,7 +1671,7 @@ fn details(ui: &mut Ui, rule: &mut Compound, state: &mut State) {
     });
     let spare: Vec<&str> = known_parameters(&name).iter().copied().filter(|k| !keys.iter().any(|have| have == k)).collect();
     if !spare.is_empty() {
-        muted(ui, "Add a setting:");
+        muted(ui, t!("grf_view.add_a_setting"));
         ui.horizontal_wrapped(|ui| {
             for key in spare {
                 let (label, hint) = about(key);
@@ -1667,10 +1681,10 @@ fn details(ui: &mut Ui, rule: &mut Compound, state: &mut State) {
             }
         });
     }
-    egui::CollapsingHeader::new("A setting not listed").id_salt("grf-custom").show(ui, |ui| {
+    egui::CollapsingHeader::new(t!("grf_view.a_setting_not_listed")).id_salt("grf-custom").show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut state.new_parameter).desired_width(140.0).hint_text("its exact name"));
-            if widgets::button(ui, Some(Icon::Plus), "Add", 0.0, !state.new_parameter.is_empty()).clicked() {
+            ui.add(egui::TextEdit::singleline(&mut state.new_parameter).desired_width(140.0).hint_text(t!("grf_view.its_exact_name")));
+            if widgets::button(ui, Some(Icon::Plus), t!("common.add"), 0.0, !state.new_parameter.is_empty()).clicked() {
                 let key = std::mem::take(&mut state.new_parameter);
                 if get(rule, &key).is_none() {
                     set(rule, &key, Some(String::new()));
@@ -1682,31 +1696,31 @@ fn details(ui: &mut Ui, rule: &mut Compound, state: &mut State) {
 
 /// The files packed inside (schematics): each can be saved out or removed, and others put in.
 fn files(ui: &mut Ui, root: &mut Compound, state: &mut State) {
-    heading(ui, "Packed structures");
-    muted(ui, "Schematic (.sch) files stored inside this GRF, which rules such as LayerAsset place by name. Most files need none.");
+    heading(ui, t!("grf_view.packed_structures"));
+    muted(ui, t!("grf_view.schematic_sch_files_stored_inside_this"));
     let files = root.entry("Files".into()).or_insert_with(|| Tag::Compound(Compound::default()));
     let Some(files) = files.as_compound_mut() else { return };
     let mut gone = None;
     card(ui, |ui| {
         ui.set_width(ui.available_width());
         if files.is_empty() {
-            muted(ui, "None.");
+            muted(ui, t!("grf_view.none"));
         }
         for (name, data) in files.iter() {
             let Tag::ByteArray(data) = data else { continue };
             ui.horizontal(|ui| {
                 ui.label(name);
-                muted(ui, format!("{} bytes", data.len()));
-                if ui.small_button("Export").clicked() {
+                muted(ui, t!("grf_view.bytes", data = data.len()));
+                if ui.small_button(t!("common.export")).clicked() {
                     if let Some(path) = rfd::FileDialog::new().set_file_name(name.as_str()).save_file() {
                         let bytes: Vec<u8> = data.iter().map(|&b| b as u8).collect();
                         state.note = match std::fs::write(&path, bytes) {
-                            Ok(()) => format!("Saved {name}"),
-                            Err(e) => format!("Could not save {name}: {e}"),
+                            Ok(()) => t!("grf_view.saved", name = name),
+                            Err(e) => t!("common.could_not_save", name = name, e = e),
                         };
                     }
                 }
-                if widgets::square_icon_button(ui, Icon::Trash, "Remove the file").clicked() {
+                if widgets::square_icon_button(ui, Icon::Trash, t!("grf_view.remove_the_file")).clicked() {
                     gone = Some(name.clone());
                 }
             });
@@ -1715,14 +1729,14 @@ fn files(ui: &mut Ui, root: &mut Compound, state: &mut State) {
     if let Some(name) = gone {
         files.shift_remove(&name);
     }
-    if widgets::button(ui, Some(Icon::Plus), "Add a schematic", 0.0, true).clicked() {
+    if widgets::button(ui, Some(Icon::Plus), t!("grf_view.add_a_schematic"), 0.0, true).clicked() {
         if let Some(path) = rfd::FileDialog::new().pick_file() {
             match std::fs::read(&path) {
                 Ok(bytes) => {
                     let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
                     files.insert(name, Tag::ByteArray(bytes.into_iter().map(|b| b as i8).collect()));
                 }
-                Err(e) => state.note = format!("Could not read the file: {e}"),
+                Err(e) => state.note = t!("common.could_not_read_the_file", e = e),
             }
         }
     }

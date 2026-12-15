@@ -48,6 +48,16 @@ pub enum NbtAction {
     Keys { source: PathBuf },
 }
 
+impl NbtAction {
+    pub(crate) fn writes(&self, w: &mut crate::Writes) {
+        let (NbtAction::Set { target, .. } | NbtAction::Remove { target, .. } | NbtAction::Rename { target, .. }) = self else { return };
+        let mut magic = [0u8; 4];
+        let read = std::fs::File::open(&target.file).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic));
+        w.signs_package = read.is_ok() && mctk_console::is_package(&magic);
+        w.in_place.push(target.file.clone());
+    }
+}
+
 #[derive(Args)]
 pub struct TargetArgs {
     /// An NBT or .grf file, a region file, a console save, or a Bedrock world

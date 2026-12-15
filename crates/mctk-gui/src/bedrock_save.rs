@@ -28,7 +28,7 @@ pub struct BedrockDialog {
 fn file_name(name: &str) -> String {
     let safe: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
     let safe = safe.trim().trim_end_matches('.').trim();
-    if safe.is_empty() { "My World".into() } else { safe.into() }
+    if safe.is_empty() { t!("common.my_world").into() } else { safe.into() }
 }
 
 /// `name` in `parent` (with `ext`), numbered when that is taken.
@@ -64,7 +64,7 @@ impl BedrockDialog {
     }
 
     pub fn name(&self) -> &str {
-        if self.name.trim().is_empty() { "My World" } else { self.name.trim() }
+        if self.name.trim().is_empty() { t!("common.my_world") } else { self.name.trim() }
     }
 
     /// Whether a world folder, and a `.mcworld` file, are to be written somewhere new.
@@ -89,7 +89,7 @@ impl BedrockDialog {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = vec2(6.0, 10.0);
             let (bar, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
-            ui.painter().text(bar.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, "Save Bedrock World", theme::regular(16.0), theme::text());
+            ui.painter().text(bar.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, t!("bedrock_save.save_bedrock_world"), theme::regular(16.0), theme::text());
             let cross = Rect::from_center_size(bar.right_center() - vec2(22.0, 0.0), Vec2::splat(28.0));
             if crate::editor::close_button(ui, cross, egui::Id::new("bedrock-save-close")).clicked() {
                 answer = Answer::Cancel;
@@ -99,17 +99,17 @@ impl BedrockDialog {
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
-                    widgets::labeled_text(ui, "World Name", &mut self.name, 100.0, inner, "");
+                    widgets::labeled_text(ui, t!("common.world_name"), &mut self.name, 100.0, inner, "");
                     let kinds: &[&str] = match self.original_is_file {
-                        None => &["World folder", ".mcworld file", "Both"],
-                        Some(true) => &[".mcworld file", "Also a world folder"],
-                        Some(false) => &["World folder", "Also a .mcworld file"],
+                        None => &[t!("bedrock_save.world_folder"), t!("bedrock_save.mcworld_file"), t!("bedrock_save.both")],
+                        Some(true) => &[t!("bedrock_save.mcworld_file"), t!("bedrock_save.also_a_world_folder")],
+                        Some(false) => &[t!("bedrock_save.world_folder"), t!("bedrock_save.also_a_mcworld_file")],
                     };
                     widgets::segmented(ui, &mut self.kind, kinds, inner, true);
                     if let Some(note) = note {
                         ui.label(RichText::new(note).size(12.5).color(theme::text_muted()));
                     }
-                    if widgets::primary(ui, "Save", vec2(inner, 38.0), true).clicked() {
+                    if widgets::primary(ui, t!("common.save"), vec2(inner, 38.0), true).clicked() {
                         answer = Answer::Save;
                     }
                     ui.add_space(6.0);
@@ -134,7 +134,7 @@ impl BedrockDialog {
         let mut saved = Vec::new();
         let pack = |into: &Path| zip_dir(world, into).map_err(|e| e.to_string());
         if folder {
-            let Some(parent) = dialog.set_title("Save the world folder into\u{2026}").pick_folder() else { return Ok(None) };
+            let Some(parent) = dialog.set_title(t!("bedrock_save.save_the_world_folder_into")).pick_folder() else { return Ok(None) };
             let dest = unused(&parent, &name, "");
             copy_dir(world, &dest).map_err(|e| e.to_string())?;
             saved.push(dest.display().to_string());
@@ -145,14 +145,14 @@ impl BedrockDialog {
             }
         } else {
             let picked = dialog
-                .set_title("Save the .mcworld file as\u{2026}")
+                .set_title(t!("bedrock_save.save_the_mcworld_file_as"))
                 .set_file_name(format!("{name}.mcworld"))
-                .add_filter("Bedrock world", &["mcworld"])
+                .add_filter(t!("bedrock_save.bedrock_world"), &["mcworld"])
                 .save_file();
             let Some(dest) = picked else { return Ok(None) };
             pack(&dest)?;
             saved.push(dest.display().to_string());
         }
-        Ok(Some(format!("Saved to {}", saved.join(" and "))))
+        Ok(Some(t!("bedrock_save.saved_to", value = saved.join(t!("common.and_between")))))
     }
 }

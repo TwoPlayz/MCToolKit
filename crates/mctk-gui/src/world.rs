@@ -824,7 +824,7 @@ fn draw_chunks<T: Sync>(
     draw: impl Fn(&T) -> Option<Painted> + Sync,
 ) -> Result<MapImage, String> {
     if all.is_empty() {
-        return Err(format!("no chunks in {dimension}"));
+        return Err(t!("world.no_chunks_in", dimension = dimension));
     }
     let (mut xs, mut zs): (Vec<i32>, Vec<i32>) = all.iter().map(|c| (c.0, c.1)).unzip();
     xs.sort_unstable();
@@ -878,7 +878,7 @@ fn draw_chunks<T: Sync>(
         out
     });
     if progress.is_cancelled() {
-        return Err("cancelled".into());
+        return Err(t!("world.cancelled").into());
     }
     let mut img = MapImage::blank(min_x, min_z, w, h);
     for (cx, cz, p) in &tiles {
@@ -917,7 +917,7 @@ pub fn render_map_with(
     match edition {
         Edition::Java => {
             let world = JavaWorld::open(path).map_err(|e| e.to_string())?;
-            let dim = world.dimension(dimension).ok_or("no such dimension")?;
+            let dim = world.dimension(dimension).ok_or(t!("common.no_such_dimension"))?;
             let dir = dim.region_dir();
             let rpositions: Vec<_> = dim.regions().map_err(|e| e.to_string())?.into_iter().collect();
             // Only each region's table of chunks is read to start with (a big world's whole

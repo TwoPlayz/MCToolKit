@@ -2063,6 +2063,7 @@ dependencies = [
  "image",
  "mctk-anvil",
  "mctk-bedrock",
+ "mctk-cli",
  "mctk-console",
  "mctk-convert",
  "mctk-java",

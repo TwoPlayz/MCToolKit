@@ -50,10 +50,10 @@ impl Format {
 
     pub fn name(self) -> &'static str {
         match self {
-            Format::Sponge => "WorldEdit schematic",
-            Format::Structure => "Java structure",
-            Format::McStructure => "Bedrock structure",
-            Format::Legacy => "MCEdit schematic",
+            Format::Sponge => t!("edit_schematic.worldedit_schematic"),
+            Format::Structure => t!("edit_schematic.java_structure"),
+            Format::McStructure => t!("edit_schematic.bedrock_structure"),
+            Format::Legacy => t!("edit_schematic.mcedit_schematic"),
         }
     }
 }
@@ -194,15 +194,15 @@ fn put_varint(out: &mut Vec<i8>, mut v: u32) {
 }
 
 fn read_sponge(root: &NamedTag) -> Result<Clipboard, String> {
-    let top = root.tag.as_compound().ok_or("not a schematic")?;
+    let top = root.tag.as_compound().ok_or(t!("edit_schematic.not_a_schematic"))?;
     // v3 wraps everything in `Schematic`; v2 is the root itself.
     let s = top.get("Schematic").and_then(Tag::as_compound).unwrap_or(top);
     let size = [int(s, "Width"), int(s, "Height"), int(s, "Length")];
     let blocks = s.get("Blocks").and_then(Tag::as_compound);
-    let palette = blocks.and_then(|b| b.get("Palette")).or_else(|| s.get("Palette")).and_then(Tag::as_compound).ok_or("no palette")?;
+    let palette = blocks.and_then(|b| b.get("Palette")).or_else(|| s.get("Palette")).and_then(Tag::as_compound).ok_or(t!("edit_schematic.no_palette"))?;
     let data = match blocks.and_then(|b| b.get("Data")).or_else(|| s.get("BlockData")) {
         Some(Tag::ByteArray(d)) => d.clone(),
-        _ => return Err("no block data".into()),
+        _ => return Err(t!("edit_schematic.no_block_data").into()),
     };
     let mut clip = empty(size, "java");
     clip.data_version = s.get("DataVersion").and_then(Tag::as_i64).map(|v| v as i32);
@@ -314,15 +314,15 @@ fn write_sponge(clip: &Clipboard) -> NamedTag {
 // ---------------------------------------------------------------------------------------------
 
 fn read_structure(root: &NamedTag) -> Result<Clipboard, String> {
-    let s = root.tag.as_compound().ok_or("not a structure")?;
+    let s = root.tag.as_compound().ok_or(t!("edit_schematic.not_a_structure"))?;
     let size = ints(s.get("size"));
     if size.len() != 3 {
-        return Err("no size".into());
+        return Err(t!("edit_schematic.no_size").into());
     }
     let mut clip = empty([size[0], size[1], size[2]], "java");
     clip.data_version = s.get("DataVersion").and_then(Tag::as_i64).map(|v| v as i32);
     // Several palettes (shipwrecks...): the first.
-    let palette = s.get("palette").or_else(|| s.get("palettes").and_then(Tag::as_list).and_then(|l| l.get(0))).and_then(Tag::as_list).ok_or("no palette")?;
+    let palette = s.get("palette").or_else(|| s.get("palettes").and_then(Tag::as_list).and_then(|l| l.get(0))).and_then(Tag::as_list).ok_or(t!("edit_schematic.no_palette"))?;
     let slots: Vec<u32> = palette
         .iter()
         .map(|t| {
@@ -405,18 +405,18 @@ fn mc_index(size: [i32; 3], x: i32, y: i32, z: i32) -> usize {
 }
 
 fn read_mcstructure(root: &NamedTag) -> Result<Clipboard, String> {
-    let s = root.tag.as_compound().ok_or("not a structure")?;
+    let s = root.tag.as_compound().ok_or(t!("edit_schematic.not_a_structure"))?;
     let size = ints(s.get("size"));
     if size.len() != 3 {
-        return Err("no size".into());
+        return Err(t!("edit_schematic.no_size").into());
     }
     let size = [size[0], size[1], size[2]];
     let mut clip = empty(size, "bedrock");
-    let st = s.get("structure").and_then(Tag::as_compound).ok_or("no structure")?;
-    let layers = st.get("block_indices").and_then(Tag::as_list).ok_or("no blocks")?;
+    let st = s.get("structure").and_then(Tag::as_compound).ok_or(t!("edit_schematic.no_structure"))?;
+    let layers = st.get("block_indices").and_then(Tag::as_list).ok_or(t!("edit_schematic.no_blocks"))?;
     let layer = |k: usize| ints(layers.get(k));
     let (main, water) = (layer(0), layer(1));
-    let pal = st.get("palette").and_then(|p| p.get("default")).and_then(Tag::as_compound).ok_or("no palette")?;
+    let pal = st.get("palette").and_then(|p| p.get("default")).and_then(Tag::as_compound).ok_or(t!("edit_schematic.no_palette"))?;
     let entries: Vec<NamedTag> = pal.get("block_palette").and_then(Tag::as_list).map(|l| l.iter().map(|t| NamedTag { name: String::new(), tag: t.clone() }).collect()).unwrap_or_default();
     let states: Vec<BlockState> = entries.iter().map(crate::world::bedrock_java_state).collect();
     let wet: Vec<bool> = entries.iter().map(|e| e.tag.get("name").and_then(Tag::as_str).is_some_and(|n| n.ends_with("water"))).collect();
@@ -541,11 +541,11 @@ fn write_mcstructure(clip: &Clipboard) -> NamedTag {
 // ---------------------------------------------------------------------------------------------
 
 fn read_legacy(root: &NamedTag) -> Result<Clipboard, String> {
-    let s = root.tag.as_compound().ok_or("not a schematic")?;
+    let s = root.tag.as_compound().ok_or(t!("edit_schematic.not_a_schematic"))?;
     let size = [int(s, "Width"), int(s, "Height"), int(s, "Length")];
     let blocks = match s.get("Blocks") {
         Some(Tag::ByteArray(b)) => b,
-        _ => return Err("no blocks".into()),
+        _ => return Err(t!("edit_schematic.no_blocks").into()),
     };
     let data = match s.get("Data") {
         Some(Tag::ByteArray(d)) => d.as_slice(),

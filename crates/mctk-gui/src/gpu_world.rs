@@ -48,7 +48,7 @@ pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
                 .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
                 .min_by_key(|a| (rank(a), backend(a)))
                 .cloned()
-                .ok_or_else(|| format!("none of the {} graphics adapters can draw to the window", adapters.len()))
+                .ok_or_else(|| t!("gpu_world.none_of_the_graphics_adapters_can_draw_to", adapters = adapters.len()))
         }));
     }
     options
@@ -68,7 +68,7 @@ pub fn install(cc: &eframe::CreationContext) {
     // not take) is written down, not the end of the app (wgpu's own handler panics).
     rs.device.on_uncaptured_error(Box::new(|e| {
         eprintln!("GPU error (frame skipped): {e}");
-        crate::crash_note(&format!("GPU error (frame skipped): {e}"));
+        crate::crash_note(&t!("gpu_world.gpu_error_frame_skipped", e = e));
     }));
     let res = Res::new(&rs.device, rs.target_format);
     rs.renderer.write().callback_resources.insert(res);
@@ -217,7 +217,7 @@ fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Res
     match edition {
         Edition::Java => {
             let w = mctk_java::JavaWorld::open(path).map_err(|e| e.to_string())?;
-            let dim = w.dimension(dimension).ok_or("no such dimension")?;
+            let dim = w.dimension(dimension).ok_or(t!("common.no_such_dimension"))?;
             Ok(Source::Java { dir: dim.region_dir(), regions: Mutex::new(HashMap::new()), ent_dir: dim.entities_dir(), ent_regions: Mutex::new(HashMap::new()) })
         }
         Edition::Bedrock => {
@@ -800,7 +800,7 @@ pub fn search(
             break;
         }
         let b = {
-            let layer = edits.read().map_err(|_| "the edits are locked")?;
+            let layer = edits.read().map_err(|_| t!("common.the_edits_are_locked"))?;
             load(&source, cx, cz, None, &layer, dim)
         };
         progress.fetch_add(1, Ordering::Relaxed);

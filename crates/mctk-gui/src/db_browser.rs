@@ -22,8 +22,9 @@ pub enum Match {
 }
 
 impl Match {
-    const ALL: [(Match, &str); 4] =
-        [(Match::Contains, "Contains"), (Match::Equals, "Equals"), (Match::StartsWith, "Starts with"), (Match::EndsWith, "Ends with")];
+    fn all() -> [(Match, &'static str); 4] {
+    [(Match::Contains, t!("db_browser.contains")), (Match::Equals, t!("db_browser.equals")), (Match::StartsWith, t!("db_browser.starts_with")), (Match::EndsWith, t!("db_browser.ends_with"))]
+}
 
     fn test(self, haystack: &[u8], needle: &[u8]) -> bool {
         match self {
@@ -67,8 +68,8 @@ fn hex(bytes: &[u8]) -> String {
 pub fn key_label(key: &[u8]) -> String {
     let dimension = |d: Dimension| match d {
         Dimension::Overworld => "",
-        Dimension::Nether => " (Nether)",
-        Dimension::End => " (End)",
+        Dimension::Nether => t!("db_browser.nether"),
+        Dimension::End => t!("db_browser.end"),
     };
     match Key::decode(key) {
         Key::Chunk(c) => {
@@ -78,7 +79,7 @@ pub fn key_label(key: &[u8]) -> String {
                 t => format!("{t:?}"),
             };
             let y = c.subchunk.map(|y| format!(" {y}")).unwrap_or_default();
-            format!("chunk {}, {}{} \u{b7} {tag}{y}", c.x, c.z, dimension(c.dimension))
+            t!("db_browser.chunk", x = c.x, z = c.z, value = dimension(c.dimension), tag = tag, y = y)
         }
         Key::Actor(id) => format!("actorprefix {}", hex(&id)),
         Key::ActorDigest { x, z, dimension: d } => format!("digp {x}, {z}{}", dimension(d)),
@@ -159,19 +160,19 @@ pub fn ui(ui: &mut Ui, ws: &mut Workspace, menu: impl Fn(&mut Ui, &mut Workspace
     let mut state = std::mem::take(&mut ws.db_search);
     let q = &mut state.query;
     ui.add_space(2.0);
-    let hint = if q.hex { "Bytes in hex, such as 0a 00" } else { "Search records" };
+    let hint = if q.hex { t!("db_browser.bytes_in_hex_such_as_0a_00") } else { t!("db_browser.search_records") };
     ui.add(egui::TextEdit::singleline(&mut q.text).hint_text(hint).desired_width(ui.available_width() - 8.0));
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("db-match")
             .width(84.0)
-            .selected_text(Match::ALL.iter().find(|m| m.0 == q.how).map_or("", |m| m.1))
+            .selected_text(Match::all().iter().find(|m| m.0 == q.how).map_or("", |m| m.1))
             .show_ui(ui, |ui| {
-                for (how, name) in Match::ALL {
+                for (how, name) in Match::all() {
                     ui.selectable_value(&mut q.how, how, name);
                 }
             });
-        ui.checkbox(&mut q.hex, "Hex");
-        ui.checkbox(&mut q.values, "In contents").on_hover_text("Search what the records hold instead of their names");
+        ui.checkbox(&mut q.hex, t!("common.hex"));
+        ui.checkbox(&mut q.values, t!("db_browser.in_contents")).on_hover_text(t!("db_browser.search_what_the_records_hold_instead_of"));
     });
     let mut clicked = None;
     if let Some(world) = &ws.bedrock {
@@ -183,12 +184,12 @@ pub fn ui(ui: &mut Ui, ws: &mut Workspace, menu: impl Fn(&mut Ui, &mut Workspace
     }
     let keys = state.found.as_ref().map(|f| f.2.as_slice()).unwrap_or_default();
     let count = match keys.len() {
-        1 => "1 record".to_string(),
-        n if n > SHOWN => format!("{n} records, first {SHOWN} shown"),
-        n => format!("{n} records"),
+        1 => t!("db_browser.1_record").to_string(),
+        n if n > SHOWN => t!("db_browser.records_first_shown", n = n, SHOWN = SHOWN),
+        n => t!("db_browser.records", n = n),
     };
     let bad_hex = state.query.hex && hex_bytes(&state.query.text).is_none();
-    let note = if bad_hex { "Hex needs pairs of 0-9 and A-F".to_string() } else { count };
+    let note = if bad_hex { t!("db_browser.hex_needs_pairs_of_0_9_and_a_f").to_string() } else { count };
     ui.label(egui::RichText::new(note).size(11.0).color(theme::text_muted()));
     for key in keys.iter().take(SHOWN) {
         let label = key_label(key);

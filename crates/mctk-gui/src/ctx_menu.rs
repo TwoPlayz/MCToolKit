@@ -60,7 +60,7 @@ pub fn value_row(
     ui.painter().rect_filled(button, theme::radius(3), fill);
     let ink = if remove.hovered() { theme::text() } else { theme::text_muted() };
     icons::paint(ui.painter(), Rect::from_center_size(button.center(), vec2(14.0, 14.0)), Icon::Trash, ink);
-    let remove = remove.on_hover_text("Remove");
+    let remove = remove.on_hover_text(t!("common.remove"));
     (r.changed(), r.drag_stopped() || r.lost_focus(), remove.clicked())
 }
 

@@ -66,7 +66,9 @@ use mctk_convert::route::back_up_signing as back_up;
 pub use mctk_convert::route::resign_after_change;
 
 /// Names of the regions, in the order of `mctk_console::Ps3Region::ALL`.
-const PS3_REGION_NAMES: [&str; 5] = ["US Digital", "US Disc", "EU Digital", "EU Disc", "JP Digital"];
+fn ps3_region_names() -> [&'static str; 5] {
+    [t!("ps3_save.us_digital"), t!("ps3_save.us_disc"), t!("ps3_save.eu_digital"), t!("ps3_save.eu_disc"), t!("ps3_save.jp_digital")]
+}
 
 impl Ps3Dialog {
     pub fn show(&mut self, ctx: &egui::Context, settings: &Settings) -> Answer {
@@ -87,7 +89,7 @@ impl Ps3Dialog {
             ui.painter().text(
                 bar.left_center() + vec2(16.0, 0.0),
                 Align2::LEFT_CENTER,
-                "Save PlayStation 3 World",
+                t!("ps3_save.save_playstation_3_world"),
                 theme::regular(16.0),
                 theme::text(),
             );
@@ -101,15 +103,15 @@ impl Ps3Dialog {
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
-                    widgets::labeled_text(ui, "World Name", &mut d.world_name, label_w, inner, "");
+                    widgets::labeled_text(ui, t!("common.world_name"), &mut d.world_name, label_w, inner, "");
                     // The console's sub-title holds at most 127 UTF-8 bytes.
                     while d.world_name.len() > 127 {
                         d.world_name.pop();
                     }
-                    let imported = widgets::primary(ui, "Import Metadata\u{2026}", vec2(inner, 38.0), true)
-                        .on_hover_text("Fill in Region, Account ID, PSID and User ID from a save of the game that you have (a folder under PS3/SAVEDATA), and take its icon for this save.");
+                    let imported = widgets::primary(ui, t!("ps3_save.import_metadata"), vec2(inner, 38.0), true)
+                        .on_hover_text(t!("ps3_save.fill_in_region_account_id_psid_and_user"));
                     if imported.clicked() {
-                        let mut dialog = rfd::FileDialog::new().set_title("Pick a PlayStation 3 save folder of the game");
+                        let mut dialog = rfd::FileDialog::new().set_title(t!("ps3_save.pick_a_playstation_3_save_folder_of_the"));
                         if std::path::Path::new(&settings.ps3_worlds).is_dir() {
                             dialog = dialog.set_directory(&settings.ps3_worlds);
                         }
@@ -119,48 +121,48 @@ impl Ps3Dialog {
                                     d.take_ids(&folder, &sfo);
                                     d.error = None;
                                 }
-                                None => d.error = Some("That folder has no PARAM.SFO".into()),
+                                None => d.error = Some(t!("ps3_save.that_folder_has_no_param_sfo").into()),
                             }
                             d.metadata = Some(folder);
                         }
                     }
                     if let Some(n) = d.metadata.as_ref().and_then(|m| m.file_name()).map(|n| n.to_string_lossy().to_string()) {
-                        ui.label(RichText::new(format!("Imported from: {n}")).size(12.5).color(theme::text_muted()));
+                        ui.label(RichText::new(t!("ps3_save.imported_from", n = n)).size(12.5).color(theme::text_muted()));
                     }
                     // One tab for each thing the save records; the field of the one chosen shows below.
-                    widgets::segmented(ui, &mut d.tab, &["Region", "Account ID", "PSID", "User ID"], inner, true);
+                    widgets::segmented(ui, &mut d.tab, &[t!("ps3_save.region"), t!("ps3_save.account_id"), t!("ps3_save.psid"), t!("ps3_save.user_id")], inner, true);
                     match d.tab {
                         0 => {
-                            let names: Vec<String> = PS3_REGION_NAMES.iter().zip(Ps3Region::ALL).map(|(n, r)| format!("{n} ({})", r.title_id())).collect();
+                            let names: Vec<String> = ps3_region_names().iter().zip(Ps3Region::ALL).map(|(n, r)| format!("{n} ({})", r.title_id())).collect();
                             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                             if let Some(i) = widgets::choice_wide(ui, "ps3-region", d.region, &refs, inner) {
                                 d.region = i;
                             }
                         }
                         1 => {
-                            widgets::labeled_text(ui, "Account ID", &mut d.account_id, label_w, inner, &"0".repeat(16));
+                            widgets::labeled_text(ui, t!("ps3_save.account_id"), &mut d.account_id, label_w, inner, &"0".repeat(16));
                             d.account_id.retain(|c| c.is_ascii_hexdigit());
                             d.account_id.truncate(16);
                         }
                         2 => {
-                            widgets::labeled_text(ui, "PSID", &mut d.psid, label_w, inner, &"0".repeat(32));
+                            widgets::labeled_text(ui, t!("ps3_save.psid"), &mut d.psid, label_w, inner, &"0".repeat(32));
                             d.psid.retain(|c| c.is_ascii_hexdigit());
                             d.psid.truncate(32);
                         }
                         _ => {
-                            widgets::labeled_text(ui, "User ID", &mut d.user_id, label_w, inner, "00000001");
+                            widgets::labeled_text(ui, t!("ps3_save.user_id"), &mut d.user_id, label_w, inner, "00000001");
                             d.user_id.retain(|c| c.is_ascii_digit());
                             d.user_id.truncate(8);
                         }
                     }
-                    widgets::toggle(ui, &mut d.unencrypted, "Save unencrypted (for emulators)", !d.gamedata_only)
-                        .on_hover_text("For an emulator such as RPCS3, which cannot read a console's protected files: METADATA is plain and there is no PARAM.PFD. Pick the emulator's dev_hdd0/home/00000001/savedata folder. A real PlayStation 3 will not accept it.");
-                    widgets::toggle(ui, &mut d.gamedata_only, "Save GAMEDATA only", true)
-                        .on_hover_text("Save just the GAMEDATA file, not a whole save folder.");
+                    widgets::toggle(ui, &mut d.unencrypted, t!("ps3_save.save_unencrypted_for_emulators"), !d.gamedata_only)
+                        .on_hover_text(t!("ps3_save.for_an_emulator_such_as_rpcs3_which"));
+                    widgets::toggle(ui, &mut d.gamedata_only, t!("ps3_save.save_gamedata_only"), true)
+                        .on_hover_text(t!("ps3_save.save_just_the_gamedata_file_not_a_whole"));
                     if let Some(e) = &d.error {
                         ui.label(RichText::new(e).size(12.5).color(theme::YELLOW));
                     }
-                    if widgets::primary(ui, "Save", vec2(inner, 38.0), true).clicked() {
+                    if widgets::primary(ui, t!("common.save"), vec2(inner, 38.0), true).clicked() {
                         match d.ids().check() {
                             Ok(()) => save = true,
                             Err(e) => d.error = Some(e.to_string()),
@@ -210,18 +212,18 @@ impl Ps3Dialog {
     }
 
     fn name(&self) -> &str {
-        if self.world_name.trim().is_empty() { "My World" } else { self.world_name.trim() }
+        if self.world_name.trim().is_empty() { t!("common.my_world") } else { self.world_name.trim() }
     }
 
     /// Writes `gamedata` as the dialog says, somewhere the user picks: alone, or in a save folder (named for the
     /// game and the time, as the console names them). `None` when nothing was picked.
     pub fn write_new(&self, gamedata: Vec<u8>, settings: &Settings) -> Result<Option<String>, String> {
         if self.gamedata_only {
-            let Some(path) = rfd::FileDialog::new().set_title("Save GAMEDATA as").set_file_name("GAMEDATA").save_file() else { return Ok(None) };
+            let Some(path) = rfd::FileDialog::new().set_title(t!("ps3_save.save_gamedata_as")).set_file_name("GAMEDATA").save_file() else { return Ok(None) };
             std::fs::write(&path, gamedata).map_err(|e| e.to_string())?;
-            return Ok(Some(format!("Saved GAMEDATA to {}", path.display())));
+            return Ok(Some(t!("ps3_save.saved_gamedata_to", path = path.display())));
         }
-        let mut dialog = rfd::FileDialog::new().set_title("Save the PlayStation 3 save into\u{2026}");
+        let mut dialog = rfd::FileDialog::new().set_title(t!("ps3_save.save_the_playstation_3_save_into"));
         if Path::new(&settings.ps3_worlds).is_dir() {
             dialog = dialog.set_directory(&settings.ps3_worlds);
         }
@@ -236,8 +238,8 @@ impl Ps3Dialog {
         let save = mctk_convert::route::Ps3Save { ids: self.ids(), unencrypted: self.unencrypted };
         let folder = mctk_convert::route::ps3_save_folder(gamedata, icon, thumb, region, self.name(), &save);
         let dest = folder.and_then(|f| mctk_console::write_save_folder(&parent, &f)).map_err(|e| e.to_string())?;
-        let how = if self.unencrypted { "an unencrypted save for an emulator" } else { "a signed save" };
-        Ok(Some(format!("Saved {how} to {}", dest.display())))
+        let how = if self.unencrypted { t!("ps3_save.an_unencrypted_save_for_an_emulator") } else { t!("ps3_save.a_signed_save") };
+        Ok(Some(t!("ps3_save.saved_to", how = how, dest = dest.display())))
     }
 
     /// Whether saving can update the world's own folder: it has one, and it stays the same game.
@@ -248,11 +250,11 @@ impl Ps3Dialog {
     /// Brings the world's own save folder up to date with its new `GAMEDATA`: the name and identifiers, then
     /// signed again (or left unencrypted). What they were is kept beside them.
     pub fn update_folder(&self) -> Result<(), String> {
-        let Some((folder, was, _)) = &self.folder else { return Err("the world has no save folder".into()) };
+        let Some((folder, was, _)) = &self.folder else { return Err(t!("ps3_save.the_world_has_no_save_folder").into()) };
         let e = |e: std::io::Error| e.to_string();
         let mctk = |e: mctk_console::Error| e.to_string();
         back_up(folder)?;
-        let mut sfo = read_case_insensitive(folder, "PARAM.SFO").ok_or("the save folder has no PARAM.SFO")?;
+        let mut sfo = read_case_insensitive(folder, "PARAM.SFO").ok_or(t!("ps3_save.the_save_folder_has_no_param_sfo"))?;
         mctk_console::patch_sfo_ids(&mut sfo, &self.ids()).map_err(mctk)?;
         if self.name() != was {
             mctk_console::patch_sfo_title(&mut sfo, self.name()).map_err(mctk)?;

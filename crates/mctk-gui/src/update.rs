@@ -54,7 +54,7 @@ pub fn check() -> Result<Option<Update>, String> {
         .into_string()
         .map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    let tag = v.get("tag_name").and_then(Value::as_str).ok_or("the release has no tag")?;
+    let tag = v.get("tag_name").and_then(Value::as_str).ok_or(t!("update.the_release_has_no_tag"))?;
     let url = v.get("html_url").and_then(Value::as_str).map_or_else(releases_url, str::to_string);
     Ok(is_newer(tag, env!("CARGO_PKG_VERSION")).then(|| Update { version: tag.trim_start_matches(['v', 'V']).to_string(), url, asset: pick_asset(&v) }))
 }
@@ -90,22 +90,22 @@ pub fn clean_up() {
 /// aside, which Windows allows); the caller then starts the program again.
 pub fn install(u: &Update, progress: &Progress) -> Result<(), String> {
     if !cfg!(windows) {
-        return Err("updates are installed on Windows".into());
+        return Err(t!("update.updates_are_installed_on_windows").into());
     }
-    let (url, size) = u.asset.clone().ok_or("the release has no Windows download")?;
+    let (url, size) = u.asset.clone().ok_or(t!("update.the_release_has_no_windows_download"))?;
     let (exe, zip_path, new_path, old_path) = files()?;
     // Only from this project's own releases.
     if !url.starts_with(&format!("https://github.com/{REPO}/releases/download/")) {
-        return Err("the download is not from the project's releases".into());
+        return Err(t!("update.the_download_is_not_from_the_projects").into());
     }
-    let response = agent().get(&url).set("User-Agent", concat!("MCToolKit/", env!("CARGO_PKG_VERSION"))).call().map_err(|e| format!("could not download it: {e}"))?;
+    let response = agent().get(&url).set("User-Agent", concat!("MCToolKit/", env!("CARGO_PKG_VERSION"))).call().map_err(|e| t!("update.could_not_download_it", e = e))?;
     let total = response.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(size);
     progress.total.store(total, Ordering::Relaxed);
     let mut reader = response.into_reader();
-    let mut file = std::fs::File::create(&zip_path).map_err(|e| format!("could not save the download beside the program: {e}"))?;
+    let mut file = std::fs::File::create(&zip_path).map_err(|e| t!("update.could_not_save_the_download_beside_the", e = e))?;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("the download stopped: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|e| t!("update.the_download_stopped", e = e))?;
         if n == 0 {
             break;
         }
@@ -120,8 +120,8 @@ pub fn install(u: &Update, progress: &Progress) -> Result<(), String> {
 }
 
 fn unpack_and_swap(exe: &std::path::Path, zip_path: &std::path::Path, new_path: &std::path::Path, old_path: &std::path::Path) -> Result<(), String> {
-    let name = exe.file_name().and_then(|n| n.to_str()).ok_or("no program name")?.to_lowercase();
-    let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path).map_err(|e| e.to_string())?).map_err(|e| format!("the download is not a zip: {e}"))?;
+    let name = exe.file_name().and_then(|n| n.to_str()).ok_or(t!("update.no_program_name"))?.to_lowercase();
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path).map_err(|e| e.to_string())?).map_err(|e| t!("update.the_download_is_not_a_zip", e = e))?;
     let mut found = false;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
@@ -129,25 +129,25 @@ fn unpack_and_swap(exe: &std::path::Path, zip_path: &std::path::Path, new_path: 
         if !is_exe {
             continue;
         }
-        let mut out = std::fs::File::create(new_path).map_err(|e| format!("could not write the new program beside the old: {e}"))?;
+        let mut out = std::fs::File::create(new_path).map_err(|e| t!("update.could_not_write_the_new_program_beside", e = e))?;
         std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
         found = true;
         break;
     }
     if !found {
-        return Err("the download has no program in it".into());
+        return Err(t!("update.the_download_has_no_program_in_it").into());
     }
     // A program, and not a stub: the right start and a sensible size.
     let mut head = [0u8; 2];
     let size = std::fs::metadata(new_path).map(|m| m.len()).unwrap_or(0);
     if size < 1_000_000 || std::fs::File::open(new_path).and_then(|mut f| f.read_exact(&mut head)).is_err() || &head != b"MZ" {
-        return Err("the downloaded program looks damaged".into());
+        return Err(t!("update.the_downloaded_program_looks_damaged").into());
     }
     let _ = std::fs::remove_file(old_path);
-    std::fs::rename(exe, old_path).map_err(|e| format!("could not replace the program (is it in a folder you can write to?): {e}"))?;
+    std::fs::rename(exe, old_path).map_err(|e| t!("update.could_not_replace_the_program_is_it_in_a", e = e))?;
     if let Err(e) = std::fs::rename(new_path, exe) {
         let _ = std::fs::rename(old_path, exe);
-        return Err(format!("could not put the new program in place: {e}"));
+        return Err(t!("update.could_not_put_the_new_program_in_place", e = e));
     }
     Ok(())
 }

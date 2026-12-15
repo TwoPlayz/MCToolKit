@@ -51,13 +51,13 @@ pub struct Splash {
 
 impl Splash {
     pub fn new(ctx: &egui::Context, settings: &crate::settings::Settings, pack: std::path::PathBuf) -> Self {
-        let updates = settings.check_updates.then(|| Job::spawn("Update check", ctx, update::check));
-        let resources = Job::spawn("Resources", ctx, move || {
+        let updates = settings.check_updates.then(|| Job::spawn(t!("common.update_check"), ctx, update::check));
+        let resources = Job::spawn(t!("splash.resources"), ctx, move || {
             crate::resource_pack::prepare(&pack);
             Ok(())
         });
         let root = settings.working_dir().join("mappings");
-        let mappings = settings.check_updates.then(|| Job::spawn("Mapping check", ctx, move || crate::mapping_update::check(&root)));
+        let mappings = settings.check_updates.then(|| Job::spawn(t!("splash.mapping_check"), ctx, move || crate::mapping_update::check(&root)));
         Splash {
             mappings,
             mappings_line: None,
@@ -82,24 +82,24 @@ impl Splash {
             self.updates_step = Step::Done;
             match r {
                 Ok(Some(u)) => {
-                    self.notes.push(format!("MCToolKit {} is available", u.version));
+                    self.notes.push(t!("splash.mctoolkit_is_available", version = u.version));
                     if update::can_install(&u) {
                         let (job_update, progress) = (u.clone(), self.progress.clone());
-                        self.install = Some(Job::spawn("Update", ctx, move || update::install(&job_update, &progress)));
-                        self.updates_line = Some(format!("Update v{} found", u.version));
+                        self.install = Some(Job::spawn(t!("splash.update"), ctx, move || update::install(&job_update, &progress)));
+                        self.updates_line = Some(t!("splash.update_v_found", version = u.version));
                         self.installing = Some(u);
                     } else {
-                        self.updates_line = Some(format!("Update v{} is available", u.version));
+                        self.updates_line = Some(t!("splash.update_v_is_available", version = u.version));
                         self.found = Some(u);
                     }
                 }
                 Ok(None) => {
-                    self.notes.push("MCToolKit is up to date".into());
-                    self.updates_line = Some("MCToolKit is up to date".into());
+                    self.notes.push(t!("common.mctoolkit_is_up_to_date").into());
+                    self.updates_line = Some(t!("common.mctoolkit_is_up_to_date").into());
                 }
                 Err(e) => {
-                    self.notes.push(format!("Update check failed: {e}"));
-                    self.updates_line = Some("Could not check for updates".into());
+                    self.notes.push(t!("common.update_check_failed", e = e));
+                    self.updates_line = Some(t!("splash.could_not_check_for_updates").into());
                 }
             }
         }
@@ -111,8 +111,8 @@ impl Splash {
                     line
                 }
                 Err(e) => {
-                    self.notes.push(format!("Mapping check failed: {e}"));
-                    "Could not check for new mappings".into()
+                    self.notes.push(t!("splash.mapping_check_failed", e = e));
+                    t!("splash.could_not_check_for_new_mappings").into()
                 }
             };
             self.mappings_line = Some(line);
@@ -126,8 +126,8 @@ impl Splash {
             match r {
                 Ok(()) => return Outcome::Relaunch,
                 Err(e) => {
-                    self.notes.push(format!("The update was not installed: {e}"));
-                    self.updates_line = Some("The update could not be installed".into());
+                    self.notes.push(t!("splash.the_update_was_not_installed", e = e));
+                    self.updates_line = Some(t!("splash.the_update_could_not_be_installed").into());
                     self.found = self.installing.take();
                 }
             }
@@ -147,7 +147,7 @@ impl Splash {
         let c = pos2(body.center().x, body.center().y - 36.0);
         icons::paint(p, Rect::from_center_size(c - vec2(0.0, 50.0), Vec2::splat(96.0)), Icon::Logo, Color32::WHITE);
         p.text(c + vec2(0.0, 26.0), Align2::CENTER_CENTER, "MCToolKit", theme::regular(32.0), theme::strong());
-        p.text(c + vec2(0.0, 56.0), Align2::CENTER_CENTER, format!("Version {}", env!("CARGO_PKG_VERSION")), theme::regular(14.0), theme::text_muted());
+        p.text(c + vec2(0.0, 56.0), Align2::CENTER_CENTER, t!("splash.version", value = env!("CARGO_PKG_VERSION")), theme::regular(14.0), theme::text_muted());
         // The bar: how far the download is, or a stretch of it passing along.
         let bar = Rect::from_center_size(c + vec2(0.0, 96.0), vec2(320.0, 6.0));
         p.rect_filled(bar, 3.0, theme::button());
@@ -168,19 +168,19 @@ impl Splash {
         let megabytes = |n: u64| format!("{:.1}", n as f64 / 1_048_576.0);
         let mut lines: Vec<(Step, String)> = Vec::new();
         match (&self.installing, self.updates_step) {
-            (Some(u), _) => lines.push((Step::Running, format!("Downloading v{}: {} of {} MB", u.version, megabytes(done), megabytes(total)))),
-            (None, Step::Running) => lines.push((Step::Running, "Checking for updates".into())),
+            (Some(u), _) => lines.push((Step::Running, t!("splash.downloading_v_of_mb", version = u.version, value = megabytes(done), value2 = megabytes(total)))),
+            (None, Step::Running) => lines.push((Step::Running, t!("splash.checking_for_updates").into())),
             (None, Step::Done) => lines.push((Step::Done, self.updates_line.clone().unwrap_or_default())),
             (None, Step::Skipped) => {}
         }
         match (&self.mappings, &self.mappings_line) {
-            (Some(_), _) => lines.push((Step::Running, "Checking for new mappings".into())),
+            (Some(_), _) => lines.push((Step::Running, t!("splash.checking_for_new_mappings").into())),
             (None, Some(line)) => lines.push((Step::Done, line.clone())),
             (None, None) => {}
         }
         lines.push(match self.resources_step {
-            Step::Done => (Step::Done, "Game resources are ready".into()),
-            _ => (Step::Running, "Checking game resources".into()),
+            Step::Done => (Step::Done, t!("splash.game_resources_are_ready").into()),
+            _ => (Step::Running, t!("splash.checking_game_resources").into()),
         });
         let top = bar.bottom() + 26.0;
         for (i, (step, text)) in lines.iter().enumerate() {

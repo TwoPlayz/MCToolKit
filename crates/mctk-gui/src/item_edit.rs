@@ -81,20 +81,24 @@ pub const ATTRIBUTES: &[&str] = &[
 ];
 
 /// The slots a modifier can work in (`None`: any).
-pub const SLOTS: &[(Option<&str>, &str)] = &[
-    (None, "Any Slot"),
-    (Some("mainhand"), "Main Hand"),
-    (Some("offhand"), "Off Hand"),
-    (Some("hand"), "Either Hand"),
-    (Some("head"), "Head"),
-    (Some("chest"), "Chest"),
-    (Some("legs"), "Legs"),
-    (Some("feet"), "Feet"),
-    (Some("armor"), "Any Armor"),
-    (Some("body"), "Body"),
-];
+pub fn slots() -> [(Option<&'static str>, &'static str); 10] {
+    [
+    (None, t!("item_edit.any_slot")),
+    (Some("mainhand"), t!("common.main_hand")),
+    (Some("offhand"), t!("common.off_hand")),
+    (Some("hand"), t!("item_edit.either_hand")),
+    (Some("head"), t!("common.head")),
+    (Some("chest"), t!("common.chest")),
+    (Some("legs"), t!("common.legs")),
+    (Some("feet"), t!("common.feet")),
+    (Some("armor"), t!("item_edit.any_armor")),
+    (Some("body"), t!("item_edit.body")),
+]
+}
 
-pub const OPERATIONS: [&str; 3] = ["Add", "Multiply Base", "Multiply Total"];
+pub fn operations() -> [&'static str; 3] {
+    [t!("common.add"), t!("item_edit.multiply_base"), t!("item_edit.multiply_total")]
+}
 
 /// One attribute modifier as the menu shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -354,8 +358,8 @@ pub enum Rule {
 impl Rule {
     pub fn name(self) -> &'static str {
         match self {
-            Rule::Break => "Can Break",
-            Rule::Place => "Can Place On",
+            Rule::Break => t!("item_edit.can_break"),
+            Rule::Place => t!("item_edit.can_place_on"),
         }
     }
     fn old_key(self) -> &'static str {
@@ -478,7 +482,7 @@ pub enum ItemEdit {
 
 /// The colors a shulker box comes in, and the undyed one (by Java id).
 pub fn shulker_colors() -> Vec<(String, String)> {
-    let mut out = vec![("minecraft:shulker_box".to_string(), "Undyed".to_string())];
+    let mut out = vec![("minecraft:shulker_box".to_string(), t!("item_edit.undyed").to_string())];
     for c in COLOR_NAMES {
         out.push((format!("minecraft:{c}_shulker_box"), crate::item_picker::display_name(c)));
     }
@@ -521,12 +525,12 @@ impl ItemEdit {
         let pretty = |s: &str| crate::item_picker::display_name(s);
         match self {
             ItemEdit::Potion(e) => e.note(),
-            ItemEdit::Recolor(id) => format!("Made it a {}", pretty(id)),
-            ItemEdit::Attribute(AttrEdit::Add(a)) => format!("Added {}", pretty(a)),
-            ItemEdit::Attribute(AttrEdit::Remove(_)) => "Removed an attribute".into(),
-            ItemEdit::Attribute(_) => "Changed an attribute".into(),
-            ItemEdit::Rule(r, b, true) => format!("{}: added {}", r.name(), pretty(b)),
-            ItemEdit::Rule(r, b, false) => format!("{}: removed {}", r.name(), pretty(b)),
+            ItemEdit::Recolor(id) => t!("item_edit.made_it_a", value = pretty(id)),
+            ItemEdit::Attribute(AttrEdit::Add(a)) => t!("item_edit.added", value = pretty(a)),
+            ItemEdit::Attribute(AttrEdit::Remove(_)) => t!("item_edit.removed_an_attribute").into(),
+            ItemEdit::Attribute(_) => t!("item_edit.changed_an_attribute").into(),
+            ItemEdit::Rule(r, b, true) => t!("item_edit.added_2", r = r.name(), value = pretty(b)),
+            ItemEdit::Rule(r, b, false) => t!("item_edit.removed", r = r.name(), value = pretty(b)),
         }
     }
 
@@ -653,9 +657,9 @@ impl StackEdit {
     pub fn note(&self) -> String {
         match self {
             StackEdit::Enchant(e) => e.note(&[]),
-            StackEdit::Name(n) if n.trim().is_empty() => "Took its name away".into(),
-            StackEdit::Name(n) => format!("Named it \u{201c}{}\u{201d}", n.trim()),
-            StackEdit::Unbreakable(on) => if *on { "Made it unbreakable" } else { "Made it breakable" }.into(),
+            StackEdit::Name(n) if n.trim().is_empty() => t!("common.took_its_name_away").into(),
+            StackEdit::Name(n) => t!("common.named_it", n = n.trim()),
+            StackEdit::Unbreakable(on) => if *on { t!("common.made_it_unbreakable") } else { t!("common.made_it_breakable") }.into(),
             StackEdit::Item(e) => e.note(),
         }
     }
@@ -684,7 +688,7 @@ pub fn stack_menu(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, id
     }
     if crate::inventory::durability(id).is_some() {
         let on = crate::naming::is_unbreakable(stack);
-        if ctx_menu::toggle(ui, "Unbreakable", on) {
+        if ctx_menu::toggle(ui, t!("common.unbreakable"), on) {
             out = Some(StackEdit::Unbreakable(!on));
         }
     }
@@ -722,7 +726,7 @@ pub fn color_menu(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, id: &str) -> 
         if !crate::icons::item_icon_gray(p, r, &shown) {
             crate::icons::paint(p, r, crate::icons::Icon::File, ink);
         }
-    }, "Color", 220.0, 20.0 + colors.len() as f32 * 26.0, |ui| {
+    }, t!("common.color"), 220.0, 20.0 + colors.len() as f32 * 26.0, |ui| {
         let old = ctx_menu::set_row_width(ui.ctx(), 220.0);
         let mut out = None;
         for (cid, name) in &colors {
@@ -747,15 +751,15 @@ pub fn color_menu(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, id: &str) -> 
 pub fn name_menu(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, current: &str) -> Option<String> {
     use crate::ctx_menu;
     
-    ctx_menu::submenu_painted(ui, cx, ctx_menu::item_icon("name_tag"), "Display Name", 280.0, 80.0, |ui| {
+    ctx_menu::submenu_painted(ui, cx, ctx_menu::item_icon("name_tag"), t!("common.display_name"), 280.0, 80.0, |ui| {
         let old = ctx_menu::set_row_width(ui.ctx(), 280.0);
         let mut out = None;
-        if let Some(n) = ctx_menu::text_row(ui, crate::icons::Icon::Rename, "Name", current, "Type a name") {
+        if let Some(n) = ctx_menu::text_row(ui, crate::icons::Icon::Rename, t!("common.name"), current, t!("item_edit.type_a_name")) {
             if n.trim() != current.trim() {
                 out = Some(n);
             }
         }
-        if !current.trim().is_empty() && ctx_menu::item(ui, crate::icons::Icon::Trash, "Remove Name", "", true) {
+        if !current.trim().is_empty() && ctx_menu::item(ui, crate::icons::Icon::Trash, t!("item_edit.remove_name"), "", true) {
             out = Some(String::new());
         }
         ctx_menu::set_row_width(ui.ctx(), old);
@@ -774,26 +778,26 @@ pub fn menu_rows(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, mod
     let mut result = None;
     if let Some(mods) = mods {
         let height = 60.0 + (mods.len() as f32 + 1.0) * 32.0;
-        let picked = ctx_menu::submenu_painted(ui, cx, ctx_menu::item_icon("golden_apple"), "Attributes", 300.0, height, |ui| {
+        let picked = ctx_menu::submenu_painted(ui, cx, ctx_menu::item_icon("golden_apple"), t!("item_edit.attributes"), 300.0, height, |ui| {
             let old = ctx_menu::set_row_width(ui.ctx(), 300.0);
             let mut inner = ctx_menu::Cx::default();
             let mut out = None;
             if mods.is_empty() {
-                ui.label(egui::RichText::new("No attributes").color(theme::text_dim()));
+                ui.label(egui::RichText::new(t!("item_edit.no_attributes")).color(theme::text_dim()));
             }
             for (i, m) in mods.iter().enumerate() {
                 let amount = match m.operation {
                     0 => format!("{:+}", m.amount),
                     _ => format!("{:+}%", m.amount * 100.0),
                 };
-                let slot = SLOTS.iter().find(|(s, _)| *s == m.slot.as_deref()).map_or(m.slot.as_deref().unwrap_or(""), |(_, n)| n);
+                let slot = slots().iter().find(|(s, _)| *s == m.slot.as_deref()).map_or(m.slot.as_deref().unwrap_or(""), |(_, n)| n);
                 let label = format!("{} {amount} ({slot})", display_name(&m.attribute));
                 let chosen = ctx_menu::submenu_wide(ui, &mut inner, Icon::Rename, &label, 240.0, 560.0, |ui| {
                     let old = ctx_menu::set_row_width(ui.ctx(), 240.0);
                     let mut out = None;
                     let id = egui::Id::new(("attr-amount", key, i));
                     let mut v: f64 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(m.amount);
-                    let (changed, done) = ctx_menu::decimal_row(ui, Icon::Rename, "Amount", &mut v, -1_000_000.0..=1_000_000.0);
+                    let (changed, done) = ctx_menu::decimal_row(ui, Icon::Rename, t!("item_edit.amount"), &mut v, -1_000_000.0..=1_000_000.0);
                     if changed {
                         ui.ctx().data_mut(|d| d.insert_temp(id, v));
                     }
@@ -804,19 +808,19 @@ pub fn menu_rows(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, mod
                         }
                     }
                     ctx_menu::separator(ui);
-                    for (k, name) in OPERATIONS.iter().enumerate() {
+                    for (k, name) in operations().iter().enumerate() {
                         if ctx_menu::toggle(ui, name, m.operation as usize == k) {
                             out = Some(AttrEdit::Operation(i, k as u8));
                         }
                     }
                     ctx_menu::separator(ui);
-                    for (s, name) in SLOTS {
-                        if ctx_menu::toggle(ui, name, m.slot.as_deref() == *s) {
+                    for (s, name) in slots() {
+                        if ctx_menu::toggle(ui, name, m.slot.as_deref() == s) {
                             out = Some(AttrEdit::Slot(i, s.map(str::to_string)));
                         }
                     }
                     ctx_menu::separator(ui);
-                    if ctx_menu::item(ui, Icon::Trash, "Remove", "", true) {
+                    if ctx_menu::item(ui, Icon::Trash, t!("common.remove"), "", true) {
                         out = Some(AttrEdit::Remove(i));
                     }
                     ctx_menu::set_row_width(ui.ctx(), old);
@@ -827,7 +831,7 @@ pub fn menu_rows(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, mod
                 }
             }
             ctx_menu::separator(ui);
-            let added = ctx_menu::submenu_wide(ui, &mut inner, Icon::Plus, "Add Attribute", 240.0, 340.0, |ui| {
+            let added = ctx_menu::submenu_wide(ui, &mut inner, Icon::Plus, t!("item_edit.add_attribute"), 240.0, 340.0, |ui| {
                 let old = ctx_menu::set_row_width(ui.ctx(), 240.0);
                 let mut out = None;
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
@@ -855,11 +859,11 @@ pub fn menu_rows(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, mod
             let mut inner = ctx_menu::Cx::default();
             let mut out = None;
             if list.is_empty() {
-                ui.label(egui::RichText::new("Any block (no list)").color(theme::text_dim()));
+                ui.label(egui::RichText::new(t!("item_edit.any_block_no_list")).color(theme::text_dim()));
             }
             for b in list {
                 let shown = b.clone();
-                let clicked = ctx_menu::painted(ui, &format!("Remove {}", display_name(b)), "", true, move |p, r, ink| {
+                let clicked = ctx_menu::painted(ui, &t!("item_edit.remove", value = display_name(b)), "", true, move |p, r, ink| {
                     if !icons::item_icon(p, r, &shown, egui::Color32::WHITE) {
                         icons::paint(p, r, Icon::Trash, ink);
                     }
@@ -869,7 +873,7 @@ pub fn menu_rows(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, mod
                 }
             }
             ctx_menu::separator(ui);
-            let added = ctx_menu::submenu_wide(ui, &mut inner, Icon::Plus, "Add Block", crate::item_picker::WIDTH, crate::item_picker::HEIGHT, |ui| crate::item_picker::show_blocks(ui, ""));
+            let added = ctx_menu::submenu_wide(ui, &mut inner, Icon::Plus, t!("item_edit.add_block"), crate::item_picker::WIDTH, crate::item_picker::HEIGHT, |ui| crate::item_picker::show_blocks(ui, ""));
             ctx_menu::set_row_width(ui.ctx(), old);
             added.map(|b| (b, true)).or(out)
         });

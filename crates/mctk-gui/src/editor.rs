@@ -102,13 +102,13 @@ pub(crate) fn dialog(
 /// The dialog shown after a save: success, nothing to do, or the error.
 fn saved_notice(result: Result<String, String>, name: &str) -> (Icon, String, String) {
     match result {
-        Ok(s) if s == "Nothing to save" => (
+        Ok(s) if s == t!("common.nothing_to_save") => (
             Icon::Info,
-            "Nothing to save".into(),
-            "There were no changes to write.".into(),
+            t!("common.nothing_to_save").into(),
+            t!("editor.there_were_no_changes_to_write").into(),
         ),
-        Ok(s) => (Icon::Check, "Save successful".into(), format!("{s} in {name}.")),
-        Err(e) => (Icon::Close, "Save failed".into(), e),
+        Ok(s) => (Icon::Check, t!("editor.save_successful").into(), t!("editor.in", s = s, name = name)),
+        Err(e) => (Icon::Close, t!("editor.save_failed").into(), e),
     }
 }
 
@@ -182,8 +182,8 @@ impl EditorPage {
         self.choosing = false;
         self.notice = Some((
             Icon::Info,
-            "Already open".into(),
-            format!("{what} is already open in the NBT editor, so it was not opened again."),
+            t!("editor.already_open").into(),
+            t!("editor.is_already_open_in_the_nbt_editor_so_it", what = what),
         ));
     }
 
@@ -285,7 +285,7 @@ impl EditorPage {
                 self.current = self.workspaces.len() - 1;
                 self.choosing = false;
             }
-            Err(e) => self.status = format!("Could not open the world: {e}"),
+            Err(e) => self.status = t!("editor.could_not_open_the_world", e = e),
         }
     }
 
@@ -335,7 +335,7 @@ impl EditorPage {
                 self.current = self.workspaces.len() - 1;
                 self.choosing = false;
             }
-            Err(e) => self.status = format!("Could not open {}: {e}", path.display()),
+            Err(e) => self.status = t!("editor.could_not_open", path = path.display(), e = e),
         }
     }
 
@@ -361,7 +361,7 @@ impl EditorPage {
                 ui.add_space(2.0);
                 ui.label(egui::RichText::new(&body).color(theme::text_muted()));
                 ui.add_space(10.0);
-                if centered_buttons(ui, &[(None, "OK")]).is_some()
+                if centered_buttons(ui, &[(None, t!("editor.ok"))]).is_some()
                     || ui.input(|i| i.key_pressed(egui::Key::Enter))
                 {
                     done = true;
@@ -406,13 +406,13 @@ impl EditorPage {
                 ui.painter().text(
                     area.left_center(),
                     Align2::LEFT_CENTER,
-                    "More",
+                    t!("editor.more"),
                     theme::regular(13.5),
                     color,
                 );
                 let text_width = ui
                     .painter()
-                    .layout_no_wrap("More".into(), theme::regular(13.5), color)
+                    .layout_no_wrap(t!("editor.more").into(), theme::regular(13.5), color)
                     .size()
                     .x;
                 icons::paint(
@@ -439,7 +439,7 @@ impl EditorPage {
                                     if widgets::button(
                                         ui,
                                         Some(Icon::File),
-                                        "Open NBT File...",
+                                        t!("editor.open_nbt_file"),
                                         150.0,
                                         true,
                                     )
@@ -450,7 +450,7 @@ impl EditorPage {
                                     if widgets::button(
                                         ui,
                                         Some(Icon::File),
-                                        "New NBT File",
+                                        t!("editor.new_nbt_file"),
                                         150.0,
                                         true,
                                     )
@@ -458,8 +458,8 @@ impl EditorPage {
                                     {
                                         file_action = Some(true);
                                     }
-                                    if widgets::button(ui, Some(Icon::File), "New GRF File", 150.0, true)
-                                        .on_hover_text("A console game rules file (.grf)")
+                                    if widgets::button(ui, Some(Icon::File), t!("editor.new_grf_file"), 150.0, true)
+                                        .on_hover_text(t!("editor.a_console_game_rules_file_grf"))
                                         .clicked()
                                     {
                                         file_action = Some(true);
@@ -469,7 +469,7 @@ impl EditorPage {
                         });
                 }
             };
-            if let Some(e) = edition_chooser(&mut child, "Select a World to Edit", Some(&mut more))
+            if let Some(e) = edition_chooser(&mut child, t!("editor.select_a_world_to_edit"), Some(&mut more))
             {
                 request = EditorRequest::PickWorld(e);
             }
@@ -478,20 +478,20 @@ impl EditorPage {
                 // Changed their mind: back to the world that was open.
                 let r = Rect::from_min_size(area.left_top() + vec2(16.0, 16.0), vec2(110.0, 32.0));
                 let mut back = ui.new_child(egui::UiBuilder::new().max_rect(r));
-                if widgets::button(&mut back, Some(Icon::Close), "Cancel", 110.0, true).clicked() {
+                if widgets::button(&mut back, Some(Icon::Close), t!("common.cancel"), 110.0, true).clicked() {
                     self.choosing = false;
                 }
             }
             match file_action {
                 Some(false) => {
-                    if let Some(p) = settings.dialog("Open NBT File").pick_file() {
+                    if let Some(p) = settings.dialog(t!("editor.open_nbt_file_2")).pick_file() {
                         settings.visited(&p);
                         self.open_file(p, false);
                     }
                 }
                 Some(true) => {
                     if let Some(p) = settings
-                        .dialog(if workspace::is_grf_name(new_name) { "New GRF File" } else { "New NBT File" })
+                        .dialog(if workspace::is_grf_name(new_name) { t!("editor.new_grf_file") } else { t!("editor.new_nbt_file") })
                         .set_file_name(new_name)
                         .save_file()
                     {
@@ -583,7 +583,7 @@ impl EditorPage {
                 let result = ws.save().and_then(|saved| {
                     if dialog.keeps_folder() {
                         dialog.update_folder()?;
-                        return Ok(format!("{saved}, and signed the save folder again"));
+                        return Ok(t!("editor.and_signed_the_save_folder_again", saved = saved));
                     }
                     // (A loose GAMEDATA saved as such is already saved.)
                     let Some(file) = ws.console_file().filter(|_| !dialog.gamedata_only) else { return Ok(saved) };
@@ -591,7 +591,7 @@ impl EditorPage {
                     let new = dialog.write_new(bytes, settings)?;
                     Ok(match new {
                         Some(done) => format!("{saved}. {done}"),
-                        None => format!("{saved} (no new save folder was picked)"),
+                        None => t!("editor.no_new_save_folder_was_picked", saved = saved),
                     })
                 });
                 self.save_dialog_saved(result, &name);
@@ -613,13 +613,13 @@ impl EditorPage {
                 let rename = dialog.name() != ws.name;
                 let renamed = if rename { ws.rename_bedrock(dialog.name()) } else { Ok(()) };
                 let result = renamed.and_then(|()| ws.save()).and_then(|mut saved| {
-                    if rename && saved == "Nothing to save" {
-                        saved = "Saved your changes".into();
+                    if rename && saved == t!("common.nothing_to_save") {
+                        saved = t!("common.saved_your_changes").into();
                     }
                     Ok(match dialog.export(&ws.path, settings)? {
                         Some(done) if done.is_empty() => saved,
                         Some(done) => format!("{saved}. {done}"),
-                        None => format!("{saved} (no place for the copy was picked)"),
+                        None => t!("editor.no_place_for_the_copy_was_picked", saved = saved),
                     })
                 });
                 let name = ws.name.clone();
@@ -644,27 +644,27 @@ impl EditorPage {
                 let result = if dialog.bin {
                     // The package the world came from, else a new one where the user says.
                     let package = ws.package().or_else(|| {
-                        settings.dialog("Save the .bin as").set_file_name(format!("{name}.bin")).add_filter("Xbox 360 package", &["bin"]).save_file()
+                        settings.dialog(t!("common.save_the_bin_as")).set_file_name(format!("{name}.bin")).add_filter(t!("common.xbox_360_package"), &["bin"]).save_file()
                     });
                     // (Not picked: the dialog stays.)
                     let Some(package) = package else { return };
                     dialog.details().and_then(|details| {
-                        let keyvault = crate::xbox_save::keyvault().map_err(|e| format!("keyvault: {e}"))?;
+                        let keyvault = crate::xbox_save::keyvault().map_err(|e| t!("common.keyvault", e = e))?;
                         let saved = ws.save()?;
                         ws.pack_into(&package, &details, keyvault.as_deref())?;
                         let into = package.file_name().unwrap_or_default().to_string_lossy().to_string();
-                        let how = if keyvault.is_some() { "signed" } else { "unsigned" };
-                        Ok(if saved == "Nothing to save" { format!("Put the world into {into} ({how})") } else { format!("{saved}, and put the world into {into} ({how}),") })
+                        let how = if keyvault.is_some() { t!("common.signed") } else { t!("common.unsigned") };
+                        Ok(if saved == t!("common.nothing_to_save") { t!("editor.put_the_world_into", into = into, how = how) } else { t!("editor.and_put_the_world_into", saved = saved, into = into, how = how) })
                     })
                 } else if let Some(package) = mctk_console::unpacked_from(&ws.original) {
                     // Opened from a .bin, so the user has no savegame.dat yet: where it goes is asked.
-                    let mut pick = settings.dialog("Save savegame.dat as").set_file_name("savegame.dat");
+                    let mut pick = settings.dialog(t!("editor.save_savegame_dat_as")).set_file_name("savegame.dat");
                     if let Some(folder) = package.parent() {
                         pick = pick.set_directory(folder);
                     }
                     // (Not picked: the dialog stays.)
                     let Some(dest) = pick.save_file() else { return };
-                    ws.save().and_then(|_| ws.copy_save_to(&dest)).map(|()| format!("Saved the world to {}", dest.display()))
+                    ws.save().and_then(|_| ws.copy_save_to(&dest)).map(|()| t!("editor.saved_the_world_to", dest = dest.display()))
                 } else {
                     ws.save()
                 };
@@ -795,7 +795,7 @@ impl EditorPage {
                     ui.painter().text(
                         row.left_center() + vec2(28.0, 0.0),
                         Align2::LEFT_CENTER,
-                        "Open another world",
+                        t!("editor.open_another_world"),
                         theme::regular(14.0),
                         theme::text(),
                     );
@@ -816,7 +816,7 @@ impl EditorPage {
         let half = (LEFT_PANEL - 20.0) / 2.0;
         let dirty = self.workspaces.get(self.current).is_some_and(|w| w.dirty());
         ui.horizontal(|ui| {
-            if widgets::button(ui, Some(Icon::Close), "Close", half, true).clicked() {
+            if widgets::button(ui, Some(Icon::Close), t!("editor.close"), half, true).clicked() {
                 if dirty {
                     self.confirm_close = true;
                 } else {
@@ -824,7 +824,7 @@ impl EditorPage {
                 }
             }
             // Grayed out until there is something to write.
-            if widgets::button(ui, Some(Icon::Save), "Save", half, dirty).clicked() {
+            if widgets::button(ui, Some(Icon::Save), t!("common.save"), half, dirty).clicked() {
                 self.confirm_save = true;
             }
         });
@@ -849,11 +849,11 @@ impl EditorPage {
         let mut jump: Option<(bool, usize)> = None;
         ui.horizontal(|ui| {
             let next = done.first().map_or(String::new(), |l| format!(": {l}"));
-            let undo = widgets::button(ui, Some(Icon::Undo), "Undo", half, can_undo)
-                .on_hover_text(format!("Undo{next} ({}); right-click for the steps", ctx_menu::shortcut("Z")));
+            let undo = widgets::button(ui, Some(Icon::Undo), t!("common.undo"), half, can_undo)
+                .on_hover_text(t!("editor.undo_right_click_for_the_steps", next = next, value = ctx_menu::shortcut("Z")));
             let next = undone.first().map_or(String::new(), |l| format!(": {l}"));
-            let redo = widgets::button(ui, Some(Icon::Redo), "Redo", half, can_redo).on_hover_text(
-                format!("Redo{next} ({} or {})", ctx_menu::shortcut("Y"), ctx_menu::shortcut("Shift+Z")),
+            let redo = widgets::button(ui, Some(Icon::Redo), t!("common.redo"), half, can_redo).on_hover_text(
+                t!("editor.redo_or", next = next, value = ctx_menu::shortcut("Y"), value2 = ctx_menu::shortcut("Shift+Z")),
             );
             for (button, redo_side, steps) in [(&undo, false, &done), (&redo, true, &undone)] {
                 if steps.is_empty() {
@@ -928,9 +928,9 @@ impl EditorPage {
                 .map(|w| (w.name.clone(), w.copied))
                 .unwrap_or_default();
             let backup = if copied {
-                "The original is backed up to a _MCTBackup file before it is replaced."
+                t!("editor.the_original_is_backed_up_to_a_mctbackup")
             } else {
-                "Each file is backed up the first time it is changed."
+                t!("editor.each_file_is_backed_up_the_first_time_it")
             };
             let ws = self.workspaces.get(self.current);
             let (xbox, ps3, bedrock) = (ws.is_some_and(|w| w.is_xbox360()), ws.is_some_and(|w| w.is_ps3()), ws.is_some_and(|w| w.bedrock.is_some()));
@@ -941,8 +941,8 @@ impl EditorPage {
             } else if bedrock {
                 self.bedrock_save_ui(ui.ctx(), settings, backup);
             } else {
-                let lines = [(format!("Your edits to {name} will be written to disk."), false), (backup.into(), true)];
-                let answer = dialog(ui.ctx(), "confirm-save", "Save changes?", &lines, &[(Some(Icon::Save), "Save"), (None, "Cancel")], true);
+                let lines = [(t!("editor.your_edits_to_will_be_written_to_disk", name = name), false), (backup.into(), true)];
+                let answer = dialog(ui.ctx(), "confirm-save", t!("editor.save_changes"), &lines, &[(Some(Icon::Save), t!("common.save")), (None, t!("common.cancel"))], true);
                 match answer {
                     Some(Some(0)) => {
                         self.confirm_save = false;
@@ -962,9 +962,9 @@ impl EditorPage {
             let answer = dialog(
                 ui.ctx(),
                 "confirm-close",
-                "Close this world?",
-                &[("It has unsaved changes.".into(), false)],
-                &[(Some(Icon::Close), "Close anyway"), (None, "Cancel")],
+                t!("editor.close_this_world"),
+                &[(t!("editor.it_has_unsaved_changes").into(), false)],
+                &[(Some(Icon::Close), t!("editor.close_anyway")), (None, t!("common.cancel"))],
                 false,
             );
             if let Some(a) = answer {
@@ -1025,7 +1025,7 @@ impl EditorPage {
             );
             resp.clicked()
         };
-        if big(ui, Icon::ChunkGrid, "World Explorer", ws.show_explorer) {
+        if big(ui, Icon::ChunkGrid, t!("editor.world_explorer"), ws.show_explorer) {
             ws.show_explorer = true;
         }
         ui.add_space(6.0);
@@ -1041,12 +1041,12 @@ impl EditorPage {
                 rows_top.set(ui.max_rect().min);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (key, title) in [
-                    ("level", "WORLD SETTINGS"),
-                    ("players", "PLAYERS"),
-                    ("maps", "MAPS"),
-                    ("grf", "GRF"),
-                    ("database", "DATABASE"),
-                    ("files", "ALL FILES"),
+                    ("level", t!("editor.world_settings")),
+                    ("players", t!("editor.players")),
+                    ("maps", t!("editor.maps")),
+                    ("grf", t!("editor.grf")),
+                    ("database", t!("editor.database")),
+                    ("files", t!("editor.all_files")),
                 ] {
                     if key == "database" && ws.bedrock.is_none() {
                         continue;
@@ -1129,8 +1129,8 @@ impl EditorPage {
         let doomed = std::mem::take(&mut ws.pending_delete);
         if !doomed.is_empty() {
             let note = match doomed.as_slice() {
-                [one] => format!("Deleted {}", crate::workspace::source_name(one)),
-                many => format!("Deleted {} items", many.len()),
+                [one] => t!("common.deleted", value = crate::workspace::source_name(one)),
+                many => t!("editor.deleted_items", many = many.len()),
             };
             ws.begin_batch();
             for source in doomed {
@@ -1158,19 +1158,19 @@ impl EditorPage {
         };
         let title = tab_title(&ws.docs[i]);
         let note = if ws.copied {
-            "The world's working copy is written back to the original."
+            t!("editor.the_worlds_working_copy_is_written_back")
         } else {
-            "The file is backed up the first time it is changed."
+            t!("editor.the_file_is_backed_up_the_first_time_it")
         };
         let answer = dialog(
             ctx,
             "confirm-close-tab",
-            &format!("Save changes to {title}?"),
+            &t!("editor.save_changes_to", title = title),
             &[
-                ("Your edits will be lost if you don't save.".into(), false),
+                (t!("editor.your_edits_will_be_lost_if_you_dont_save").into(), false),
                 (note.into(), true),
             ],
-            &[(Some(Icon::Save), "Save"), (None, "Don't Save"), (None, "Cancel")],
+            &[(Some(Icon::Save), t!("common.save")), (None, t!("common.dont_save")), (None, t!("common.cancel"))],
             true,
         );
         match answer {
@@ -1346,7 +1346,7 @@ fn console_rows(
                     .map(|s| workspace::console_region_chunks(s, name))
                     .unwrap_or_default();
                 for (x, z) in chunks {
-                    if file_row(ui, depth + 2, Icon::File, &format!("Chunk {x}, {z}"), None)
+                    if file_row(ui, depth + 2, Icon::File, &t!("common.chunk", x = x, z = z), None)
                         .clicked()
                     {
                         out = Some(DocSource::ConsoleChunk { entry: name.clone(), x, z });
@@ -1439,7 +1439,7 @@ fn dir_rows(
                     }
                 } else {
                     for (x, z) in workspace::region_chunks(&path) {
-                        if file_row(ui, depth + 2, Icon::File, &format!("Chunk {x}, {z}"), None)
+                        if file_row(ui, depth + 2, Icon::File, &t!("common.chunk", x = x, z = z), None)
                             .clicked()
                         {
                             out = Some(DocSource::JavaChunk {
@@ -1493,10 +1493,10 @@ fn row_marker(ui: &Ui, rect: Rect, gone: bool, fresh: bool, edited: bool) {
 fn restore_menu(ws: &mut Workspace, resp: &egui::Response, source: &DocSource) {
     let root = ws.gone_root(source);
     resp.context_menu(|ui| {
-        if root.is_some() && crate::nbt_view::white_item(ui, Icon::Undo, "Undo") {
+        if root.is_some() && crate::nbt_view::white_item(ui, Icon::Undo, t!("common.undo")) {
             if let Some(root) = &root {
                 ws.restore_deleted(root);
-                ws.file_note = format!("Restored {}", crate::workspace::source_name(root));
+                ws.file_note = t!("common.restored", value = crate::workspace::source_name(root));
             }
         }
     });
@@ -1576,61 +1576,61 @@ fn file_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, path: &Path,
     }
     ctx_menu::context(ui, resp, |ui, cx| {
         if !is_dir && workspace::is_grf_name(&path.to_string_lossy()) {
-            if ctx_menu::item(ui, Icon::Level, "Edit GRF", "", true) {
+            if ctx_menu::item(ui, Icon::Level, t!("common.edit_grf"), "", true) {
                 if let Err(e) = edit_grf(ws, DocSource::File(path.to_path_buf())) {
                     ws.file_note = e;
                 }
             }
             ctx_menu::separator(ui);
         }
-        if can_undo && crate::nbt_view::white_item(ui, Icon::Undo, "Undo") {
+        if can_undo && crate::nbt_view::white_item(ui, Icon::Undo, t!("common.undo")) {
             let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
             ws.file_note = match ws.file_undo(path) {
-                Ok(()) => format!("Undid the last change to {name}"),
+                Ok(()) => t!("editor.undid_the_last_change_to", name = name),
                 Err(e) => e,
             };
         }
-        if can_redo && crate::nbt_view::white_item(ui, Icon::Redo, "Redo") {
+        if can_redo && crate::nbt_view::white_item(ui, Icon::Redo, t!("common.redo")) {
             let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
             ws.file_note = match ws.file_redo(path) {
-                Ok(()) => format!("Redid the change to {name}"),
+                Ok(()) => t!("editor.redid_the_change_to", name = name),
                 Err(e) => e,
             };
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         // A player's data: straight to their inventory.
         if is_player_file(&name) {
-            if ctx_menu::painted(ui, "Edit Inventory", "", true, ctx_menu::item_icon("chest")) {
+            if ctx_menu::painted(ui, t!("common.edit_inventory"), "", true, ctx_menu::item_icon("chest")) {
                 open_player_inventory(ws, DocSource::File(path.to_path_buf()));
             }
             player_effects_menu(ui, cx, ws, &DocSource::File(path.to_path_buf()));
         }
-        if name.starts_with("map_") && name.ends_with(".dat") && ctx_menu::item(ui, Icon::File, "Open Map Editor", "", true) {
+        if name.starts_with("map_") && name.ends_with(".dat") && ctx_menu::item(ui, Icon::File, t!("common.open_map_editor"), "", true) {
             match ws.open_doc(DocSource::File(path.to_path_buf())) {
                 Ok(()) => {
                     let opened = ws.active.and_then(|i| ws.docs.get_mut(i)).is_some_and(|d| d.tree.open_map_editor());
                     if !opened {
-                        ws.file_note = "That file has no map picture".into();
+                        ws.file_note = t!("editor.that_file_has_no_map_picture").into();
                     }
                 }
                 Err(e) => ws.file_note = e,
             }
         }
-        if ctx_menu::item(ui, Icon::Cut, "Cut", &ctx_menu::shortcut("X"), true) {
+        if ctx_menu::item(ui, Icon::Cut, t!("common.cut"), &ctx_menu::shortcut("X"), true) {
             ws.clip_files(&targets, true);
         }
-        if ctx_menu::item(ui, Icon::Copy, "Copy", &ctx_menu::shortcut("C"), true) {
+        if ctx_menu::item(ui, Icon::Copy, t!("common.copy"), &ctx_menu::shortcut("C"), true) {
             ws.clip_files(&targets, false);
         }
         let can_paste = ws.file_clip.is_some();
-        if ctx_menu::item(ui, Icon::Paste, "Paste", &ctx_menu::shortcut("V"), can_paste) {
+        if ctx_menu::item(ui, Icon::Paste, t!("common.paste"), &ctx_menu::shortcut("V"), can_paste) {
             paste_beside(ws, path, is_dir);
         }
-        if targets.len() == 1 && ctx_menu::item(ui, Icon::Rename, "Rename", "Double-click", true) {
+        if targets.len() == 1 && ctx_menu::item(ui, Icon::Rename, t!("common.rename"), t!("common.double_click"), true) {
             start_rename(ws, path);
         }
         ctx_menu::separator(ui);
-        if ctx_menu::item(ui, Icon::Trash, "Delete", "Del", true) {
+        if ctx_menu::item(ui, Icon::Trash, t!("common.delete"), t!("common.del"), true) {
             ws.pending_delete = targets.iter().cloned().map(DocSource::File).collect();
         }
     });
@@ -1643,7 +1643,7 @@ fn player_effects_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, ws: &mut Workspace, s
     let version = c.get("DataVersion").and_then(mctk_nbt::Tag::as_i64);
     let effects = crate::mob_edit::effects(&c);
     let choices = crate::effects::choices(&c, crate::effects::Holder::Mob, version);
-    let Some(e) = crate::effects::menu(ui, cx, &format!("{source:?}"), "Status Effects", &effects, &choices) else { return };
+    let Some(e) = crate::effects::menu(ui, cx, &format!("{source:?}"), t!("common.status_effects"), &effects, &choices) else { return };
     ws.peeked = None;
     match ws.open_doc(source.clone()) {
         Ok(()) => {
@@ -1730,7 +1730,7 @@ fn file_rename_dialog(ui: &Ui, ws: &mut Workspace) {
     };
     let ctx = ui.ctx().clone();
     let (mut keep, mut done) = (true, false);
-    egui::Window::new("Rename")
+    egui::Window::new(t!("common.rename"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1757,9 +1757,9 @@ fn file_rename_dialog(ui: &Ui, ws: &mut Workspace) {
                 ui.ctx().request_repaint();
             }
             ui.horizontal(|ui| {
-                done = ui.button("Rename").clicked()
+                done = ui.button(t!("common.rename")).clicked()
                     || ui.input(|i| i.key_pressed(egui::Key::Enter));
-                keep = !ui.button("Cancel").clicked() && !ui.input(|i| i.key_pressed(egui::Key::Escape));
+                keep = !ui.button(t!("common.cancel")).clicked() && !ui.input(|i| i.key_pressed(egui::Key::Escape));
             });
         });
     if done || !keep {
@@ -1783,7 +1783,7 @@ fn open_player_inventory(ws: &mut Workspace, source: DocSource) {
         Ok(()) => {
             let opened = ws.active.and_then(|i| ws.docs.get_mut(i)).is_some_and(|d| d.tree.open_player_inventory());
             if !opened {
-                ws.file_note = "That player has no inventory saved".into();
+                ws.file_note = t!("editor.that_player_has_no_inventory_saved").into();
             }
         }
         Err(e) => ws.file_note = e,
@@ -1848,18 +1848,18 @@ fn entry_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, source: &Do
     ctx_menu::context(ui, resp, |ui, cx| {
         // A player's record: straight to their inventory; their status effects.
         if is_player {
-            if ctx_menu::painted(ui, "Edit Inventory", "", true, ctx_menu::item_icon("chest")) {
+            if ctx_menu::painted(ui, t!("common.edit_inventory"), "", true, ctx_menu::item_icon("chest")) {
                 open_player_inventory(ws, source.clone());
             }
             player_effects_menu(ui, cx, ws, source);
             ctx_menu::separator(ui);
         }
-        if is_map && ctx_menu::item(ui, Icon::File, "Open Map Editor", "", true) {
+        if is_map && ctx_menu::item(ui, Icon::File, t!("common.open_map_editor"), "", true) {
             match ws.open_doc(source.clone()) {
                 Ok(()) => {
                     let opened = ws.active.and_then(|i| ws.docs.get_mut(i)).is_some_and(|d| d.tree.open_map_editor());
                     if !opened {
-                        ws.file_note = "That entry has no map picture".into();
+                        ws.file_note = t!("editor.that_entry_has_no_map_picture").into();
                     }
                 }
                 Err(e) => ws.file_note = e,
@@ -1873,7 +1873,7 @@ fn entry_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, source: &Do
                 grf_menu(ui, ws, name);
             }
         }
-        if ctx_menu::item(ui, Icon::Trash, "Delete", "Del", true) {
+        if ctx_menu::item(ui, Icon::Trash, t!("common.delete"), t!("common.del"), true) {
             ws.pending_delete = if ws.selected_entries.contains(source) {
                 ws.selected_entries.clone()
             } else {
@@ -1884,23 +1884,23 @@ fn entry_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, source: &Do
 }
 
 fn grf_dialog() -> rfd::FileDialog {
-    rfd::FileDialog::new().add_filter("Game rules", &["grf"])
+    rfd::FileDialog::new().add_filter(t!("editor.game_rules"), &["grf"])
 }
 
 /// Export and Replace, on a console save's game rules file.
 fn grf_menu(ui: &mut Ui, ws: &mut Workspace, name: &str) {
     let base = name.rsplit('/').next().unwrap_or(name);
     let mut done: Option<Result<(), String>> = None;
-    if ctx_menu::item(ui, Icon::Level, "Edit GRF", "", true) {
+    if ctx_menu::item(ui, Icon::Level, t!("common.edit_grf"), "", true) {
         done = Some(edit_grf(ws, DocSource::ConsoleEntry(name.to_string())));
     }
-    if ctx_menu::item(ui, Icon::File, "Export GRF...", "", true) {
+    if ctx_menu::item(ui, Icon::File, t!("editor.export_grf"), "", true) {
         let data = ws.console.as_ref().and_then(|s| s.archive.get(name)).map(|e| e.data.clone());
         if let (Some(data), Some(path)) = (data, grf_dialog().set_file_name(base).save_file()) {
             done = Some(std::fs::write(path, data).map_err(|e| e.to_string()));
         }
     }
-    if ctx_menu::item(ui, Icon::File, "Replace With GRF File...", "", true) {
+    if ctx_menu::item(ui, Icon::File, t!("editor.replace_with_grf_file"), "", true) {
         if let Some(path) = grf_dialog().pick_file() {
             done = Some(std::fs::read(path).map_err(|e| e.to_string()).and_then(|d| ws.put_grf(Some(name.to_string()), d)));
         }
@@ -1920,7 +1920,7 @@ fn edit_grf(ws: &mut Workspace, source: DocSource) -> Result<(), String> {
     };
     ws.open_doc(source)?;
     let opened = ws.active.and_then(|i| ws.docs.get_mut(i)).is_some_and(|d| d.tree.open_grf_editor(file));
-    if opened { Ok(()) } else { Err("That is not a game rules file".into()) }
+    if opened { Ok(()) } else { Err(t!("editor.that_is_not_a_game_rules_file").into()) }
 }
 
 /// The GRF section of a console save: its game rules files, or buttons to add one.
@@ -1945,7 +1945,7 @@ fn grf_rows(ui: &mut Ui, ws: &mut Workspace) -> Option<DocSource> {
         // One button; the popup asks which way.
         let asking = egui::Id::new("grf-add");
         ui.add_space(4.0);
-        if widgets::button(ui, Some(Icon::Plus), "Add", LEFT_PANEL - 12.0, true).on_hover_text("Add a game rules file (.grf) to this world").clicked() {
+        if widgets::button(ui, Some(Icon::Plus), t!("common.add"), LEFT_PANEL - 12.0, true).on_hover_text(t!("editor.add_a_game_rules_file_grf_to_this_world")).clicked() {
             ui.ctx().data_mut(|d| d.insert_temp(asking, true));
         }
         ui.add_space(4.0);
@@ -1953,9 +1953,9 @@ fn grf_rows(ui: &mut Ui, ws: &mut Workspace) -> Option<DocSource> {
             let answer = dialog(
                 ui.ctx(),
                 "grf-add-dialog",
-                "Add game rules",
-                &[("Start a new requiredGameRules.grf, or import a .grf file.".into(), false)],
-                &[(Some(Icon::Plus), "New File"), (Some(Icon::File), "Import..."), (None, "Cancel")],
+                t!("editor.add_game_rules"),
+                &[(t!("editor.start_a_new_requiredgamerules_grf_or").into(), false)],
+                &[(Some(Icon::Plus), t!("editor.new_file")), (Some(Icon::File), t!("editor.import")), (None, t!("common.cancel"))],
                 false,
             );
             if let Some(picked) = answer {
@@ -2111,8 +2111,8 @@ fn player_label(file: &str) -> Option<String> {
     let (stem, ext) = file.split_once('.')?;
     let name = heads::cached_name(stem)?;
     let kind = match ext {
-        "dat" => " (current)",
-        "dat_old" => " (backup)",
+        "dat" => t!("editor.current"),
+        "dat_old" => t!("editor.backup"),
         _ => return None,
     };
     Some(format!("{name}{kind}"))
@@ -2425,7 +2425,7 @@ fn tabs(
             child.painter().text(
                 body.center(),
                 Align2::CENTER_CENTER,
-                "Open level.dat, a player, a map or any file on the left.",
+                t!("editor.open_level_dat_a_player_a_map_or_any_file"),
                 theme::regular(14.0),
                 theme::text_dim(),
             );
@@ -2439,12 +2439,12 @@ fn tabs(
                 Ok(()) => {
                     let opened = ws.active.and_then(|i| ws.docs.get_mut(i)).is_some_and(|d| d.tree.open_map_editor());
                     if !opened {
-                        *status = "That map has no picture".into();
+                        *status = t!("editor.that_map_has_no_picture").into();
                     }
                 }
                 Err(e) => *status = e,
             },
-            None => *status = format!("This world has no {name} file"),
+            None => *status = t!("editor.this_world_has_no_file", name = name),
         }
     }
 }
@@ -2470,9 +2470,9 @@ pub(crate) fn open_chunks(ws: &mut Workspace, chunks: &[(i32, i32)], status: &mu
     }
     if missing > 0 {
         *status = if chunks.len() == 1 {
-            "That chunk is not stored".to_string()
+            t!("editor.that_chunk_is_not_stored").to_string()
         } else {
-            format!("{missing} of the chunks are not stored")
+            t!("editor.of_the_chunks_are_not_stored", missing = missing)
         };
     }
 }

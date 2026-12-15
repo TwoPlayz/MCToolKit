@@ -219,6 +219,36 @@ enum Difficulty {
     Hard,
 }
 
+impl ConvertAction {
+    pub(crate) fn writes(&self, w: &mut crate::Writes) {
+        use ConvertAction as A;
+        match self {
+            A::JavaToJava(a) | A::BedrockToJava(a) => a.writes(w),
+            A::ConsoleToJava(a) => a.plain.writes(w),
+            A::JavaToBedrock(a) | A::BedrockToBedrock(a) | A::ConsoleToBedrock(a) => {
+                a.plain.writes(w);
+                if a.mcworld && !a.plain.options.list_replacements {
+                    w.outputs.push(a.plain.output.with_extension("mcworld"));
+                }
+            }
+            A::JavaToConsole(a) | A::BedrockToConsole(a) | A::ConsoleToConsole(a) => {
+                if !a.options.list_replacements {
+                    w.signs_package = a.save.bin && matches!(a.save.platform.to_ascii_lowercase().as_str(), "xbox360" | "xbox" | "x360");
+                    w.into.push(a.output.clone());
+                }
+            }
+        }
+    }
+}
+
+impl PlainArgs {
+    fn writes(&self, w: &mut crate::Writes) {
+        if !self.options.list_replacements {
+            w.outputs.push(self.output.clone());
+        }
+    }
+}
+
 pub fn run(action: ConvertAction) -> Result<()> {
     use ConvertAction as A;
     match action {

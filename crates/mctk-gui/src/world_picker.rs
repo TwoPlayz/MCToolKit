@@ -31,11 +31,11 @@ impl UiEdition {
 
     pub fn label(self) -> &'static str {
         match self {
-            UiEdition::Java => "Java",
-            UiEdition::Bedrock => "Bedrock",
-            UiEdition::Xbox360 => "Xbox 360",
-            UiEdition::Ps3 => "PlayStation 3",
-            UiEdition::WiiU => "Wii U",
+            UiEdition::Java => t!("world_picker.java"),
+            UiEdition::Bedrock => t!("world_picker.bedrock"),
+            UiEdition::Xbox360 => t!("world_picker.xbox_360"),
+            UiEdition::Ps3 => t!("world_picker.playstation_3"),
+            UiEdition::WiiU => t!("world_picker.wii_u"),
         }
     }
 
@@ -45,7 +45,7 @@ impl UiEdition {
     pub fn subject(self, name: &str) -> String {
         match self {
             UiEdition::Java | UiEdition::Bedrock => name.to_string(),
-            other => format!("This {} world", other.label()),
+            other => t!("world_picker.this_world", value = other.label()),
         }
     }
 
@@ -138,20 +138,20 @@ fn mtime(path: &Path) -> i64 {
 /// "Creative, Normal": how the game lists a world's mode and difficulty.
 fn world_detail(mode: Option<i64>, difficulty: Option<i64>, hardcore: bool) -> String {
     let mode = match mode {
-        Some(0) => Some("Survival"),
-        Some(1) => Some("Creative"),
-        Some(2) => Some("Adventure"),
-        Some(3) => Some("Spectator"),
+        Some(0) => Some(t!("common.survival")),
+        Some(1) => Some(t!("common.creative")),
+        Some(2) => Some(t!("common.adventure")),
+        Some(3) => Some(t!("common.spectator")),
         _ => None,
     };
     let difficulty = match difficulty {
-        Some(0) => Some("Peaceful"),
-        Some(1) => Some("Easy"),
-        Some(2) => Some("Normal"),
-        Some(3) => Some("Hard"),
+        Some(0) => Some(t!("common.peaceful")),
+        Some(1) => Some(t!("common.easy")),
+        Some(2) => Some(t!("common.normal")),
+        Some(3) => Some(t!("common.hard")),
         _ => None,
     };
-    let mode = if hardcore { Some("Hardcore") } else { mode };
+    let mode = if hardcore { Some(t!("world_picker.hardcore")) } else { mode };
     [mode, difficulty].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
@@ -259,11 +259,11 @@ fn last_played_text(utc: i64) -> String {
     let (year, month, day) = civil_date(local.div_euclid(86_400));
     let rest = local.rem_euclid(86_400);
     let (hour, minute) = (rest / 3600, rest % 3600 / 60);
-    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let months = [t!("world_picker.jan"), t!("world_picker.feb"), t!("world_picker.mar"), t!("world_picker.apr"), t!("common.may"), t!("world_picker.jun"), t!("world_picker.jul"), t!("world_picker.aug"), t!("world_picker.sep"), t!("world_picker.oct"), t!("world_picker.nov"), t!("world_picker.dec")];
     format!(
         "{}:{minute:02}{}, {} {day}, {year}",
         if hour % 12 == 0 { 12 } else { hour % 12 },
-        if hour < 12 { "am" } else { "pm" },
+        if hour < 12 { t!("world_picker.am") } else { t!("world_picker.pm") },
         months[month as usize - 1]
     )
 }
@@ -310,7 +310,7 @@ fn describe(path: &Path, edition: UiEdition) -> Option<Entry> {
                 path: path.to_path_buf(),
                 last_played: played.unwrap_or_else(|| mtime(&level)),
                 icon: Some(path.join("icon.png")),
-                tag: "FOLDER",
+                tag: t!("world_picker.folder"),
             })
         }
         UiEdition::Bedrock => {
@@ -334,7 +334,7 @@ fn describe(path: &Path, edition: UiEdition) -> Option<Entry> {
                 path: path.to_path_buf(),
                 last_played: number("LastPlayed").unwrap_or_else(|| mtime(path)),
                 icon: if packed { picture.and_then(|b| picture_file(&b, "jpeg")) } else { Some(path.join("world_icon.jpeg")) },
-                tag: if packed { "MCWORLD" } else { "FOLDER" },
+                tag: if packed { "MCWORLD" } else { t!("world_picker.folder") },
             })
         }
         _ => {
@@ -394,6 +394,23 @@ fn describe(path: &Path, edition: UiEdition) -> Option<Entry> {
             })
         }
     }
+}
+
+/// The worlds of an edition in its worlds folder from Settings, newest first: each one's name, path and
+/// when it was last played (seconds since 1970).
+pub(crate) fn installed(settings: &Settings, edition: UiEdition) -> Vec<(String, PathBuf, i64)> {
+    let Some(dir) = WorldPicker::new(edition).folder(settings) else { return Vec::new() };
+    let paths: Vec<PathBuf> = match edition {
+        UiEdition::Java | UiEdition::Bedrock => std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect(),
+        console => {
+            let mut found = Vec::new();
+            scan_console(&dir, console, &mut found);
+            found
+        }
+    };
+    let mut worlds: Vec<(String, PathBuf, i64)> = paths.iter().filter_map(|p| describe(p, edition)).map(|e| (e.name, e.path, e.last_played)).collect();
+    worlds.sort_by_key(|w| std::cmp::Reverse(w.2));
+    worlds
 }
 
 /// Whether the file is a Minecraft package from an Xbox 360 (a `.bin` off a USB stick): read from its header
@@ -510,7 +527,7 @@ impl WorldPicker {
                 self.browsed = Some(e);
                 self.error = None;
             }
-            None => self.error = Some(format!("That is not a {} world.", self.edition.label())),
+            None => self.error = Some(t!("world_picker.that_is_not_a_world", value = self.edition.label())),
         }
     }
 
@@ -664,7 +681,7 @@ impl WorldPicker {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         let resp = resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Show in the file explorer");
+            .on_hover_text(t!("world_picker.show_in_the_file_explorer"));
         let p = ui.painter();
         if resp.hovered() {
             p.rect_filled(rect, 0.0, theme::button());
@@ -709,7 +726,7 @@ impl WorldPicker {
             ui.painter().text(
                 bar.left_center() + vec2(16.0, 0.0),
                 Align2::LEFT_CENTER,
-                format!("Open a {} World", self.edition.label()),
+                t!("world_picker.open_a_world", value = self.edition.label()),
                 theme::regular(16.0),
                 theme::text(),
             );
@@ -722,21 +739,21 @@ impl WorldPicker {
             // Sort / folder / refresh row.
             ui.horizontal(|ui| {
                 ui.add_space(30.0);
-                ui.label(egui::RichText::new("Sort by:").color(theme::text()));
+                ui.label(egui::RichText::new(t!("world_picker.sort_by")).color(theme::text()));
                 let mut sort = self.by_name as usize;
-                if widgets::segmented(ui, &mut sort, &["Last Played", "Name"], 0.0, true) {
+                if widgets::segmented(ui, &mut sort, &[t!("world_picker.last_played"), t!("common.name")], 0.0, true) {
                     self.by_name = sort == 1;
                     self.sort();
                 }
                 // Chooses the folder whose worlds are listed.
                 let folder = self.folder(settings);
-                let resp = widgets::button(ui, Some(Icon::Folder), "World Folder...", 0.0, true);
+                let resp = widgets::button(ui, Some(Icon::Folder), t!("world_picker.world_folder"), 0.0, true);
                 let resp = match &folder {
                     Some(f) => resp.on_hover_text(f.display().to_string()),
                     None => resp,
                 };
                 if resp.clicked() {
-                    let mut d = rfd::FileDialog::new().set_title(format!("Select {} Worlds Folder", self.edition.label()));
+                    let mut d = rfd::FileDialog::new().set_title(t!("world_picker.select_worlds_folder", value = self.edition.label()));
                     if let Some(f) = folder.as_ref().filter(|f| f.is_dir()) {
                         d = d.set_directory(f);
                     }
@@ -762,7 +779,7 @@ impl WorldPicker {
                         self.refresh(ctx, settings);
                     }
                 }
-                if widgets::button(ui, Some(Icon::Refresh), "Refresh", 0.0, true).clicked() {
+                if widgets::button(ui, Some(Icon::Refresh), t!("world_picker.refresh"), 0.0, true).clicked() {
                     self.refresh(ctx, settings);
                 }
             });
@@ -784,12 +801,12 @@ impl WorldPicker {
                                     let console = self.edition.world() == Edition::Console;
                                     let text = match (console, self.folder(settings)) {
                                         (true, None) => {
-                                            "Choose a World Folder to list its saves, or Browse."
+                                            t!("world_picker.choose_a_world_folder_to_list_its_saves")
                                         }
                                         (true, Some(_)) => {
-                                            "No saves found in the world folder or its subfolders."
+                                            t!("world_picker.no_saves_found_in_the_world_folder_or_its")
                                         }
-                                        _ => "No worlds found in the configured folder.",
+                                        _ => t!("world_picker.no_worlds_found_in_the_configured_folder"),
                                     };
                                     ui.label(egui::RichText::new(text).color(theme::text_dim()));
                                 });
@@ -813,7 +830,7 @@ impl WorldPicker {
                 });
             ui.add_space(14.0);
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new("or").size(15.0));
+                ui.label(egui::RichText::new(t!("world_picker.or")).size(15.0));
                 ui.add_space(8.0);
                 // Java worlds are folders, Bedrock worlds folders or .mcworld files, and
                 // console saves single files; each dialog only offers that kind.
@@ -825,37 +842,37 @@ impl WorldPicker {
                 let button = |ui: &mut egui::Ui, icon, text| widgets::button(ui, Some(icon), text, 200.0, free).clicked();
                 match self.edition {
                     UiEdition::Java => {
-                        if button(ui, Icon::Folder, "Browse for a World...") {
-                            ask = Some(Ask::folder("Select Java World Folder"));
+                        if button(ui, Icon::Folder, t!("world_picker.browse_for_a_world")) {
+                            ask = Some(Ask::folder(t!("world_picker.select_java_world_folder")));
                         }
                     }
                     UiEdition::Bedrock => {
                         ui.horizontal(|ui| {
                             ui.add_space((ui.available_width() - 416.0) / 2.0);
-                            if button(ui, Icon::Folder, "Browse for a Folder...") {
-                                ask = Some(Ask::folder("Select Bedrock World Folder"));
+                            if button(ui, Icon::Folder, t!("world_picker.browse_for_a_folder")) {
+                                ask = Some(Ask::folder(t!("world_picker.select_bedrock_world_folder")));
                             }
                             ui.add_space(8.0);
-                            if button(ui, Icon::File, "Browse for a World File...") {
-                                ask = Some(Ask::file("Select Bedrock World File", "Bedrock World (*.mcworld)", &["mcworld"]));
+                            if button(ui, Icon::File, t!("world_picker.browse_for_a_world_file")) {
+                                ask = Some(Ask::file(t!("world_picker.select_bedrock_world_file"), t!("world_picker.bedrock_world_mcworld"), &["mcworld"]));
                             }
                         });
                     }
                     console => {
-                        if button(ui, Icon::File, "Browse for a World...") {
+                        if button(ui, Icon::File, t!("world_picker.browse_for_a_world")) {
                             let (name, exts): (&str, &[&str]) = match console {
                                 UiEdition::Xbox360 => {
-                                    ("Xbox 360 Save (*.dat, *.bin)", &["dat", "bin"])
+                                    (t!("world_picker.xbox_360_save_dat_bin"), &["dat", "bin"])
                                 }
                                 // rfd 0.15.3 (pinned) writes each extension as "*.{ext}" into
                                 // a ';'-separated Windows pattern, so this yields
                                 // "*.GAMEDATA;GAMEDATA": the exact, extension-less file name.
                                 UiEdition::Ps3 => {
-                                    ("PlayStation 3 Save Data (GAMEDATA)", &["GAMEDATA;GAMEDATA"])
+                                    (t!("world_picker.playstation_3_save_data_gamedata"), &["GAMEDATA;GAMEDATA"])
                                 }
-                                _ => ("Wii U Save (*.ext, *.wii)", &["ext", "wii"]),
+                                _ => (t!("world_picker.wii_u_save_ext_wii"), &["ext", "wii"]),
                             };
-                            ask = Some(Ask::file(&format!("Select {label} World File"), name, exts));
+                            ask = Some(Ask::file(&t!("world_picker.select_world_file", label = label), name, exts));
                         }
                     }
                 }
@@ -865,7 +882,7 @@ impl WorldPicker {
                     if cfg!(target_os = "macos") {
                         self.browsed_to(ask.run(start), settings);
                     } else {
-                        self.browsing = Some(Job::spawn("File window", ctx, move || Ok(ask.run(start))));
+                        self.browsing = Some(Job::spawn(t!("world_picker.file_window"), ctx, move || Ok(ask.run(start))));
                     }
                 }
                 if let Some(picked) = self.browsing.as_ref().and_then(Job::take) {
@@ -902,7 +919,7 @@ impl WorldPicker {
                 vec2(148.0, 50.0),
             );
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
-            if widgets::primary(&mut child, "Open World", br.size(), chosen.is_some()).clicked() {
+            if widgets::primary(&mut child, t!("world_picker.open_world"), br.size(), chosen.is_some()).clicked() {
                 if let Some(e) = chosen {
                     result = Picked::Open(e.path.clone());
                 }

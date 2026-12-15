@@ -433,6 +433,11 @@ pub(crate) struct ActorIds {
 }
 
 impl ActorIds {
+    /// Ids that go on from `number`.
+    pub(crate) fn from_number(number: u32) -> Self {
+        ActorIds { next: number, player: None }
+    }
+
     /// (database key, `UniqueID`) of the next actor.
     fn next(&mut self) -> ([u8; 8], i64) {
         self.next += 1;
@@ -553,6 +558,11 @@ fn int_is_not_set(c: &Compound, key: &str) -> bool {
 
 /// Writes a Java entity as its type, position, motion and rotation only, which the game
 /// completes with the defaults for the type.
+/// An actor of a type, position, motion and rotation only (`number`: its own in the world).
+pub(crate) fn bare_actor(java: &Compound, ident: &str, number: u32) -> Option<Compound> {
+    minimal_actor(java, ident, (0, 0), &mut ActorIds::from_number(number), &mut EditionReport::default()).map(|a| a.nbt)
+}
+
 fn minimal_actor(
     java: &Compound,
     ident: &str,

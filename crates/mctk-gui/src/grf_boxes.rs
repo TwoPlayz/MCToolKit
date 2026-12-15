@@ -90,9 +90,9 @@ fn color(rule: &str) -> Color32 {
 
 fn label(rule: &str, name: &str) -> String {
     let kind = match rule {
-        "NamedArea" => "Area",
-        "Killbox" => "Kill zone",
-        "PlayerBoundsVolume" => "Keep inside",
+        "NamedArea" => t!("common.area"),
+        "Killbox" => t!("common.kill_zone"),
+        "PlayerBoundsVolume" => t!("grf_boxes.keep_inside"),
         other => other,
     };
     if name.is_empty() { kind.to_string() } else { format!("{kind}: {name}") }
@@ -269,7 +269,7 @@ pub fn panel(ui: &mut Ui, ws: &mut Workspace, status: &mut String) {
         return;
     }
     let mut on = ws.grf_boxes.on;
-    if widgets::toggle(ui, &mut on, "Game rule boxes", true).changed() {
+    if widgets::toggle(ui, &mut on, t!("grf_boxes.game_rule_boxes"), true).changed() {
         ws.grf_boxes.on = on;
     }
     if !ws.grf_boxes.on {
@@ -279,14 +279,14 @@ pub fn panel(ui: &mut Ui, ws: &mut Workspace, status: &mut String) {
         ui.add(egui::Label::new(egui::RichText::new(text).color(theme::text_muted()).size(12.0)).wrap());
     };
     if entries(ws).is_empty() {
-        muted(ui, "This world has no game rules file.");
-        if widgets::button(ui, Some(Icon::Plus), "Add requiredGameRules.grf", 0.0, true).clicked() {
+        muted(ui, t!("grf_boxes.this_world_has_no_game_rules_file"));
+        if widgets::button(ui, Some(Icon::Plus), t!("grf_boxes.add_requiredgamerules_grf"), 0.0, true).clicked() {
             create(ws, status);
         }
         return;
     }
     let Some((i, found)) = read(ws) else {
-        muted(ui, "The game rules file could not be opened.");
+        muted(ui, t!("grf_boxes.the_game_rules_file_could_not_be_opened"));
         return;
     };
     let files = entries(ws);
@@ -300,7 +300,7 @@ pub fn panel(ui: &mut Ui, ws: &mut Workspace, status: &mut String) {
             }
         });
     }
-    muted(ui, "Click a box on the map to pick it. Drag a square to move that side, or the circle to move the whole box.");
+    muted(ui, t!("grf_boxes.click_a_box_on_the_map_to_pick_it_drag_a"));
     // A new box: the blocks that were selected, else one round the middle of the view.
     let blocks = ws.grf_boxes.blocks;
     let at = blocks.unwrap_or_else(|| {
@@ -309,9 +309,9 @@ pub fn panel(ui: &mut Ui, ws: &mut Workspace, status: &mut String) {
     });
     ui.horizontal_wrapped(|ui| {
         for (text, rule, tip) in [
-            ("Area", "NamedArea", "A named area (from the blocks selected before turning the boxes on, or round the view)"),
-            ("Kill zone", "Killbox", "Players in it die"),
-            ("Keep inside", "PlayerBoundsVolume", "The lobby keeps players in these; untested in a survival world"),
+            (t!("common.area"), "NamedArea", t!("grf_boxes.a_named_area_from_the_blocks_selected")),
+            (t!("common.kill_zone"), "Killbox", t!("grf_boxes.players_in_it_die")),
+            (t!("grf_boxes.keep_inside"), "PlayerBoundsVolume", t!("grf_boxes.the_lobby_keeps_players_in_these_untested")),
         ] {
             if widgets::button(ui, Some(Icon::Plus), text, 0.0, true).on_hover_text(tip).clicked() {
                 add(ws, i, rule, at);
@@ -321,7 +321,7 @@ pub fn panel(ui: &mut Ui, ws: &mut Workspace, status: &mut String) {
     });
     ui.add_space(4.0);
     if found.is_empty() {
-        muted(ui, "No boxes in this dimension yet.");
+        muted(ui, t!("grf_boxes.no_boxes_in_this_dimension_yet"));
     }
     for area in &found {
         let picked = ws.grf_boxes.picked.as_ref() == Some(&area.path);
@@ -341,11 +341,11 @@ pub fn panel(ui: &mut Ui, ws: &mut Workspace, status: &mut String) {
     }
     let Some(area) = found.iter().find(|a| ws.grf_boxes.picked.as_ref() == Some(&a.path)) else { return };
     ui.separator();
-    muted(ui, "Or type the corners.");
+    muted(ui, t!("grf_boxes.or_type_the_corners"));
     if area.rule != "PlayerBoundsVolume" {
         let mut name = area.name.clone();
         ui.horizontal(|ui| {
-            muted(ui, "Name");
+            muted(ui, t!("common.name"));
             if ui.text_edit_singleline(&mut name).changed() {
                 write(ws, i, &area.path, true, |rule| set(rule, "name", Some(name.clone())));
             }
@@ -353,7 +353,7 @@ pub fn panel(ui: &mut Ui, ws: &mut Workspace, status: &mut String) {
     }
     let (mut lo, mut hi) = area.corners;
     let mut changed = false;
-    for (text, corner) in [("From", &mut lo), ("To", &mut hi)] {
+    for (text, corner) in [(t!("grf_boxes.from"), &mut lo), (t!("grf_boxes.to"), &mut hi)] {
         ui.horizontal(|ui| {
             muted(ui, text);
             for v in corner.iter_mut() {
@@ -369,7 +369,7 @@ pub fn panel(ui: &mut Ui, ws: &mut Workspace, status: &mut String) {
         ws.grf_boxes.dragging = down;
     }
     ui.horizontal_wrapped(|ui| {
-        if widgets::button(ui, Some(Icon::Trash), "Delete box", 0.0, true).clicked() {
+        if widgets::button(ui, Some(Icon::Trash), t!("grf_boxes.delete_box"), 0.0, true).clicked() {
             let tree = &mut ws.docs[i].tree;
             let mut tag = tree.root.tag.clone();
             let mut parent = area.path.clone();
@@ -381,7 +381,7 @@ pub fn panel(ui: &mut Ui, ws: &mut Workspace, status: &mut String) {
                 }
             }
         }
-        if ui.button("Undo").on_hover_text("Undoes the last change to the game rules").clicked() {
+        if ui.button(t!("common.undo")).on_hover_text(t!("grf_boxes.undoes_the_last_change_to_the_game_rules")).clicked() {
             ws.docs[i].tree.undo();
         }
     });

@@ -8,7 +8,7 @@ use eframe::egui::{self, Event, InputState, Key, Modifiers, RichText, Ui};
 use crate::theme;
 
 macro_rules! commands {
-    ($($cmd:ident, $id:literal, $name:literal, $default:literal, $group:literal;)*) => {
+    ($($cmd:ident, $id:literal, $name:expr, $default:literal, $group:expr;)*) => {
         /// Something a key does.
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub enum Cmd { $($cmd),* }
@@ -24,53 +24,55 @@ macro_rules! commands {
 }
 
 commands! {
-    Undo, "undo", "Undo", "Ctrl+Z", "General";
-    Redo, "redo", "Redo", "Ctrl+Y", "General";
-    RedoToo, "redo2", "Redo (second key)", "Ctrl+Shift+Z", "General";
-    SelectAll, "select_all", "Select all", "Ctrl+A", "General";
-    Delete, "delete", "Delete", "Delete", "General";
-    Find, "find", "Find", "Ctrl+F", "General";
-    Help, "help", "Show the shortcuts", "Questionmark", "General";
-    ToolSelect, "tool_select", "Select", "V", "World Explorer tools";
-    ToolBox, "tool_box", "Box Select", "X", "World Explorer tools";
-    ToolFill, "tool_fill", "Fill", "F", "World Explorer tools";
-    ToolReplace, "tool_replace", "Replace", "H", "World Explorer tools";
-    ToolPlace, "tool_place", "Place", "P", "World Explorer tools";
-    ToolBrush, "tool_brush", "Brush", "B", "World Explorer tools";
-    ToolBiome, "tool_biome", "Biome", "I", "World Explorer tools";
-    ToolEntities, "tool_entities", "Delete Entities", "", "World Explorer tools";
-    ToolCloud, "tool_cloud", "Potion Cloud", "C", "World Explorer tools";
-    ToolSchematic, "tool_schematic", "Schematic", "O", "World Explorer tools";
-    ToolOpen, "tool_open", "Open Chunks", "", "World Explorer tools";
-    Cancel, "cancel", "Stop the tool / clear", "Escape", "Placing and moving";
-    Rotate, "rotate", "Turn", "R", "Placing and moving";
-    Mirror, "mirror", "Mirror", "M", "Placing and moving";
-    NudgeWest, "nudge_west", "Nudge west", "Left", "Placing and moving";
-    NudgeEast, "nudge_east", "Nudge east", "Right", "Placing and moving";
-    NudgeNorth, "nudge_north", "Nudge north", "Up", "Placing and moving";
-    NudgeSouth, "nudge_south", "Nudge south", "Down", "Placing and moving";
-    NudgeUp, "nudge_up", "Nudge up", "PageUp", "Placing and moving";
-    NudgeDown, "nudge_down", "Nudge down", "PageDown", "Placing and moving";
-    FaceNorth, "face_north", "Face north", "N", "View and Free Cam";
-    Forward, "fly_forward", "Fly forward", "W", "View and Free Cam";
-    Back, "fly_back", "Fly back", "S", "View and Free Cam";
-    Left, "fly_left", "Fly left", "A", "View and Free Cam";
-    Right, "fly_right", "Fly right", "D", "View and Free Cam";
-    FlyUp, "fly_up", "Fly up", "Space", "View and Free Cam";
-    FlyDown, "fly_down", "Fly down", "Ctrl", "View and Free Cam";
-    FlyFast, "fly_fast", "Fly faster", "Shift", "View and Free Cam";
+    Undo, "undo", t!("common.undo"), "Ctrl+Z", t!("common.general");
+    Redo, "redo", t!("common.redo"), "Ctrl+Y", t!("common.general");
+    RedoToo, "redo2", t!("keys.redo_second_key"), "Ctrl+Shift+Z", t!("common.general");
+    SelectAll, "select_all", t!("keys.select_all"), "Ctrl+A", t!("common.general");
+    Delete, "delete", t!("common.delete"), "Delete", t!("common.general");
+    Find, "find", t!("common.find"), "Ctrl+F", t!("common.general");
+    Help, "help", t!("keys.show_the_shortcuts"), "Questionmark", t!("common.general");
+    ToolSelect, "tool_select", t!("common.select"), "V", t!("keys.world_explorer_tools");
+    ToolBox, "tool_box", t!("common.box_select"), "X", t!("keys.world_explorer_tools");
+    ToolFill, "tool_fill", t!("common.fill"), "F", t!("keys.world_explorer_tools");
+    ToolReplace, "tool_replace", t!("common.replace"), "H", t!("keys.world_explorer_tools");
+    ToolPlace, "tool_place", t!("common.place"), "P", t!("keys.world_explorer_tools");
+    ToolBrush, "tool_brush", t!("common.brush"), "B", t!("keys.world_explorer_tools");
+    ToolBiome, "tool_biome", t!("common.biome"), "I", t!("keys.world_explorer_tools");
+    ToolEntities, "tool_entities", t!("common.delete_entities"), "", t!("keys.world_explorer_tools");
+    ToolCloud, "tool_cloud", t!("common.potion_cloud"), "C", t!("keys.world_explorer_tools");
+    ToolSchematic, "tool_schematic", t!("keys.schematic"), "O", t!("keys.world_explorer_tools");
+    ToolOpen, "tool_open", t!("common.open_chunks"), "", t!("keys.world_explorer_tools");
+    Cancel, "cancel", t!("keys.stop_the_tool_clear"), "Escape", t!("keys.placing_and_moving");
+    Rotate, "rotate", t!("common.turn"), "R", t!("keys.placing_and_moving");
+    Mirror, "mirror", t!("common.mirror"), "M", t!("keys.placing_and_moving");
+    NudgeWest, "nudge_west", t!("keys.nudge_west"), "Left", t!("keys.placing_and_moving");
+    NudgeEast, "nudge_east", t!("keys.nudge_east"), "Right", t!("keys.placing_and_moving");
+    NudgeNorth, "nudge_north", t!("keys.nudge_north"), "Up", t!("keys.placing_and_moving");
+    NudgeSouth, "nudge_south", t!("keys.nudge_south"), "Down", t!("keys.placing_and_moving");
+    NudgeUp, "nudge_up", t!("keys.nudge_up"), "PageUp", t!("keys.placing_and_moving");
+    NudgeDown, "nudge_down", t!("keys.nudge_down"), "PageDown", t!("keys.placing_and_moving");
+    FaceNorth, "face_north", t!("keys.face_north"), "N", t!("keys.view_and_free_cam");
+    Forward, "fly_forward", t!("keys.fly_forward"), "W", t!("keys.view_and_free_cam");
+    Back, "fly_back", t!("keys.fly_back"), "S", t!("keys.view_and_free_cam");
+    Left, "fly_left", t!("keys.fly_left"), "A", t!("keys.view_and_free_cam");
+    Right, "fly_right", t!("keys.fly_right"), "D", t!("keys.view_and_free_cam");
+    FlyUp, "fly_up", t!("keys.fly_up"), "Space", t!("keys.view_and_free_cam");
+    FlyDown, "fly_down", t!("keys.fly_down"), "Ctrl", t!("keys.view_and_free_cam");
+    FlyFast, "fly_fast", t!("keys.fly_faster"), "Shift", t!("keys.view_and_free_cam");
 }
 
 /// Shortcuts that are the system's (the clipboard) or the mouse's: listed, not changed.
-const FIXED: &[(&str, &str)] = &[
-    ("Copy", "Ctrl+C"),
-    ("Cut", "Ctrl+X"),
-    ("Paste", "Ctrl+V"),
-    ("Add to the selection", "Shift+click"),
-    ("Paint along", "Alt+drag"),
-    ("Look around (3D)", "Right-drag"),
-    ("Zoom", "Scroll"),
-];
+fn fixed() -> [(&'static str, &'static str); 7] {
+    [
+    (t!("common.copy"), "Ctrl+C"),
+    (t!("common.cut"), "Ctrl+X"),
+    (t!("common.paste"), "Ctrl+V"),
+    (t!("keys.add_to_the_selection"), "Shift+click"),
+    (t!("keys.paint_along"), "Alt+drag"),
+    (t!("keys.look_around_3d"), "Right-drag"),
+    (t!("common.zoom"), "Scroll"),
+]
+}
 
 /// A key with what is held with it; no key at all for a held key that is only Ctrl, Shift or
 /// Alt. All empty: not bound.
@@ -131,6 +133,38 @@ pub fn get(cmd: Cmd) -> Binding {
 /// The key's name, for tooltips and hints.
 pub fn label(cmd: Cmd) -> String {
     get(cmd).label()
+}
+
+/// Every command with the keys it is on under `saved`, and its group.
+pub fn list(saved: &[(String, String)]) -> Vec<(&'static str, String, &'static str)> {
+    Cmd::ALL
+        .iter()
+        .map(|c| {
+            let (id, _, default, group) = c.about();
+            (id, saved.iter().find(|s| s.0 == id).map_or_else(|| default.to_string(), |s| s.1.clone()), group)
+        })
+        .collect()
+}
+
+/// Puts `command` on `keys` in `saved` ("" for none, `None` or "default" for its usual keys).
+pub fn rebind(saved: &mut Vec<(String, String)>, command: &str, keys: Option<&str>) -> Result<(), String> {
+    let cmd = Cmd::ALL.iter().find(|c| c.about().0 == command).ok_or_else(|| format!("there is no command `{command}` (see get_settings)"))?;
+    let keys = keys.filter(|k| *k != "default");
+    if let Some(k) = keys.filter(|k| !k.is_empty()) {
+        let unknown = k.split('+').find(|p| !matches!(*p, "Ctrl" | "Shift" | "Alt") && Key::from_name(p).is_none());
+        if let Some(p) = unknown {
+            return Err(format!("there is no key `{p}` (examples: G, Ctrl+Shift+Z, PageUp, Space, F5)"));
+        }
+    }
+    saved.retain(|s| s.0 != command);
+    if let Some(k) = keys {
+        let binding = Binding::parse(k).save();
+        if binding != cmd.about().2 {
+            saved.push((command.to_string(), binding));
+        }
+    }
+    apply(saved);
+    Ok(())
 }
 
 /// Takes the changed bindings as saved (name, keys).
@@ -247,7 +281,7 @@ pub fn settings_ui(ui: &mut Ui, saved: &mut Vec<(String, String)>) -> bool {
         }
         ui.ctx().request_repaint();
     }
-    ui.label(RichText::new("Click a key, then press the new one (Esc keeps the old one).").size(13.5).color(theme::text_muted()));
+    ui.label(RichText::new(t!("keys.click_a_key_then_press_the_new_one_esc")).size(13.5).color(theme::text_muted()));
     let mut group = "";
     for (i, &cmd) in Cmd::ALL.iter().enumerate() {
         let (_, name, default, g) = cmd.about();
@@ -263,28 +297,28 @@ pub fn settings_ui(ui: &mut Ui, saved: &mut Vec<(String, String)>) -> bool {
                 ui.set_min_width(220.0);
                 ui.label(name);
             });
-            let text = if capture == Some(i) { "Press a key\u{2026}".to_string() } else if b == Binding::default() { "Not set".to_string() } else { b.label() };
+            let text = if capture == Some(i) { t!("keys.press_a_key").to_string() } else if b == Binding::default() { t!("keys.not_set").to_string() } else { b.label() };
             if ui.add_sized([150.0, 24.0], egui::Button::new(text).selected(capture == Some(i))).clicked() {
                 ui.data_mut(|d| d.insert_temp(capture_id(), i));
             }
-            if b != Binding::parse(default) && ui.button("Reset").clicked() {
+            if b != Binding::parse(default) && ui.button(t!("common.reset")).clicked() {
                 set(saved, cmd, Binding::parse(default));
             }
-            if b != Binding::default() && ui.button("Clear").clicked() {
+            if b != Binding::default() && ui.button(t!("common.clear")).clicked() {
                 set(saved, cmd, Binding::default());
             }
             if let Some(o) = clash {
-                ui.colored_label(theme::RED, format!("Also \u{201c}{}\u{201d}", o.about().1));
+                ui.colored_label(theme::RED, t!("keys.also", value = o.about().1));
             }
         });
     }
     ui.add_space(10.0);
-    ui.label(RichText::new("These stay as they are").font(theme::bold(16.0)));
-    for (name, keys) in FIXED {
+    ui.label(RichText::new(t!("keys.these_stay_as_they_are")).font(theme::bold(16.0)));
+    for (name, keys) in fixed() {
         ui.label(RichText::new(format!("{name}: {keys}")).color(theme::text_muted()));
     }
     ui.add_space(8.0);
-    if !saved.is_empty() && ui.button("Reset all shortcuts").clicked() {
+    if !saved.is_empty() && ui.button(t!("keys.reset_all_shortcuts")).clicked() {
         saved.clear();
         apply(saved);
         changed = true;
@@ -298,7 +332,7 @@ pub fn sheet(ctx: &egui::Context, open: &mut bool) -> bool {
     let mut settings = false;
     let mut shown = *open;
     let height = (ctx.screen_rect().height() - 140.0).max(160.0);
-    egui::Window::new("Keyboard shortcuts")
+    egui::Window::new(t!("keys.keyboard_shortcuts"))
         .open(&mut shown)
         .collapsible(false)
         .resizable(false)
@@ -321,17 +355,17 @@ pub fn sheet(ctx: &egui::Context, open: &mut bool) -> bool {
                         ui.label(RichText::new(label(cmd)).color(theme::strong()));
                         ui.end_row();
                     }
-                    ui.label(RichText::new("Always").font(theme::bold(15.0)));
+                    ui.label(RichText::new(t!("keys.always")).font(theme::bold(15.0)));
                     ui.end_row();
-                    for (name, keys) in FIXED {
-                        ui.label(*name);
-                        ui.label(RichText::new(*keys).color(theme::strong()));
+                    for (name, keys) in fixed() {
+                        ui.label(name);
+                        ui.label(RichText::new(keys).color(theme::strong()));
                         ui.end_row();
                     }
                 });
             });
             ui.add_space(6.0);
-            settings = ui.button("Change in Settings").clicked();
+            settings = ui.button(t!("keys.change_in_settings")).clicked();
         });
     *open = shown && !settings;
     settings

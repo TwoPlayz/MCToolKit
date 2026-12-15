@@ -609,11 +609,11 @@ impl PruneTools {
     /// panel's foot. Gives whether Prune was pressed.
     pub(crate) fn tool_panel(&mut self, ui: &mut Ui, panel: Rect, bedrock: bool) -> bool {
         let tools: [(Option<Tool>, Icon, &str); 5] = [
-            (Some(Tool::Box), Icon::ShapeBox, "Box"),
-            (Some(Tool::Circle), Icon::ShapeCircle, "Circle"),
-            (Some(Tool::Polygon), Icon::ShapePolygon, "Polygon"),
-            (Some(Tool::Split), Icon::ShapeSplit, "Split"),
-            (None, Icon::Time, "Time"),
+            (Some(Tool::Box), Icon::ShapeBox, t!("pruner.box")),
+            (Some(Tool::Circle), Icon::ShapeCircle, t!("common.circle")),
+            (Some(Tool::Polygon), Icon::ShapePolygon, t!("pruner.polygon")),
+            (Some(Tool::Split), Icon::ShapeSplit, t!("pruner.split")),
+            (None, Icon::Time, t!("common.time")),
         ];
         // Sized to the room, so the layers' cards below still show in a small window: the five
         // in one row, their names under them only when the panel is tall (and on hover).
@@ -630,7 +630,7 @@ impl PruneTools {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (tool, icon, label) in row {
-                    let time = *label == "Time";
+                    let time = *label == t!("common.time");
                     // Only Java and the consoles record InhabitedTime; Bedrock has none to go by.
                     let enabled = !(time && bedrock);
                     let active = tool.is_some() && self.tool == *tool;
@@ -682,17 +682,17 @@ impl PruneTools {
                     }
                     let resp = if time {
                         resp.on_hover_text(if bedrock {
-                            "Bedrock worlds record no InhabitedTime, so there is nothing to prune by time"
+                            t!("pruner.bedrock_worlds_record_no_inhabitedtime_so")
                         } else {
-                            "Prune the chunks by the time players spent near them (InhabitedTime)"
+                            t!("pruner.prune_the_chunks_by_the_time_players")
                         })
                     } else {
                         // (The name, when the button has no room to show it.)
                         let tip = match tool {
-                            Some(Tool::Box) => "Box: drag on the map to draw one",
-                            Some(Tool::Circle) => "Circle: drag from the middle on the map",
-                            Some(Tool::Polygon) => "Polygon: click the corners on the map; right-click places the last",
-                            Some(Tool::Split) => "Split: drag a line on the map; the side to its right is picked",
+                            Some(Tool::Box) => t!("pruner.box_drag_on_the_map_to_draw_one"),
+                            Some(Tool::Circle) => t!("pruner.circle_drag_from_the_middle_on_the_map"),
+                            Some(Tool::Polygon) => t!("pruner.polygon_click_the_corners_on_the_map"),
+                            Some(Tool::Split) => t!("pruner.split_drag_a_line_on_the_map_the_side_to"),
                             None => label,
                         };
                         resp.on_hover_text(tip)
@@ -707,7 +707,7 @@ impl PruneTools {
                                 };
                                 self.polygon.clear();
                             }
-                            None if *label == "Time" => {
+                            None if *label == t!("common.time") => {
                                 // Equal to 0 ticks, which picks the chunks nobody
                                 // has spent time near.
                                 self.layers.push(PLayer::Time {
@@ -727,7 +727,7 @@ impl PruneTools {
         if widgets::segmented(
             ui,
             &mut mode,
-            &["Normal", "Inverted"],
+            &[t!("common.normal"), t!("pruner.inverted")],
             panel.width(),
             true,
         ) {
@@ -777,7 +777,7 @@ impl PruneTools {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if widgets::square_icon_button(ui, Icon::Trash, "Remove layer")
+                                    if widgets::square_icon_button(ui, Icon::Trash, t!("pruner.remove_layer"))
                                         .clicked()
                                     {
                                         remove = Some(i);
@@ -800,26 +800,26 @@ impl PruneTools {
                         match l {
                             PLayer::Box { x, z, w, h } => {
                                 pair(ui, ("X", x), ("Z", z));
-                                pair(ui, ("W", w), ("H", h));
+                                pair(ui, (t!("common.w"), w), (t!("pruner.h"), h));
                             }
                             PLayer::Circle { x, z, r, .. } => {
                                 pair(ui, ("X", x), ("Z", z));
-                                widgets::labeled_field(ui, "Radius", r, total, 0.1);
+                                widgets::labeled_field(ui, t!("common.radius"), r, total, 0.1);
                             }
                             PLayer::Split { x, z, angle, .. } => {
                                 pair(ui, ("X", x), ("Z", z));
-                                widgets::labeled_field(ui, "Angle", angle, total, 1.0);
+                                widgets::labeled_field(ui, t!("pruner.angle"), angle, total, 1.0);
                             }
                             PLayer::Polygon { points } => {
                                 ui.label(
-                                    egui::RichText::new(format!("{} points", points.len()))
+                                    egui::RichText::new(t!("pruner.points", points = points.len()))
                                         .color(theme::text()),
                                 );
 
                             }
                             PLayer::Time { cmp, ticks } => {
                                 ui.label(
-                                    egui::RichText::new("Select if InhabitedTime is:")
+                                    egui::RichText::new(t!("pruner.select_if_inhabitedtime_is"))
                                         .italics()
                                         .size(12.5)
                                         .color(theme::text()),
@@ -857,7 +857,7 @@ impl PruneTools {
         );
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
         let enabled = !self.layers.is_empty();
-        let resp = widgets::primary(&mut child, "Prune", r.size(), enabled).on_hover_text("Delete the chunks shaded red (Ctrl+Z undoes; Save writes it)");
+        let resp = widgets::primary(&mut child, t!("common.prune"), r.size(), enabled).on_hover_text(t!("pruner.delete_the_chunks_shaded_red_ctrl_z"));
         resp.clicked() && enabled
     }
 
@@ -926,7 +926,7 @@ impl PruneTools {
                     self.chunks = std::rc::Rc::new(c);
                     self.chunks_loaded = true;
                 }
-                Err(e) => self.status = format!("Could not read the world's chunks: {e}"),
+                Err(e) => self.status = t!("pruner.could_not_read_the_worlds_chunks", e = e),
             }
         }
         let (path, edition) = (ws.path.clone(), ws.edition);
@@ -943,7 +943,7 @@ impl PruneTools {
         self.chunks_for = Some(key);
         self.chunks_loaded = false;
         self.shade = None;
-        self.chunks_job = Some(Job::spawn_notifying("Reading chunks", ctx, move || {
+        self.chunks_job = Some(Job::spawn_notifying(t!("pruner.reading_chunks"), ctx, move || {
             match edition {
                 UiEdition::Java => mctk_prune::chunk_times_java(&path, dim, with_times),
                 // Bedrock numbers its dimensions Overworld 0, Nether 1, End 2.
@@ -1291,10 +1291,10 @@ impl PruneTools {
         }
         if let Some(tool) = self.tool {
             let hint = match tool {
-                Tool::Box => "Drag to draw a box",
-                Tool::Circle => "Drag from the center to draw a circle",
-                Tool::Split => "Drag to draw the split line; the right side is selected",
-                Tool::Polygon => "Click to add corners; right-click to place the last corner",
+                Tool::Box => t!("pruner.drag_to_draw_a_box"),
+                Tool::Circle => t!("pruner.drag_from_the_center_to_draw_a_circle"),
+                Tool::Split => t!("pruner.drag_to_draw_the_split_line_the_right"),
+                Tool::Polygon => t!("pruner.click_to_add_corners_right_click_to_place"),
             };
             p.text(
                 frame.rect.center_bottom() - vec2(0.0, 40.0),

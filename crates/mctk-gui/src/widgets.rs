@@ -539,7 +539,7 @@ pub fn dimension_buttons(ui: &mut Ui, current: usize, enabled: bool) -> Option<u
     let (rect, _) = ui.allocate_exact_size(vec2(150.0, 44.0), Sense::hover());
     ui.painter().rect_filled(rect, theme::radius(5), theme::deep());
     let mut picked = None;
-    for (i, label) in ["Overworld", "Nether", "The End"].into_iter().enumerate() {
+    for (i, label) in [t!("common.overworld"), t!("common.nether"), t!("common.the_end")].into_iter().enumerate() {
         let r = Rect::from_min_size(rect.min + vec2(4.0 + i as f32 * 48.0, 4.0), vec2(46.0, 36.0));
         let resp = ui.interact(r, ui.id().with(("dim-button", i)), Sense::click()).on_hover_text(label);
         let selected = current == i;

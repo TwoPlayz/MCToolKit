@@ -146,35 +146,35 @@ pub enum EditTool {
 impl EditTool {
     pub fn label(&self) -> &'static str {
         match self {
-            EditTool::DeleteBlocks => "Delete Blocks",
-            EditTool::DeleteEntities => "Delete Entities",
-            EditTool::DeleteChunks => "Delete Chunks",
-            EditTool::Fill(_) => "Fill",
-            EditTool::Replace { .. } => "Replace",
-            EditTool::Cut => "Cut",
-            EditTool::Paste { .. } => "Paste",
-            EditTool::Brush { .. } => "Brush",
-            EditTool::DeleteEntity(_) => "Delete Entity",
-            EditTool::SetBlock(..) => "Change Block",
-            EditTool::BlockProps(..) => "Change Block",
-            EditTool::BlockEntity(..) => "Change Block",
-            EditTool::BiomeBrush { .. } => "Paint Biome",
-            EditTool::RetypeEntity(..) => "Change Entity",
-            EditTool::MoveEntity(..) => "Move Entity",
-            EditTool::MoveBlock(..) => "Move Block",
-            EditTool::SetYaw { .. } => "Turn Entity",
-            EditTool::Ride(..) => "Add Rider",
-            EditTool::MoveBox { .. } => "Move",
-            EditTool::TurnBox { .. } => "Turn",
-            EditTool::BoxProps { .. } => "Change Blocks",
-            EditTool::PlaceMob { .. } => "Place Mob",
-            EditTool::PlaceCloud { .. } => "Place Potion Cloud",
-            EditTool::UpdateCloud { .. } => "Change Potion Cloud",
-            EditTool::MountMob { .. } => "Add Rider",
-            EditTool::PlaceEntity { .. } => "Place",
-            EditTool::Change { .. } => "Change Entity",
-            EditTool::Unmount { delete: false, .. } => "Unmount",
-            EditTool::Unmount { .. } => "Delete Rider",
+            EditTool::DeleteBlocks => t!("workspace.delete_blocks"),
+            EditTool::DeleteEntities => t!("common.delete_entities"),
+            EditTool::DeleteChunks => t!("workspace.delete_chunks"),
+            EditTool::Fill(_) => t!("common.fill"),
+            EditTool::Replace { .. } => t!("common.replace"),
+            EditTool::Cut => t!("common.cut"),
+            EditTool::Paste { .. } => t!("common.paste"),
+            EditTool::Brush { .. } => t!("common.brush"),
+            EditTool::DeleteEntity(_) => t!("workspace.delete_entity"),
+            EditTool::SetBlock(..) => t!("workspace.change_block"),
+            EditTool::BlockProps(..) => t!("workspace.change_block"),
+            EditTool::BlockEntity(..) => t!("workspace.change_block"),
+            EditTool::BiomeBrush { .. } => t!("workspace.paint_biome"),
+            EditTool::RetypeEntity(..) => t!("workspace.change_entity"),
+            EditTool::MoveEntity(..) => t!("workspace.move_entity"),
+            EditTool::MoveBlock(..) => t!("workspace.move_block"),
+            EditTool::SetYaw { .. } => t!("workspace.turn_entity"),
+            EditTool::Ride(..) => t!("workspace.add_rider"),
+            EditTool::MoveBox { .. } => t!("common.move"),
+            EditTool::TurnBox { .. } => t!("common.turn"),
+            EditTool::BoxProps { .. } => t!("workspace.change_blocks"),
+            EditTool::PlaceMob { .. } => t!("workspace.place_mob"),
+            EditTool::PlaceCloud { .. } => t!("workspace.place_potion_cloud"),
+            EditTool::UpdateCloud { .. } => t!("workspace.change_potion_cloud"),
+            EditTool::MountMob { .. } => t!("workspace.add_rider"),
+            EditTool::PlaceEntity { .. } => t!("common.place"),
+            EditTool::Change { .. } => t!("workspace.change_entity"),
+            EditTool::Unmount { delete: false, .. } => t!("common.unmount"),
+            EditTool::Unmount { .. } => t!("workspace.delete_rider"),
         }
     }
 }
@@ -190,7 +190,7 @@ fn dir_size(path: &Path) -> u64 {
 
 /// "12.3 MB", "640 KB".
 fn human_size(bytes: u64) -> String {
-    if bytes >= 1 << 20 { format!("{:.1} MB", bytes as f64 / (1 << 20) as f64) } else { format!("{} KB", bytes.div_ceil(1024)) }
+    if bytes >= 1 << 20 { t!("workspace.mb", f64 = format!("{:.1}", bytes as f64 / (1 << 20) as f64)) } else { t!("workspace.kb", value = bytes.div_ceil(1024)) }
 }
 
 /// The chunks a box of blocks covers.
@@ -254,7 +254,7 @@ pub fn source_name(source: &DocSource) -> String {
         DocSource::File(p) => p.file_name().unwrap_or_default().to_string_lossy().to_string(),
         DocSource::ConsoleEntry(n) => n.rsplit(['/', '\\']).next().unwrap_or(n).to_string(),
         DocSource::BedrockKey(k) => crate::db_browser::key_label(k),
-        _ => "the item".to_string(),
+        _ => t!("workspace.the_item").to_string(),
     }
 }
 
@@ -462,7 +462,7 @@ fn unused_name(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
     let stem = as_path.file_stem().unwrap_or(name).to_string_lossy().to_string();
     let ext = as_path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     for n in 1.. {
-        let tag = if n == 1 { " - Copy".to_string() } else { format!(" - Copy ({n})") };
+        let tag = if n == 1 { t!("workspace.copy").to_string() } else { t!("workspace.copy_2", n = n) };
         let candidate = dir.join(format!("{stem}{tag}{ext}"));
         if !candidate.exists() {
             return candidate;
@@ -678,7 +678,7 @@ impl Workspace {
             data
         };
         let (format, root) = nbt_view::load(&data)?;
-        let save = self.console.as_mut().ok_or("save not loaded")?;
+        let save = self.console.as_mut().ok_or(t!("common.save_not_loaded"))?;
         let name = name.unwrap_or_else(|| {
             // The name the game looks for, else the first free one like it.
             (1..)
@@ -813,23 +813,23 @@ impl Workspace {
     pub fn rename_file(&mut self, path: &Path, new_name: &str) -> Result<String, String> {
         let new_name = new_name.trim();
         if new_name.is_empty() || new_name.contains(['/', '\\']) {
-            return Err("That name is empty or not allowed".into());
+            return Err(t!("workspace.that_name_is_empty_or_not_allowed").into());
         }
         let Some(parent) = path.parent() else {
-            return Err("That cannot be renamed".into());
+            return Err(t!("workspace.that_cannot_be_renamed").into());
         };
         let target = parent.join(new_name);
         if target == path {
             return Ok(String::new());
         }
         if target.exists() {
-            return Err("That name is already used".into());
+            return Err(t!("common.that_name_is_already_used").into());
         }
         self.move_to(path, &target)?;
         self.record(FileOp::Rename(path.to_path_buf(), target.clone()));
         self.rename_log.push((path.to_path_buf(), target));
         self.rename_redo.clear();
-        Ok(format!("Renamed to {new_name}"))
+        Ok(t!("workspace.renamed_to", new_name = new_name))
     }
 
     /// Moves the file or folder and carries everything that points at it along.
@@ -982,21 +982,21 @@ impl Workspace {
                 notes.push(match &op {
                     FileOp::Delete(source) => {
                         self.gone.retain(|g| g != source);
-                        format!("Restored {}", source_name(source))
+                        t!("common.restored", value = source_name(source))
                     }
                     FileOp::Rename(old, new) => {
                         self.rename_log.retain(|(o, n)| !(o == old && n == new));
                         self.move_to(new, old)?;
                         self.edited_files.retain(|f| f != old);
                         self.rename_redo.push((old.clone(), new.clone()));
-                        format!("Renamed back to {}", old.file_name().unwrap_or_default().to_string_lossy())
+                        t!("workspace.renamed_back_to", value = old.file_name().unwrap_or_default().to_string_lossy())
                     }
                 });
                 self.ops_redo.push((stamp, op));
             }
             return Ok(match notes.len() {
                 1 => notes.remove(0),
-                n => format!("Restored {n} items"),
+                n => t!("workspace.restored_items", n = n),
             });
         }
         if let Some(i) = self.active.filter(|_| !self.show_explorer && tag.is_some()) {
@@ -1023,20 +1023,20 @@ impl Workspace {
                 notes.push(match &op {
                     FileOp::Delete(source) => {
                         self.gone.push(source.clone());
-                        format!("Deleted {} again", source_name(source))
+                        t!("workspace.deleted_again", value = source_name(source))
                     }
                     FileOp::Rename(old, new) => {
                         self.rename_redo.retain(|(o, n)| !(o == old && n == new));
                         self.move_to(old, new)?;
                         self.rename_log.push((old.clone(), new.clone()));
-                        format!("Renamed to {}", new.file_name().unwrap_or_default().to_string_lossy())
+                        t!("workspace.renamed_to_2", value = new.file_name().unwrap_or_default().to_string_lossy())
                     }
                 });
                 self.ops.push((stamp, op));
             }
             return Ok(match notes.len() {
                 1 => notes.remove(0),
-                n => format!("Deleted {n} items again"),
+                n => t!("workspace.deleted_items_again", n = n),
             });
         }
         if tag {
@@ -1226,8 +1226,8 @@ impl Workspace {
     /// An entity with no record yet goes in the chunk's old entity record when it has one, else
     /// gets a record of its own. One no longer there has its record removed.
     fn save_bedrock_chunk(&mut self, dim: i32, x: i32, z: i32, root: &NamedTag) -> Result<(), String> {
-        let w = self.bedrock.as_mut().ok_or("world not loaded")?;
-        let d = mctk_bedrock::Dimension::from_id(dim).ok_or("bad dimension")?;
+        let w = self.bedrock.as_mut().ok_or(t!("workspace.world_not_loaded"))?;
+        let d = mctk_bedrock::Dimension::from_id(dim).ok_or(t!("workspace.bad_dimension"))?;
         let key = |tag| ChunkKey { x, z, dimension: d, tag, subchunk: None }.encode();
         let list = |name: &str| -> Vec<Compound> {
             root.tag.get(name).and_then(Tag::as_list).map(|l| l.iter().filter_map(Tag::as_compound).cloned().collect()).unwrap_or_default()
@@ -1354,10 +1354,10 @@ impl Workspace {
             DocSource::JavaChunk { region, x, z } => {
                 let r = Region::open(region).map_err(|e| e.to_string())?;
                 let (lx, lz) = ChunkPos::new(*x, *z).local();
-                let mut root = r.read_chunk(lx, lz).map_err(|e| e.to_string())?.ok_or("that chunk is not stored")?;
+                let mut root = r.read_chunk(lx, lz).map_err(|e| e.to_string())?.ok_or(t!("workspace.that_chunk_is_not_stored"))?;
                 // The same kind of file holds a chunk's entities (in `entities/`).
                 let entities = region.parent().and_then(|d| d.file_name()).is_some_and(|n| n == "entities");
-                let title = if entities { format!("Entities {x}, {z}") } else { format!("Chunk {x}, {z}") };
+                let title = if entities { t!("workspace.entities", x = x, z = z) } else { t!("common.chunk", x = x, z = z) };
                 // Since 1.17 a chunk's mobs, items and other entities are kept apart, in
                 // `entities/`: shown here among the chunk's tags, as `Entities`, and put back
                 // there on saving (see `split_entities`).
@@ -1371,8 +1371,8 @@ impl Workspace {
                 Ok((title, None, root, false))
             }
             DocSource::BedrockKey(k) => {
-                let w = self.bedrock.as_ref().ok_or("world not loaded")?;
-                let v = w.db.get(k).ok_or("record not found")?;
+                let w = self.bedrock.as_ref().ok_or(t!("workspace.world_not_loaded"))?;
+                let v = w.db.get(k).ok_or(t!("workspace.record_not_found"))?;
                 // Records that are not one NBT tree open to be looked at only.
                 let (root, read_only) = crate::db_browser::read_record(v);
                 Ok((
@@ -1385,11 +1385,11 @@ impl Workspace {
             DocSource::BedrockChunk { dim, x, z } => {
                 let root = self.bedrock_chunk_root(*dim, *x, *z, false)?;
                 // Editable: saving puts each part back (see `save_bedrock_chunk`).
-                Ok((format!("Chunk {x}, {z}"), None, root, false))
+                Ok((t!("common.chunk", x = x, z = z), None, root, false))
             }
             DocSource::ConsoleEntry(name) => {
-                let s = self.console.as_ref().ok_or("save not loaded")?;
-                let e = s.archive.get(name).ok_or("file not in the save")?;
+                let s = self.console.as_ref().ok_or(t!("workspace.save_not_loaded"))?;
+                let e = s.archive.get(name).ok_or(t!("workspace.file_not_in_the_save"))?;
                 if mctk_console::is_grf(&e.data) {
                     let (f, root) = nbt_view::load(&e.data)?;
                     return Ok((name.rsplit('/').next().unwrap_or(name).to_string(), Some(f), root, false));
@@ -1405,15 +1405,15 @@ impl Workspace {
                 ))
             }
             DocSource::ConsoleChunk { entry, x, z } => {
-                let s = self.console.as_ref().ok_or("save not loaded")?;
-                let e = s.archive.get(entry).ok_or("region not in the save")?;
+                let s = self.console.as_ref().ok_or(t!("workspace.save_not_loaded"))?;
+                let e = s.archive.get(entry).ok_or(t!("workspace.region_not_in_the_save"))?;
                 let r = ConsoleRegion::parse(e.data.clone()).map_err(|e| e.to_string())?;
                 let raw = r
                     .raw_chunk(x.rem_euclid(32) as usize, z.rem_euclid(32) as usize)
                     .map_err(|e| e.to_string())?
-                    .ok_or("that chunk is not stored")?;
+                    .ok_or(t!("workspace.that_chunk_is_not_stored"))?;
                 Ok((
-                    format!("Chunk {x}, {z}"),
+                    t!("common.chunk", x = x, z = z),
                     None,
                     raw.nbt().map_err(|e| e.to_string())?,
                     false,
@@ -1425,8 +1425,8 @@ impl Workspace {
     /// A Bedrock chunk's records (block entities, ticks, entities) as one document root: as the database has them,
     /// or (`layered`) as the World Explorer's unsaved edits leave them.
     fn bedrock_chunk_root(&self, dim: i32, x: i32, z: i32, layered: bool) -> Result<NamedTag, String> {
-        let w = self.bedrock.as_ref().ok_or("world not loaded")?;
-        let d = mctk_bedrock::Dimension::from_id(dim).ok_or("bad dimension")?;
+        let w = self.bedrock.as_ref().ok_or(t!("workspace.world_not_loaded"))?;
+        let d = mctk_bedrock::Dimension::from_id(dim).ok_or(t!("workspace.bad_dimension"))?;
         let layer = if layered { self.map.edits.read().ok() } else { None };
         let get = |k: &Vec<u8>| -> Option<Vec<u8>> {
             if let Some(l) = &layer {
@@ -1578,7 +1578,7 @@ impl Workspace {
 
     fn close_docs_where(&mut self, under: impl Fn(&Doc) -> bool) -> Result<(), String> {
         if let Some(d) = self.docs.iter().find(|d| under(d) && d.tree.dirty) {
-            return Err(format!("Save or close {} first (it has unsaved changes)", d.title));
+            return Err(t!("workspace.save_or_close_first_it_has_unsaved", title = d.title));
         }
         while let Some(i) = self.docs.iter().position(&under) {
             self.close_doc(i);
@@ -1593,13 +1593,13 @@ impl Workspace {
             DocSource::File(p) => self.delete_file(p),
             DocSource::BedrockKey(k) => {
                 self.close_docs_where(|d| d.source == *source)?;
-                let w = self.bedrock.as_mut().ok_or("world not loaded")?;
+                let w = self.bedrock.as_mut().ok_or(t!("workspace.world_not_loaded"))?;
                 w.db.entries.remove(k);
                 self.db_dirty = true;
                 self.world_changed = true;
                 self.selected_entry = None;
                 self.selected_entries.clear();
-                Ok(format!("Deleted {}", String::from_utf8_lossy(k)))
+                Ok(t!("common.deleted", value = String::from_utf8_lossy(k)))
             }
             DocSource::ConsoleEntry(name) => {
                 self.close_docs_where(|d| match &d.source {
@@ -1607,15 +1607,15 @@ impl Workspace {
                     DocSource::ConsoleChunk { entry, .. } => entry == name,
                     _ => false,
                 })?;
-                let s = self.console.as_mut().ok_or("save not loaded")?;
+                let s = self.console.as_mut().ok_or(t!("workspace.save_not_loaded"))?;
                 s.archive.entries.retain(|e| e.name != *name);
                 self.console_dirty = true;
                 self.world_changed = true;
                 self.selected_entry = None;
                 self.selected_entries.clear();
-                Ok(format!("Deleted {name}"))
+                Ok(t!("workspace.deleted", name = name))
             }
-            _ => Err("That cannot be deleted".into()),
+            _ => Err(t!("workspace.that_cannot_be_deleted").into()),
         }
     }
 
@@ -1624,15 +1624,15 @@ impl Workspace {
         self.file_clip = Some((paths.to_vec(), cut));
         let what = match paths {
             [one] => file_label(one),
-            many => format!("{} items", many.len()),
+            many => t!("workspace.items", many = many.len()),
         };
-        self.file_note = format!("{} {what}", if cut { "Cut" } else { "Copied" });
+        self.file_note = if cut { t!("workspace.cut_what", what = what) } else { t!("workspace.copied_what", what = what) };
     }
 
     /// Pastes the clipped files and folders into `dir` (a cut moves them, a copy duplicates them).
     pub fn paste_file(&mut self, dir: &Path) -> Result<String, String> {
         let Some((sources, cut)) = self.file_clip.clone() else {
-            return Err("Nothing to paste".into());
+            return Err(t!("workspace.nothing_to_paste").into());
         };
         let mut notes = Vec::new();
         for src in &sources {
@@ -1644,18 +1644,18 @@ impl Workspace {
         Ok(if notes.len() == 1 {
             notes.remove(0)
         } else {
-            format!("{} {} items", if cut { "Moved" } else { "Pasted" }, notes.len())
+            t!("workspace.items_2", value = if cut { t!("workspace.moved") } else { t!("workspace.pasted") }, notes = notes.len())
         })
     }
 
     fn paste_one(&mut self, src: &Path, cut: bool, dir: &Path) -> Result<String, String> {
         let src = src.to_path_buf();
-        let name = src.file_name().ok_or("That cannot be pasted")?.to_os_string();
+        let name = src.file_name().ok_or(t!("workspace.that_cannot_be_pasted"))?.to_os_string();
         if dir.starts_with(&src) {
-            return Err("A folder cannot be pasted into itself".into());
+            return Err(t!("workspace.a_folder_cannot_be_pasted_into_itself").into());
         }
         if cut && src.parent() == Some(dir) {
-            return Ok("Already there".into());
+            return Ok(t!("workspace.already_there").into());
         }
         let dest = unused_name(dir, &name);
         if cut {
@@ -1671,7 +1671,7 @@ impl Workspace {
         self.fresh_files.push(dest.clone());
         self.selected_file = Some(dest.clone());
         self.selected_files = vec![dest.clone()];
-        Ok(format!("{} {}", if cut { "Moved" } else { "Pasted" }, file_label(&dest)))
+        Ok(if cut { t!("workspace.moved_what", what = file_label(&dest)) } else { t!("workspace.pasted_what", what = file_label(&dest)) })
     }
 
     /// Deletes a file or folder from the world on disk.
@@ -1685,7 +1685,7 @@ impl Workspace {
             self.selected_file = None;
         }
         self.world_changed = true;
-        Ok(format!("Deleted {}", file_label(path)))
+        Ok(t!("common.deleted", value = file_label(path)))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1698,11 +1698,11 @@ impl Workspace {
         Ok(match self.edition {
             UiEdition::Java => {
                 let w = mctk_java::JavaWorld::open(&self.path).map_err(|e| e.to_string())?;
-                let d = w.dimension(dim).ok_or("no such dimension")?;
+                let d = w.dimension(dim).ok_or(t!("common.no_such_dimension"))?;
                 Base::Java { region_dir: d.region_dir(), entities_dir: d.entities_dir() }
             }
             UiEdition::Bedrock => {
-                let world = self.bedrock.as_ref().ok_or("world not loaded")?;
+                let world = self.bedrock.as_ref().ok_or(t!("workspace.world_not_loaded"))?;
                 let d = match dim {
                     "minecraft:the_nether" => mctk_bedrock::Dimension::Nether,
                     "minecraft:the_end" => mctk_bedrock::Dimension::End,
@@ -1711,7 +1711,7 @@ impl Workspace {
                 Base::Bedrock { world, dim: d }
             }
             _ => {
-                let save = self.console.as_ref().ok_or("save not loaded")?;
+                let save = self.console.as_ref().ok_or(t!("workspace.save_not_loaded"))?;
                 Base::Console { save, dim: console_dim(dim) }
             }
         })
@@ -1795,7 +1795,7 @@ impl Workspace {
         let hit = |ws: &Workspace, d: &Doc| ws.tab_chunk(&d.source).is_some_and(|(dd, x, z)| dd == dim && chunks.contains(&(x, z)));
         // (A tab holding only the explorer's own changes is let go: it is opened again from them.)
         if let Some(d) = self.docs.iter().find(|d| hit(self, d) && d.tree.dirty && !d.tree.only_adopted()) {
-            return Err(format!("Save or close the tab \u{201c}{}\u{201d} first (it has unsaved changes)", d.title));
+            return Err(t!("workspace.save_or_close_the_tab_first_it_has", title = d.title));
         }
         while let Some(i) = self.docs.iter().position(|d| hit(self, d)) {
             self.close_doc(i);
@@ -1813,7 +1813,7 @@ impl Workspace {
             (EditTool::DeleteEntity(p) | EditTool::RetypeEntity(p, _) | EditTool::SetYaw { at: p, .. } | EditTool::Ride(p, _) | EditTool::Unmount { mount: p, .. } | EditTool::Change { at: p, .. } | EditTool::PlaceCloud { at: p, .. } | EditTool::UpdateCloud { at: p, .. } | EditTool::PlaceMob { at: p, .. }, _) => box_chunks([p[0].floor() as i32, 0, p[2].floor() as i32], [p[0].floor() as i32, 0, p[2].floor() as i32]),
             (EditTool::PlaceEntity { cell, .. }, _) => box_chunks([cell[0], 0, cell[2]], [cell[0], 0, cell[2]]),
             (EditTool::MoveBox { from, origin, place, .. }, _) => {
-                let clip = self.map.clipboard.as_ref().ok_or("Copy something first")?;
+                let clip = self.map.clipboard.as_ref().ok_or(t!("workspace.copy_something_first"))?;
                 let size = place.size(clip.size);
                 let mut v = box_chunks(from.0, from.1);
                 v.extend(box_chunks(*origin, [origin[0] + size[0] - 1, origin[1] + size[1] - 1, origin[2] + size[2] - 1]));
@@ -1856,26 +1856,21 @@ impl Workspace {
             (EditTool::BiomeBrush { lo, hi, .. }, _) => box_chunks([lo[0] * 4, lo[1] * 4, lo[2] * 4], [hi[0] * 4 + 3, hi[1] * 4 + 3, hi[2] * 4 + 3]),
             (EditTool::Brush { center: c, radius: r, .. }, _) => box_chunks([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r]),
             (EditTool::Paste { origin, place, .. }, _) => {
-                let clip = self.map.clipboard.as_ref().ok_or("Copy something first")?;
+                let clip = self.map.clipboard.as_ref().ok_or(t!("workspace.copy_something_first"))?;
                 let size = place.size(clip.size);
                 box_chunks(*origin, [origin[0] + size[0] - 1, origin[1] + size[1] - 1, origin[2] + size[2] - 1])
             }
             (_, Some((lo, hi))) => box_chunks(lo, hi),
-            (_, None) => return Err("Select a box first (Box Select)".into()),
+            (_, None) => return Err(t!("workspace.select_a_box_first_box_select").into()),
         };
         if chunks.is_empty() {
-            return Err("Select some chunks first".into());
+            return Err(t!("workspace.select_some_chunks_first").into());
         }
-        let plural = |n: usize, w: &str| match (w, n) {
-            ("entity", 1) => "1 entity".to_string(),
-            ("entity", n) => format!("{n} entities"),
-            (w, 1) => format!("1 {w}"),
-            (w, n) => format!("{n} {w}s"),
-        };
+        let plural = crate::i18n::counted;
         let blocks = |d: &tools::Done| {
-            let mut m = if d.blocks == 0 { "nothing to change".to_string() } else { format!("{} in {}", plural(d.blocks, "block"), plural(d.chunks, "chunk")) };
+            let mut m = if d.blocks == 0 { t!("workspace.nothing_to_change").to_string() } else { t!("workspace.in", value = plural(d.blocks, "block"), value2 = plural(d.chunks, "chunk")) };
             if d.unmapped > 0 {
-                m.push_str(&format!(" ({} this kind of world has no such block for)", plural(d.unmapped, "block")));
+                m.push_str(&t!("workspace.this_kind_of_world_has_no_such_block_for", value = plural(d.unmapped, "block")));
             }
             m
         };
@@ -1884,36 +1879,36 @@ impl Workspace {
         let (msg, notes) = self.edit_step(tool.label(), &chunks, resume, |ed| match &tool {
             EditTool::DeleteBlocks => {
                 let n = tools::delete_blocks(ed, sel.expect("checked"));
-                if n == 0 { "Nothing there to change".to_string() } else { format!("Cleared the box ({})", plural(n, "chunk")) }
+                if n == 0 { t!("workspace.nothing_there_to_change").to_string() } else { t!("workspace.cleared_the_box", value = plural(n, "chunk")) }
             }
-            EditTool::DeleteEntities => format!("Removed {}", plural(tools::delete_entities(ed, sel.expect("checked")), "entity")),
-            EditTool::DeleteChunks => format!("Deleted {}", plural(tools::delete_chunks(ed, &chunks), "chunk")),
-            EditTool::Fill(palette) => format!("Filled: {}", blocks(&tools::fill(ed, sel.expect("checked"), palette))),
-            EditTool::Replace { from, to, keep } => format!("Replaced: {}", blocks(&tools::replace(ed, sel.expect("checked"), from, to, *keep))),
+            EditTool::DeleteEntities => t!("common.removed", value = plural(tools::delete_entities(ed, sel.expect("checked")), "entity")),
+            EditTool::DeleteChunks => t!("common.deleted", value = plural(tools::delete_chunks(ed, &chunks), "chunk")),
+            EditTool::Fill(palette) => t!("workspace.filled", value = blocks(&tools::fill(ed, sel.expect("checked"), palette))),
+            EditTool::Replace { from, to, keep } => t!("workspace.replaced", value = blocks(&tools::replace(ed, sel.expect("checked"), from, to, *keep))),
             EditTool::Cut => {
                 let n = tools::delete_blocks(ed, sel.expect("checked"));
                 let e = tools::delete_entities(ed, sel.expect("checked"));
-                format!("Cut the box ({}, {})", plural(n, "chunk"), plural(e, "entity"))
+                t!("workspace.cut_the_box", value = plural(n, "chunk"), value2 = plural(e, "entity"))
             }
             EditTool::Paste { origin, place, with_air } => match &clip {
                 Some(c) => {
                     let done = tools::paste(ed, c, *origin, *place, *with_air);
                     let e = tools::paste_entities(ed, c, *origin, *place);
-                    let mut m = format!("Pasted: {}", blocks(&done));
+                    let mut m = t!("workspace.pasted_2", value = blocks(&done));
                     if e > 0 {
-                        m.push_str(&format!(" and {}", plural(e, "entity")));
+                        m.push_str(&t!("workspace.and", value = plural(e, "entity")));
                     }
                     m
                 }
-                None => "Copy something first".into(),
+                None => t!("workspace.copy_something_first").into(),
             },
             EditTool::DeleteEntity(p) => {
-                if tools::delete_entity_at(ed, *p) { "Removed it".to_string() } else { "It was not found there".to_string() }
+                if tools::delete_entity_at(ed, *p) { t!("workspace.removed_it").to_string() } else { t!("workspace.it_was_not_found_there").to_string() }
             }
-            EditTool::Brush { center, radius, sphere, palette, only, .. } => format!("Painted: {}", blocks(&tools::brush(ed, *center, *radius, *sphere, palette, *only))),
+            EditTool::Brush { center, radius, sphere, palette, only, .. } => t!("workspace.painted", value = blocks(&tools::brush(ed, *center, *radius, *sphere, palette, *only))),
             EditTool::SetBlock(p, state) => {
                 tools::fill(ed, (*p, *p), std::slice::from_ref(state));
-                if state.name.ends_with(":air") { "Removed the block".into() } else { format!("Made it {}", crate::item_picker::display_name(&state.name)) }
+                if state.name.ends_with(":air") { t!("workspace.removed_the_block").into() } else { t!("workspace.made_it", value = crate::item_picker::display_name(&state.name)) }
             }
             EditTool::BlockProps(p, props) => {
                 tools::set_block_props(ed, *p, props);
@@ -1922,35 +1917,35 @@ impl Workspace {
             EditTool::BiomeBrush { lo, hi, biome, .. } => {
                 let done = tools::biome_brush(ed, *lo, *hi, biome);
                 if done.blocks == 0 {
-                    "This world keeps no such biome there".to_string()
+                    t!("workspace.this_world_keeps_no_such_biome_there").to_string()
                 } else {
-                    format!("Painted {} {}", plural(done.blocks, "cell"), crate::item_picker::display_name(biome))
+                    t!("workspace.painted_2", value = plural(done.blocks, "cell"), value2 = crate::item_picker::display_name(biome))
                 }
             }
             EditTool::BlockEntity(p, change) => {
-                if tools::change_block_entity(ed, *p, change) { change.note() } else { "That block has nothing to change".to_string() }
+                if tools::change_block_entity(ed, *p, change) { change.note() } else { t!("workspace.that_block_has_nothing_to_change").to_string() }
             }
             EditTool::RetypeEntity(p, id) => {
                 let id = id.clone();
-                if tools::edit_entity_at(ed, *p, &move |e| tools::retype_entity(e, &id)) { "Changed it".into() } else { "It was not found there".into() }
+                if tools::edit_entity_at(ed, *p, &move |e| tools::retype_entity(e, &id)) { t!("workspace.changed_it").into() } else { t!("workspace.it_was_not_found_there").into() }
             }
             EditTool::MoveEntity(from, to) => {
                 let to = *to;
-                if tools::edit_entity_at(ed, *from, &move |e| tools::set_entity_pos(e, to)) { "Moved it".into() } else { "It was not found there".into() }
+                if tools::edit_entity_at(ed, *from, &move |e| tools::set_entity_pos(e, to)) { t!("workspace.moved_it").into() } else { t!("workspace.it_was_not_found_there").into() }
             }
             EditTool::MoveBlock(from, to) => {
                 tools::move_block(ed, *from, *to);
-                "Moved the block".into()
+                t!("workspace.moved_the_block").into()
             }
             EditTool::SetYaw { at, yaw, .. } => {
                 let yaw = *yaw;
-                if tools::edit_entity_at(ed, *at, &move |e| tools::set_yaw(e, yaw)) { "Turned it".into() } else { "It was not found there".into() }
+                if tools::edit_entity_at(ed, *at, &move |e| tools::set_yaw(e, yaw)) { t!("workspace.turned_it").into() } else { t!("workspace.it_was_not_found_there").into() }
             }
             EditTool::TurnBox { from, turns, .. } => {
                 tools::turn_box(ed, *from, *turns);
-                "Turned the blocks".into()
+                t!("workspace.turned_the_blocks").into()
             }
-            EditTool::BoxProps { bounds, props } => format!("Changed: {}", blocks(&tools::set_box_props(ed, *bounds, props))),
+            EditTool::BoxProps { bounds, props } => t!("workspace.changed", value = blocks(&tools::set_box_props(ed, *bounds, props))),
             EditTool::MoveBox { from, origin, place, with_air } => match &clip {
                 Some(c) => {
                     // What was copied is taken out of where it was, then put where it goes.
@@ -1958,43 +1953,43 @@ impl Workspace {
                     tools::delete_entities(ed, *from);
                     let done = tools::paste(ed, c, *origin, *place, *with_air);
                     let e = tools::paste_entities(ed, c, *origin, *place);
-                    let mut m = format!("Moved: {}", blocks(&done));
+                    let mut m = t!("workspace.moved_2", value = blocks(&done));
                     if e > 0 {
-                        m.push_str(&format!(" and {}", plural(e, "entity")));
+                        m.push_str(&t!("workspace.and", value = plural(e, "entity")));
                     }
                     m
                 }
-                None => "Copy something first".into(),
+                None => t!("workspace.copy_something_first").into(),
             },
             EditTool::PlaceMob { at, id } => {
-                if tools::place_mob(ed, id, *at) { format!("Placed a {}", crate::item_picker::display_name(id)) } else { "Mobs are placed in Java worlds".into() }
+                if tools::place_mob(ed, id, *at) { t!("workspace.placed_a", value = crate::item_picker::display_name(id)) } else { t!("workspace.mobs_are_placed_in_java_worlds").into() }
             }
             EditTool::UpdateCloud { at, cloud, .. } => {
-                if tools::update_cloud(ed, *at, cloud) { "Changed the potion cloud".into() } else { "The cloud was not found there".into() }
+                if tools::update_cloud(ed, *at, cloud) { t!("workspace.changed_the_potion_cloud").into() } else { t!("workspace.the_cloud_was_not_found_there").into() }
             }
             EditTool::PlaceEntity { cell, id, facing } => {
-                if tools::place_entity(ed, id, *cell, *facing) { format!("Placed {}", crate::item_picker::display_name(id)) } else { "These are placed in Java worlds".into() }
+                if tools::place_entity(ed, id, *cell, *facing) { t!("workspace.placed", value = crate::item_picker::display_name(id)) } else { t!("workspace.these_are_placed_in_java_worlds").into() }
             }
             EditTool::Change { at, path, change } => {
-                if tools::change_entity(ed, *at, path, change) { "Changed it".into() } else { "It was not found there".into() }
+                if tools::change_entity(ed, *at, path, change) { t!("workspace.changed_it").into() } else { t!("workspace.it_was_not_found_there").into() }
             }
             EditTool::Unmount { mount, path, seat, delete } => {
                 let n = tools::unmount(ed, *mount, path, *seat, *delete);
                 match (n, *delete) {
-                    (0, _) => "No rider was found there".into(),
-                    (_, true) => "Removed the rider".into(),
-                    _ => "Took it off its mount".into(),
+                    (0, _) => t!("workspace.no_rider_was_found_there").into(),
+                    (_, true) => t!("workspace.removed_the_rider").into(),
+                    _ => t!("workspace.took_it_off_its_mount").into(),
                 }
             }
             EditTool::MountMob { mount, path, rider } => {
-                if tools::mount_existing(ed, *mount, path, *rider) { "Put it on as a rider".into() } else { "Riders are set in Java worlds, on mobs that are there".into() }
+                if tools::mount_existing(ed, *mount, path, *rider) { t!("workspace.put_it_on_as_a_rider").into() } else { t!("workspace.riders_are_set_in_java_worlds_on_mobs").into() }
             }
             EditTool::PlaceCloud { at, cloud } => {
-                if tools::place_cloud(ed, cloud, *at) { "Placed a potion cloud".into() } else { "Potion clouds are placed in Java worlds".into() }
+                if tools::place_cloud(ed, cloud, *at) { t!("workspace.placed_a_potion_cloud").into() } else { t!("workspace.potion_clouds_are_placed_in_java_worlds").into() }
             }
             EditTool::Ride(p, id) => {
                 let id = id.clone();
-                if tools::edit_entity_at(ed, *p, &move |e| tools::add_passenger(e, &id, None)) { "Put a rider on it".into() } else { "It was not found there".into() }
+                if tools::edit_entity_at(ed, *p, &move |e| tools::add_passenger(e, &id, None)) { t!("workspace.put_a_rider_on_it").into() } else { t!("workspace.it_was_not_found_there").into() }
             }
         })?;
         Ok(match notes.first() {
@@ -2006,11 +2001,11 @@ impl Workspace {
     /// One step of the editing tools over `chunks`: open tabs on them dealt with, `run` given
     /// the world to change through the edit layer, the step kept to undo and the 3D view told.
     /// Gives what `run` said and what could not be done.
-    fn edit_step(&mut self, label: &str, chunks: &[(i32, i32)], resume: bool, run: impl FnOnce(&mut crate::edit::chunks::Editor) -> String) -> Result<(String, Vec<String>), String> {
+    pub(crate) fn edit_step(&mut self, label: &str, chunks: &[(i32, i32)], resume: bool, run: impl FnOnce(&mut crate::edit::chunks::Editor) -> String) -> Result<(String, Vec<String>), String> {
         self.release_tabs(chunks)?;
         let dim = self.map.dimension.clone();
         let edits = self.map.edits.clone();
-        let mut layer = edits.write().map_err(|_| "the edits are locked")?;
+        let mut layer = edits.write().map_err(|_| t!("common.the_edits_are_locked"))?;
         let base = self.edit_base(&dim)?;
         let mut ed = crate::edit::chunks::Editor { layer: &mut layer, base, dim: dim.clone(), notes: Vec::new() };
         if resume {
@@ -2031,58 +2026,58 @@ impl Workspace {
     /// Copies the box selected (blocks and block entities) for Paste; with `cut`, the box is
     /// then cleared (one step to undo).
     pub fn copy_box(&mut self, cut: bool) -> Result<String, String> {
-        let (lo, hi) = self.map.sel_box.ok_or("Select a box first (Box Select)")?;
+        let (lo, hi) = self.map.sel_box.ok_or(t!("workspace.select_a_box_first_box_select"))?;
         let dim = self.map.dimension.clone();
         let clip = {
             let edits = self.map.edits.clone();
-            let mut layer = edits.write().map_err(|_| "the edits are locked")?;
+            let mut layer = edits.write().map_err(|_| t!("common.the_edits_are_locked"))?;
             let base = self.edit_base(&dim)?;
             let ed = crate::edit::chunks::Editor { layer: &mut layer, base, dim, notes: Vec::new() };
             crate::edit::tools::copy(&ed, (lo, hi))
         };
         let (size, solid) = (clip.size, clip.solid());
         self.map.clipboard = Some(clip);
-        let what = format!("{} \u{d7} {} \u{d7} {} ({solid} blocks)", size[0], size[1], size[2]);
+        let what = t!("workspace.blocks", value = size[0], value2 = size[1], value3 = size[2], solid = solid);
         if cut {
             self.run_edit(EditTool::Cut)?;
-            return Ok(format!("Cut {what}: Paste to place it"));
+            return Ok(t!("workspace.cut_paste_to_place_it", what = what));
         }
-        Ok(format!("Copied {what}: Paste to place it"))
+        Ok(t!("workspace.copied_paste_to_place_it", what = what))
     }
 
     /// Reads a schematic file (`.schem`, `.nbt`, `.mcstructure`, `.schematic`) as the copy to
     /// paste, and starts placing it.
     pub fn import_schematic(&mut self, path: &Path) -> Result<String, String> {
         use crate::edit::schematic::{Format, read};
-        let format = Format::from_path(path).ok_or("Not a schematic file (.schem, .nbt, .mcstructure or .schematic)")?;
+        let format = Format::from_path(path).ok_or(t!("workspace.not_a_schematic_file_schem_nbt"))?;
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let clip = read(&bytes, format).map_err(|e| format!("Could not read the {}: {e}", format.name()))?;
+        let clip = read(&bytes, format).map_err(|e| t!("workspace.could_not_read_the", format = format.name(), e = e))?;
         let (size, solid) = (clip.size, clip.solid());
         self.map.clipboard = Some(clip);
         self.map.paste = Some(Default::default());
-        Ok(format!("{} \u{d7} {} \u{d7} {} ({solid} blocks) from {}: click where it goes", size[0], size[1], size[2], path.file_name().unwrap_or_default().to_string_lossy()))
+        Ok(t!("workspace.blocks_from_click_where_it_goes", value = size[0], value2 = size[1], value3 = size[2], solid = solid, value4 = path.file_name().unwrap_or_default().to_string_lossy()))
     }
 
     /// Writes the box selected as a schematic file (its format by the file's extension).
     pub fn export_selection(&mut self, path: &Path) -> Result<String, String> {
         use crate::edit::schematic::{Format, write};
-        let format = Format::from_path(path).ok_or("Pick a schematic file type (.schem, .nbt, .mcstructure or .schematic)")?;
-        let b = self.map.sel_box.ok_or("Select a box first (Box Select)")?;
+        let format = Format::from_path(path).ok_or(t!("workspace.pick_a_schematic_file_type_schem_nbt"))?;
+        let b = self.map.sel_box.ok_or(t!("workspace.select_a_box_first_box_select"))?;
         let dim = self.map.dimension.clone();
         let clip = {
             let edits = self.map.edits.clone();
-            let mut layer = edits.write().map_err(|_| "the edits are locked")?;
+            let mut layer = edits.write().map_err(|_| t!("common.the_edits_are_locked"))?;
             let base = self.edit_base(&dim)?;
             let ed = crate::edit::chunks::Editor { layer: &mut layer, base, dim, notes: Vec::new() };
             crate::edit::tools::copy(&ed, b)
         };
         let bytes = write(&clip, format)?;
         std::fs::write(path, bytes).map_err(|e| e.to_string())?;
-        Ok(format!("Saved the box as a {} ({})", format.name(), path.file_name().unwrap_or_default().to_string_lossy()))
+        Ok(t!("workspace.saved_the_box_as_a", format = format.name(), value = path.file_name().unwrap_or_default().to_string_lossy()))
     }
 
     /// Takes back the editing tools' last step (in the World Explorer).
-    fn undo_edit(&mut self, redo: bool) -> Option<String> {
+    pub(crate) fn undo_edit(&mut self, redo: bool) -> Option<String> {
         let edits = self.map.edits.clone();
         let mut layer = edits.write().ok()?;
         let (label, chunks) = if redo { layer.redo()? } else { layer.undo()? };
@@ -2091,7 +2086,7 @@ impl Workspace {
         let here: Vec<(i32, i32)> = chunks.iter().filter(|(d, ..)| *d == dim).map(|(_, x, z)| (*x, *z)).collect();
         self.map.edits_changed(&here);
         self.refresh_map_biomes(&here);
-        Some(if redo { format!("Redid {label}") } else { format!("Undid {label}") })
+        Some(if redo { t!("workspace.redid", label = label) } else { t!("workspace.undid", label = label) })
     }
 
     /// Writes the editing tools' changes into the world (files for Java, the database for
@@ -2099,7 +2094,7 @@ impl Workspace {
     /// dimension), and whether the database or the console save must be written out.
     fn save_edits(&mut self, now: u32) -> Result<(Vec<(i32, i32)>, bool, bool, bool), String> {
         let edits = self.map.edits.clone();
-        let layer = edits.read().map_err(|_| "the edits are locked")?;
+        let layer = edits.read().map_err(|_| t!("common.the_edits_are_locked"))?;
         if !layer.is_dirty() {
             return Ok((Vec::new(), false, false, false));
         }
@@ -2112,7 +2107,7 @@ impl Workspace {
             let w = mctk_java::JavaWorld::open(&self.path).map_err(|e| e.to_string())?;
             let mut files: std::collections::BTreeMap<PathBuf, Vec<(usize, usize, Option<NamedTag>)>> = Default::default();
             for ((dim, x, z), jc) in &layer.java {
-                let d = w.dimension(dim).ok_or("no such dimension")?;
+                let d = w.dimension(dim).ok_or(t!("common.no_such_dimension"))?;
                 let pos = ChunkPos::new(*x, *z);
                 let (lx, lz) = pos.local();
                 let name = pos.region().file_name();
@@ -2140,13 +2135,13 @@ impl Workspace {
                 }
                 let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let pos = region_pos(&file).ok_or("bad region file name")?;
+                let pos = region_pos(&file).ok_or(t!("workspace.bad_region_file_name"))?;
                 b.write(&dir, pos).map_err(|e| e.to_string())?;
             }
         }
         // Bedrock: into the database, written out with the rest.
         if !layer.bedrock.is_empty() {
-            let w = self.bedrock.as_mut().ok_or("world not loaded")?;
+            let w = self.bedrock.as_mut().ok_or(t!("workspace.world_not_loaded"))?;
             for (k, v) in &layer.bedrock {
                 match v {
                     Some(v) => {
@@ -2171,7 +2166,7 @@ impl Workspace {
                     roots.insert((dim.clone(), x, z), Some(root));
                 }
             }
-            let s = self.console.as_mut().ok_or("save not loaded")?;
+            let s = self.console.as_mut().ok_or(t!("workspace.save_not_loaded"))?;
             let codec = s.platform.chunk_codec();
             let mut by_entry: std::collections::BTreeMap<String, Vec<(usize, usize, Option<NamedTag>)>> = Default::default();
             for ((dim, x, z), root) in &roots {
@@ -2181,7 +2176,7 @@ impl Workspace {
                 by_entry.entry(entry).or_default().push((x.rem_euclid(32) as usize, z.rem_euclid(32) as usize, root.clone()));
             }
             for (entry, chunks) in by_entry {
-                let e = s.archive.entries.iter_mut().find(|e| e.name == entry).ok_or("region missing")?;
+                let e = s.archive.entries.iter_mut().find(|e| e.name == entry).ok_or(t!("workspace.region_missing"))?;
                 let r = ConsoleRegion::parse(e.data.clone()).map_err(|e| e.to_string())?;
                 let mut b = ConsoleRegionBuilder::default();
                 for (lx, lz) in r.chunks().collect::<Vec<_>>() {
@@ -2307,7 +2302,7 @@ impl Workspace {
                         mctk_nbt::to_bytes(&root, Flavor::Bedrock).map_err(|e| e.to_string())?;
                     self.bedrock
                         .as_mut()
-                        .ok_or("world not loaded")?
+                        .ok_or(t!("workspace.world_not_loaded"))?
                         .db
                         .entries
                         .insert(k, bytes);
@@ -2323,21 +2318,21 @@ impl Workspace {
                         Some(f @ Format::Grf(_)) => nbt_view::encode(f, &root)?,
                         _ => continue,
                     };
-                    let s = self.console.as_mut().ok_or("save not loaded")?;
+                    let s = self.console.as_mut().ok_or(t!("workspace.save_not_loaded"))?;
                     if let Some(e) = s.archive.entries.iter_mut().find(|e| e.name == name) {
                         e.data = data;
                     }
                     console_changed = true;
                 }
                 DocSource::ConsoleChunk { entry, x, z } => {
-                    let s = self.console.as_mut().ok_or("save not loaded")?;
+                    let s = self.console.as_mut().ok_or(t!("workspace.save_not_loaded"))?;
                     let codec = s.platform.chunk_codec();
                     let e = s
                         .archive
                         .entries
                         .iter_mut()
                         .find(|e| e.name == entry)
-                        .ok_or("region missing")?;
+                        .ok_or(t!("workspace.region_missing"))?;
                     let r = ConsoleRegion::parse(e.data.clone()).map_err(|e| e.to_string())?;
                     let mut b = ConsoleRegionBuilder::default();
                     for (lx, lz) in r.chunks().collect::<Vec<_>>() {
@@ -2365,7 +2360,7 @@ impl Workspace {
             written += 1;
         }
         if bedrock_db_changed {
-            let w = self.bedrock.as_ref().ok_or("world not loaded")?;
+            let w = self.bedrock.as_ref().ok_or(t!("workspace.world_not_loaded"))?;
             let tmp = self.path.join("db_mctk_new");
             let _ = std::fs::remove_dir_all(&tmp);
             mctk_leveldb::write_db(&tmp, &w.db.entries, mctk_leveldb::WriteOptions::default())
@@ -2379,7 +2374,7 @@ impl Workspace {
             std::fs::rename(&tmp, &old).map_err(|e| e.to_string())?;
         }
         if console_changed {
-            let s = self.console.as_ref().ok_or("save not loaded")?;
+            let s = self.console.as_ref().ok_or(t!("workspace.save_not_loaded"))?;
             let bytes = s.encode().map_err(|e| e.to_string())?;
             let target = s.source.clone();
             // (A .bin's save is unpacked in the temporary folder, which may since have been tidied.)
@@ -2426,20 +2421,20 @@ impl Workspace {
         }
         let written = written + deleted;
         let mut msg = if written == 0 && !changed_world && !optimize {
-            "Nothing to save".to_string()
+            t!("common.nothing_to_save").to_string()
         } else {
             // Chunks edited in the World Explorer are not documents, and are counted apart.
             let parts: Vec<String> = [(written, "file"), (edited_chunks, "chunk")]
                 .into_iter()
                 .filter(|(n, _)| *n > 0)
-                .map(|(n, what)| format!("{n} {what}{}", if n == 1 { "" } else { "s" }))
+                .map(|(n, what)| crate::i18n::counted(n, what))
                 .collect();
-            if parts.is_empty() { "Saved your changes".to_string() } else { format!("Saved {}", parts.join(" and ")) }
+            if parts.is_empty() { t!("common.saved_your_changes").to_string() } else { t!("workspace.saved", value = parts.join(t!("common.and_between"))) }
         };
         if optimize {
             let after = dir_size(&self.path.join("db"));
-            let sizes = format!("{} down to {}", human_size(db_before), human_size(after));
-            msg = if written == 0 && !had_edits { format!("Optimized the database ({sizes})") } else { format!("{msg}; the database optimized ({sizes})") };
+            let sizes = t!("workspace.down_to", value = human_size(db_before), value2 = human_size(after));
+            msg = if written == 0 && !had_edits { t!("workspace.optimized_the_database", sizes = sizes) } else { t!("workspace.the_database_optimized", msg = msg, sizes = sizes) };
         }
         Ok(msg)
     }
@@ -2472,7 +2467,7 @@ impl Workspace {
             Some(i) => i,
             None => {
                 self.open_doc(source)?;
-                self.docs.len().checked_sub(1).ok_or("level.dat did not open")?
+                self.docs.len().checked_sub(1).ok_or(t!("workspace.level_dat_did_not_open"))?
             }
         };
         let root = &mut self.docs[i].tree.root;
@@ -2501,7 +2496,7 @@ impl Workspace {
     /// Puts the saved `savegame.dat` into the `.bin` at `package` (made if there is none), signed with the
     /// keyvault when there is one.
     pub fn pack_into(&self, package: &Path, details: &mctk_console::PackageDetails, keyvault: Option<&[u8]>) -> Result<(), String> {
-        let save = self.console.as_ref().ok_or("save not loaded")?;
+        let save = self.console.as_ref().ok_or(t!("workspace.save_not_loaded"))?;
         let bytes = std::fs::read(&save.source).map_err(|e| e.to_string())?;
         // The keyvault is read first: a bad one must leave the package as it was.
         let keys = keyvault.map(|b| mctk_console::KeyVault::parse(b).map_err(|e| e.to_string())).transpose()?;
@@ -2513,7 +2508,7 @@ impl Workspace {
     /// beside it.
     pub fn copy_save_to(&self, dest: &Path) -> Result<(), String> {
         let e = |e: std::io::Error| e.to_string();
-        let save = self.console.as_ref().ok_or("save not loaded")?;
+        let save = self.console.as_ref().ok_or(t!("workspace.save_not_loaded"))?;
         let backup = backup_name(dest, "_MCTBackup");
         if dest.is_file() && !backup.exists() {
             std::fs::copy(dest, backup).map_err(e)?;
@@ -2585,7 +2580,7 @@ pub fn console_region_chunks(save: &ConsoleSave, entry: &str) -> Vec<(i32, i32)>
 
 /// A file that will not open as NBT, such as the console's binary map-id table.
 fn not_nbt(_name: &str, _why: &str) -> String {
-    "Invalid NBT file".to_string()
+    t!("workspace.invalid_nbt_file").to_string()
 }
 
 /// A drag-select over the side panel's rows: where it began (relative to the top of the rows, so

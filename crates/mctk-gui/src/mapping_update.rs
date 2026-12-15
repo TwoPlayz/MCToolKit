@@ -85,10 +85,10 @@ fn readable(path: &str, bytes: &[u8]) -> bool {
 
 /// Looks for newer data and downloads it. The line to show on the splash screen.
 pub fn check(root: &Path) -> Result<String, String> {
-    let up_to_date = "Block mappings are up to date".to_string();
+    let up_to_date = t!("mapping_update.block_mappings_are_up_to_date").to_string();
     let head = json(&format!("https://api.github.com/repos/{REPO}/commits/{BRANCH}"))?;
-    let commit = head.get("sha").and_then(Value::as_str).ok_or("no commit")?.to_string();
-    let at = head.pointer("/commit/committer/date").and_then(Value::as_str).and_then(seconds).ok_or("no commit date")?;
+    let commit = head.get("sha").and_then(Value::as_str).ok_or(t!("mapping_update.no_commit"))?.to_string();
+    let at = head.pointer("/commit/committer/date").and_then(Value::as_str).and_then(seconds).ok_or(t!("mapping_update.no_commit_date"))?;
     if at <= BUILT_AT || current(root).is_some_and(|(c, _)| c == commit && root.join(&c).is_dir()) {
         return Ok(up_to_date);
     }
@@ -96,14 +96,14 @@ pub fn check(root: &Path) -> Result<String, String> {
     let tree: Vec<(String, String)> = tree
         .get("tree")
         .and_then(Value::as_array)
-        .ok_or("no file list")?
+        .ok_or(t!("mapping_update.no_file_list"))?
         .iter()
         .filter(|f| f.get("type").and_then(Value::as_str) == Some("blob"))
         .filter_map(|f| Some((f.get("path")?.as_str()?.to_string(), f.get("sha")?.as_str()?.to_string())))
         .collect();
     let changed = changed(&tree);
     if changed.iter().any(|(path, _)| path == FORMAT_PATH) {
-        return Ok("Newer block mappings need an app update".into());
+        return Ok(t!("mapping_update.newer_block_mappings_need_an_app_update").into());
     }
     if changed.is_empty() {
         return Ok(up_to_date);
@@ -114,17 +114,17 @@ pub fn check(root: &Path) -> Result<String, String> {
     for (path, id) in &changed {
         let bytes = get(&format!("https://raw.githubusercontent.com/{REPO}/{commit}/{path}"))?;
         if blob_id(&bytes) != *id || !readable(path, &bytes) {
-            return Err(format!("the download of {path} is damaged"));
+            return Err(t!("mapping_update.the_download_of_is_damaged", path = path));
         }
         let file = part.join(path);
-        std::fs::create_dir_all(file.parent().ok_or("bad path")?).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(file.parent().ok_or(t!("mapping_update.bad_path"))?).map_err(|e| e.to_string())?;
         std::fs::write(file, bytes).map_err(|e| e.to_string())?;
     }
     let folder = root.join(&commit);
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::rename(&part, &folder).map_err(|e| e.to_string())?;
     std::fs::write(root.join("current.txt"), format!("{commit} {at}")).map_err(|e| e.to_string())?;
-    Ok("Block mappings were updated".into())
+    Ok(t!("mapping_update.block_mappings_were_updated").into())
 }
 
 #[cfg(test)]

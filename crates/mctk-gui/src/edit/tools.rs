@@ -84,7 +84,7 @@ fn java_clear(ed: &mut Editor, cx: i32, cz: i32, b: Bounds, xs: [usize; 2], zs: 
     let Some(jc) = ed.java(cx, cz) else { return false };
     let Some(root) = jc.root.clone() else { return false };
     let Ok(mut chunk) = mctk_java::Chunk::from_nbt(root) else {
-        ed.notes.push(format!("Chunk {cx}, {cz} could not be read"));
+        ed.notes.push(t!("edit_tools.chunk_could_not_be_read", cx = cx, cz = cz));
         return false;
     };
     let legacy = chunk.era == mctk_java::ChunkEra::Legacy;
@@ -151,7 +151,7 @@ fn bedrock_clear(ed: &mut Editor, cx: i32, cz: i32, b: Bounds, xs: [usize; 2], z
         }
     }
     if old_format || (!any && ed.bedrock(&ed.bedrock_key(cx, cz, ChunkTag::LegacyTerrain, None)).is_some()) {
-        ed.notes.push(format!("Chunk {cx}, {cz} is in an old Bedrock format and was left as it is"));
+        ed.notes.push(t!("edit_tools.chunk_is_in_an_old_bedrock_format_and_was", cx = cx, cz = cz));
     }
     // Block entities and pending ticks in the box go too.
     for tag in [ChunkTag::BlockEntity, ChunkTag::PendingTicks] {
@@ -170,7 +170,7 @@ fn bedrock_clear(ed: &mut Editor, cx: i32, cz: i32, b: Bounds, xs: [usize; 2], z
 fn console_clear(ed: &mut Editor, cx: i32, cz: i32, b: Bounds, xs: [usize; 2], zs: [usize; 2]) -> bool {
     let Some(root) = ed.console(cx, cz) else { return false };
     let Ok(mut chunk) = mctk_console::ConsoleChunk::from_nbt(root) else {
-        ed.notes.push(format!("Chunk {cx}, {cz} could not be read"));
+        ed.notes.push(t!("edit_tools.chunk_could_not_be_read", cx = cx, cz = cz));
         return false;
     };
     let top = chunk.height as i32 - 1;
@@ -483,7 +483,7 @@ pub fn place_cloud(ed: &mut Editor, cloud: &crate::cloud::Cloud, pos: [f64; 3]) 
 }
 
 /// The data version of the Java chunk at a place (0 if there is none), to write things for.
-fn chunk_version(ed: &mut Editor, pos: [f64; 3]) -> i64 {
+pub(crate) fn chunk_version(ed: &mut Editor, pos: [f64; 3]) -> i64 {
     let (cx, cz) = ((pos[0].floor() as i32).div_euclid(16), (pos[2].floor() as i32).div_euclid(16));
     ed.java(cx, cz).and_then(|jc| jc.root.as_ref().and_then(|r| r.tag.get("DataVersion")).and_then(Tag::as_i64)).unwrap_or(0)
 }
@@ -839,7 +839,7 @@ fn set_where(ed: &mut Editor, b: Bounds, pick: impl Fn(&BlockState, [i32; 3]) ->
     for (cx, cz, xs, zs) in chunk_parts(b) {
         let Some(mut c) = ChunkEdit::load(ed, cx, cz) else { continue };
         if c.is_old_bedrock() {
-            ed.notes.push(format!("Chunk {cx}, {cz} is in an old Bedrock format and was left as it is"));
+            ed.notes.push(t!("edit_tools.chunk_is_in_an_old_bedrock_format_and_was", cx = cx, cz = cz));
             continue;
         }
         for y in b.0[1].max(c.ylo)..=b.1[1].min(c.yhi) {
@@ -1096,7 +1096,7 @@ fn random_u64() -> u64 {
     h.finish()
 }
 
-fn entity_pos(c: &Compound) -> Option<[f64; 3]> {
+pub(crate) fn entity_pos(c: &Compound) -> Option<[f64; 3]> {
     let p = c.get("Pos").and_then(Tag::as_list)?;
     let v = |i: usize| p.get(i).and_then(Tag::as_f64);
     Some([v(0)?, v(1)?, v(2)?])

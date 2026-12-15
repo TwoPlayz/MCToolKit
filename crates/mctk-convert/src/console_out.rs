@@ -214,6 +214,15 @@ thread_local! {
     static CURRENT_DIALECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Runs `f` writing for the current console games (`current`) or the older ones.
+pub(crate) fn in_dialect<T>(current: bool, f: impl FnOnce() -> T) -> T {
+    let before = current_dialect();
+    CURRENT_DIALECT.with(|c| c.set(current));
+    let out = f();
+    CURRENT_DIALECT.with(|c| c.set(before));
+    out
+}
+
 fn current_dialect() -> bool {
     CURRENT_DIALECT.with(std::cell::Cell::get)
 }
@@ -864,7 +873,7 @@ const STAND_POSES: [[[f32; 3]; 6]; 13] = [
 ];
 
 /// The console pose closest to a Java armor stand's limbs (Java leaves out the ones at rest).
-fn stand_pose(e: &Compound) -> i32 {
+pub(crate) fn stand_pose(e: &Compound) -> i32 {
     let pose = e.get("Pose").and_then(Tag::as_compound);
     let limbs: [[f32; 3]; 6] = std::array::from_fn(|i| {
         let key = ["Head", "Body", "LeftArm", "RightArm", "LeftLeg", "RightLeg"][i];

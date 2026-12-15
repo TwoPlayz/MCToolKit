@@ -458,8 +458,31 @@ pub(crate) fn to_bedrock(java: &Compound, player: Option<&[i32]>, out: &mut Comp
     }
 }
 
-// ------------------------------------------------------------------ Bedrock → Java
+/// Gives a Bedrock villager actor a job (a Java name; `none` for none), with the variant,
+/// schedule and component groups that go with it. Its biome and level are kept.
+pub(crate) fn set_bedrock_villager(actor: &mut Compound, job: &str) {
+    let kind = actor.get("identifier").and_then(Tag::as_str).map(bare).unwrap_or("").trim_end_matches("_v2").to_string();
+    let biome = int(actor, "MarkVariant").and_then(|n| BIOMES.get(n.max(0) as usize)).copied().unwrap_or("plains");
+    let data = Compound::from([
+        ("profession".to_string(), Tag::String(job.to_string())),
+        ("type".to_string(), Tag::String(biome.to_string())),
+        ("level".to_string(), Tag::Int(int(actor, "TradeTier").unwrap_or(0) as i32 + 1)),
+    ]);
+    let java = Compound::from([("VillagerData".to_string(), Tag::Compound(data))]);
+    villager_to_bedrock(&java, &kind, actor, &mut EditionReport::default());
+}
 
+/// A Bedrock villager's job; `None` for anything that keeps none.
+pub(crate) fn bedrock_villager_job(actor: &Compound) -> Option<&'static str> {
+    let kind = actor.get("identifier").and_then(Tag::as_str).map(bare)?;
+    if !kind.trim_end_matches("_v2").ends_with("villager") {
+        return None;
+    }
+    let job = int(actor, "Variant").unwrap_or(0);
+    Some(if job == 0 { "none" } else { PROFESSIONS.get(job as usize).copied().unwrap_or("none") })
+}
+
+// ------------------------------------------------------------------ Bedrock → Java
 fn stack_to_java(item: &Compound, report: &mut EditionReport) -> Option<Compound> {
     if item.get("Name").and_then(Tag::as_str).is_none_or(str::is_empty) {
         return None;

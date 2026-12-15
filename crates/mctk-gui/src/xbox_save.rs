@@ -39,10 +39,10 @@ fn unhex<const N: usize>(text: &str, what: &str) -> Result<Option<[u8; N]>, Stri
     }
     let mut id = [0u8; N];
     if text.len() != N * 2 || !text.is_ascii() {
-        return Err(format!("{what} is {} hex digits", N * 2));
+        return Err(t!("xbox_save.is_hex_digits", what = what, value = N * 2));
     }
     for (i, b) in id.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).map_err(|_| format!("{what} is {} hex digits", N * 2))?;
+        *b = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).map_err(|_| t!("xbox_save.is_hex_digits", what = what, value = N * 2))?;
     }
     Ok(Some(id))
 }
@@ -92,7 +92,7 @@ impl XboxDialog {
                 // A profile is a file named by its identifier.
                 if details.profile.is_none() {
                     let stem = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-                    details.profile = unhex(stem, "Profile ID").ok().flatten();
+                    details.profile = unhex(stem, t!("xbox_save.profile_id")).ok().flatten();
                 }
                 self.take_ids(&details);
                 self.imported = file.file_name().map(|n| n.to_string_lossy().to_string());
@@ -105,9 +105,9 @@ impl XboxDialog {
     pub fn details(&self) -> Result<PackageDetails, String> {
         Ok(PackageDetails {
             name: Some(self.name.trim().to_string()).filter(|n| !n.is_empty()),
-            profile: unhex(&self.profile, "Profile ID")?,
-            device: unhex(&self.device, "Device ID")?,
-            console: unhex(&self.console, "Console ID")?,
+            profile: unhex(&self.profile, t!("xbox_save.profile_id"))?,
+            device: unhex(&self.device, t!("xbox_save.device_id"))?,
+            console: unhex(&self.console, t!("xbox_save.console_id"))?,
         })
     }
 
@@ -124,7 +124,7 @@ impl XboxDialog {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = vec2(6.0, 10.0);
             let (bar, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
-            ui.painter().text(bar.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, "Save Xbox 360 World", theme::regular(16.0), theme::text());
+            ui.painter().text(bar.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, t!("xbox_save.save_xbox_360_world"), theme::regular(16.0), theme::text());
             let cross = Rect::from_center_size(bar.right_center() - vec2(22.0, 0.0), Vec2::splat(28.0));
             if crate::editor::close_button(ui, cross, egui::Id::new("xbox-save-close")).clicked() {
                 answer = Answer::Cancel;
@@ -136,22 +136,22 @@ impl XboxDialog {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
                     let mut kind = usize::from(self.bin);
-                    widgets::segmented(ui, &mut kind, &["savegame.dat", ".bin package"], inner, true);
+                    widgets::segmented(ui, &mut kind, &["savegame.dat", t!("xbox_save.bin_package")], inner, true);
                     self.bin = kind == 1;
                     if self.bin {
-                        widgets::labeled_text(ui, "Display Name", &mut self.name, label_w, inner, "");
+                        widgets::labeled_text(ui, t!("common.display_name"), &mut self.name, label_w, inner, "");
                         while self.name.encode_utf16().count() > 63 {
                             self.name.pop();
                         }
-                        for (label, value, digits) in [("Profile ID", &mut self.profile, 16), ("Device ID", &mut self.device, 40), ("Console ID", &mut self.console, 10)] {
+                        for (label, value, digits) in [(t!("xbox_save.profile_id"), &mut self.profile, 16), (t!("xbox_save.device_id"), &mut self.device, 40), (t!("xbox_save.console_id"), &mut self.console, 10)] {
                             widgets::labeled_text(ui, label, value, label_w, inner, &"0".repeat(digits));
                             value.retain(|c| c.is_ascii_hexdigit());
                             value.truncate(digits);
                         }
-                        let import = widgets::primary(ui, "Import from .bin or Profile\u{2026}", vec2(inner, 38.0), true)
-                            .on_hover_text("Fill in Profile ID, Device ID and Console ID from a save or a profile off your console.");
+                        let import = widgets::primary(ui, t!("xbox_save.import_from_bin_or_profile"), vec2(inner, 38.0), true)
+                            .on_hover_text(t!("xbox_save.fill_in_profile_id_device_id_and_console"));
                         if import.clicked() {
-                            let mut dialog = rfd::FileDialog::new().set_title("Pick an Xbox 360 save or profile");
+                            let mut dialog = rfd::FileDialog::new().set_title(t!("xbox_save.pick_an_xbox_360_save_or_profile"));
                             if Path::new(&settings.xbox_worlds).is_dir() {
                                 dialog = dialog.set_directory(&settings.xbox_worlds);
                             }
@@ -161,12 +161,12 @@ impl XboxDialog {
                             }
                         }
                         if let Some(name) = &self.imported {
-                            ui.label(RichText::new(format!("Imported from: {name}")).size(12.5).color(theme::text_muted()));
+                            ui.label(RichText::new(t!("xbox_save.imported_from", name = name)).size(12.5).color(theme::text_muted()));
                         }
                         let signing = if mctk_console::keyvault::exists() {
-                            "Signed with the built-in keyvault."
+                            t!("xbox_save.signed_with_the_built_in_keyvault")
                         } else {
-                            "No keyvault available: the .bin is left unsigned, which a retail console rejects."
+                            t!("xbox_save.no_keyvault_available_the_bin_is_left")
                         };
                         ui.label(RichText::new(signing).size(12.5).color(theme::text_muted()));
                     }
@@ -176,7 +176,7 @@ impl XboxDialog {
                     if let Some(e) = &self.error {
                         ui.label(RichText::new(e).size(12.5).color(theme::YELLOW));
                     }
-                    if widgets::primary(ui, "Save", vec2(inner, 38.0), true).clicked() {
+                    if widgets::primary(ui, t!("common.save"), vec2(inner, 38.0), true).clicked() {
                         match self.details() {
                             Err(e) if self.bin => self.error = Some(e),
                             _ => answer = Answer::Save,

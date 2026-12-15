@@ -201,6 +201,113 @@ Settings are stored under `%APPDATA%\MCToolKit` (`~/.config/MCToolKit`
 elsewhere). Working copies and unsaved conversion results are removed after a week, and stale
 `mctk-...` folders in the system temp folder a day after a run that did not finish.
 
+## Using it with an AI (MCP)
+
+MCToolKit is also an [MCP](https://modelcontextprotocol.io) server, so an AI app such as Claude Code or Claude
+Desktop can use it: "build a stone watchtower at 120 70 -40 in my survival world", "fill that room with chests of
+food", "convert this PS3 world to Java". `MCToolKit.exe --mcp` runs the server on standard input and output, with no
+window.
+
+### Set up
+
+In the app, Settings, AI Assistant has buttons that copy either of these with your path filled in.
+
+Claude Code:
+
+```powershell
+claude mcp add mctoolkit -- "C:\path\to\MCToolKit.exe" --mcp
+```
+
+Claude Desktop (Settings, Developer, Edit Config), then restart it:
+
+```json
+{
+  "mcpServers": {
+    "mctoolkit": { "command": "C:\\path\\to\\MCToolKit.exe", "args": ["--mcp"] }
+  }
+}
+```
+
+### The `mctk` skill
+
+[skills/mctk/SKILL.md](skills/mctk/SKILL.md) tells an AI how to use these tools well: the order to work in,
+coordinates, how to build and check a structure, and each edition's limits. In the app, Settings, AI Assistant, **Add
+the MCToolKit skill to Claude Code** saves it to `~/.claude/skills/mctk/` (click again after an update). By hand:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.claude\skills\mctk"; Copy-Item skills\mctk\SKILL.md "$env:USERPROFILE\.claude\skills\mctk\"
+```
+
+For Claude on the web or desktop, upload the `skills/mctk` folder as a zip in the Skills settings. Other AI apps can be
+given the file as instructions.
+
+### Watching the AI work
+
+By default the AI works on world files by itself. Turn on **Settings, AI Assistant, Let AI work in this window**, and
+it opens and edits worlds in the running app instead: you see each change and can undo it with Ctrl+Z. The app listens
+on this computer only, and only to a program that reads the token it keeps in `%APPDATA%\MCToolKit`. Keep the window
+open (not minimized) while the AI works.
+
+### What the AI can do
+
+| Area | Tools |
+|---|---|
+| Worlds | `list_worlds`, `open_world` (optionally on a copy), `open_worlds`, `close_world`, `save_world`, `undo`, `redo`, `list_backups`, `restore_backup` |
+| Look | `world_info`, `get_block`, `get_region`, `get_surface`, `map_image` (a top-down picture), `view_3d` (a 3D picture from any angle), `show_3d` (point the app's 3D view), `find`, `get_entities`, `get_block_entities` |
+| Build | `build` (blocks, boxes, walls, outlines, spheres, cylinders, lines, layer-by-layer plans, up to 500,000 blocks a call), `replace_blocks`, `set_block_properties`, `set_biome`, `delete_chunks` |
+| Move around | `copy`, `cut`, `paste`, `move_box`, `turn_box` (with rotating and mirroring), `create_chunks` (new chunks to build in), `import_schematic`, `export_schematic` |
+| Entities and containers | `spawn_entity`, `update_entity`, `delete_entities`, `set_block_entity` (chest items, signs...) |
+| Mobs and special blocks | `get_mob`, `edit_mob` (equipment, effects, villager jobs and trades, armor stand poses, item frames), `ride`, `potion_cloud`, `edit_block` (spawners, locks, beacons, gateways, Bedrock item frames) |
+| NBT | `nbt_documents`, `nbt_get`, `nbt_set`, `nbt_remove`, `nbt_revert` (level.dat, game rules, players and inventories, chunks, database records) |
+| Hex editor | `hex_read`, `hex_write` (byte, int and long arrays) |
+| Names | `list_blocks`, `block_info`, `list_items`, `list_entities`, `list_biomes` |
+| Whole worlds and files | `run_command`: the converter, the pruner, NBT and `.grf` files and console saves, as the `mctk` command line has them |
+| App | `get_settings`, `set_setting` (world folders, working folder, language, theme, log, update check, key bindings), `check_for_updates`, `install_update`, `update_mappings`, `resource_pack` |
+
+### Safety
+
+- Changes are held until `save_world`; the whole world is copied to `%APPDATA%\MCToolKit\mcp-backups` before the
+  first save. These backups are not removed automatically.
+- Nothing is written while a game has the world open, or if the world changed on disk since it was read. Seeing a
+  game's lock works on Windows only, and some emulators take none: close the game first anyway.
+- Converting, pruning, copying and restoring never write over an existing world. `nbt` and console commands that
+  change a file in place back it up first.
+- The AI never uses the Xbox 360 signing keyvault: it cannot write or edit a `.bin`. For a world opened from a
+  `.bin` it saves a `savegame.dat` to a new file, which you put into the `.bin` with the app's Save dialog.
+- Whatever the AI reads from a world (signs, books, names) is sent to the AI app you connected.
+
+### What the AI cannot do
+
+- Create a new world. It can add empty or layered chunks to an existing one (`create_chunks`), but not generate
+  natural terrain.
+- Do anything inside a running game or on a server: it works on saved worlds.
+- Click the app's own screens or menus. The tools do the same work another way; `view_3d` draws blocks in their map
+  colors with simple shapes and shows entities as colored boxes, not with the game's textures and models.
+- Hide a potion cloud's particles in Bedrock, or write an Xbox 360 `.bin` (it signs with a private key).
+- Pose armor stands limb by limb on Bedrock and the newer console games: those games store one of 13 numbered poses
+  and nothing else.
+- On Bedrock and console worlds, carry every Java detail of an entity or block entity: what that edition has no
+  place for is dropped.
+- On Java 1.20.5 to 1.21.4 worlds, translate item data to those versions' exact form: what it gives is written as
+  given.
+- Edit worlds of editions the app cannot open (Switch, Vita, PS4 and so on).
+
+## Languages
+
+The app's text is in `crates/mctk-gui/lang`, one JSON file per language. It ships with US English
+(`en_US.json`). By default the app follows the system's language (the Windows display language,
+or `LANGUAGE`/`LC_ALL`/`LANG` elsewhere) and uses US English when there is no file for it; Settings,
+Language picks one instead. To add a language:
+
+1. Copy `en_US.json` to `<code>.json` (for example `de_DE.json`) and translate the values. Leave the
+   keys and the `{placeholders}` as they are; a placeholder may move within its sentence.
+2. Add a line to `LANGUAGES` in `crates/mctk-gui/src/i18n.rs` with the code, the language's own name,
+   the file and its plural rule (`one_or_other` fits English; write another function if the language
+   counts differently, with the forms in the file: `{"one": .., "few": .., "other": ..}`).
+
+Anything a file does not have is shown in English. `cargo test -p mctk-gui i18n` checks the file.
+The command line, and messages and report lines from the conversion libraries, are in English only.
+
 ## Crates
 
 | Crate | Purpose |

@@ -366,7 +366,7 @@ pub struct MapView {
     tilt: f32,
     yaw: f32,
     /// The camera's angle above level when the user has turned it by hand (right-drag); `None`
-    /// while it follows the scroll (straight down at Top-down, easing to 34° as it comes in).
+    /// while it follows the scroll (straight down at Top-down, easing to 34Â° as it comes in).
     /// Kept apart from the tilt (which sets how far off the camera is), so looking up or down
     /// never moves the camera nearer or further.
     pitch_hand: Option<f32>,
@@ -832,6 +832,18 @@ impl MapView {
         self.fade_3d = if self.tilt > 0.0 || self.zoom >= ABOVE_FROM { 1.0 } else { 0.0 };
     }
 
+    /// Turns the view to a dimension and puts the camera as `preset` says (see `dev_preset`).
+    pub(crate) fn show_at(&mut self, dimension: &str, preset: &str) {
+        if self.dimension != dimension {
+            self.dimension = dimension.to_string();
+            self.invalidate();
+            self.error = None;
+            self.selected.clear();
+            self.fold = None;
+        }
+        self.dev_preset(preset);
+    }
+
     /// The picture is drawn and no render is running.
     #[cfg(test)]
     pub(crate) fn ready(&self) -> bool {
@@ -1141,23 +1153,23 @@ impl MapView {
     /// Where Box Select is in making a box, for the toolbar to say what to do next.
     pub fn box_hint(&self) -> Option<&'static str> {
         if self.moving.is_some() {
-            return Some("Click where to put it \u{b7} arrow keys and Page Up/Down nudge it \u{b7} Esc cancels");
+            return Some(t!("map_view.click_where_to_put_it_arrow_keys_and_page"));
         }
         if self.cloud.is_some() {
-            return Some("Click a block to put the potion cloud on it \u{b7} Esc stops");
+            return Some(t!("map_view.click_a_block_to_put_the_potion_cloud_on"));
         }
         if self.place.is_some() {
-            return Some("Click a block to put it on top \u{b7} Esc stops");
+            return Some(t!("map_view.click_a_block_to_put_it_on_top_esc_stops"));
         }
         if self.pick_rider.is_some() {
-            return Some("Click the mob that will ride it \u{b7} Esc cancels");
+            return Some(t!("map_view.click_the_mob_that_will_ride_it_esc"));
         }
         let in_3d = self.camera.is_some() && self.tilt > 0.0;
         match (self.box_anchor.is_some(), self.box_floor.is_some()) {
-            (true, _) if in_3d => Some("Move to set the width and length, then click"),
-            (true, _) => Some("Click the other corner"),
-            (_, true) => Some("Move up or down for the height, then click"),
-            _ if self.box_mode && self.sel_box.is_none() => Some(if in_3d { "Click the first block of the box" } else { "Click a corner (or Shift+drag an area)" }),
+            (true, _) if in_3d => Some(t!("map_view.move_to_set_the_width_and_length_then")),
+            (true, _) => Some(t!("map_view.click_the_other_corner")),
+            (_, true) => Some(t!("map_view.move_up_or_down_for_the_height_then_click")),
+            _ if self.box_mode && self.sel_box.is_none() => Some(if in_3d { t!("map_view.click_the_first_block_of_the_box") } else { t!("map_view.click_a_corner_or_shift_drag_an_area") }),
             _ => None,
         }
     }
@@ -1212,7 +1224,7 @@ impl MapView {
     /// The block at a place, as the 3D view has it (`None` where it is not loaded).
     pub fn block_name_at(&self, p: [i32; 3]) -> Option<String> {
         let id = self.gpu.as_ref()?.block_at(p[0], p[1], p[2])?;
-        Some(world::block_name(id).map(|n| pretty(n.split(['#', '@']).next().unwrap_or(&n))).unwrap_or_else(|| "Air".into()))
+        Some(world::block_name(id).map(|n| pretty(n.split(['#', '@']).next().unwrap_or(&n))).unwrap_or_else(|| t!("map_view.air").into()))
     }
 
     /// Search's Find, under the Locate bar: a name, what to look for, how far from the camera,
@@ -1225,10 +1237,10 @@ impl MapView {
             match r {
                 Ok(found) => {
                     self.find.note = Some(match found.len() {
-                        0 => "Nothing found in range".into(),
-                        n if n >= 500 => "The nearest 500 shown".into(),
-                        1 => "1 found".into(),
-                        n => format!("{n} found"),
+                        0 => t!("map_view.nothing_found_in_range").into(),
+                        n if n >= 500 => t!("map_view.the_nearest_500_shown").into(),
+                        1 => t!("map_view.1_found").into(),
+                        n => t!("map_view.found", n = n),
                     });
                     self.find.results = found;
                 }
@@ -1257,7 +1269,7 @@ impl MapView {
                     ui.painter().rect_filled(r, theme::radius(4), if pick.hovered() { theme::button_hover() } else { theme::button() });
                     let icon = Rect::from_center_size(pos2(r.left() + 15.0 * ks, r.center().y), Vec2::splat(18.0 * ks));
                     let (label, color) = if self.find.query.is_empty() {
-                        ("Block or mob\u{2026}".to_string(), theme::text_muted())
+                        (t!("map_view.block_or_mob").to_string(), theme::text_muted())
                     } else {
                         let id = self.find.query.as_str();
                         crate::icons::item_icon(ui.painter(), icon, id, Color32::WHITE);
@@ -1266,7 +1278,7 @@ impl MapView {
                     let font = theme::regular(13.5 * ks);
                     let label = crate::widgets::elide(ui, &label, &font, r.width() - 32.0 * ks);
                     ui.painter().text(pos2(r.left() + 30.0 * ks, r.center().y), Align2::LEFT_CENTER, label, font, color);
-                    let pick = pick.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Pick a block or a mob to find");
+                    let pick = pick.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("map_view.pick_a_block_or_a_mob_to_find"));
                     let current = match self.find.query.strip_suffix("_spawn_egg") {
                         Some(mob) => format!("mob:{mob}"),
                         None => self.find.query.clone(),
@@ -1277,10 +1289,10 @@ impl MapView {
                     // (The panel stays open while its list is.)
                     self.find.typing = crate::ctx_menu::is_open_for(ui.ctx(), &pick);
                     if running {
-                        if ui.add_sized([find_w, row_h], egui::Button::new("Stop")).clicked() {
+                        if ui.add_sized([find_w, row_h], egui::Button::new(t!("map_view.stop"))).clicked() {
                             self.find.stop.store(true, Ordering::Relaxed);
                         }
-                    } else if ui.add_enabled(!self.find.query.trim().is_empty(), egui::Button::new("Find").min_size(vec2(find_w, row_h))).clicked() {
+                    } else if ui.add_enabled(!self.find.query.trim().is_empty(), egui::Button::new(t!("common.find")).min_size(vec2(find_w, row_h))).clicked() {
                         start = true;
                     }
                 });
@@ -1293,18 +1305,18 @@ impl MapView {
                     start = true;
                 }
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Within").color(theme::text_muted()));
-                    ui.add(egui::DragValue::new(&mut self.find.radius).range(16.0..=512.0).speed(2.0).suffix(" blocks"))
-                        .on_hover_text("How far from the camera to look (16 to 512 blocks)");
+                    ui.label(egui::RichText::new(t!("map_view.within")).color(theme::text_muted()));
+                    ui.add(egui::DragValue::new(&mut self.find.radius).range(16.0..=512.0).speed(2.0).suffix(t!("map_view.blocks")))
+                        .on_hover_text(t!("map_view.how_far_from_the_camera_to_look_16_to_512"));
                     if running {
                         let total = self.find.total.load(Ordering::Relaxed).max(1);
                         let done = self.find.done.load(Ordering::Relaxed);
-                        ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_width(ui.available_width()).text(format!("{done} of {total} chunks")));
+                        ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_width(ui.available_width()).text(t!("map_view.of_chunks", done = done, total = total)));
                     } else {
                         if let Some(note) = &self.find.note {
                             ui.label(egui::RichText::new(note).color(theme::text_dim()));
                         }
-                        if !self.find.results.is_empty() && ui.small_button("Clear").clicked() {
+                        if !self.find.results.is_empty() && ui.small_button(t!("common.clear")).clicked() {
                             self.find.results.clear();
                             self.find.note = None;
                         }
@@ -1320,7 +1332,7 @@ impl MapView {
                             let r = ui
                                 .add(egui::Button::new(text).frame(false).wrap_mode(egui::TextWrapMode::Truncate))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(if f.entity.is_some() { "Go to it and select it" } else { "Go to it and select the block" });
+                                .on_hover_text(if f.entity.is_some() { t!("map_view.go_to_it_and_select_it") } else { t!("map_view.go_to_it_and_select_the_block") });
                             if r.clicked() {
                                 goto = Some(f.clone());
                             }
@@ -1370,7 +1382,7 @@ impl MapView {
         };
         let query = if query.contains(':') { query } else { format!("minecraft:{query}") };
         let radius = self.find.radius;
-        self.find.job = Some(Job::spawn("Finding", ctx, move || {
+        self.find.job = Some(Job::spawn(t!("map_view.finding"), ctx, move || {
             crate::gpu_world::search(&path, edition, &dim, &edits, center, radius, &query, !mobs, mobs, &done, &total, &stop)
         }));
     }
@@ -1637,12 +1649,12 @@ impl MapView {
                 ui.vertical_centered(|ui| {
                     let (headline, detail) = match fraction {
                         Some(_) => (
-                            "Rendering Map".to_string(),
-                            format!("{done} of {total} chunks \u{b7} {elapsed:.0}s"),
+                            t!("map_view.rendering_map").to_string(),
+                            t!("map_view.of_chunks_s", done = done, total = total, elapsed = format!("{elapsed:.0}")),
                         ),
                         None => (
-                            "Reading World".to_string(),
-                            format!("Scanning chunks \u{b7} {elapsed:.0}s"),
+                            t!("map_view.reading_world").to_string(),
+                            t!("map_view.scanning_chunks_s", elapsed = format!("{elapsed:.0}")),
                         ),
                     };
                     ui.label(RichText::new(headline).size(16.0).color(theme::text()));
@@ -1695,7 +1707,7 @@ impl MapView {
             );
             let progress = Arc::new(MapProgress::default());
             let shared = Arc::clone(&progress);
-            self.job = Some(Job::spawn("Rendering map", &ctx, move || {
+            self.job = Some(Job::spawn(t!("map_view.rendering_map_2"), &ctx, move || {
                 let (min_y, max_y) = s.map_or((i32::MIN, None), |(lo, hi)| (lo, Some(hi)));
                 world::render_map_with(&p, e, &d, max_y, min_y, &shared)
             }));
@@ -1847,8 +1859,8 @@ impl MapView {
             let (plo, phi) = (wlo - org, whi - org);
             let clip = painter.with_clip_rect(rect);
             // The picture itself underneath, for whatever the zoomed-out tiles have not reached yet.
-            // (Not under the 3D view once it is fully in: where nothing is below the blocks — the
-            // void, a sky island — the map's squares showed through.)
+            // (Not under the 3D view once it is fully in: where nothing is below the blocks â€” the
+            // void, a sky island â€” the map's squares showed through.)
             // (While chunks are still coming in, it stays under them: no holes.)
             let under_3d = look.is_some() && self.fade_3d >= 1.0 && self.gpu.as_ref().is_some_and(|w| !w.unfinished());
             if !under_3d {
@@ -2013,7 +2025,7 @@ impl MapView {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                format!("Could not render the map: {e}"),
+                t!("map_view.could_not_render_the_map", e = e),
                 theme::regular(15.0),
                 theme::text_muted(),
             );
@@ -2036,7 +2048,7 @@ impl MapView {
             painter.text(
                 r.center(),
                 Align2::CENTER_CENTER,
-                format!("Rendering map\u{2026} {pct}%"),
+                t!("map_view.rendering_map_3", pct = pct),
                 theme::regular(13.0),
                 theme::text_muted(),
             );
@@ -3482,8 +3494,8 @@ impl MapView {
         p.add(egui::Shape::convex_polygon(vec![tip, e + side * 5.0 * ks - dir * 3.0 * ks, e - side * 5.0 * ks - dir * 3.0 * ks], theme::accent(), Stroke::new(1.0 * ks, Color32::BLACK)));
         p.circle_filled(e, 3.5 * ks, Color32::WHITE);
 
-        for (letter, at, align) in [("N", r.center_top() + vec2(0.0, 3.0 * ks), Align2::CENTER_TOP), ("S", r.center_bottom() - vec2(0.0, 3.0 * ks), Align2::CENTER_BOTTOM), ("W", r.left_center() + vec2(4.0 * ks, 0.0), Align2::LEFT_CENTER), ("E", r.right_center() - vec2(4.0 * ks, 0.0), Align2::RIGHT_CENTER)] {
-            let colour = if letter == "N" { Color32::from_rgb(235, 90, 80) } else { Color32::WHITE };
+        for (letter, at, align) in [(t!("map_view.n"), r.center_top() + vec2(0.0, 3.0 * ks), Align2::CENTER_TOP), (t!("map_view.s"), r.center_bottom() - vec2(0.0, 3.0 * ks), Align2::CENTER_BOTTOM), (t!("common.w"), r.left_center() + vec2(4.0 * ks, 0.0), Align2::LEFT_CENTER), (t!("map_view.e"), r.right_center() - vec2(4.0 * ks, 0.0), Align2::RIGHT_CENTER)] {
+            let colour = if letter == t!("map_view.n") { Color32::from_rgb(235, 90, 80) } else { Color32::WHITE };
             let galley = p.layout_no_wrap(letter.to_string(), theme::bold(11.0 * ks), colour);
             let spot = align.anchor_size(at, galley.size());
             p.rect_filled(spot.expand2(vec2(3.0, 0.0) * ks), 0.0, Color32::from_black_alpha(150));
@@ -3499,7 +3511,7 @@ impl MapView {
             let top = ui.painter_at(r);
             top.rect_filled(chunk, 0.0, Color32::from_white_alpha(70));
             top.rect_stroke(chunk, 0.0, Stroke::new(1.5_f32, Color32::WHITE), StrokeKind::Inside);
-            self.info = Some(format!("Chunk: {}, {}    \u{b7}    Position: {x}, {z}", x.div_euclid(16), z.div_euclid(16)));
+            self.info = Some(t!("map_view.chunk_position", value = x.div_euclid(16), value2 = z.div_euclid(16), x = x, z = z));
         }
 
         // Click to look at that place instead (the camera keeps its angle and distance); on the N,
@@ -3963,10 +3975,10 @@ impl MapView {
                 Some(k) => format!("{}, {}, {}", k.x, k.y, k.z),
                 None => format!("{bx}, {bz}"),
             };
-            let mut text = format!("Chunk:  {}, {}\nPosition:  {block}",bx.div_euclid(16), bz.div_euclid(16));
+            let mut text = t!("map_view.chunk_position_2", value = bx.div_euclid(16), value2 = bz.div_euclid(16), block = block);
             if let Some((img, _)) = &self.image {
                 if let Some(b) = atlas::biome_at(img, bx as i32, bz as i32) {
-                    text.push_str(&format!("\nBiome:  {}", pretty(&b)));
+                    text.push_str(&t!("map_view.biome", value = pretty(&b)));
                 }
                 // The block highlighted itself (read from the real blocks where they are loaded);
                 // else the top block of the column.
@@ -3979,7 +3991,7 @@ impl MapView {
                     })
                 });
                 if let Some(n) = id.filter(|_| picked.is_some()).and_then(world::block_name) {
-                    let label = if real.is_some() { "Block" } else { "Top" };
+                    let label = if real.is_some() { t!("common.block") } else { t!("map_view.top") };
                     text.push_str(&format!("\n{label}:  {}", pretty(n.split(['#', '@']).next().unwrap_or(&n))));
                     // Its block state, a property a line (as the game's F3 screen lists them).
                     if let Some(props) = real.and_then(world::block_props) {
@@ -4009,10 +4021,10 @@ impl MapView {
         // Where a docked panel begins.
         let pop_top = dock.map_or(0.0, |d| (d.top() - 6.0 - self.pop_h).max(44.0));
         let search_icon = Rect::from_min_size(origin, Vec2::splat(icon));
-        let search_open = self.fold_button(ui, 0, search_icon, "Search: go to a place, or find blocks and mobs", ks);
+        let search_open = self.fold_button(ui, 0, search_icon, t!("map_view.search_go_to_a_place_or_find_blocks_and"), ks);
         icons::paint(ui.painter(), Rect::from_center_size(search_icon.center(), Vec2::splat(20.0 * ks)), Icon::Search, theme::text());
         let view_icon = search_icon.translate(vec2(step, 0.0));
-        let view_open = self.fold_button(ui, 1, view_icon, "View options", ks);
+        let view_open = self.fold_button(ui, 1, view_icon, t!("map_view.view_options"), ks);
         icons::paint(ui.painter(), Rect::from_center_size(view_icon.center(), Vec2::splat(20.0 * ks)), Icon::Gear, theme::text());
         let mut corner_icons = vec![search_icon, view_icon];
         // Beside View, on the GPU: Lighting (the light and how far blocks reach) and Picking (what the
@@ -4021,9 +4033,9 @@ impl MapView {
         let light_icon = view_icon.translate(vec2(step, 0.0));
         let pick_icon = light_icon.translate(vec2(step, 0.0));
         let (light_open, pick_open) = if gpu3d {
-            let light = self.fold_button(ui, 3, light_icon, "Lighting: full bright, the time of day, how far blocks are drawn", ks);
+            let light = self.fold_button(ui, 3, light_icon, t!("map_view.lighting_full_bright_the_time_of_day_how"), ks);
             icons::paint(ui.painter(), Rect::from_center_size(light_icon.center(), Vec2::splat(20.0 * ks)), Icon::Sun, theme::text());
-            let pick = self.fold_button(ui, 4, pick_icon, "Picking: what the pointer shows and stops at (details, water and lava, barriers)", ks);
+            let pick = self.fold_button(ui, 4, pick_icon, t!("map_view.picking_what_the_pointer_shows_and_stops"), ks);
             icons::paint(ui.painter(), Rect::from_center_size(pick_icon.center(), Vec2::splat(20.0 * ks)), Icon::Pointer, theme::text());
             corner_icons.push(light_icon);
             corner_icons.push(pick_icon);
@@ -4043,10 +4055,10 @@ impl MapView {
                 Some(d) => Rect::from_min_max(d.min + vec2(102.0 * ks, icon + 6.0), pos2(d.right(), d.top() + icon + 6.0 + 30.0 * ks)),
                 None => Rect::from_min_size(last_icon.right_top() + vec2(6.0 * ks, 0.0), vec2(124.0 * ks, 44.0 * ks)),
             };
-            let resp = ui.interact(r, ui.id().with("street-back"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Back to the Top-down view (or scroll out)");
+            let resp = ui.interact(r, ui.id().with("street-back"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("map_view.back_to_the_top_down_view_or_scroll_out"));
             ui.memory_mut(|m| m.surrender_focus(resp.id));
             ui.painter().rect_filled(r, theme::radius(5), if resp.hovered() { theme::button_hover() } else { theme::deep() });
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, "\u{2B07}  Top-down", theme::regular(14.0 * ks), theme::text());
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.top_down"), theme::regular(14.0 * ks), theme::text());
             if resp.clicked() {
                 self.go_top_down();
             }
@@ -4097,7 +4109,7 @@ impl MapView {
         ui.painter().text(
             pos2(r.left() + 28.0 * ks + 25.0 * ks, r.center().y),
             Align2::CENTER_CENTER,
-            if self.chunk_mode { "Chunk" } else { "Block" },
+            if self.chunk_mode { t!("map_view.chunk") } else { t!("common.block") },
             theme::regular(14.0 * ks),
             theme::strong(),
         );
@@ -4166,7 +4178,7 @@ impl MapView {
         ui.painter().text(
             pos2(r.left() + 40.0 * ks, r.center().y),
             Align2::LEFT_CENTER,
-            "Locate",
+            t!("map_view.locate"),
             theme::regular(14.0 * ks),
             theme::strong(),
         );
@@ -4206,7 +4218,7 @@ impl MapView {
             Some(_) => search_icon.translate(vec2(if gpu3d { 4.0 } else { 2.0 } * step, 0.0)),
             None => Rect::from_min_size(pos2(slicer_rect.left() - 50.0 * ks, slicer_rect.top()), Vec2::splat(44.0 * ks)),
         };
-        let dims_open = self.fold_button(ui, 2, dims_icon, "Dimension: Overworld, Nether or The End", ks);
+        let dims_open = self.fold_button(ui, 2, dims_icon, t!("map_view.dimension_overworld_nether_or_the_end"), ks);
         let now = DIMS.iter().position(|d| self.dimension == *d).unwrap_or(0);
         dim_tile(ui.painter(), Rect::from_center_size(dims_icon.center(), Vec2::splat(30.0 * ks)), now);
         corner_icons.push(dims_icon);
@@ -4235,9 +4247,9 @@ impl MapView {
                 .interact(r, ui.id().with(("dim", i)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(match i {
-                    0 => "Overworld",
-                    1 => "Nether",
-                    _ => "The End",
+                    0 => t!("common.overworld"),
+                    1 => t!("common.nether"),
+                    _ => t!("common.the_end"),
                 });
             let selected = self.dimension == *d;
             if resp.hovered() && !selected {
@@ -4322,7 +4334,7 @@ impl MapView {
         ui.painter().text(
             header.left_center() + vec2(40.0 * ks, 0.0),
             Align2::LEFT_CENTER,
-            "Slicer",
+            t!("map_view.slicer"),
             theme::regular(14.0 * ks),
             theme::text(),
         );
@@ -4344,7 +4356,7 @@ impl MapView {
             let resp = ui
                 .interact(compass, ui.id().with("street-compass"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Face north (N)");
+                .on_hover_text(t!("map_view.face_north_n"));
             let c = compass.center();
             ui.painter().circle_filled(c, 26.0 * k, if resp.hovered() { theme::button_hover() } else { theme::deep() });
             ui.painter().circle_stroke(c, 26.0 * k, Stroke::new(1.0 * k, theme::border()));
@@ -4399,8 +4411,8 @@ impl MapView {
         // View: what is drawn over the map, and the camera.
         if view_open {
             let r = place();
-            let resp = pill(ui, r, "chunk-grid", self.chunk_grid, "Show the chunk borders (as the game's F3+G)");
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Chunk Grid", theme::regular(14.0 * ks), if self.chunk_grid { theme::text() } else { theme::text_muted() });
+            let resp = pill(ui, r, "chunk-grid", self.chunk_grid, t!("map_view.show_the_chunk_borders_as_the_games_f3_g"));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.chunk_grid"), theme::regular(14.0 * ks), if self.chunk_grid { theme::text() } else { theme::text_muted() });
             if resp.clicked() {
                 self.chunk_grid = !self.chunk_grid;
             }
@@ -4408,8 +4420,8 @@ impl MapView {
         }
         if view_open && self.camera.is_some() {
             let r = place();
-            let resp = pill(ui, r, "land-outline", self.land_outline, "Also draw each chunk's edge along the top of the land (in cyan)");
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Land Outline", theme::regular(14.0 * ks), if self.land_outline { theme::text() } else { theme::text_muted() });
+            let resp = pill(ui, r, "land-outline", self.land_outline, t!("map_view.also_draw_each_chunks_edge_along_the_top"));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.land_outline"), theme::regular(14.0 * ks), if self.land_outline { theme::text() } else { theme::text_muted() });
             if resp.clicked() {
                 self.land_outline = !self.land_outline;
             }
@@ -4418,8 +4430,8 @@ impl MapView {
         // Picking: the cards of what mobs and containers hold, and mobs' name tags.
         if pick_open && frame.street && self.gpu.is_some() {
             let r = place();
-            let resp = pill(ui, r, "show-details", self.show_details, "Show what mobs and containers hold when pointed at, and named mobs' name tags");
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Show Details", theme::regular(14.0 * ks), if self.show_details { theme::text() } else { theme::text_muted() });
+            let resp = pill(ui, r, "show-details", self.show_details, t!("map_view.show_what_mobs_and_containers_hold_when"));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.show_details"), theme::regular(14.0 * ks), if self.show_details { theme::text() } else { theme::text_muted() });
             if resp.clicked() {
                 self.show_details = !self.show_details;
             }
@@ -4428,18 +4440,18 @@ impl MapView {
         // Lighting: the light (Full Bright to see into dark places) and how far the blocks reach.
         if light_open && gpu3d {
             let r = place();
-            let resp = pill(ui, r, "full-bright", self.full_bright, "Draw everything evenly lit, to see into caves and other dark places (off: lit by the sky and glowing blocks, as in the game)");
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Full Bright", theme::regular(14.0 * ks), if self.full_bright { theme::text() } else { theme::text_muted() });
+            let resp = pill(ui, r, "full-bright", self.full_bright, t!("map_view.draw_everything_evenly_lit_to_see_into"));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.full_bright"), theme::regular(14.0 * ks), if self.full_bright { theme::text() } else { theme::text_muted() });
             if resp.clicked() {
                 self.full_bright = !self.full_bright;
             }
             extra.push(r);
             let r = place();
-            let resp = pill(ui, r, "time-of-day", false, "The time of day the light is for: the world's own (as saved), day or night");
+            let resp = pill(ui, r, "time-of-day", false, t!("map_view.the_time_of_day_the_light_is_for_the"));
             let label = match self.time_of_day {
-                TimeOfDay::World => format!("Time: World ({})", if self.daylight() < 0.6 { "Night" } else { "Day" }),
-                TimeOfDay::Day => "Time: Day".to_string(),
-                TimeOfDay::Night => "Time: Night".to_string(),
+                TimeOfDay::World => t!("map_view.time_world", value = if self.daylight() < 0.6 { t!("map_view.night") } else { t!("map_view.day") }),
+                TimeOfDay::Day => t!("map_view.time_day").to_string(),
+                TimeOfDay::Night => t!("map_view.time_night").to_string(),
             };
             ui.painter().text(r.center(), Align2::CENTER_CENTER, label, theme::regular(14.0 * ks), theme::text());
             if resp.clicked() {
@@ -4451,8 +4463,8 @@ impl MapView {
             }
             extra.push(r);
             let r = place();
-            let resp = pill(ui, r, "render-distance", false, "How many chunks around the camera are drawn as blocks (click for more; low-detail land goes on beyond)");
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("Distance {}", self.render_distance), theme::regular(14.0 * ks), theme::text());
+            let resp = pill(ui, r, "render-distance", false, t!("map_view.how_many_chunks_around_the_camera_are"));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.distance", render_distance = self.render_distance), theme::regular(14.0 * ks), theme::text());
             if resp.clicked() {
                 const STEPS: [i32; 3] = [32, 48, 64];
                 let next = STEPS.iter().position(|s| *s == self.render_distance).map_or(0, |i| (i + 1) % STEPS.len());
@@ -4463,8 +4475,8 @@ impl MapView {
         // Picking: the pointer stops at water and lava too, to select them.
         if pick_open && frame.street && self.gpu.is_some() {
             let r = place();
-            let resp = pill(ui, r, "pick-liquids", self.pick_liquids, "Let the pointer stop at water and lava, to select them (off: it goes through to what is under them)");
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Water/Lava", theme::regular(14.0 * ks), if self.pick_liquids { theme::text() } else { theme::text_muted() });
+            let resp = pill(ui, r, "pick-liquids", self.pick_liquids, t!("map_view.let_the_pointer_stop_at_water_and_lava_to"));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.water_lava"), theme::regular(14.0 * ks), if self.pick_liquids { theme::text() } else { theme::text_muted() });
             if resp.clicked() {
                 self.pick_liquids = !self.pick_liquids;
             }
@@ -4473,8 +4485,8 @@ impl MapView {
         // Picking: barriers (by their icon, as the game shows them), or not.
         if pick_open && gpu3d {
             let r = place();
-            let resp = pill(ui, r, "barriers", self.show_barriers, "Show barrier blocks by their icon, and let the pointer select them (off: they are passed through as air)");
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Barriers", theme::regular(14.0 * ks), if self.show_barriers { theme::text() } else { theme::text_muted() });
+            let resp = pill(ui, r, "barriers", self.show_barriers, t!("map_view.show_barrier_blocks_by_their_icon_and_let"));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.barriers"), theme::regular(14.0 * ks), if self.show_barriers { theme::text() } else { theme::text_muted() });
             if resp.clicked() {
                 self.show_barriers = !self.show_barriers;
             }
@@ -4482,15 +4494,15 @@ impl MapView {
         }
         if view_open && self.camera.is_some() {
             let r = place();
-            let resp = pill(ui, r, "chunk-highlight", self.chunk_highlight, "Outline the chunk under the pointer (the flat map always does)");
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Chunk Highlight", theme::regular(14.0 * ks), if self.chunk_highlight { theme::text() } else { theme::text_muted() });
+            let resp = pill(ui, r, "chunk-highlight", self.chunk_highlight, t!("map_view.outline_the_chunk_under_the_pointer_the"));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.chunk_highlight"), theme::regular(14.0 * ks), if self.chunk_highlight { theme::text() } else { theme::text_muted() });
             if resp.clicked() {
                 self.chunk_highlight = !self.chunk_highlight;
             }
             extra.push(r);
             let r = place();
-            let resp = pill(ui, r, "overview", self.overview, "A small map from above showing where the camera is, which way it faces and the ground in view (click it to move there)");
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Overview", theme::regular(14.0 * ks), if self.overview { theme::text() } else { theme::text_muted() });
+            let resp = pill(ui, r, "overview", self.overview, t!("map_view.a_small_map_from_above_showing_where_the"));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.overview"), theme::regular(14.0 * ks), if self.overview { theme::text() } else { theme::text_muted() });
             if resp.clicked() {
                 self.overview = !self.overview;
             }
@@ -4523,11 +4535,11 @@ impl MapView {
         let stage = if frame.street {
             "3D"
         } else if self.camera.is_some() {
-            "Top-down"
+            t!("map_view.top_down_2")
         } else if frame.zoom < (ATLAS_FULL + ATLAS_END) * 0.5 {
-            "Biomes"
+            t!("map_view.biomes")
         } else {
-            "Terrain"
+            t!("map_view.terrain")
         };
         let tag = ui.painter().layout_no_wrap(stage.to_string(), theme::regular(11.0), theme::text_muted());
         let at = pos2(frame.rect.left() + 8.0, frame.rect.bottom() - 8.0 - tag.size().y);
@@ -4558,7 +4570,7 @@ impl MapView {
         });
         // How far the lens is zoomed in, while it is.
         if frame.street && self.lens > 1.01 {
-            let text = format!("Zoom {:.1}\u{d7}", self.lens);
+            let text = t!("map_view.zoom", lens = format!("{:.1}", self.lens));
             let galley = ui.painter().layout_no_wrap(text, theme::regular(13.0), theme::text());
             let at = pos2(frame.rect.center().x - galley.size().x / 2.0, frame.rect.top() + 14.0);
             let back = Rect::from_min_size(at - vec2(10.0, 5.0), galley.size() + vec2(20.0, 10.0));
@@ -4569,7 +4581,7 @@ impl MapView {
             ui.painter().text(
                 frame.rect.right_bottom() - vec2(12.0, 10.0),
                 Align2::RIGHT_BOTTOM,
-                "Rendering…",
+                t!("map_view.rendering"),
                 theme::regular(12.0),
                 theme::text_muted(),
             );
@@ -5297,8 +5309,8 @@ impl MapView {
         // A spawner: the mob it spawns (and the others it may pick from), how many at a time.
         if crate::mob_edit::is_spawner(c) {
             let mut lines = vec![match crate::mob_edit::spawner_mob(c) {
-                Some(m) => format!("Spawns {}", pretty(&m)),
-                None => "Spawns nothing".to_string(),
+                Some(m) => t!("map_view.spawns", value = pretty(&m)),
+                None => t!("map_view.spawns_nothing").to_string(),
             }];
             let others: Vec<String> = c
                 .get("SpawnPotentials")
@@ -5315,13 +5327,13 @@ impl MapView {
                 .into_iter()
                 .collect();
             if others.len() > 1 {
-                lines.push(format!("Or: {}", others.join(", ")));
+                lines.push(t!("map_view.or", value = others.join(", ")));
             }
             let n = |k: &str| c.get(k).and_then(mctk_nbt::Tag::as_i64);
             if let (Some(count), Some(range)) = (n("SpawnCount"), n("RequiredPlayerRange")) {
-                lines.push(format!("Up to {count} at a time, with a player within {range} blocks"));
+                lines.push(t!("map_view.up_to_at_a_time_with_a_player_within", count = count, range = range));
             }
-            return Some(Card { title: "Monster Spawner".into(), named: false, kind: None, stats: None, lines, grids: Vec::new() });
+            return Some(Card { title: t!("map_view.monster_spawner").into(), named: false, kind: None, stats: None, lines, grids: Vec::new() });
         }
         // A beacon: its two powers (the first one's level), the pyramid it was saved with and what that
         // reaches, and its lock.
@@ -5332,23 +5344,23 @@ impl MapView {
             let shown = |e: &str| crate::item_picker::display_name(e);
             let mut lines = vec![
                 match &primary {
-                    Some(p) => format!("Primary: {}{}", shown(p), if level == 2 { " II" } else { "" }),
-                    None => "Primary: none".to_string(),
+                    Some(p) => t!("map_view.primary", value = shown(p), value2 = if level == 2 { t!("map_view.ii") } else { "" }),
+                    None => t!("map_view.primary_none").to_string(),
                 },
                 match (&secondary, &primary) {
-                    (Some(s), Some(p)) if s == p => "Secondary: the primary again (makes it level II)".to_string(),
-                    (Some(s), _) => format!("Secondary: {}", shown(s)),
-                    _ => "Secondary: none".to_string(),
+                    (Some(s), Some(p)) if s == p => t!("map_view.secondary_the_primary_again_makes_it").to_string(),
+                    (Some(s), _) => t!("map_view.secondary", value = shown(s)),
+                    _ => t!("map_view.secondary_none").to_string(),
                 },
-                format!("Pyramid: {levels} of 4 levels"),
-                if levels > 0 { format!("Reaches {range} blocks, each renewal lasts {seconds} s") } else { "Not active: no pyramid under it".to_string() },
+                t!("map_view.pyramid_of_4_levels", levels = levels),
+                if levels > 0 { t!("map_view.reaches_blocks_each_renewal_lasts_s", range = range, seconds = seconds) } else { t!("map_view.not_active_no_pyramid_under_it").to_string() },
             ];
             let key = crate::mob_edit::lock(c);
             if !key.is_empty() {
-                lines.push(format!("Locked with \u{201c}{key}\u{201d}"));
+                lines.push(t!("map_view.locked_with", key = key));
             }
             let name = crate::naming::mob_name(c);
-            return Some(Card { title: name.clone().unwrap_or_else(|| "Beacon".into()), named: name.is_some(), kind: name.map(|_| "Beacon".to_string()), stats: None, lines, grids: Vec::new() });
+            return Some(Card { title: name.clone().unwrap_or_else(|| t!("common.beacon").into()), named: name.is_some(), kind: name.map(|_| t!("common.beacon").to_string()), stats: None, lines, grids: Vec::new() });
         }
         if !c.contains_key("Items") {
             return None;
@@ -5384,10 +5396,10 @@ impl MapView {
             }
         }
         let name = crate::naming::mob_name(&title_from);
-        let kind = if double { "Large Chest".to_string() } else { pretty(&id) };
+        let kind = if double { t!("common.large_chest").to_string() } else { pretty(&id) };
         // (And the key that locks it, when it is locked.)
         let key = crate::mob_edit::lock(c);
-        let lines = if key.is_empty() { Vec::new() } else { vec![format!("Locked with \u{201c}{key}\u{201d}")] };
+        let lines = if key.is_empty() { Vec::new() } else { vec![t!("map_view.locked_with", key = key)] };
         Some(Card { title: name.clone().unwrap_or_else(|| kind.clone()), named: name.is_some(), kind: name.map(|_| kind), stats: None, lines, grids: vec![(cols, slots)] })
     }
 }

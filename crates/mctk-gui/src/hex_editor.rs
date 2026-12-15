@@ -247,7 +247,7 @@ impl HexEditor {
         ui.style_mut().override_font_id = Some(theme::regular(14.0 * k));
         // Other ways to look at the array (a map's picture, light layers) beside the hex dump.
         if views.len() > 1 {
-            ui.label(egui::RichText::new("View:").color(theme::text_muted()));
+            ui.label(egui::RichText::new(t!("hex_editor.view")).color(theme::text_muted()));
             widgets::segmented(ui, view, views, 0.0, true);
             let x = ui.cursor().left() + 6.0;
             ui.painter().line_segment(
@@ -257,9 +257,9 @@ impl HexEditor {
             ui.add_space(12.0);
         }
         if *view == 0 {
-            ui.label(egui::RichText::new("Mode:").color(theme::text_muted()));
+            ui.label(egui::RichText::new(t!("hex_editor.mode")).color(theme::text_muted()));
             let mut mode = self.insert as usize;
-            if widgets::segmented(ui, &mut mode, &["Overwrite", "Insert"], 0.0, !read_only) {
+            if widgets::segmented(ui, &mut mode, &[t!("hex_editor.overwrite"), t!("hex_editor.insert")], 0.0, !read_only) {
                 self.insert = mode == 1;
                 self.fill_until = None;
             }
@@ -269,7 +269,7 @@ impl HexEditor {
                 Stroke::new(1.0_f32, theme::border()),
             );
             ui.add_space(12.0 * k);
-            ui.label(egui::RichText::new("Bytes Per Line:").color(theme::text_muted()));
+            ui.label(egui::RichText::new(t!("hex_editor.bytes_per_line")).color(theme::text_muted()));
             self.lines_picker(ui);
         }
         // Import, Export and the close cross sit at the right.
@@ -279,17 +279,17 @@ impl HexEditor {
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
         right.spacing_mut().item_spacing.x = 8.0 * k;
-        if widgets::square_icon_button(&mut right, Icon::Close, "Back to the tags").clicked() {
+        if widgets::square_icon_button(&mut right, Icon::Close, t!("common.back_to_the_tags")).clicked() {
             out.close = true;
         }
-        if widgets::compact_button(&mut right, "Export", true)
-            .on_hover_text("Save the bytes to a file")
+        if widgets::compact_button(&mut right, t!("common.export"), true)
+            .on_hover_text(t!("hex_editor.save_the_bytes_to_a_file"))
             .clicked()
         {
             self.export(name, out);
         }
-        if widgets::compact_button(&mut right, "Import", !read_only)
-            .on_hover_text("Replace the bytes with the contents of a file")
+        if widgets::compact_button(&mut right, t!("hex_editor.import"), !read_only)
+            .on_hover_text(t!("hex_editor.replace_the_bytes_with_the_contents_of_a"))
             .clicked()
         {
             self.import(out);
@@ -307,7 +307,7 @@ impl HexEditor {
             widgets::dropdown_corners(open),
             if resp.hovered() { theme::button_hover() } else { theme::button() },
         );
-        let label = if self.per_line == 0 { "Auto".to_string() } else { self.per_line.to_string() };
+        let label = if self.per_line == 0 { t!("hex_editor.auto").to_string() } else { self.per_line.to_string() };
         ui.painter().text(
             r.left_center() + vec2(10.0 * k, 0.0),
             Align2::LEFT_CENTER,
@@ -330,7 +330,7 @@ impl HexEditor {
             let choices = std::iter::once(0).chain(LINE_CHOICES);
             let count = LINE_CHOICES.len() + 1;
             for (i, n) in choices.enumerate() {
-                let text = if n == 0 { "Auto".to_string() } else { n.to_string() };
+                let text = if n == 0 { t!("hex_editor.auto").to_string() } else { n.to_string() };
                 if widgets::dropdown_item(ui, self.per_line == n, i + 1 == count, tints, &text).clicked() {
                     pick = Some(n);
                 }
@@ -342,20 +342,16 @@ impl HexEditor {
     }
 
     fn import(&mut self, out: &mut Outcome) {
-        let Some(path) = rfd::FileDialog::new().set_title("Import bytes").pick_file() else {
+        let Some(path) = rfd::FileDialog::new().set_title(t!("hex_editor.import_bytes")).pick_file() else {
             return;
         };
         match std::fs::read(&path) {
-            Err(e) => out.note = Some(format!("Could not read the file: {e}")),
+            Err(e) => out.note = Some(t!("common.could_not_read_the_file", e = e)),
             Ok(b) if b.len() % self.width != 0 => {
-                out.note = Some(format!(
-                    "The file is {} bytes, not a whole number of {}-byte values",
-                    b.len(),
-                    self.width
-                ));
+                out.note = Some(t!("common.the_file_is_bytes_not_a_whole_number_of", b = b.len(), width = self.width));
             }
             Ok(b) => {
-                out.note = Some(format!("Imported {} bytes", b.len()));
+                out.note = Some(t!("hex_editor.imported_bytes", b = b.len()));
                 self.bytes = b;
                 self.cursor = 0;
                 self.anchor = None;
@@ -368,15 +364,15 @@ impl HexEditor {
     fn export(&self, name: &str, out: &mut Outcome) {
         let name = if name.is_empty() { "array" } else { name };
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Export bytes")
+            .set_title(t!("hex_editor.export_bytes"))
             .set_file_name(format!("{name}.bin"))
             .save_file()
         else {
             return;
         };
         out.note = Some(match std::fs::write(&path, &self.bytes) {
-            Ok(()) => format!("Exported {} bytes", self.bytes.len()),
-            Err(e) => format!("Could not write the file: {e}"),
+            Ok(()) => t!("hex_editor.exported_bytes", bytes = self.bytes.len()),
+            Err(e) => t!("common.could_not_write_the_file", e = e),
         });
     }
 

@@ -167,9 +167,9 @@ pub fn read(c: &Compound, holder: Holder) -> Vec<Effect> {
                 Some(Tag::String(s)) => s.trim_start_matches("minecraft:").to_string(),
                 Some(t) => {
                     let names: &[&str] = if bedrock { &BEDROCK_NUMBERED } else { &JAVA_NUMBERED };
-                    t.as_i64().and_then(|n| usize::try_from(n - 1).ok()).and_then(|n| names.get(n)).map_or_else(|| "unknown".to_string(), |s| (*s).to_string())
+                    t.as_i64().and_then(|n| usize::try_from(n - 1).ok()).and_then(|n| names.get(n)).map_or_else(|| t!("effects.unknown").to_string(), |s| (*s).to_string())
                 }
-                None => "unknown".to_string(),
+                None => t!("effects.unknown").to_string(),
             };
             let amplifier = get("amplifier", "Amplifier").and_then(Tag::as_i64).unwrap_or(0);
             let duration = get("duration", "Duration").and_then(Tag::as_i64).unwrap_or(0);
@@ -203,11 +203,11 @@ pub enum EffectEdit {
 impl EffectEdit {
     pub fn note(&self) -> String {
         match self {
-            EffectEdit::Add(id) => format!("Gave it {}", crate::item_picker::display_name(id)),
-            EffectEdit::Amplifier(_, a) => format!("Set an effect to level {}", a + 1),
-            EffectEdit::Duration(_, d) if *d < 0 => "Made an effect last for ever".into(),
-            EffectEdit::Duration(_, d) => format!("Set an effect to {}", time_text(*d)),
-            EffectEdit::Remove(_) => "Took an effect away".into(),
+            EffectEdit::Add(id) => t!("effects.gave_it", value = crate::item_picker::display_name(id)),
+            EffectEdit::Amplifier(_, a) => t!("effects.set_an_effect_to_level", value = a + 1),
+            EffectEdit::Duration(_, d) if *d < 0 => t!("effects.made_an_effect_last_for_ever").into(),
+            EffectEdit::Duration(_, d) => t!("effects.set_an_effect_to", value = time_text(*d)),
+            EffectEdit::Remove(_) => t!("effects.took_an_effect_away").into(),
         }
     }
 
@@ -359,7 +359,9 @@ pub fn holds_effects(id: &str) -> bool {
 }
 
 /// The kinds of potion: to drink, splash, lingering.
-pub const KINDS: [(&str, &str); 3] = [("minecraft:potion", "Drinkable"), ("minecraft:splash_potion", "Splash"), ("minecraft:lingering_potion", "Lingering")];
+pub fn kinds() -> [(&'static str, &'static str); 3] {
+    [("minecraft:potion", t!("effects.drinkable")), ("minecraft:splash_potion", t!("effects.splash")), ("minecraft:lingering_potion", t!("effects.lingering"))]
+}
 
 /// Old Java and the console editions keep one potion item, splash when its damage has this bit.
 const SPLASH_BIT: i64 = 0x4000;
@@ -399,11 +401,11 @@ pub fn set_kind(c: &mut Compound, kind: &str) {
 pub fn kind_of(id: &str, c: &Compound) -> &'static str {
     let bare = id.trim_start_matches("minecraft:");
     if bare == "splash_potion" || c.get("Damage").and_then(Tag::as_i64).is_some_and(|d| matches!(c.get("id"), Some(Tag::Short(373) | Tag::Int(373))) && d & SPLASH_BIT != 0) {
-        KINDS[1].0
+        kinds()[1].0
     } else if bare == "lingering_potion" {
-        KINDS[2].0
+        kinds()[2].0
     } else {
-        KINDS[0].0
+        kinds()[0].0
     }
 }
 
@@ -417,7 +419,7 @@ pub enum PotionEdit {
 impl PotionEdit {
     pub fn note(&self) -> String {
         match self {
-            PotionEdit::Kind(k) => format!("Made it a {} potion", KINDS.iter().find(|(id, _)| id == k).map_or("", |(_, n)| n).to_lowercase()),
+            PotionEdit::Kind(k) => t!("effects.made_it_a_potion", value = kinds().iter().find(|(id, _)| id == k).map_or("", |(_, n)| n).to_lowercase()),
             PotionEdit::Effect(e) => e.note(),
         }
     }
@@ -456,7 +458,7 @@ pub fn menu(ui: &mut eframe::egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, 
         let mut inner = ctx_menu::Cx::default();
         let mut out = None;
         if effects.is_empty() {
-            ui.label(eframe::egui::RichText::new("No effects").color(crate::theme::text_dim()));
+            ui.label(eframe::egui::RichText::new(t!("effects.no_effects")).color(crate::theme::text_dim()));
         }
         for (i, e) in effects.iter().enumerate() {
             let row = format!("{}  {}", effect_name(e), time_text(e.duration));
@@ -467,7 +469,7 @@ pub fn menu(ui: &mut eframe::egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, 
                 // Its level (I is 0 as stored) and its time in seconds, typed or dragged.
                 let lk = eframe::egui::Id::new(("effect-level", key, i));
                 let mut level: i64 = ui.ctx().data(|d| d.get_temp(lk)).unwrap_or(e.amplifier + 1);
-                let (changed, done) = ctx_menu::number_row(ui, Icon::Rename, "Level", &mut level, 1..=256, "");
+                let (changed, done) = ctx_menu::number_row(ui, Icon::Rename, t!("common.level"), &mut level, 1..=256, "");
                 if changed {
                     ui.ctx().data_mut(|d| d.insert_temp(lk, level));
                 }
@@ -482,7 +484,7 @@ pub fn menu(ui: &mut eframe::egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, 
                     let sk = eframe::egui::Id::new(("effect-seconds", key, i));
                     let now = e.duration as f64 / 20.0;
                     let mut secs: f64 = ui.ctx().data(|d| d.get_temp(sk)).unwrap_or(now);
-                    let (changed, done) = ctx_menu::decimal_row(ui, Icon::Rename, "Seconds", &mut secs, 0.0..=100_000_000.0);
+                    let (changed, done) = ctx_menu::decimal_row(ui, Icon::Rename, t!("effects.seconds"), &mut secs, 0.0..=100_000_000.0);
                     if changed {
                         ui.ctx().data_mut(|d| d.insert_temp(sk, secs));
                     }
@@ -494,11 +496,11 @@ pub fn menu(ui: &mut eframe::egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, 
                         }
                     }
                 }
-                if ctx_menu::toggle(ui, "Infinite", forever) {
+                if ctx_menu::toggle(ui, t!("common.infinite"), forever) {
                     out = Some(EffectEdit::Duration(i, if forever { 600 } else { -1 }));
                 }
                 ctx_menu::separator(ui);
-                if ctx_menu::item(ui, Icon::Trash, "Remove", "", true) {
+                if ctx_menu::item(ui, Icon::Trash, t!("common.remove"), "", true) {
                     out = Some(EffectEdit::Remove(i));
                 }
                 ctx_menu::set_row_width(ui.ctx(), old);
@@ -509,7 +511,7 @@ pub fn menu(ui: &mut eframe::egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, 
             }
         }
         ctx_menu::separator(ui);
-        let added = ctx_menu::submenu_wide(ui, &mut inner, Icon::Plus, "Add Effect", 240.0, 360.0, |ui| {
+        let added = ctx_menu::submenu_wide(ui, &mut inner, Icon::Plus, t!("effects.add_effect"), 240.0, 360.0, |ui| {
             let old = ctx_menu::set_row_width(ui.ctx(), 240.0);
             let mut out = None;
             eframe::egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
@@ -538,18 +540,18 @@ pub fn potion_menu(ui: &mut eframe::egui::Ui, cx: &mut crate::ctx_menu::Cx, key:
     let effects = read(stack, Holder::Potion);
     let arrow = id.ends_with("tipped_arrow");
     if arrow {
-        return menu(ui, cx, key, "Custom Effects", &effects, &choices).map(PotionEdit::Effect);
+        return menu(ui, cx, key, t!("effects.custom_effects"), &effects, &choices).map(PotionEdit::Effect);
     }
     let now = kind_of(id, stack);
     // Lingering potions came with Java 1.9: a world that numbers its items may have none.
     let numeric = matches!(stack.get("id"), Some(Tag::Short(_) | Tag::Int(_)));
     let lingering_ok = !numeric || mctk_mapping::legacy::legacy().numeric_item("minecraft:lingering_potion").is_some_and(|(n, _)| n != 373);
     let height = 60.0 + 4.0 * 32.0;
-    ctx_menu::submenu_painted(ui, cx, ctx_menu::item_icon("splash_potion"), "Potion", 280.0, height, |ui| {
+    ctx_menu::submenu_painted(ui, cx, ctx_menu::item_icon("splash_potion"), t!("effects.potion"), 280.0, height, |ui| {
         let old = ctx_menu::set_row_width(ui.ctx(), 280.0);
         let mut inner = ctx_menu::Cx::default();
         let mut out = None;
-        for (kind, name) in KINDS {
+        for (kind, name) in kinds() {
             if kind.ends_with("lingering_potion") && !lingering_ok {
                 continue;
             }
@@ -559,8 +561,8 @@ pub fn potion_menu(ui: &mut eframe::egui::Ui, cx: &mut crate::ctx_menu::Cx, key:
         }
         ctx_menu::separator(ui);
         if choices.is_empty() {
-            ui.label(eframe::egui::RichText::new("Bedrock keeps no custom effects on potions").color(crate::theme::text_dim()));
-        } else if let Some(e) = menu(ui, &mut inner, key, "Custom Effects", &effects, &choices) {
+            ui.label(eframe::egui::RichText::new(t!("effects.bedrock_keeps_no_custom_effects_on")).color(crate::theme::text_dim()));
+        } else if let Some(e) = menu(ui, &mut inner, key, t!("effects.custom_effects"), &effects, &choices) {
             out = Some(PotionEdit::Effect(e));
         }
         ctx_menu::set_row_width(ui.ctx(), old);

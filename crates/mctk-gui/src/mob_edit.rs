@@ -339,12 +339,12 @@ impl Slot {
 
     pub fn name(self) -> &'static str {
         match self {
-            Slot::Head => "Head",
-            Slot::Chest => "Chest",
-            Slot::Legs => "Legs",
-            Slot::Feet => "Feet",
-            Slot::MainHand => "Main Hand",
-            Slot::OffHand => "Off Hand",
+            Slot::Head => t!("common.head"),
+            Slot::Chest => t!("common.chest"),
+            Slot::Legs => t!("common.legs"),
+            Slot::Feet => t!("common.feet"),
+            Slot::MainHand => t!("common.main_hand"),
+            Slot::OffHand => t!("common.off_hand"),
         }
     }
 
@@ -458,7 +458,7 @@ pub fn slot_stack(c: &Compound, slot: Slot, data_version: Option<i64>) -> Option
     c.get(list).and_then(Tag::as_list).and_then(|l| l.get(place)).and_then(Tag::as_compound)
 }
 
-fn slot_stack_mut(c: &mut Compound, slot: Slot, data_version: Option<i64>) -> Option<&mut Compound> {
+pub(crate) fn slot_stack_mut(c: &mut Compound, slot: Slot, data_version: Option<i64>) -> Option<&mut Compound> {
     let g = gear(c, data_version);
     if g == Gear::Named {
         return c.get_mut("equipment").and_then(Tag::as_compound_mut).and_then(|e| e.get_mut(slot.key())).and_then(Tag::as_compound_mut);
@@ -1135,32 +1135,32 @@ impl MobEdit {
     /// What the edit is called in the history.
     pub fn note(&self) -> String {
         match self {
-            MobEdit::Invulnerable(on) => if *on { "Made it invulnerable" } else { "Made it vulnerable" }.into(),
-            MobEdit::NoAi(on) => if *on { "Took its AI away" } else { "Gave it its AI back" }.into(),
-            MobEdit::Invisible(on) => if *on { "Made it invisible" } else { "Made it visible" }.into(),
-            MobEdit::Gravity(on) => if *on { "Gave it gravity" } else { "Took its gravity away" }.into(),
-            MobEdit::Equip(s, Some((id, _))) => format!("Put {} on its {}", crate::item_picker::display_name(id), s.name().to_lowercase()),
-            MobEdit::Equip(s, None) => format!("Took off what its {} had", s.name().to_lowercase()),
-            MobEdit::GatewayExit([x, y, z]) => format!("Sent the gateway to {x}, {y}, {z}"),
-            MobEdit::GatewayExact(on) => if *on { "Made the gateway exact" } else { "Made the gateway inexact" }.into(),
-            MobEdit::Trades(_) => "Changed a trade".into(),
-            MobEdit::DropChance(s, v) => format!("Set its {} drop chance to {}%", s.name().to_lowercase(), (v.min(1.0) * 1000.0).round() / 10.0),
-            MobEdit::LootTable(Some(t)) => format!("Gave it the loot table {t}"),
-            MobEdit::LootTable(None) => "Gave it its own loot back".into(),
-            MobEdit::PickUp(on) => if *on { "Let it pick up loot" } else { "Stopped it picking up loot" }.into(),
+            MobEdit::Invulnerable(on) => if *on { t!("mob_edit.made_it_invulnerable") } else { t!("mob_edit.made_it_vulnerable") }.into(),
+            MobEdit::NoAi(on) => if *on { t!("mob_edit.took_its_ai_away") } else { t!("mob_edit.gave_it_its_ai_back") }.into(),
+            MobEdit::Invisible(on) => if *on { t!("mob_edit.made_it_invisible") } else { t!("mob_edit.made_it_visible") }.into(),
+            MobEdit::Gravity(on) => if *on { t!("mob_edit.gave_it_gravity") } else { t!("mob_edit.took_its_gravity_away") }.into(),
+            MobEdit::Equip(s, Some((id, _))) => t!("mob_edit.put_on_its", value = crate::item_picker::display_name(id), value2 = s.name().to_lowercase()),
+            MobEdit::Equip(s, None) => t!("mob_edit.took_off_what_its_had", value = s.name().to_lowercase()),
+            MobEdit::GatewayExit([x, y, z]) => t!("mob_edit.sent_the_gateway_to", x = x, y = y, z = z),
+            MobEdit::GatewayExact(on) => if *on { t!("mob_edit.made_the_gateway_exact") } else { t!("mob_edit.made_the_gateway_inexact") }.into(),
+            MobEdit::Trades(_) => t!("mob_edit.changed_a_trade").into(),
+            MobEdit::DropChance(s, v) => t!("mob_edit.set_its_drop_chance_to", value = s.name().to_lowercase(), value2 = (v.min(1.0) * 1000.0).round() / 10.0),
+            MobEdit::LootTable(Some(t)) => t!("mob_edit.gave_it_the_loot_table", t = t),
+            MobEdit::LootTable(None) => t!("mob_edit.gave_it_its_own_loot_back").into(),
+            MobEdit::PickUp(on) => if *on { t!("mob_edit.let_it_pick_up_loot") } else { t!("mob_edit.stopped_it_picking_up_loot") }.into(),
             MobEdit::EquipStack(_, e) => e.note(),
             MobEdit::Effect(e) => e.note(),
-            MobEdit::SpawnerMob(id) => format!("Made the spawner spawn {}", crate::item_picker::display_name(id)),
-            MobEdit::Lock(k) if k.is_empty() => "Unlocked it".into(),
-            MobEdit::Lock(k) => format!("Locked it with the key \u{201c}{k}\u{201d}"),
-            MobEdit::ShulkerColor(16) => "Gave the shulker its own color".into(),
-            MobEdit::ShulkerColor(c) => format!("Made the shulker {}", crate::item_picker::display_name(COLORS.get(*c as usize).copied().unwrap_or("purple"))),
+            MobEdit::SpawnerMob(id) => t!("mob_edit.made_the_spawner_spawn", value = crate::item_picker::display_name(id)),
+            MobEdit::Lock(k) if k.is_empty() => t!("mob_edit.unlocked_it").into(),
+            MobEdit::Lock(k) => t!("mob_edit.locked_it_with_the_key", k = k),
+            MobEdit::ShulkerColor(16) => t!("mob_edit.gave_the_shulker_its_own_color").into(),
+            MobEdit::ShulkerColor(c) => t!("mob_edit.made_the_shulker", value = crate::item_picker::display_name(COLORS.get(*c as usize).copied().unwrap_or("purple"))),
             MobEdit::BeaconPower { secondary, effect: Some(e) } => {
-                format!("Set the beacon's {} power to {}", if *secondary { "secondary" } else { "primary" }, crate::item_picker::display_name(e))
+                t!("mob_edit.set_the_beacons_power_to", value = if *secondary { t!("mob_edit.secondary") } else { t!("mob_edit.primary") }, value2 = crate::item_picker::display_name(e))
             }
-            MobEdit::Profession(p) if p == "none" => "Took the villager's job away".into(),
-            MobEdit::Profession(p) => format!("Made the villager a {}", crate::item_picker::display_name(p)),
-            MobEdit::BeaconPower { secondary, effect: None } => format!("Took the beacon's {} power away", if *secondary { "secondary" } else { "primary" }),
+            MobEdit::Profession(p) if p == "none" => t!("mob_edit.took_the_villagers_job_away").into(),
+            MobEdit::Profession(p) => t!("mob_edit.made_the_villager_a", value = crate::item_picker::display_name(p)),
+            MobEdit::BeaconPower { secondary, effect: None } => t!("mob_edit.took_the_beacons_power_away", value = if *secondary { t!("mob_edit.secondary") } else { t!("mob_edit.primary") }),
         }
     }
 
