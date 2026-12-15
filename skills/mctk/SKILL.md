@@ -5,9 +5,9 @@ description: Read and edit Minecraft worlds with MCToolKit (Java, Bedrock, Xbox 
 
 # MCToolKit
 
-MCToolKit's MCP server gives you the tools named here (in Claude Code they appear as `mcp__mctoolkit__<name>`).
-If they are not there, ask the user to connect it: in MCToolKit, Settings, AI Assistant copies the command, or run
-`claude mcp add mctoolkit -- "C:\path\to\MCToolKit.exe" --mcp` and start a new session.
+MCToolKit's MCP server gives you the tools named here (your app may show them with a prefix, such as `mcp__mctoolkit__<name>`).
+If they are not there, ask the user to connect it: in MCToolKit, Settings, AI Assistant copies the MCP
+configuration to add to the AI app, then restart the app or start a new session.
 
 ## Rules
 

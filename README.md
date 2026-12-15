@@ -42,7 +42,7 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 | **Prune** | A tab of the World Explorer: remove chunks (or keep only some) by Box, Circle, Polygon, Split or Time shapes drawn on the map, with a backup. |
 | **NBT Editor** | Open worlds, players, maps and single NBT files; typed tree with undo; a hex editor for byte, int and long arrays; find by name or value (Ctrl+F, then Enter); tags copy and paste as SNBT text; search every record of a Bedrock database by text or hex. |
 | **GRF Editor** | Read, edit and create console game rules files (`.grf`): their rules, boxes, schematics and files, and add one to a console world. |
-| **AI (MCP)** | Let an AI app such as Claude Code or Claude Desktop use all of this: [Using it with an AI](#using-it-with-an-ai-mcp). |
+| **AI (MCP)** | Let an AI app (Claude, ChatGPT etc.) use all of this: [Using it with an AI](#using-it-with-an-ai-mcp). |
 
 The app's shortcuts are listed by pressing `?` and can be changed in Settings, Keyboard Shortcuts.
 
@@ -220,22 +220,16 @@ elsewhere). Working copies and unsaved conversion results are removed after a we
 
 ## Using it with an AI (MCP)
 
-MCToolKit is also an [MCP](https://modelcontextprotocol.io) server, so an AI app such as Claude Code or Claude
-Desktop can use it: "build a stone watchtower at 120 70 -40 in my survival world", "fill that room with chests of
-food", "convert this PS3 world to Java". `MCToolKit.exe --mcp` runs the server on standard input and output, with no
-window.
+MCToolKit is also an [MCP](https://modelcontextprotocol.io) server, so an AI app (Claude, ChatGPT etc.) can use it:
+"build a stone watchtower at 120 70 -40 in my survival world", "fill that room with chests of food", "convert this
+PS3 world to Java". `MCToolKit.exe --mcp` runs the server on standard input and output, with no window.
 
 ### Set up
 
-In the app, Settings, AI Assistant has buttons that copy either of these with your path filled in.
+The server runs on your computer, so the AI app has to be able to start a local MCP server (a "stdio" server).
 
-Claude Code:
-
-```powershell
-claude mcp add mctoolkit -- "C:\path\to\MCToolKit.exe" --mcp
-```
-
-Claude Desktop (Settings, Developer, Edit Config), then restart it:
+In the app, Settings, AI Assistant, **Copy MCP configuration** copies this with your path filled in. Add it to your
+AI app's MCP settings, then restart the app:
 
 ```json
 {
@@ -245,18 +239,14 @@ Claude Desktop (Settings, Developer, Edit Config), then restart it:
 }
 ```
 
+An app that asks for a command instead takes the path to `MCToolKit.exe` with the argument `--mcp`.
+
 ### The `mctk` skill
 
 [skills/mctk/SKILL.md](skills/mctk/SKILL.md) tells an AI how to use these tools well: the order to work in,
-coordinates, how to build and check a structure, and each edition's limits. In the app, Settings, AI Assistant, **Add
-the MCToolKit skill to Claude Code** saves it to `~/.claude/skills/mctk/` (click again after an update). By hand:
-
-```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\.claude\skills\mctk"; Copy-Item skills\mctk\SKILL.md "$env:USERPROFILE\.claude\skills\mctk\"
-```
-
-For Claude on the web or desktop, upload the `skills/mctk` folder as a zip in the Skills settings. Other AI apps can be
-given the file as instructions.
+coordinates, how to build and check a structure, and each edition's limits. If your AI app supports skills, add the
+`skills/mctk` folder the way it asks (a copy in its skills folder, or a zip upload); otherwise give it the file as
+instructions.
 
 ### Watching the AI work
 

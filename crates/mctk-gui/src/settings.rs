@@ -446,45 +446,16 @@ fn licenses(ui: &mut Ui) {
     });
 }
 
-/// The Settings page. Returns true when something changed (and was saved).
 /// Copies what an AI app needs to start this program as its MCP server.
 fn ai_setup(ui: &mut Ui) {
     let exe = std::env::current_exe().map_or_else(|_| "MCToolKit".to_string(), |p| p.display().to_string());
-    if widgets::button(ui, None, t!("settings.copy_claude_code_command"), 0.0, true).clicked() {
-        ui.ctx().copy_text(format!("claude mcp add mctoolkit -- \"{exe}\" --mcp"));
-    }
-    ui.add_space(6.0);
     if widgets::button(ui, None, t!("settings.copy_mcp_configuration"), 0.0, true).clicked() {
         let config = json!({"mcpServers": {"mctoolkit": {"command": exe, "args": ["--mcp"]}}});
         ui.ctx().copy_text(serde_json::to_string_pretty(&config).unwrap_or_default());
     }
-    ui.add_space(6.0);
-    let said = egui::Id::new("ai-skill-saved");
-    if widgets::button(ui, None, t!("settings.add_skill_to_claude_code"), 0.0, true).clicked() {
-        let line = match save_skill() {
-            Ok(path) => t!("settings.skill_saved", path = path.display()),
-            Err(e) => t!("settings.skill_not_saved", e = e),
-        };
-        ui.data_mut(|d| d.insert_temp(said, line));
-    }
-    if let Some(line) = ui.data(|d| d.get_temp::<String>(said)) {
-        describe(ui, &line);
-    }
 }
 
-/// The skill that tells an AI how to use MCToolKit's tools well.
-const SKILL: &str = include_str!("../../../skills/mctk/SKILL.md");
-
-/// Puts [`SKILL`] where Claude Code looks for the user's skills.
-fn save_skill() -> std::io::Result<PathBuf> {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).ok_or(std::io::ErrorKind::NotFound)?;
-    let folder = PathBuf::from(home).join(".claude").join("skills").join("mctk");
-    std::fs::create_dir_all(&folder)?;
-    let file = folder.join("SKILL.md");
-    std::fs::write(&file, SKILL)?;
-    Ok(file)
-}
-
+/// The Settings page. Returns true when something changed (and was saved).
 pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
     let before = settings.clone();
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
