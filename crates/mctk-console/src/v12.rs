@@ -1,4 +1,5 @@
-//! Version 12 console chunks: the layout newer game versions store (a record's bit 30 marks it).
+//! Version 12 console chunks: the layout newer game versions store. It starts with `u16 BE 12`; a record's
+//! bit 30 is set on only some of these chunks, so it is not a reliable marker.
 //!
 //! Integers are big-endian unless noted. The stream is
 //!
@@ -7,7 +8,7 @@
 //! | header | `u16` version (12), `i32` x, `i32` z, `i64` last update, `i64` inhabited time |
 //! | directory | `u16 LE` total size of all sections, 16 x `u16` section start, 16 x `u8` section size in 256-byte units |
 //! | sections | one per 16-tall slice that holds anything, see below |
-//! | light | sky light, then block light; each in two halves (8 x-columns each) |
+//! | light | sky light, then block light; each in two halves (y 0-127 and 128-255) |
 //! | tail | height map (256), `u16` terrain-populated flags, biomes (256), an NBT compound |
 //!
 //! A section is a table of 64 `u16 LE` cell headers (4x4x4 cells of 4x4x4 blocks, index
@@ -17,15 +18,15 @@
 //!
 //! * a value below `0x1000`: all 64 blocks have that value (no liquid), nothing else is stored;
 //! * otherwise `code << 13 | has_liquid << 12 | offset / 4`: `code` 1..=4 is a palette of 2, 4, 8 or 16
-//!   `u16 LE` entries (padded with `0xFFFF`) followed by `code` `u64` words holding the 64 indices
+//!   `u16 LE` entries (padded with `0xFFFF`) followed by `code` big-endian `u64` words holding the 64 indices
 //!   bit-planar (word *j* has bit *j* of every index, element *i* at bit `63 - i`); `code` 7 is 64 plain
 //!   `u16 LE` values. With `has_liquid`, the same again for the liquid layer follows (indices into the
 //!   same palette, or 64 more values).
 //!
-//! The light of a chunk is stored as 128 *tiles* per half: tile *e* holds, for the 8 x 16 columns of the
-//! half (x outer, z inner), the nibble at height *e* in its low half and at *e + 128* in its high half. A
-//! 128-byte table says per tile: `0x80` all zero, `0x81` all 15 (sky light only), else the index of the stored
-//! tile. Each half is `u32` tile count, table, tiles.
+//! The light of a chunk is stored in two halves of the world (y 0-127, then y 128-255), each a table of 128
+//! *tiles*, one per y layer: a tile holds one nibble per column (`x * 16 + z`, the even column in the low
+//! bits), so 128 bytes. A 128-byte table says per layer: `0x80` all zero, `0x81` all 15 (sky light only),
+//! else the index of the stored tile. Each half is `u32` tile count, table, tiles.
 //!
 //! Every rule here was checked against chunks written by a real converter: all four captured chunks decode and
 //! re-encode to the same bytes.

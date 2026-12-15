@@ -1965,8 +1965,12 @@ const HALF_SIZE: i32 = 160;
 
 /// The world size classes of the console games: chunks across (`XZSize`) and the Nether's scale against
 /// the overworld (`HellScale`). The classic size and a scale of 3 were measured on a genuine Wii U save
-/// and in the original converter's output (54 / 3), 320 / 8 is the largest world; the 64 and 192 classes
-/// and their scales (3 and 6) follow the games' published sizes and have not been checked against a save.
+/// and in a world the Wii U game made itself (54 / 3). The Minecraft Wiki's World size page lists the same
+/// classes (small 64 / 3, medium 192 / 6, large 320 / 8) and says only the Xbox One, PS4 and Switch games offer
+/// more than the classic size: the Xbox 360, PS3, Vita and Wii U games make classic worlds only. The larger
+/// classes are for those newer games. The Wii U game's code reads the size and scale from
+/// `level.dat` and shows no sign of the larger classes. So a console conversion writes the classic world
+/// unless the user asks to fit the size (`classic_world_size` off).
 const WORLD_SIZES: [(i32, i32); 4] = [(54, 3), (64, 3), (192, 6), (320, 8)];
 
 /// The smallest size class (`XZSize`, `HellScale`) that holds what was converted. `need` is, per dimension

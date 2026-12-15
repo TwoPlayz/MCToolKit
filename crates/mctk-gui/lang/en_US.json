@@ -1615,6 +1615,5 @@
   "xbox_save.fill_in_profile_id_device_id_and_console": "Fill in Profile ID, Device ID and Console ID from a save or a profile off your console.",
   "xbox_save.pick_an_xbox_360_save_or_profile": "Pick an Xbox 360 save or profile",
   "xbox_save.imported_from": "Imported from: {name}",
-  "xbox_save.signed_with_the_built_in_keyvault": "Signed with the built-in keyvault.",
   "xbox_save.no_keyvault_available_the_bin_is_left": "No keyvault available: the .bin is left unsigned, which a retail console rejects."
 }
