@@ -1098,7 +1098,7 @@ impl MapView {
         // Up quickly (so the camera never sinks into a hill it moves onto); down only once the
         // land has stayed lower a moment, and gently (crossing a gap a block or two wide, it
         // does not dip down and back up).
-        let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+        let dt = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
         let lower = self.look_y.is_some_and(|y| want < y - 0.05);
         self.drop_wait = if lower { self.drop_wait + dt } else { 0.0 };
         if lower && self.drop_wait < 0.5 {
@@ -1808,7 +1808,7 @@ impl MapView {
         // is a cut: the 3D view stays drawn a moment going out, the picture over it fading in.
         {
             let target = if wants_3d { 1.0 } else { 0.0 };
-            let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+            let dt = ui.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
             if !can_3d || self.tilt > 0.0 {
                 self.fade_3d = target;
             } else if self.fade_3d != target {
@@ -1862,7 +1862,7 @@ impl MapView {
                 let want = if self.noclip { 0.0 } else { self.street.clear_lift(img, &cam) };
                 // Up out of blocks at once; down again eased, once the way has stayed clear a
                 // moment (so passing over a lone block or gap does not bob the camera).
-                let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+                let dt = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
                 let lower = want < self.lift - 0.02;
                 self.lift_wait = if lower { self.lift_wait + dt } else { 0.0 };
                 self.lift = if let Some(k) = self.home_step {
@@ -2126,7 +2126,7 @@ impl MapView {
         let can_tilt = can_3d;
         // (While the map is drawn again, after the Slicer changed, the 3D camera keeps its place
         // and comes back as it was once there is a picture.)
-        let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+        let dt = ui.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
         // Scrolling is gathered and eased in over the next frames, so zooming glides. Zooming in
         // past the closest Top-down view tilts into 3D; in 3D it tilts toward the horizon, then
         // comes nearer, then zooms the lens (and scrolling out undoes these in turn).
@@ -3483,7 +3483,7 @@ impl MapView {
         };
         let dir = vec2(push(rect.left(), rect.right(), pointer.x), push(rect.top(), rect.bottom(), pointer.y));
         if dir != Vec2::ZERO {
-            let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+            let dt = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
             self.momentum = Vec2::ZERO;
             self.pan_by(dir * 600.0 * dt);
             ctx.request_repaint();

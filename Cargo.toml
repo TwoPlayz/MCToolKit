@@ -37,7 +37,10 @@ lto = "thin"
 codegen-units = 4
 strip = "symbols"
 
-# Dev builds: the dependencies (image decoding, compression) optimised, so the app is usable
-# when run from cargo run.
+# Dev builds are for testing the real thing, so they are optimised too (the checks and the F3
+# readout stay on). Without this the world meshing and drawing ran unoptimised, at a few fps.
+[profile.dev]
+opt-level = 2
+
 [profile.dev.package."*"]
 opt-level = 2
