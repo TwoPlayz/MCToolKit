@@ -60,7 +60,8 @@ pub const EXTENDED_KEY: &str = "MctkExtended";
 /// What a cell becomes in the one-byte-id `Level` tree: its own block if the id is 1..=255; a block in
 /// water keeps the block (the water cannot be kept as well: the tree has one layer); otherwise its
 /// liquid layer if that fits (an unmapped extended id is underwater, so this keeps the water); otherwise
-/// empty.
+/// water when the block is flagged as in water (seagrass, kelp and bubble columns are, and most of them
+/// have an empty liquid layer: without this they would be holes in the sea); otherwise empty.
 pub fn tree_value(block: u16, liquid: u16) -> u16 {
     let fits = |v: u16| v != 0 && v >> 4 <= 255;
     if block >> 4 == 257 {
@@ -73,6 +74,8 @@ pub fn tree_value(block: u16, liquid: u16) -> u16 {
         block & !IN_WATER
     } else if fits(liquid) {
         liquid
+    } else if block & IN_WATER != 0 {
+        0x80
     } else {
         0
     }
@@ -689,6 +692,17 @@ mod tests {
         assert_eq!(tree_value(0x8000, 0x80), 0x80);
         assert_eq!(tree_value(0x9020, 0x80), 0x80);
         assert_eq!(tree_value(0x10, 0), 0x10);
+    }
+
+    #[test]
+    fn aquatic_blocks_with_an_empty_liquid_layer_are_still_water() {
+        // Seagrass (0x90E0) and bubble columns (0x9101) in a PS3 save mostly have no liquid value: the
+        // in-water bit alone says there is water, so the tree must not leave a hole.
+        assert_eq!(tree_value(0x90e0, 0), 0x80);
+        assert_eq!(tree_value(0x9101, 0), 0x80);
+        assert_eq!(tree_value(0x9020, 0), 0x80);
+        // Coral blocks (259) are not in water and have no one-byte id: they stay empty.
+        assert_eq!(tree_value(0x1030, 0), 0);
     }
 
     #[test]
