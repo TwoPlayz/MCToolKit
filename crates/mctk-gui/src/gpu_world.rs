@@ -32,6 +32,13 @@ pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
     let mut options = egui_wgpu::WgpuConfiguration::default();
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
         setup.instance_descriptor.backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL;
+        // One command for a run of chunks, where the card does it (else one for each, see `Paint::paint`).
+        let base = setup.device_descriptor.clone();
+        setup.device_descriptor = Arc::new(move |adapter: &wgpu::Adapter| {
+            let mut d = base(adapter);
+            d.required_features |= adapter.features() & wgpu::Features::MULTI_DRAW_INDIRECT;
+            d
+        });
         setup.native_adapter_selector = Some(Arc::new(|adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
             let rank = |a: &wgpu::Adapter| match a.get_info().device_type {
                 wgpu::DeviceType::DiscreteGpu => 0,
@@ -2681,7 +2688,9 @@ impl World {
             }
         }
         self.absent.retain(|k| (k.0 - ccx).pow(2) + (k.1 - ccz).pow(2) <= keep);
-        if self.busy > 0 || !self.pending.is_empty() {
+        // (Chunks still waiting to be sent to the GPU, see UPLOAD_BUDGET, need frames too.)
+        let unsent = self.uploads.lock().is_ok_and(|up| !up.add.is_empty());
+        if self.busy > 0 || !self.pending.is_empty() || unsent {
             ctx.request_repaint();
         }
     }
@@ -3282,6 +3291,8 @@ struct GpuChunk {
 /// Chunk meshes share a few big buffers (pages) instead of one pair each: binding a pair of buffers
 /// for every chunk was most of the time a frame took (about a thousand draws), so a page is bound
 /// once and each chunk is a range of it.
+/// How long a frame may spend sending new chunks to the GPU.
+const UPLOAD_BUDGET: std::time::Duration = std::time::Duration::from_micros(1500);
 const VERT_SIZE: u64 = std::mem::size_of::<Vert>() as u64;
 const PAGE_VERTS: u32 = 1 << 20;
 const PAGE_INDICES: u32 = 3 << 20;
@@ -3363,6 +3374,14 @@ impl Drop for Placed {
 struct Res {
     pages: Vec<Page>,
     spaces: Spaces,
+    /// This frame's draws of the chunks in view, as indirect arguments (the solid ones, then the water's), and
+    /// the runs of them in one page (page, first, how many): one command draws a whole run.
+    args: Option<wgpu::Buffer>,
+    args_room: u32,
+    /// Whether one command can draw a run (else each chunk of it is drawn by its own).
+    multi: bool,
+    solid_runs: Vec<(usize, u32, u32)>,
+    water_runs: Vec<(usize, u32, u32)>,
     solid: wgpu::RenderPipeline,
     water: wgpu::RenderPipeline,
     lod: wgpu::RenderPipeline,
@@ -3387,6 +3406,17 @@ struct Res {
 }
 
 impl Res {
+    /// Draws `count` chunks from `first` in the indirect arguments.
+    fn draw_run(&self, pass: &mut wgpu::RenderPass<'static>, args: &wgpu::Buffer, first: u32, count: u32) {
+        if self.multi {
+            pass.multi_draw_indexed_indirect(args, u64::from(first) * 20, count);
+        } else {
+            for k in first..first + count {
+                pass.draw_indexed_indirect(args, u64::from(k) * 20);
+            }
+        }
+    }
+
     /// Sends a mesh (its vertices, and its solid indices then its water's) into a page with room
     /// for it, making a page when none has.
     fn place(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, m: &MeshData) -> Placed {
@@ -3536,7 +3566,7 @@ impl Res {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        Res { pages: Vec::new(), spaces: Default::default(), solid, water, lod, lod_water, lods: HashMap::new(), ghost_pipe, ghost: Vec::new(), line, line_mark, line_invert, lines: None, inverted: None, uniform, texture, bind, chunks: HashMap::new(), owner: 0 }
+        Res { pages: Vec::new(), spaces: Default::default(), args: None, args_room: 0, multi: device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT), solid_runs: Vec::new(), water_runs: Vec::new(), solid, water, lod, lod_water, lods: HashMap::new(), ghost_pipe, ghost: Vec::new(), line, line_mark, line_invert, lines: None, inverted: None, uniform, texture, bind, chunks: HashMap::new(), owner: 0 }
     }
 
     /// Puts pixels in the block texture at (x, y), and the smaller copies of them in its mip
@@ -3710,8 +3740,11 @@ impl egui_wgpu::CallbackTrait for Paint {
                 res.lods.clear();
                 up.clear = false;
             }
-            for k in up.remove.drain(..) {
+            let gone: Vec<Key> = up.remove.drain(..).collect();
+            for k in gone {
                 res.chunks.remove(&k);
+                // (One still waiting to be sent must not come back.)
+                up.add.retain(|(a, _)| *a != k);
             }
             if let Some(ghost) = up.ghost.take() {
                 res.ghost = ghost
@@ -3736,15 +3769,23 @@ impl egui_wgpu::CallbackTrait for Paint {
                 let placed = res.place(device, queue, &m);
                 res.lods.insert(k, placed);
             }
-            for (k, m) in up.add.drain(..) {
+            // Only as many as fit in a share of a frame: a crowd of new chunks is sent over a few frames, not in one
+            // that stalls (the rest wait in up.add, and World::update asks for another frame).
+            let pending = std::mem::take(&mut up.add);
+            let mut rest = pending.into_iter();
+            for (k, m) in rest.by_ref() {
                 uploaded += 1;
                 if m.verts.is_empty() {
                     res.chunks.remove(&k);
-                    continue;
+                } else {
+                    let placed = res.place(device, queue, &m);
+                    res.chunks.insert(k, placed);
                 }
-                let placed = res.place(device, queue, &m);
-                res.chunks.insert(k, placed);
+                if began.elapsed() > UPLOAD_BUDGET {
+                    break;
+                }
             }
+            up.add.extend(rest);
         }
         // (Never waited for: a worker may hold it while it reads a picture; what is new then goes
         // up next frame. Waiting here froze the window.)
@@ -3784,6 +3825,58 @@ impl egui_wgpu::CallbackTrait for Paint {
                 }
             }
         }
+        // What is in view, nearest first: what is in front hides what is behind it from the GPU before it is
+        // shaded, and the water, drawn farthest first, blends in the right order. Drawn by indirect arguments,
+        // a command for each run of chunks in one page (a command for each chunk cost most of a frame).
+        let (mut args, mut solid_runs, mut water_runs, mut indices) = (Vec::<[u32; 5]>::new(), Vec::new(), Vec::new(), 0u64);
+        let seen_n;
+        {
+            let mut seen: Vec<(f32, &Placed)> = res
+                .chunks
+                .iter()
+                .filter(|((cx, cz), g)| in_view(&self.view_proj, [(*cx * 16) as f32, g.lo, (*cz * 16) as f32], [(*cx * 16 + 16) as f32, g.hi, (*cz * 16 + 16) as f32]))
+                .map(|((cx, cz), g)| ((*cx as f32 - self.near.0).powi(2) + (*cz as f32 - self.near.1).powi(2), g))
+                .collect();
+            seen.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            seen_n = seen.len() as u32;
+            let add = |args: &mut Vec<[u32; 5]>, runs: &mut Vec<(usize, u32, u32)>, g: &Placed, first: u32, count: u32| {
+                let at = args.len() as u32;
+                args.push([count, 1, first, g.vbase, 0]);
+                match runs.last_mut() {
+                    Some(r) if r.0 == g.page => r.2 += 1,
+                    _ => runs.push((g.page, at, 1)),
+                }
+            };
+            for (_, g) in &seen {
+                if g.solid > 0 {
+                    add(&mut args, &mut solid_runs, g, g.ibase, g.solid);
+                    indices += u64::from(g.solid);
+                }
+            }
+            for (_, g) in seen.iter().rev() {
+                if g.water > 0 {
+                    add(&mut args, &mut water_runs, g, g.ibase + g.solid, g.water);
+                    indices += u64::from(g.water);
+                }
+            }
+        }
+        if args.len() as u32 > res.args_room {
+            res.args_room = (args.len() as u32 + 512).next_power_of_two();
+            res.args = Some(device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-draws"), size: u64::from(res.args_room) * 20, usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
+        }
+        if let (Some(buf), false) = (&res.args, args.is_empty()) {
+            queue.write_buffer(buf, 0, bytemuck::cast_slice(&args));
+        }
+        res.solid_runs = solid_runs;
+        res.water_runs = water_runs;
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            STATS.chunks.store(res.chunks.len() as u32, Relaxed);
+            STATS.seen.store(seen_n, Relaxed);
+            STATS.lods.store(res.lods.len() as u32, Relaxed);
+            STATS.draws.store(args.len() as u32, Relaxed);
+            STATS.indices.store(indices, Relaxed);
+        }
         queue.write_buffer(&res.uniform, 0, bytemuck::bytes_of(&Uniform { view_proj: self.view_proj, near: [self.near.0, self.near.1, self.near.2, 0.0], look: [if self.full_bright { 1.0 } else { 0.0 }, self.daylight, 0.0, 0.0] }));
         STATS.uploaded.store(uploaded, std::sync::atomic::Ordering::Relaxed);
         STATS.prepare_us.store(began.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -3793,42 +3886,29 @@ impl egui_wgpu::CallbackTrait for Paint {
     fn paint(&self, _info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, resources: &egui_wgpu::CallbackResources) {
         let began = std::time::Instant::now();
         let Some(res) = resources.get::<Res>() else { return };
-        let (mut draws, mut indices) = (0u32, 0u64);
-        // Nearest first: what is in front hides what is behind it from the GPU before it is shaded,
-        // and the water, drawn farthest first, blends in the right order.
-        let mut seen: Vec<(f32, &Placed)> = res
-            .chunks
-            .iter()
-            .filter(|((cx, cz), g)| in_view(&self.view_proj, [(*cx * 16) as f32, g.lo, (*cz * 16) as f32], [(*cx * 16 + 16) as f32, g.hi, (*cz * 16 + 16) as f32]))
-            .map(|((cx, cz), g)| ((*cx as f32 - self.near.0).powi(2) + (*cz as f32 - self.near.1).powi(2), g))
-            .collect();
-        seen.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         pass.set_bind_group(0, &res.bind, &[]);
         // A page's buffers are bound when the drawing moves to it, not for every chunk.
         let mut page = usize::MAX;
-        let mut bind = |pass: &mut wgpu::RenderPass<'static>, g: &Placed| {
-            if page != g.page {
-                page = g.page;
-                pass.set_vertex_buffer(0, res.pages[g.page].vb.slice(..));
-                pass.set_index_buffer(res.pages[g.page].ib.slice(..), wgpu::IndexFormat::Uint32);
+        let mut bind = |pass: &mut wgpu::RenderPass<'static>, to: usize| {
+            if page != to {
+                page = to;
+                pass.set_vertex_buffer(0, res.pages[to].vb.slice(..));
+                pass.set_index_buffer(res.pages[to].ib.slice(..), wgpu::IndexFormat::Uint32);
             }
         };
         pass.set_pipeline(&res.solid);
-        for (_, g) in &seen {
-            if g.solid > 0 {
-                bind(pass, g);
-                pass.draw_indexed(g.ibase..g.ibase + g.solid, g.vbase as i32, 0..1);
-                draws += 1;
-                indices += u64::from(g.solid);
+        if let Some(args) = &res.args {
+            for &(pg, first, count) in &res.solid_runs {
+                bind(pass, pg);
+                res.draw_run(pass, args, first, count);
             }
-        }
-        // The low-detail land further out (left out where the blocks are).
+        }        // The low-detail land further out (left out where the blocks are).
         pass.set_pipeline(&res.lod);
         let span = (LOD_TILE * 16) as f32;
         for ((tx, tz), g) in &res.lods {
             let (x0, z0) = (*tx as f32 * span, *tz as f32 * span);
             if g.solid > 0 && in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]) {
-                bind(pass, g);
+                bind(pass, g.page);
                 pass.draw_indexed(g.ibase..g.ibase + g.solid, g.vbase as i32, 0..1);
             }
         }
@@ -3837,17 +3917,15 @@ impl egui_wgpu::CallbackTrait for Paint {
         for ((tx, tz), g) in &res.lods {
             let (x0, z0) = (*tx as f32 * span, *tz as f32 * span);
             if g.water > 0 && in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]) {
-                bind(pass, g);
+                bind(pass, g.page);
                 pass.draw_indexed(g.ibase + g.solid..g.ibase + g.solid + g.water, g.vbase as i32, 0..1);
             }
         }
         pass.set_pipeline(&res.water);
-        for (_, g) in seen.iter().rev() {
-            if g.water > 0 {
-                bind(pass, g);
-                pass.draw_indexed(g.ibase + g.solid..g.ibase + g.solid + g.water, g.vbase as i32, 0..1);
-                draws += 1;
-                indices += u64::from(g.water);
+        if let Some(args) = &res.args {
+            for &(pg, first, count) in &res.water_runs {
+                bind(pass, pg);
+                res.draw_run(pass, args, first, count);
             }
         }
         // The paste preview, see-through, over the world.
@@ -3871,13 +3949,7 @@ impl egui_wgpu::CallbackTrait for Paint {
             pass.set_pipeline(&res.line_invert);
             pass.draw(0..*n, 0..1);
         }
-        use std::sync::atomic::Ordering::Relaxed;
-        STATS.chunks.store(res.chunks.len() as u32, Relaxed);
-        STATS.seen.store(seen.len() as u32, Relaxed);
-        STATS.lods.store(res.lods.len() as u32, Relaxed);
-        STATS.draws.store(draws, Relaxed);
-        STATS.indices.store(indices, Relaxed);
-        STATS.paint_us.store(began.elapsed().as_micros() as u32, Relaxed);
+        STATS.paint_us.store(began.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

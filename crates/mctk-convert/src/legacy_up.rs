@@ -989,6 +989,13 @@ pub(crate) struct ConvertedChunk {
 
 /// Converts one console chunk. `dimension` is the console dimension number.
 pub(crate) fn chunk(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Registry, notes: &mut Notes) -> Result<ConvertedChunk, Error> {
+    chunk_with(c, dimension, dv, reg, notes, false)
+}
+
+/// As [`chunk`]; with `keep_water` a block in water that Java cannot waterlog (a lever, a gate, a torch) still
+/// carries `waterlogged=true`, for a viewer to draw the water around it (not for a world that is written: Java has
+/// no such property on it).
+pub(crate) fn chunk_with(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Registry, notes: &mut Notes, keep_water: bool) -> Result<ConvertedChunk, Error> {
     let t = LegacyTables::get();
     let level = c.to_nbt().tag.get("Level").and_then(Tag::as_compound).ok_or_else(|| Error::Invalid("chunk without Level".into()))?;
     let height = c.height;
@@ -1089,7 +1096,7 @@ pub(crate) fn chunk(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Registry, n
                             // an ordinary block that sits in water: the block, waterlogged
                             // (A double slab fills its block: there is no room for the water.)
                             let double = st.properties.get("type").is_some_and(|t| t == "double");
-                            if wet && id != 0 && !double && reg.blocks.get(&st.name).is_some_and(|b| b.properties.contains_key("waterlogged")) {
+                            if wet && id != 0 && !double && (keep_water || reg.blocks.get(&st.name).is_some_and(|b| b.properties.contains_key("waterlogged"))) {
                                 st.properties.insert("waterlogged".into(), "true".into());
                             }
                         } else if let Some(s) = crate::console_out::state_from_extended(value, reg) {

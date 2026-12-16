@@ -16,7 +16,7 @@ pub fn console_chunk(chunk: &ConsoleChunk, dimension: i32) -> Option<(NamedTag, 
     let reg = REG.get_or_init(|| mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0])).as_ref()?;
     let dv = reg.data_version?;
     let mut notes = crate::java_items::Notes::default();
-    let c = crate::legacy_up::chunk(chunk, dimension, dv, reg, &mut notes).ok()?;
+    let c = crate::legacy_up::chunk_with(chunk, dimension, dv, reg, &mut notes, true).ok()?;
     Some((c.chunk, c.entities))
 }
 
