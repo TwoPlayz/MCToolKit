@@ -3274,19 +3274,98 @@ struct Uniform {
 struct GpuChunk {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
+    water: u32,
+}
+
+/// Chunk meshes share a few big buffers (pages) instead of one pair each: binding a pair of buffers
+/// for every chunk was most of the time a frame took (about a thousand draws), so a page is bound
+/// once and each chunk is a range of it.
+const VERT_SIZE: u64 = std::mem::size_of::<Vert>() as u64;
+const PAGE_VERTS: u32 = 1 << 20;
+const PAGE_INDICES: u32 = 3 << 20;
+
+/// The free ranges of a page's vertices or indices, by where they start.
+struct Free(Vec<(u32, u32)>);
+
+impl Free {
+    fn new(total: u32) -> Self {
+        Free(vec![(0, total)])
+    }
+
+    /// A range of `n` (the first that is long enough), or None.
+    fn take(&mut self, n: u32) -> Option<u32> {
+        let i = self.0.iter().position(|&(_, len)| len >= n)?;
+        let (start, len) = self.0[i];
+        if len == n {
+            self.0.remove(i);
+        } else {
+            self.0[i] = (start + n, len - n);
+        }
+        Some(start)
+    }
+
+    /// Puts a range back, joined to the free ranges next to it.
+    fn give(&mut self, start: u32, n: u32) {
+        let i = self.0.partition_point(|&(s, _)| s < start);
+        self.0.insert(i, (start, n));
+        if i + 1 < self.0.len() && self.0[i].0 + self.0[i].1 == self.0[i + 1].0 {
+            self.0[i].1 += self.0[i + 1].1;
+            self.0.remove(i + 1);
+        }
+        if i > 0 && self.0[i - 1].0 + self.0[i - 1].1 == self.0[i].0 {
+            self.0[i - 1].1 += self.0[i].1;
+            self.0.remove(i);
+        }
+    }
+}
+
+struct PageSpace {
+    verts: Free,
+    indices: Free,
+}
+
+type Spaces = Arc<Mutex<Vec<PageSpace>>>;
+
+struct Page {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+}
+
+/// A mesh in a page: its vertices from `vbase`, its indices from `ibase` (the solid ones, then the
+/// water's). Its room is given back when it is dropped.
+struct Placed {
+    spaces: Spaces,
+    page: usize,
+    vbase: u32,
+    vlen: u32,
+    ibase: u32,
+    ilen: u32,
     solid: u32,
     water: u32,
     lo: f32,
     hi: f32,
 }
 
+impl Drop for Placed {
+    fn drop(&mut self) {
+        if let Ok(mut spaces) = self.spaces.lock() {
+            if let Some(p) = spaces.get_mut(self.page) {
+                p.verts.give(self.vbase, self.vlen);
+                p.indices.give(self.ibase, self.ilen);
+            }
+        }
+    }
+}
+
 /// The GPU world's pipelines, block texture and chunk meshes, kept with egui's renderer.
 struct Res {
+    pages: Vec<Page>,
+    spaces: Spaces,
     solid: wgpu::RenderPipeline,
     water: wgpu::RenderPipeline,
     lod: wgpu::RenderPipeline,
     lod_water: wgpu::RenderPipeline,
-    lods: HashMap<Key, GpuChunk>,
+    lods: HashMap<Key, Placed>,
     /// The paste preview: see-through blocks.
     ghost_pipe: wgpu::RenderPipeline,
     ghost: Vec<(Key, GpuChunk)>,
@@ -3299,13 +3378,52 @@ struct Res {
     uniform: wgpu::Buffer,
     texture: wgpu::Texture,
     bind: wgpu::BindGroup,
-    chunks: HashMap<Key, GpuChunk>,
+    chunks: HashMap<Key, Placed>,
     /// Which world's chunks and pictures these are (see `World::id`): one set is kept for all
     /// open worlds, so another world drawing here takes it over.
     owner: u64,
 }
 
 impl Res {
+    /// Sends a mesh (its vertices, and its solid indices then its water's) into a page with room
+    /// for it, making a page when none has.
+    fn place(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, m: &MeshData) -> Placed {
+        let mut indices: Vec<u32> = Vec::with_capacity(m.solid.len() + m.water.len());
+        indices.extend_from_slice(&m.solid);
+        indices.extend_from_slice(&m.water);
+        let (vlen, ilen) = (m.verts.len() as u32, indices.len() as u32);
+        let found = {
+            let mut spaces = self.spaces.lock().unwrap_or_else(|e| e.into_inner());
+            let mut found = None;
+            for (page, p) in spaces.iter_mut().enumerate() {
+                if let Some(vbase) = p.verts.take(vlen) {
+                    if let Some(ibase) = p.indices.take(ilen) {
+                        found = Some((page, vbase, ibase));
+                        break;
+                    }
+                    p.verts.give(vbase, vlen);
+                }
+            }
+            if found.is_none() {
+                // (A mesh bigger than a page gets a page of its own size.)
+                let (nv, ni) = (PAGE_VERTS.max(vlen), PAGE_INDICES.max(ilen));
+                let mut space = PageSpace { verts: Free::new(nv), indices: Free::new(ni) };
+                let (vbase, ibase) = (space.verts.take(vlen).unwrap_or(0), space.indices.take(ilen).unwrap_or(0));
+                self.pages.push(Page {
+                    vb: device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-vertices"), size: u64::from(nv) * VERT_SIZE, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+                    ib: device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-indices"), size: u64::from(ni) * 4, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+                });
+                spaces.push(space);
+                found = Some((spaces.len() - 1, vbase, ibase));
+            }
+            found
+        };
+        let (page, vbase, ibase) = found.unwrap_or((0, 0, 0));
+        queue.write_buffer(&self.pages[page].vb, u64::from(vbase) * VERT_SIZE, bytemuck::cast_slice(&m.verts));
+        queue.write_buffer(&self.pages[page].ib, u64::from(ibase) * 4, bytemuck::cast_slice(&indices));
+        Placed { spaces: self.spaces.clone(), page, vbase, vlen, ibase, ilen, solid: m.solid.len() as u32, water: m.water.len() as u32, lo: m.lo, hi: m.hi }
+    }
+
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu-world"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3416,7 +3534,7 @@ impl Res {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        Res { solid, water, lod, lod_water, lods: HashMap::new(), ghost_pipe, ghost: Vec::new(), line, line_mark, line_invert, lines: None, inverted: None, uniform, texture, bind, chunks: HashMap::new(), owner: 0 }
+        Res { pages: Vec::new(), spaces: Default::default(), solid, water, lod, lod_water, lods: HashMap::new(), ghost_pipe, ghost: Vec::new(), line, line_mark, line_invert, lines: None, inverted: None, uniform, texture, bind, chunks: HashMap::new(), owner: 0 }
     }
 
     /// Puts pixels in the block texture at (x, y), and the smaller copies of them in its mip
@@ -3600,7 +3718,7 @@ impl egui_wgpu::CallbackTrait for Paint {
                     .map(|(k, m)| {
                         let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-ghost"), contents: bytemuck::cast_slice(&m.verts), usage: wgpu::BufferUsages::VERTEX });
                         let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-ghost"), contents: bytemuck::cast_slice(&m.water), usage: wgpu::BufferUsages::INDEX });
-                        (k, GpuChunk { vb, ib, solid: 0, water: m.water.len() as u32, lo: m.lo, hi: m.hi })
+                        (k, GpuChunk { vb, ib, water: m.water.len() as u32 })
                     })
                     .collect();
             }
@@ -3613,12 +3731,8 @@ impl egui_wgpu::CallbackTrait for Paint {
                     res.lods.remove(&k);
                     continue;
                 }
-                let mut indices = m.solid;
-                let solid = indices.len() as u32;
-                indices.extend_from_slice(&m.water);
-                let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-lod"), contents: bytemuck::cast_slice(&m.verts), usage: wgpu::BufferUsages::VERTEX });
-                let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-lod"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX });
-                res.lods.insert(k, GpuChunk { vb, ib, solid, water: m.water.len() as u32, lo: m.lo, hi: m.hi });
+                let placed = res.place(device, queue, &m);
+                res.lods.insert(k, placed);
             }
             for (k, m) in up.add.drain(..) {
                 uploaded += 1;
@@ -3626,12 +3740,8 @@ impl egui_wgpu::CallbackTrait for Paint {
                     res.chunks.remove(&k);
                     continue;
                 }
-                let mut indices = m.solid;
-                let solid = indices.len() as u32;
-                indices.extend_from_slice(&m.water);
-                let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-chunk"), contents: bytemuck::cast_slice(&m.verts), usage: wgpu::BufferUsages::VERTEX });
-                let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-chunk"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX });
-                res.chunks.insert(k, GpuChunk { vb, ib, solid, water: m.water.len() as u32, lo: m.lo, hi: m.hi });
+                let placed = res.place(device, queue, &m);
+                res.chunks.insert(k, placed);
             }
         }
         // (Never waited for: a worker may hold it while it reads a picture; what is new then goes
@@ -3684,7 +3794,7 @@ impl egui_wgpu::CallbackTrait for Paint {
         let (mut draws, mut indices) = (0u32, 0u64);
         // Nearest first: what is in front hides what is behind it from the GPU before it is shaded,
         // and the water, drawn farthest first, blends in the right order.
-        let mut seen: Vec<(f32, &GpuChunk)> = res
+        let mut seen: Vec<(f32, &Placed)> = res
             .chunks
             .iter()
             .filter(|((cx, cz), g)| in_view(&self.view_proj, [(*cx * 16) as f32, g.lo, (*cz * 16) as f32], [(*cx * 16 + 16) as f32, g.hi, (*cz * 16 + 16) as f32]))
@@ -3692,12 +3802,20 @@ impl egui_wgpu::CallbackTrait for Paint {
             .collect();
         seen.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         pass.set_bind_group(0, &res.bind, &[]);
+        // A page's buffers are bound when the drawing moves to it, not for every chunk.
+        let mut page = usize::MAX;
+        let mut bind = |pass: &mut wgpu::RenderPass<'static>, g: &Placed| {
+            if page != g.page {
+                page = g.page;
+                pass.set_vertex_buffer(0, res.pages[g.page].vb.slice(..));
+                pass.set_index_buffer(res.pages[g.page].ib.slice(..), wgpu::IndexFormat::Uint32);
+            }
+        };
         pass.set_pipeline(&res.solid);
         for (_, g) in &seen {
             if g.solid > 0 {
-                pass.set_vertex_buffer(0, g.vb.slice(..));
-                pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..g.solid, 0, 0..1);
+                bind(pass, g);
+                pass.draw_indexed(g.ibase..g.ibase + g.solid, g.vbase as i32, 0..1);
                 draws += 1;
                 indices += u64::from(g.solid);
             }
@@ -3708,9 +3826,8 @@ impl egui_wgpu::CallbackTrait for Paint {
         for ((tx, tz), g) in &res.lods {
             let (x0, z0) = (*tx as f32 * span, *tz as f32 * span);
             if g.solid > 0 && in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]) {
-                pass.set_vertex_buffer(0, g.vb.slice(..));
-                pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..g.solid, 0, 0..1);
+                bind(pass, g);
+                pass.draw_indexed(g.ibase..g.ibase + g.solid, g.vbase as i32, 0..1);
             }
         }
         // See-through water: the low-detail land's further out first, then the blocks'.
@@ -3718,17 +3835,15 @@ impl egui_wgpu::CallbackTrait for Paint {
         for ((tx, tz), g) in &res.lods {
             let (x0, z0) = (*tx as f32 * span, *tz as f32 * span);
             if g.water > 0 && in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]) {
-                pass.set_vertex_buffer(0, g.vb.slice(..));
-                pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(g.solid..g.solid + g.water, 0, 0..1);
+                bind(pass, g);
+                pass.draw_indexed(g.ibase + g.solid..g.ibase + g.solid + g.water, g.vbase as i32, 0..1);
             }
         }
         pass.set_pipeline(&res.water);
         for (_, g) in seen.iter().rev() {
             if g.water > 0 {
-                pass.set_vertex_buffer(0, g.vb.slice(..));
-                pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(g.solid..g.solid + g.water, 0, 0..1);
+                bind(pass, g);
+                pass.draw_indexed(g.ibase + g.solid..g.ibase + g.solid + g.water, g.vbase as i32, 0..1);
                 draws += 1;
                 indices += u64::from(g.water);
             }
