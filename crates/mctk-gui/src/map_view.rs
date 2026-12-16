@@ -985,6 +985,27 @@ impl MapView {
         }
     }
 
+    /// Developer builds: writes where the camera is to mctk-camera.txt in the temp folder (when it moved, at most twice a second):
+    /// a line to use as MCTK_DEV_MAP to come back to this view, and the eye's and target's blocks.
+    #[cfg(debug_assertions)]
+    fn dev_save_camera(&self, cam: &Camera, look_y: f32) {
+        thread_local! {
+            static LAST: std::cell::RefCell<(Option<Instant>, String)> = const { std::cell::RefCell::new((None, String::new())) };
+        }
+        let pitch = self.pitch_hand.map_or(0.0, |p| p - self.base_pitch());
+        let preset = format!("x={:.2};z={:.2};tilt={:.2};yaw={:.3};dolly={:.3};noclip={};y={:.2};pitch={:.3};distance={}", self.center.x, self.center.y, self.tilt, self.yaw, self.dolly, u8::from(self.noclip), look_y, pitch, self.render_distance);
+        let (eye, at) = (cam.eye(), cam.target);
+        let text = format!("{preset}\neye {:.1} {:.1} {:.1}\ntarget {:.1} {:.1} {:.1}\n", eye[0], eye[1], eye[2], at[0], at[1], at[2]);
+        LAST.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.1 != text && l.0.is_none_or(|t| t.elapsed().as_millis() >= 500) {
+                if std::fs::write(std::env::temp_dir().join("mctk-camera.txt"), &text).is_ok() {
+                    *l = (Some(Instant::now()), text);
+                }
+            }
+        });
+    }
+
     /// How far the flat map and the Top-down view are turned (north-up where they may not turn).
     /// Developer builds: the timing readout in the corner of the 3D view (F3): frames a second, where a frame's time
     /// goes and what the drawing was handed. Once a second the same numbers are added to mctk-perf.log in the temp folder.
@@ -1957,7 +1978,10 @@ impl MapView {
                     None => self.street.draw(&ctx, &clip, img, &cam),
                 }
                 #[cfg(debug_assertions)]
-                self.perf_draw(&ctx, &clip, rect);
+                {
+                    self.dev_save_camera(&cam, look.unwrap_or(64.0));
+                    self.perf_draw(&ctx, &clip, rect);
+                }
             } else {
             let frame = MapFrame {
                 rect,
@@ -2142,7 +2166,10 @@ impl MapView {
                     None => self.street.draw(&ctx, &clip, img, &cam),
                 }
                 #[cfg(debug_assertions)]
-                self.perf_draw(&ctx, &clip, rect);
+                {
+                    self.dev_save_camera(&cam, y);
+                    self.perf_draw(&ctx, &clip, rect);
+                }
                 // Crossing into (or out of) the Top-down view, the flat picture fades over it.
                 if self.fade_3d < 1.0 {
                     let tint = Color32::from_white_alpha(((1.0 - self.fade_3d) * 255.0) as u8);

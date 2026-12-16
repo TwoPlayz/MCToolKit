@@ -1633,6 +1633,14 @@ impl Mesher<'_> {
 /// another kind), each corner with its light and how tucked in among blocks it is. `near` are
 /// the chunks to the west, east, north and south, for the faces at its edges (a chunk not read
 /// yet counts as air there).
+/// Whether a block is a whole cube you can see through (ice, glass, slime...): water does not fill it.
+fn whole_clear(id: u16) -> bool {
+    let Some(name) = world::block_name(id) else { return false };
+    let base = name.split(['#', '@']).next().unwrap_or(&name);
+    let base = base.trim_start_matches("minecraft:");
+    matches!(base, "ice" | "frosted_ice" | "glass" | "tinted_glass" | "slime_block" | "honey_block") || base.ends_with("_stained_glass")
+}
+
 fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &Mutex<Atlas>) -> MeshData {
     let infos = std::cell::RefCell::new(Infos::default());
     let info = |id: u16| infos.borrow_mut().get(id);
@@ -1750,8 +1758,10 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                         let rgb = if q.tint { tint } else { [1.0; 3] }.map(|c| c * q.shade);
                         m.quad_uvs(p, uvs, rgb, 1.0, see_through, lights);
                     }
-                    // Waterlogged: water around it, where no water or whole block is beside.
-                    if inf.wet {
+                    // Waterlogged: water around it, where no water or whole block is beside. (Not inside a whole
+                    // see-through block, ice or glass: it cannot hold water, and a water box in it would lie on the
+                    // same planes as its own faces, two see-through layers blending in whatever order.)
+                    if inf.wet && !whole_clear(id) {
                         let water_id = world::intern("water");
                         if let Some(ws) = m.slot(water_id, Face::Top) {
                             let mut show = [false; 6];
