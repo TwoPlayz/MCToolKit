@@ -47,6 +47,7 @@ pub struct Language {
 /// The languages, English first (it is what missing keys fall back to).
 pub const LANGUAGES: &[Language] = &[
     Language { code: "en_US", name: "English (US)", file: include_str!("../lang/en_US.json"), plural: one_or_other },
+    Language { code: "en_GB", name: "English (UK)", file: include_str!("../lang/en_GB.json"), plural: one_or_other },
     Language { code: "es_ES", name: "Español (España)", file: include_str!("../lang/es_ES.json"), plural: one_or_other },
     Language { code: "es_MX", name: "Español (México)", file: include_str!("../lang/es_MX.json"), plural: one_or_other },
     Language { code: "fr_FR", name: "Français", file: include_str!("../lang/fr_FR.json"), plural: zero_or_one },
@@ -162,6 +163,8 @@ fn best_match(wanted: &[String], codes: &[&str]) -> Option<usize> {
             region = "TW".into();
         } else if language == "es" && !region.is_empty() && region != "ES" {
             region = "MX".into();
+        } else if language == "en" && ["AU", "IE", "IN", "NZ", "ZA", "SG", "HK", "MY", "PK", "NG", "KE"].contains(&region.as_str()) {
+            region = "GB".into();
         }
         (language, region)
     }
@@ -210,7 +213,7 @@ fn written_date(code: &str, year: i64, month: i64, day: i64, hour: i64, minute: 
     let date = match code {
         "de_DE" | "pl_PL" | "ru_RU" => format!("{day:02}.{month:02}.{year},"),
         "es_ES" | "es_MX" | "fr_FR" | "pt_BR" => format!("{day:02}/{month:02}/{year}"),
-        "it_IT" => format!("{day:02}/{month:02}/{year},"),
+        "en_GB" | "it_IT" => format!("{day:02}/{month:02}/{year},"),
         "nl_NL" => format!("{day:02}-{month:02}-{year}"),
         "ko_KR" => format!("{year}. {month}. {day}."),
         "ja_JP" | "zh_CN" | "zh_TW" => format!("{year}/{month:02}/{day:02}"),
@@ -219,7 +222,7 @@ fn written_date(code: &str, year: i64, month: i64, day: i64, hour: i64, minute: 
     Some(format!("{date} {hour:02}:{minute:02}"))
 }
 
-/// Whether times of day are told on the 12-hour clock (English); the others use 24 hours.
+/// Whether times of day are told on the 12-hour clock (US English); the others use 24 hours.
 pub fn twelve_hour_clock() -> bool {
     code() == "en_US"
 }
@@ -389,9 +392,10 @@ mod tests {
 
     #[test]
     fn picks_the_usage_a_place_reads() {
-        let codes = ["en_US", "es_ES", "es_MX", "zh_CN", "zh_TW"];
+        let codes = ["en_US", "es_ES", "es_MX", "zh_CN", "zh_TW", "en_GB"];
         let pick = |wanted: &str| best_match(&[wanted.to_string()], &codes);
         assert_eq!([pick("es-AR"), pick("es-ES"), pick("es")], [Some(2), Some(1), Some(1)]);
+        assert_eq!([pick("en-GB"), pick("en-AU"), pick("en-CA"), pick("en")], [Some(5), Some(5), Some(0), Some(0)]);
         assert_eq!([pick("zh-HK"), pick("zh-Hant"), pick("zh-SG")], [Some(4), Some(4), Some(3)]);
     }
 

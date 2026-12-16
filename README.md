@@ -302,7 +302,7 @@ open (not minimized) while the AI works.
 ## Languages
 
 The app's text is in `crates/mctk-gui/lang`, one JSON file per language. It ships with US English
-(`en_US.json`, the source), Spanish (Spain and Mexico), French, German, Italian, Brazilian
+(`en_US.json`, the source), British English, Spanish (Spain and Mexico), French, German, Italian, Brazilian
 Portuguese, Dutch, Polish, Russian, Japanese, Korean and Chinese (Simplified and Traditional).
 Japanese, Korean and Chinese are drawn with the system's own fonts. By default the app follows the system's language (the Windows display language,
 or `LANGUAGE`/`LC_ALL`/`LANG` elsewhere) and uses US English when there is no file for it; Settings,
