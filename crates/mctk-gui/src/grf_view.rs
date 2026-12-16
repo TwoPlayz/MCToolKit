@@ -454,7 +454,8 @@ fn player_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
             if group_switch(ui, player, t!("grf_view.facing"), &[("yRot", "0"), ("xRot", "0")]) {
                 head(ui, player);
                 // Boxes of one size, so the card does not move as the numbers change.
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 20.0;
                     angle_box(ui, player, "yRot", t!("common.turn"), TURN_COLOR, -360.0..=360.0);
                     angle_box(ui, player, "xRot", t!("grf_view.tilt"), TILT_COLOR, -90.0..=90.0);
                 });
