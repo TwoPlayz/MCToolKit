@@ -26,12 +26,25 @@ pub const RADIUS: i32 = 32;
 // Setting up wgpu
 // ---------------------------------------------------------------------------------------------
 
+/// The graphics APIs to look for cards through. On Windows a real card seen through Direct3D 12 is all that is
+/// asked of: looking through Vulkan as well loads that driver too (about 50 MB of memory for the one card). Without
+/// such a card (an old one, or a remote session) every API is looked through, as before.
+fn backends() -> wgpu::Backends {
+    let all = wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL;
+    if !cfg!(windows) || std::env::var_os("WGPU_BACKEND").is_some() {
+        return all;
+    }
+    let probe = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, flags: wgpu::InstanceFlags::empty(), ..Default::default() });
+    let real = probe.enumerate_adapters(wgpu::Backends::DX12).iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
+    if real { wgpu::Backends::DX12 } else { all }
+}
+
 /// eframe's wgpu settings: any adapter will do, a real GPU before the software one (Windows'
 /// WARP), which the default choice would pass over.
 pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
     let mut options = egui_wgpu::WgpuConfiguration::default();
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
-        setup.instance_descriptor.backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL;
+        setup.instance_descriptor.backends = backends();
         // A developer build would switch the graphics driver's debug layer on (every call checked, a good
         // part slower than a release build, which is not what is being tested). MCTK_GPU_DEBUG=1 brings it back.
         #[cfg(debug_assertions)]
@@ -144,7 +157,7 @@ pub fn daylight(time: i64) -> f32 {
 /// section from `min_section` up, each 16 x 16 x 16 in y, z, x order.
 pub struct Blocks {
     min_section: i32,
-    sections: Vec<Option<Box<[u16]>>>,
+    sections: Vec<Option<Section>>,
     /// The saved data of its block entities (banner patterns, pot sherds...), by the block's
     /// place in the chunk (x, y, z).
     extras: HashMap<(u8, i32, u8), Arc<mctk_nbt::Tag>>,
@@ -199,6 +212,80 @@ fn block_entities(root: &mctk_nbt::Tag) -> HashMap<(u8, i32, u8), Arc<mctk_nbt::
     out
 }
 
+/// One 16 x 16 x 16 section's block numbers, kept small: nearly every section has fewer than 256 kinds of block, so each
+/// block is a byte into the section's own list of them (a section of one kind is just that), half the memory of a
+/// number each (the viewer holds thousands of chunks).
+#[derive(Clone)]
+enum Section {
+    One(u16),
+    Small { kinds: Box<[u16]>, at: Box<[u8]> },
+    Wide(Box<[u16]>),
+}
+
+impl Section {
+    /// The blocks (4096, in y, z, x order) as a section.
+    fn pack(ids: &[u16]) -> Section {
+        let first = ids[0];
+        if ids.iter().all(|&i| i == first) {
+            return Section::One(first);
+        }
+        let mut kinds: Vec<u16> = Vec::new();
+        let mut at = vec![0u8; ids.len()];
+        let (mut last, mut last_at) = (u16::MAX, 0u8);
+        for (slot, &id) in at.iter_mut().zip(ids) {
+            if id != last || kinds.is_empty() {
+                let k = match kinds.iter().position(|&x| x == id) {
+                    Some(k) => k,
+                    None if kinds.len() < 256 => {
+                        kinds.push(id);
+                        kinds.len() - 1
+                    }
+                    None => return Section::Wide(ids.into()),
+                };
+                (last, last_at) = (id, k as u8);
+            }
+            *slot = last_at;
+        }
+        Section::Small { kinds: kinds.into(), at: at.into() }
+    }
+
+    fn get(&self, i: usize) -> u16 {
+        match self {
+            Section::One(v) => *v,
+            Section::Small { kinds, at } => kinds[at[i] as usize],
+            Section::Wide(w) => w[i],
+        }
+    }
+
+    /// All 4096 blocks as a list (made in uf when the section is packed).
+    fn unpack<'a>(&'a self, buf: &'a mut [u16; 4096]) -> &'a [u16] {
+        match self {
+            Section::One(v) => {
+                buf.fill(*v);
+                buf
+            }
+            Section::Small { kinds, at } => {
+                for (slot, &k) in buf.iter_mut().zip(at.iter()) {
+                    *slot = kinds[k as usize];
+                }
+                buf
+            }
+            Section::Wide(w) => w,
+        }
+    }
+
+    /// Sets one block (making the section a plain list: only the paste preview does this).
+    fn set(&mut self, i: usize, id: u16) {
+        if !matches!(self, Section::Wide(_)) {
+            let mut buf = [0u16; 4096];
+            *self = Section::Wide(self.unpack(&mut buf).into());
+        }
+        if let Section::Wide(w) = self {
+            w[i] = id;
+        }
+    }
+}
+
 impl Blocks {
     fn get(&self, x: usize, y: i32, z: usize) -> u16 {
         let s = y.div_euclid(16) - self.min_section;
@@ -206,7 +293,7 @@ impl Blocks {
             return 0;
         }
         match &self.sections[s as usize] {
-            Some(b) => b[(y.rem_euclid(16) as usize) * 256 + z * 16 + x],
+            Some(b) => b.get((y.rem_euclid(16) as usize) * 256 + z * 16 + x),
             None => 0,
         }
     }
@@ -223,7 +310,7 @@ enum Source {
     },
     Bedrock { world: mctk_bedrock::BedrockWorld, dim: mctk_bedrock::Dimension },
     /// `dim` is the console dimension number (0, -1 the Nether, 1 the End).
-    Console { entries: HashMap<(i32, i32), Vec<u8>>, regions: Mutex<HashMap<(i32, i32), Option<Arc<mctk_console::ConsoleRegion>>>>, dim: i32 },
+    Console { regions: Mutex<HashMap<(i32, i32), Option<Arc<mctk_console::ConsoleRegion>>>>, dim: i32 },
 }
 
 fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Result<Source, String> {
@@ -243,20 +330,27 @@ fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Res
             Ok(Source::Bedrock { world, dim })
         }
         Edition::Console => {
-            let save = mctk_console::ConsoleSave::open(path).map_err(|e| e.to_string())?;
+            let mut save = mctk_console::ConsoleSave::open(path).map_err(|e| e.to_string())?;
             let want = match dimension {
                 "minecraft:the_nether" => -1,
                 "minecraft:the_end" => 1,
                 _ => 0,
             };
-            let entries = save
+            let found: Vec<(i32, i32, String)> = save
                 .archive
                 .regions()
                 .into_iter()
                 .filter(|(d, _, _, e)| *d == want && !e.data.is_empty())
-                .map(|(_, rx, rz, e)| ((rx, rz), e.data.clone()))
+                .map(|(_, rx, rz, e)| (rx, rz, e.name.clone()))
                 .collect();
-            Ok(Source::Console { entries, regions: Mutex::new(HashMap::new()), dim: want })
+            // The data is moved out of the parsed save (which is dropped after) rather than copied.
+            let mut regions = HashMap::new();
+            for (rx, rz, name) in found {
+                if let Some(e) = save.archive.entries.iter_mut().find(|e| e.name == name) {
+                    regions.insert((rx, rz), mctk_console::ConsoleRegion::parse(std::mem::take(&mut e.data)).ok().map(Arc::new));
+                }
+            }
+            Ok(Source::Console { regions: Mutex::new(regions), dim: want })
         }
     }
 }
@@ -311,10 +405,10 @@ fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk
     let chunk = mctk_java::Chunk::from_nbt_read_only(root).ok()?;
     let min = chunk.sections.iter().map(|s| s.y as i32).min()?;
     let max = chunk.sections.iter().map(|s| s.y as i32).max()?;
-    let mut sections: Vec<Option<Box<[u16]>>> = vec![None; (max - min + 1) as usize];
+    let mut sections: Vec<Option<Section>> = vec![None; (max - min + 1) as usize];
     for s in &chunk.sections {
         let sy = s.y as i32;
-        let ids: Option<Box<[u16]>> = match &s.blocks {
+        let ids: Option<Section> = match &s.blocks {
             Some(mctk_java::BlockStorage::Palette(p)) => {
                 if p.palette.iter().all(|b| b.is_air()) {
                     None
@@ -348,7 +442,7 @@ fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk
                             id
                         };
                     }
-                    Some(out.into_boxed_slice())
+                    Some(Section::pack(&out))
                 }
             }
             Some(mctk_java::BlockStorage::Legacy { ids, data }) => {
@@ -358,7 +452,7 @@ fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk
                         *slot = id_of_legacy(ids[i], data.get(i).copied().unwrap_or(0));
                     }
                 }
-                Some(out.into_boxed_slice())
+                Some(Section::pack(&out))
             }
             None => None,
         };
@@ -542,7 +636,7 @@ fn bedrock_blocks<'a>(get: &dyn Fn(&[u8]) -> Option<&'a [u8]>, dim: mctk_bedrock
     // Biomes (for grass and leaf colors), one per block.
     let d3 = get(&key(ChunkTag::Data3D, None)).and_then(|raw| mctk_bedrock::Data3D::parse(raw).ok());
     let biome_floor = lo * 16;
-    let mut sections: Vec<Option<Box<[u16]>>> = vec![None; secs.len()];
+    let mut sections: Vec<Option<Section>> = vec![None; secs.len()];
     for (si, sec) in secs.iter().enumerate() {
         let Some(sec) = sec else { continue };
         let sy = lo + si as i32;
@@ -589,7 +683,7 @@ fn bedrock_blocks<'a>(get: &dyn Fn(&[u8]) -> Option<&'a [u8]>, dim: mctk_bedrock
                 id_of_java(&s, biome)
             });
         }
-        sections[si] = Some(out.into_boxed_slice());
+        sections[si] = Some(Section::pack(&out));
     }
     Some(Blocks { min_section: lo, sections, extras, entities, barriers: Vec::new(), seen: Default::default() })
 }
@@ -621,7 +715,7 @@ pub fn ghost_chunks(clip: &crate::edit::tools::Clipboard, origin: [i32; 3], plac
                 // Sections from the lowest to the highest used.
                 if sy < b.min_section {
                     let more = (b.min_section - sy) as usize;
-                    let mut s: Vec<Option<Box<[u16]>>> = vec![None; more];
+                    let mut s: Vec<Option<Section>> = vec![None; more];
                     s.append(&mut b.sections);
                     b.sections = s;
                     b.min_section = sy;
@@ -630,8 +724,8 @@ pub fn ghost_chunks(clip: &crate::edit::tools::Clipboard, origin: [i32; 3], plac
                 if i >= b.sections.len() {
                     b.sections.resize(i + 1, None);
                 }
-                let sec = b.sections[i].get_or_insert_with(|| vec![0u16; 4096].into_boxed_slice());
-                sec[wy.rem_euclid(16) as usize * 256 + wz.rem_euclid(16) as usize * 16 + wx.rem_euclid(16) as usize] = id;
+                let sec = b.sections[i].get_or_insert(Section::One(0));
+                sec.set(wy.rem_euclid(16) as usize * 256 + wz.rem_euclid(16) as usize * 16 + wx.rem_euclid(16) as usize, id);
             }
         }
     }
@@ -828,7 +922,8 @@ pub fn search(
             for (si, sec) in b.sections.iter().enumerate() {
                 let Some(sec) = sec else { continue };
                 let sy = (b.min_section + si as i32) * 16;
-                for (i, &id) in sec.iter().enumerate() {
+                let mut buf = [0u16; 4096];
+                for (i, &id) in sec.unpack(&mut buf).iter().enumerate() {
                     if id == 0 {
                         continue;
                     }
@@ -913,7 +1008,8 @@ fn load(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits: &c
     for (si, sec) in b.sections.iter().enumerate() {
         let Some(sec) = sec else { continue };
         let sy = (b.min_section + si as i32) * 16;
-        for (i, &id) in sec.iter().enumerate() {
+        let mut buf = [0u16; 4096];
+        for (i, &id) in sec.unpack(&mut buf).iter().enumerate() {
             if id != 0 && is_barrier(id) {
                 b.barriers.push([cx * 16 + (i % 16) as i32, sy + (i / 256) as i32, cz * 16 + ((i / 16) % 16) as i32]);
             }
@@ -987,16 +1083,14 @@ fn load_raw(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits
             };
             bedrock_blocks(&get, *dim, cx, cz, &keep)
         }
-        Source::Console { entries, regions, dim } => {
+        Source::Console { regions, dim } => {
             let root = match edits.console.get(&id) {
                 Some(r) => r.clone()?,
                 None => {
                     let (rx, rz) = (cx.div_euclid(32), cz.div_euclid(32));
                     let region = {
-                        let mut r = regions.lock().ok()?;
-                        r.entry((rx, rz))
-                            .or_insert_with(|| entries.get(&(rx, rz)).and_then(|d| mctk_console::ConsoleRegion::parse(d.clone()).ok()).map(Arc::new))
-                            .clone()?
+                        let r = regions.lock().ok()?;
+                        r.get(&(rx, rz))?.clone()?
                     };
                     let raw = region.raw_chunk(cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize).ok()??;
                     raw.nbt().ok()?
@@ -1388,7 +1482,7 @@ fn light_grid(me: &Blocks, near: &[Option<Arc<Blocks>>; 4], info: &dyn Fn(u16) -
 /// (x, z) relit, as it is now.
 pub fn console_relight(save: &std::path::Path, dim: &str, edits: &crate::edit::EditLayer, chunks: &[(i32, i32)]) -> Vec<((i32, i32), mctk_nbt::NamedTag)> {
     let Ok(source) = open_source(save, Edition::Console, dim) else { return Vec::new() };
-    let Source::Console { entries, regions, .. } = &source else { return Vec::new() };
+    let Source::Console { regions, .. } = &source else { return Vec::new() };
     // The chunk as it is now: edited, or as saved.
     let root_of = |cx: i32, cz: i32| -> Option<mctk_nbt::NamedTag> {
         if let Some(r) = edits.console.get(&(dim.to_string(), cx, cz)) {
@@ -1396,8 +1490,8 @@ pub fn console_relight(save: &std::path::Path, dim: &str, edits: &crate::edit::E
         }
         let (rx, rz) = (cx.div_euclid(32), cz.div_euclid(32));
         let region = {
-            let mut r = regions.lock().ok()?;
-            r.entry((rx, rz)).or_insert_with(|| entries.get(&(rx, rz)).and_then(|d| mctk_console::ConsoleRegion::parse(d.clone()).ok()).map(Arc::new)).clone()?
+            let r = regions.lock().ok()?;
+            r.get(&(rx, rz))?.clone()?
         };
         region.raw_chunk(cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize).ok()??.nbt().ok()
     };
@@ -1455,11 +1549,17 @@ pub fn console_relight(save: &std::path::Path, dim: &str, edits: &crate::edit::E
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vert {
     pos: [f32; 3],
-    uv: [f32; 2],
+    /// The place in the atlas, 0 to 65535 for its width and height (see [uv16]): a float each took a seventh of the
+    /// vertex, and there are millions of vertices.
+    uv: [u16; 2],
     color: [u8; 4],
     /// The sky's light and the glowing blocks' at the corner (0 to 255 for 0 to 15) and how
     /// open the corner is (0 to 255: tucked into a corner of blocks to out in the open).
     light: [u8; 4],
+}
+
+fn uv16(u: f32, v: f32) -> [u16; 2] {
+    [(u.clamp(0.0, 1.0) * 65535.0).round() as u16, (v.clamp(0.0, 1.0) * 65535.0).round() as u16]
 }
 
 /// The color that marks a line to be drawn inverted over what is behind it (the chunk under
@@ -1473,11 +1573,29 @@ const LIT: [u8; 4] = [255, 0, 255, 0];
 /// A chunk's mesh: its corners, the faces drawn solid (with see-through holes cut out) and then
 /// the see-through ones (water), and how high it reaches (for leaving out what is off screen).
 pub struct MeshData {
-    verts: Vec<Vert>,
-    solid: Vec<u32>,
-    water: Vec<u32>,
+    /// The faces drawn solid and the see-through ones (water): four corners a face, drawn as two triangles by one
+    /// list of indices shared by every mesh (see [quad_indices]), so a mesh keeps none of its own.
+    solid: Vec<Vert>,
+    water: Vec<Vert>,
     lo: f32,
     hi: f32,
+}
+
+impl MeshData {
+    fn is_empty(&self) -> bool {
+        self.solid.is_empty() && self.water.is_empty()
+    }
+}
+
+/// How many indices draw `corners` corners of faces.
+fn index_count(corners: usize) -> u32 {
+    (corners / 4 * 6) as u32
+}
+
+/// The indices that draw up to `faces` faces of four corners each: every face's two triangles.
+fn quad_indices(device: &wgpu::Device, faces: u32) -> wgpu::Buffer {
+    let indices: Vec<u32> = (0..faces).flat_map(|f| [0, 1, 2, 0, 2, 3].map(|k| f * 4 + k)).collect();
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-indices"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX })
 }
 
 /// Light on each face, as the game shades them.
@@ -1566,17 +1684,17 @@ impl Mesher<'_> {
             (rgb[2].clamp(0.0, 1.0) * 255.0) as u8,
             (alpha.clamp(0.0, 1.0) * 255.0) as u8,
         ];
-        let i = self.out.verts.len() as u32;
-        for k in 0..4 {
-            self.out.verts.push(Vert { pos: p[k], uv: [uvs[k].x, uvs[k].y], color: c, light: [light[k][0], light[k][1], light[k][2], 0] });
-            self.out.lo = self.out.lo.min(p[k][1]);
-            self.out.hi = self.out.hi.max(p[k][1]);
-        }
-        // Split along the brighter diagonal, so the shading of a corner does not streak.
+        // Split along the brighter diagonal, so the shading of a corner does not streak: the shared indices split
+        // from the first corner, so the corners are started one on for the other diagonal.
         let sum = |a: usize, b: usize| (0..3).map(|q| light[a][q] as u32 + light[b][q] as u32).sum::<u32>();
-        let tris = if sum(0, 2) < sum(1, 3) { [i + 1, i + 2, i + 3, i + 1, i + 3, i] } else { [i, i + 1, i + 2, i, i + 2, i + 3] };
-        let list = if water { &mut self.out.water } else { &mut self.out.solid };
-        list.extend_from_slice(&tris);
+        let order = if sum(0, 2) < sum(1, 3) { [1, 2, 3, 0] } else { [0, 1, 2, 3] };
+        let out = &mut self.out;
+        let list = if water { &mut out.water } else { &mut out.solid };
+        for k in order {
+            list.push(Vert { pos: p[k], uv: uv16(uvs[k].x, uvs[k].y), color: c, light: [light[k][0], light[k][1], light[k][2], 0] });
+            out.lo = out.lo.min(p[k][1]);
+            out.hi = out.hi.max(p[k][1]);
+        }
     }
 
     /// The faces of a box from `lo` to `hi`, those in `show` (top, bottom, north, south, west,
@@ -1658,11 +1776,12 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
     let grid = light_grid(me, near, &info);
     profile(2, lit_at);
     let solid =|x: i32, y: i32, z: i32| info(at(x, y, z)).solid;
-    let mut m = Mesher { atlas, infos: &infos, slots: HashMap::new(), files: HashMap::new(), models: HashMap::new(), out: MeshData { verts: Vec::new(), solid: Vec::new(), water: Vec::new(), lo: f32::MAX, hi: f32::MIN } };
+    let mut m = Mesher { atlas, infos: &infos, slots: HashMap::new(), files: HashMap::new(), models: HashMap::new(), out: MeshData { solid: Vec::new(), water: Vec::new(), lo: f32::MAX, hi: f32::MIN } };
     for (s, sec) in me.sections.iter().enumerate() {
         let Some(sec) = sec else { continue };
         let sy = (me.min_section + s as i32) * 16;
-        for (i, &id) in sec.iter().enumerate() {
+        let mut buf = [0u16; 4096];
+        for (i, &id) in sec.unpack(&mut buf).iter().enumerate() {
             if id == 0 {
                 continue;
             }
@@ -2176,8 +2295,8 @@ fn lod_chunk(b: &Blocks, cell: usize) -> LodChunk {
 /// cover them), in each block's color, shaded by face as the game shades blocks, with a little
 /// variation from block to block so wide land does not look painted. Water goes in see-through.
 fn lod_mesh(tile: Key, cell: usize, chunks: &[Option<Arc<LodChunk>>]) -> MeshData {
-    let mut out = MeshData { verts: Vec::new(), solid: Vec::new(), water: Vec::new(), lo: f32::MAX, hi: f32::MIN };
-    let white = { let c = Atlas::white().center(); [c.x, c.y] };
+    let mut out = MeshData { solid: Vec::new(), water: Vec::new(), lo: f32::MAX, hi: f32::MIN };
+    let white = { let c = Atlas::white().center(); uv16(c.x, c.y) };
     let per = 16 / cell;
     let n = LOD_TILE as usize * per;
     let at = |cx: i32, cz: i32| -> &[Run] {
@@ -2198,14 +2317,12 @@ fn lod_mesh(tile: Key, cell: usize, chunks: &[Option<Arc<LodChunk>>]) -> MeshDat
         let vary = 0.94 + (h.rem_euclid(1000) as f32 / 1000.0) * 0.12;
         let k = shade * if water { 1.0 } else { vary };
         let color = [(rgb[0] as f32 * k).min(255.0) as u8, (rgb[1] as f32 * k).min(255.0) as u8, (rgb[2] as f32 * k).min(255.0) as u8, if water { 170 } else { 255 }];
-        let i = out.verts.len() as u32;
+        let list = if water { &mut out.water } else { &mut out.solid };
         for v in p {
-            out.verts.push(Vert { pos: v, uv: white, color, light: [sky, 0, 255, 0] });
+            list.push(Vert { pos: v, uv: white, color, light: [sky, 0, 255, 0] });
             out.lo = out.lo.min(v[1]);
             out.hi = out.hi.max(v[1]);
         }
-        let list = if water { &mut out.water } else { &mut out.solid };
-        list.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 3]);
     };
     for cz in 0..n as i32 {
         for cx in 0..n as i32 {
@@ -3313,7 +3430,6 @@ struct Uniform {
 
 struct GpuChunk {
     vb: wgpu::Buffer,
-    ib: wgpu::Buffer,
     water: u32,
 }
 
@@ -3324,7 +3440,6 @@ struct GpuChunk {
 const UPLOAD_BUDGET: std::time::Duration = std::time::Duration::from_micros(1500);
 const VERT_SIZE: u64 = std::mem::size_of::<Vert>() as u64;
 const PAGE_VERTS: u32 = 1 << 20;
-const PAGE_INDICES: u32 = 3 << 20;
 
 /// The free ranges of a page's vertices or indices, by where they start.
 struct Free(Vec<(u32, u32)>);
@@ -3363,29 +3478,33 @@ impl Free {
 
 struct PageSpace {
     verts: Free,
-    indices: Free,
 }
 
 type Spaces = Arc<Mutex<Vec<PageSpace>>>;
 
 struct Page {
     vb: wgpu::Buffer,
-    ib: wgpu::Buffer,
 }
 
-/// A mesh in a page: its vertices from `vbase`, its indices from `ibase` (the solid ones, then the
-/// water's). Its room is given back when it is dropped.
+/// A mesh in a page: its corners from `vbase`, the solid faces' then the water's. Its room is given back when it is
+/// dropped.
 struct Placed {
     spaces: Spaces,
     page: usize,
     vbase: u32,
     vlen: u32,
-    ibase: u32,
-    ilen: u32,
     solid: u32,
     water: u32,
     lo: f32,
     hi: f32,
+}
+
+
+impl Placed {
+    /// Where the water's corners start.
+    fn water_base(&self) -> u32 {
+        self.vbase + self.solid / 6 * 4
+    }
 }
 
 impl Drop for Placed {
@@ -3393,7 +3512,6 @@ impl Drop for Placed {
         if let Ok(mut spaces) = self.spaces.lock() {
             if let Some(p) = spaces.get_mut(self.page) {
                 p.verts.give(self.vbase, self.vlen);
-                p.indices.give(self.ibase, self.ilen);
             }
         }
     }
@@ -3402,6 +3520,9 @@ impl Drop for Placed {
 /// The GPU world's pipelines, block texture and chunk meshes, kept with egui's renderer.
 struct Res {
     pages: Vec<Page>,
+    /// The indices every mesh is drawn with (see [quad_indices]), and how many faces they reach.
+    quads: wgpu::Buffer,
+    quads_room: u32,
     spaces: Spaces,
     /// This frame's draws of the chunks in view, as indirect arguments (the solid ones, then the water's), and
     /// the runs of them in one page (page, first, how many): one command draws a whole run.
@@ -3446,43 +3567,36 @@ impl Res {
         }
     }
 
-    /// Sends a mesh (its vertices, and its solid indices then its water's) into a page with room
-    /// for it, making a page when none has.
+    /// Makes sure the shared indices reach a mesh of `corners` corners.
+    fn index_room(&mut self, device: &wgpu::Device, corners: usize) {
+        let faces = (corners / 4) as u32;
+        if faces > self.quads_room {
+            self.quads_room = faces.next_power_of_two();
+            self.quads = quad_indices(device, self.quads_room);
+        }
+    }
+
+    /// Sends a mesh (its solid faces' corners, then its water's) into a page with room for it, making a page when
+    /// none has.
     fn place(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, m: &MeshData) -> Placed {
-        let mut indices: Vec<u32> = Vec::with_capacity(m.solid.len() + m.water.len());
-        indices.extend_from_slice(&m.solid);
-        indices.extend_from_slice(&m.water);
-        let (vlen, ilen) = (m.verts.len() as u32, indices.len() as u32);
-        let found = {
+        self.index_room(device, m.solid.len().max(m.water.len()));
+        let vlen = (m.solid.len() + m.water.len()) as u32;
+        let (page, vbase) = {
             let mut spaces = self.spaces.lock().unwrap_or_else(|e| e.into_inner());
-            let mut found = None;
-            for (page, p) in spaces.iter_mut().enumerate() {
-                if let Some(vbase) = p.verts.take(vlen) {
-                    if let Some(ibase) = p.indices.take(ilen) {
-                        found = Some((page, vbase, ibase));
-                        break;
-                    }
-                    p.verts.give(vbase, vlen);
-                }
-            }
-            if found.is_none() {
+            let found = spaces.iter_mut().enumerate().find_map(|(page, p)| p.verts.take(vlen).map(|vbase| (page, vbase)));
+            found.unwrap_or_else(|| {
                 // (A mesh bigger than a page gets a page of its own size.)
-                let (nv, ni) = (PAGE_VERTS.max(vlen), PAGE_INDICES.max(ilen));
-                let mut space = PageSpace { verts: Free::new(nv), indices: Free::new(ni) };
-                let (vbase, ibase) = (space.verts.take(vlen).unwrap_or(0), space.indices.take(ilen).unwrap_or(0));
-                self.pages.push(Page {
-                    vb: device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-vertices"), size: u64::from(nv) * VERT_SIZE, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
-                    ib: device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-indices"), size: u64::from(ni) * 4, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
-                });
+                let nv = PAGE_VERTS.max(vlen);
+                let mut space = PageSpace { verts: Free::new(nv) };
+                let vbase = space.verts.take(vlen).unwrap_or(0);
+                self.pages.push(Page { vb: device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-vertices"), size: u64::from(nv) * VERT_SIZE, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }) });
                 spaces.push(space);
-                found = Some((spaces.len() - 1, vbase, ibase));
-            }
-            found
+                (spaces.len() - 1, vbase)
+            })
         };
-        let (page, vbase, ibase) = found.unwrap_or((0, 0, 0));
-        queue.write_buffer(&self.pages[page].vb, u64::from(vbase) * VERT_SIZE, bytemuck::cast_slice(&m.verts));
-        queue.write_buffer(&self.pages[page].ib, u64::from(ibase) * 4, bytemuck::cast_slice(&indices));
-        Placed { spaces: self.spaces.clone(), page, vbase, vlen, ibase, ilen, solid: m.solid.len() as u32, water: m.water.len() as u32, lo: m.lo, hi: m.hi }
+        queue.write_buffer(&self.pages[page].vb, u64::from(vbase) * VERT_SIZE, bytemuck::cast_slice(&m.solid));
+        queue.write_buffer(&self.pages[page].vb, (u64::from(vbase) + m.solid.len() as u64) * VERT_SIZE, bytemuck::cast_slice(&m.water));
+        Placed { spaces: self.spaces.clone(), page, vbase, vlen, solid: index_count(m.solid.len()), water: index_count(m.water.len()), lo: m.lo, hi: m.hi }
     }
 
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
@@ -3509,7 +3623,7 @@ impl Res {
         let vertex = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vert>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4, 3 => Unorm8x4],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm16x2, 2 => Unorm8x4, 3 => Unorm8x4],
         };
         let depth_format = egui_wgpu::depth_format_from_bits(24, 0).unwrap_or(wgpu::TextureFormat::Depth24Plus);
         let pipeline_masked = |entry: &str, write: bool, blend: Option<wgpu::BlendState>, topology: wgpu::PrimitiveTopology, compare: wgpu::CompareFunction, write_mask: wgpu::ColorWrites| {
@@ -3595,7 +3709,7 @@ impl Res {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        Res { pages: Vec::new(), spaces: Default::default(), args: None, args_room: 0, multi: device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT), solid_runs: Vec::new(), water_runs: Vec::new(), solid, water, lod, lod_water, lods: HashMap::new(), ghost_pipe, ghost: Vec::new(), line, line_mark, line_invert, lines: None, inverted: None, uniform, texture, bind, chunks: HashMap::new(), owner: 0 }
+        Res { pages: Vec::new(), quads: quad_indices(device, PAGE_VERTS / 4), quads_room: PAGE_VERTS / 4, spaces: Default::default(), args: None, args_room: 0, multi: device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT), solid_runs: Vec::new(), water_runs: Vec::new(), solid, water, lod, lod_water, lods: HashMap::new(), ghost_pipe, ghost: Vec::new(), line, line_mark, line_invert, lines: None, inverted: None, uniform, texture, bind, chunks: HashMap::new(), owner: 0 }
     }
 
     /// Puts pixels in the block texture at (x, y), and the smaller copies of them in its mip
@@ -3863,11 +3977,11 @@ impl egui_wgpu::CallbackTrait for Paint {
             if let Some(ghost) = up.ghost.take() {
                 res.ghost = ghost
                     .into_iter()
-                    .filter(|(_, m)| !m.verts.is_empty())
+                    .filter(|(_, m)| !m.water.is_empty())
                     .map(|(k, m)| {
-                        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-ghost"), contents: bytemuck::cast_slice(&m.verts), usage: wgpu::BufferUsages::VERTEX });
-                        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-ghost"), contents: bytemuck::cast_slice(&m.water), usage: wgpu::BufferUsages::INDEX });
-                        (k, GpuChunk { vb, ib, water: m.water.len() as u32 })
+                        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-ghost"), contents: bytemuck::cast_slice(&m.water), usage: wgpu::BufferUsages::VERTEX });
+                        res.index_room(device, m.water.len());
+                        (k, GpuChunk { vb, water: index_count(m.water.len()) })
                     })
                     .collect();
             }
@@ -3876,7 +3990,7 @@ impl egui_wgpu::CallbackTrait for Paint {
             }
             for (k, m) in up.lod_add.drain(..) {
                 uploaded += 1;
-                if m.verts.is_empty() {
+                if m.is_empty() {
                     res.lods.remove(&k);
                     continue;
                 }
@@ -3889,7 +4003,7 @@ impl egui_wgpu::CallbackTrait for Paint {
             let mut rest = pending.into_iter();
             for (k, m) in rest.by_ref() {
                 uploaded += 1;
-                if m.verts.is_empty() {
+                if m.is_empty() {
                     res.chunks.remove(&k);
                 } else {
                     let placed = res.place(device, queue, &m);
@@ -3916,7 +4030,7 @@ impl egui_wgpu::CallbackTrait for Paint {
         res.lines = None;
         res.inverted = None;
         if let Ok(lines) = self.lines.lock() {
-            let uv = { let c = Atlas::white().center(); [c.x, c.y] };
+            let uv = { let c = Atlas::white().center(); uv16(c.x, c.y) };
             // The plain lines, and those drawn inverted (marked by their color).
             for invert in [false, true] {
                 let verts: Vec<Vert> = lines
@@ -3953,9 +4067,9 @@ impl egui_wgpu::CallbackTrait for Paint {
                 .collect();
             seen.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             seen_n = seen.len() as u32;
-            let add = |args: &mut Vec<[u32; 5]>, runs: &mut Vec<(usize, u32, u32)>, g: &Placed, first: u32, count: u32| {
+            let add = |args: &mut Vec<[u32; 5]>, runs: &mut Vec<(usize, u32, u32)>, g: &Placed, base: u32, count: u32| {
                 let at = args.len() as u32;
-                args.push([count, 1, first, g.vbase, 0]);
+                args.push([count, 1, 0, base, 0]);
                 match runs.last_mut() {
                     Some(r) if r.0 == g.page => r.2 += 1,
                     _ => runs.push((g.page, at, 1)),
@@ -3963,13 +4077,13 @@ impl egui_wgpu::CallbackTrait for Paint {
             };
             for (_, g) in &seen {
                 if g.solid > 0 {
-                    add(&mut args, &mut solid_runs, g, g.ibase, g.solid);
+                    add(&mut args, &mut solid_runs, g, g.vbase, g.solid);
                     indices += u64::from(g.solid);
                 }
             }
             for (_, g) in seen.iter().rev() {
                 if g.water > 0 {
-                    add(&mut args, &mut water_runs, g, g.ibase + g.solid, g.water);
+                    add(&mut args, &mut water_runs, g, g.water_base(), g.water);
                     indices += u64::from(g.water);
                 }
             }
@@ -4002,13 +4116,13 @@ impl egui_wgpu::CallbackTrait for Paint {
         let Some(res) = resources.get::<Res>() else { return };
         let mut lod_indices = 0u64;
         pass.set_bind_group(0, &res.bind, &[]);
+        pass.set_index_buffer(res.quads.slice(..), wgpu::IndexFormat::Uint32);
         // A page's buffers are bound when the drawing moves to it, not for every chunk.
         let mut page = usize::MAX;
         let mut bind = |pass: &mut wgpu::RenderPass<'static>, to: usize| {
             if page != to {
                 page = to;
                 pass.set_vertex_buffer(0, res.pages[to].vb.slice(..));
-                pass.set_index_buffer(res.pages[to].ib.slice(..), wgpu::IndexFormat::Uint32);
             }
         };
         pass.set_pipeline(&res.solid);
@@ -4025,7 +4139,7 @@ impl egui_wgpu::CallbackTrait for Paint {
             if g.solid > 0 && in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]) {
                 lod_indices += u64::from(g.solid);
                 bind(pass, g.page);
-                pass.draw_indexed(g.ibase..g.ibase + g.solid, g.vbase as i32, 0..1);
+                pass.draw_indexed(0..g.solid, g.vbase as i32, 0..1);
             }
         }
         // See-through water: the low-detail land's further out first, then the blocks'.
@@ -4035,7 +4149,7 @@ impl egui_wgpu::CallbackTrait for Paint {
             if g.water > 0 && in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]) {
                 lod_indices += u64::from(g.water);
                 bind(pass, g.page);
-                pass.draw_indexed(g.ibase + g.solid..g.ibase + g.solid + g.water, g.vbase as i32, 0..1);
+                pass.draw_indexed(0..g.water, g.water_base() as i32, 0..1);
             }
         }
         pass.set_pipeline(&res.water);
@@ -4050,7 +4164,6 @@ impl egui_wgpu::CallbackTrait for Paint {
             pass.set_pipeline(&res.ghost_pipe);
             for (_, g) in &res.ghost {
                 pass.set_vertex_buffer(0, g.vb.slice(..));
-                pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..g.water, 0, 0..1);
             }
         }
@@ -4075,11 +4188,35 @@ impl egui_wgpu::CallbackTrait for Paint {
 mod tests {
     use super::*;
 
+    /// A packed section gives back every block it was made from, whether it is one kind, a few, more than a byte holds,
+    /// or one that was set after.
+    #[test]
+    fn sections_pack_and_unpack_exactly() {
+        let mut buf = [0u16; 4096];
+        let one = vec![7u16; 4096];
+        assert!(matches!(Section::pack(&one), Section::One(7)));
+        let few: Vec<u16> = (0..4096).map(|i| [0u16, 9, 4000, 65535][(i / 5) % 4]).collect();
+        let s = Section::pack(&few);
+        assert!(matches!(s, Section::Small { .. }));
+        assert_eq!(s.unpack(&mut buf), few.as_slice());
+        assert!((0..4096).all(|i| s.get(i) == few[i]));
+        let many: Vec<u16> = (0..4096).map(|i| (i % 300) as u16 + 1).collect();
+        let w = Section::pack(&many);
+        assert!(matches!(w, Section::Wide(_)));
+        assert_eq!(w.unpack(&mut buf), many.as_slice());
+        let mut set = Section::One(0);
+        set.set(300, 12);
+        assert_eq!((set.get(300), set.get(301), set.get(0)), (12, 0, 0));
+        let mut small = Section::pack(&few);
+        small.set(5, 123);
+        assert_eq!((small.get(5), small.get(6)), (123, few[6]));
+    }
+
     /// A chunk with every section of one block (or air) from section `lo` for `n` sections.
     fn chunk(lo: i32, n: usize, fill: impl Fn(usize, i32, usize) -> u16) -> Blocks {
         let sections = (0..n)
             .map(|s| {
-                let mut b = vec![0u16; 4096].into_boxed_slice();
+                let mut b = vec![0u16; 4096];
                 for y in 0..16 {
                     for z in 0..16 {
                         for x in 0..16 {
@@ -4087,7 +4224,7 @@ mod tests {
                         }
                     }
                 }
-                Some(b)
+                Some(Section::pack(&b))
             })
             .collect();
         Blocks { min_section: lo, sections, extras: HashMap::new(), entities: Vec::new(), barriers: Vec::new(), seen: Default::default() }
@@ -4146,7 +4283,8 @@ mod tests {
                 for cz in -1..3 {
                     let Some(b) = load(&s, cx, cz, None, &Default::default(), dim) else { continue };
                     for sec in b.sections.iter().flatten() {
-                        for id in sec.iter().filter(|i| **i != 0) {
+                        let mut buf = [0u16; 4096];
+                        for id in sec.unpack(&mut buf).iter().filter(|i| **i != 0) {
                             *names.entry(world::block_name(*id).unwrap_or_default()).or_default() += 1;
                         }
                     }
@@ -4166,8 +4304,10 @@ mod tests {
             let missing: Vec<&String> = java.0.keys().filter(|n| !got.0.contains_key(*n)).collect();
             let unknown: Vec<&String> = got.0.keys().filter(|n| !java.0.contains_key(*n)).collect();
             println!("{label}: {} block kinds ({} in Java); not found {missing:?}; not in Java {unknown:?}", got.0.len(), java.0.len());
-            println!("{label}: block entities {:?}\n  Java {:?}", got.1, java.1);
-            println!("{label}: entities {:?}\n  Java {:?}", got.2, java.2);
+            println!("{label}: block entities {:?}
+  Java {:?}", got.1, java.1);
+            println!("{label}: entities {:?}
+  Java {:?}", got.2, java.2);
             assert!(got.0.contains_key("dead_bush"), "{label}: dead bushes by their Java name");
             assert!(!got.0.keys().any(|n| n == "deadbush" || n == "frame" || n == "glow_frame"), "{label}: no Bedrock names left");
             // The console save holds only what the console editions had (no pots, copper,

@@ -288,15 +288,9 @@ pub(crate) struct Atlas {
 
 impl Atlas {
     pub(crate) fn new() -> Self {
-        // Slot 0 is plain white, for faces drawn in a color alone.
-        let mut pixels = vec![0u8; SIZE * SIZE * 4];
-        for y in 0..CELL {
-            for x in 0..CELL {
-                let o = (y * SIZE + x) * 4;
-                pixels[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
-            }
-        }
-        Atlas { solid_leaves: true, pixels, tex: None, slots: Vec::new(), by_file: HashMap::new(), anims: Vec::new(), next: 1, dirty: true, ent_x: 0, ent_y: SIZE / 2, ent_row: 0, regions: Vec::new(), gpu_full: true }
+        // (The 16 MB of pixels are made when the first picture is put in: the street view's atlas is made with every
+        // map view and most never use it.)
+        Atlas { solid_leaves: true, pixels: Vec::new(), tex: None, slots: Vec::new(), by_file: HashMap::new(), anims: Vec::new(), next: 1, dirty: true, ent_x: 0, ent_y: SIZE / 2, ent_row: 0, regions: Vec::new(), gpu_full: true }
     }
 
     pub(crate) fn white() -> Rect {
@@ -304,10 +298,25 @@ impl Atlas {
         Rect::from_center_size(pos2(c, c), egui::vec2(0.5 / SIZE as f32, 0.5 / SIZE as f32))
     }
 
+    /// Makes the pixels, if they are not yet: slot 0 is plain white, for faces drawn in a color alone.
+    fn ensure_pixels(&mut self) {
+        if !self.pixels.is_empty() {
+            return;
+        }
+        self.pixels = vec![0u8; SIZE * SIZE * 4];
+        for y in 0..CELL {
+            for x in 0..CELL {
+                let o = (y * SIZE + x) * 4;
+                self.pixels[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+    }
+
     /// Puts a picture file of the pack in the texture (once), returning where it went and the
     /// average color of its opaque pixels. An animated picture (a tall strip of square frames)
     /// keeps all its frames, shown in turn by [`Atlas::animate`].
     fn place(&mut self, file: &str, axis_x: bool) -> Option<(Rect, [f32; 3])> {
+        self.ensure_pixels();
         let key = format!("{file}{}", if axis_x { "#x" } else { "" });
         if let Some(found) = self.by_file.get(&key) {
             return *found;
@@ -319,6 +328,7 @@ impl Atlas {
 
     /// An entity picture (any size) packed into the bottom half at its own size, in rows.
     fn load_entity(&mut self, img: &image::RgbaImage) -> Option<(Rect, [f32; 3])> {
+        self.ensure_pixels();
         let (w, h) = (img.width() as usize, img.height() as usize);
         // Kept on a 16-pixel grid, so the smaller copies (mip levels) mix no two pictures much.
         let (gw, gh) = (w.div_ceil(CELL) * CELL, h.div_ceil(CELL) * CELL);
@@ -352,6 +362,7 @@ impl Atlas {
     }
 
     fn load(&mut self, file: &str, axis_x: bool) -> Option<(Rect, [f32; 3])> {
+        self.ensure_pixels();
         let path = crate::icons::pack_texture(file)?;
         let img = image::open(&path).ok()?.to_rgba8();
         // Pictures not made for a block's 16 x 16 (entities, paintings) keep their own size.
@@ -443,6 +454,7 @@ impl Atlas {
     /// (`grass_block_side_overlay`) laid over it in the biome's grass color `tint`, so the side
     /// matches the top in every biome. Once per color.
     fn grass_side(&mut self, tint: [f32; 3]) -> Option<Rect> {
+        self.ensure_pixels();
         let key = format!("grass_side@{:.0},{:.0},{:.0}", tint[0], tint[1], tint[2]);
         if let Some(found) = self.by_file.get(&key) {
             return found.map(|(r, _)| r);
@@ -506,6 +518,7 @@ impl Atlas {
     /// changed: the whole 2048 x 2048 picture each time a block's picture came in made loading
     /// chunks crawl.)
     pub(crate) fn take_uploads(&mut self) -> Vec<(usize, usize, usize, usize, Vec<u8>)> {
+        self.ensure_pixels();
         if self.gpu_full {
             self.gpu_full = false;
             self.regions.clear();
@@ -661,6 +674,7 @@ impl Atlas {
 
     fn texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
         if self.dirty || self.tex.is_none() {
+            self.ensure_pixels();
             let img = egui::ColorImage::from_rgba_unmultiplied([SIZE, SIZE], &self.pixels);
             match &mut self.tex {
                 Some(t) => t.set(img, egui::TextureOptions::NEAREST),

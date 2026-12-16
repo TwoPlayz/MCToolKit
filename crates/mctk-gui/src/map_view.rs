@@ -989,6 +989,10 @@ impl MapView {
     /// a line to use as MCTK_DEV_MAP to come back to this view, and the eye's and target's blocks.
     #[cfg(debug_assertions)]
     fn dev_save_camera(&self, cam: &Camera, look_y: f32) {
+        // (Not while a preset places the camera: a test run would overwrite the view the user saved.)
+        if std::env::var_os("MCTK_DEV_MAP").is_some() {
+            return;
+        }
         thread_local! {
             static LAST: std::cell::RefCell<(Option<Instant>, String)> = const { std::cell::RefCell::new((None, String::new())) };
         }
