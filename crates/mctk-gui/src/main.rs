@@ -719,6 +719,10 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(debug_assertions)]
+        let _timer = gpu_world::UpdateTimer::start();
+        #[cfg(debug_assertions)]
+        gpu_world::STATS.cpu_us.store((frame.info().cpu_usage.unwrap_or(0.0) * 1e6) as u32, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(debug_assertions)]
         if let Some(shot) = &mut self.shot {
             shot.tick(ctx);
         }
@@ -779,7 +783,10 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             self.confirm_quit = true;
         }
-        self.serve_ai(ctx);
+        {
+            lap!("serve_ai");
+            self.serve_ai(ctx);
+        }
         // Minimized: nothing to draw (and the window's place and size then are Windows' own,
         // far off screen and of no size, not to be remembered).
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
@@ -848,13 +855,20 @@ impl eframe::App for App {
         if self.editor.quit_answer.take() == Some(true) {
             self.quit_after_saving(ctx);
         }
-        self.collect_log(ctx);
-        self.toasts.show(ctx);
+        {
+            lap!("log+toasts");
+            self.collect_log(ctx);
+            self.toasts.show(ctx);
+        }
         egui::CentralPanel::default()
             // Windows draws the rounded outline (see `round_corners`).
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ctx, |ui| {
-                self.title_bar(ctx, ui);
+                lap!("central panel");
+                {
+                    lap!("title bar");
+                    self.title_bar(ctx, ui);
+                }
                 let full = ui.max_rect();
                 let mut body =
                     Rect::from_min_max(pos2(full.left(), full.top() + TITLE_BAR), full.max);
@@ -868,7 +882,10 @@ impl eframe::App for App {
                     return;
                 };
                 let mut side = ui.new_child(egui::UiBuilder::new().max_rect(body));
-                self.sidebar(&mut side);
+                {
+                    lap!("sidebar");
+                    self.sidebar(&mut side);
+                }
                 body.min.x += SIDEBAR;
                 if self.settings.show_log {
                     let (log_rect, rest) = if self.settings.log_right {
@@ -907,6 +924,7 @@ impl eframe::App for App {
                 child.set_clip_rect(body);
                 match page {
                     Page::Editor => {
+                        lap!("editor page");
                         if let editor::EditorRequest::PickWorld(e) =
                             self.editor.ui(&mut child, &mut self.settings)
                         {

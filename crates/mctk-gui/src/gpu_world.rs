@@ -2392,10 +2392,18 @@ impl World {
         let (tx, jobs) = channel::<Job>();
         let (done, rx) = channel::<Done>();
         let jobs = Arc::new(Mutex::new(jobs));
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(1, 12);
+        // Half the logical processors (the other threads of each core are the drawing's and the driver's), and
+        // below the drawing in priority: meshing a crowd of chunks must not slow the frames it is for.
+        let workers = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).clamp(1, 8);
         for _ in 0..workers {
             let (jobs, done, shared) = (jobs.clone(), done.clone(), shared.clone());
             std::thread::spawn(move || {
+                #[cfg(windows)]
+                // SAFETY: sets the priority of this thread only.
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
                 loop {
                     let job = match jobs.lock() {
                         Ok(j) => j.recv(),
@@ -2407,6 +2415,11 @@ impl World {
                         Job::Load(key) => {
                             let source = shared.source();
                             let blocks = source.as_ref().as_ref().ok().and_then(|s| shared.load(s, key));
+                            // The entities' summary the view asks for every frame is made here, off the
+                            // interface's thread (else the first frame to ask makes it, for every new chunk).
+                            if let Some(b) = &blocks {
+                                b.seen();
+                            }
                             profile(0, started);
                             Done::Loaded(key, blocks)
                         }
@@ -3666,6 +3679,67 @@ pub struct Stats {
     pub paint_us: std::sync::atomic::AtomicU32,
     /// Chunks and tiles sent to the GPU this frame.
     pub uploaded: std::sync::atomic::AtomicU32,
+    /// Microseconds the app's thread worked on the last frame (all of it: the windows, the world, the drawing).
+    pub cpu_us: std::sync::atomic::AtomicU32,
+    /// Indices of the low-detail land drawn (the solid ones, and the water's).
+    pub lod_indices: std::sync::atomic::AtomicU64,
+    /// Microseconds the app's own update (the windows and the world) took on the last frame.
+    pub update_us: std::sync::atomic::AtomicU32,
+}
+
+/// Developer builds: the worst time each labeled scope took since the log line was last written.
+#[cfg(debug_assertions)]
+pub static LAPS: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Times a scope under a label into [`LAPS`]; use `lap!`.
+#[cfg(debug_assertions)]
+pub struct Lap(&'static str, std::time::Instant);
+
+#[cfg(debug_assertions)]
+impl Lap {
+    pub fn new(label: &'static str) -> Self {
+        Lap(label, std::time::Instant::now())
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Lap {
+    fn drop(&mut self) {
+        let us = self.1.elapsed().as_micros() as u32;
+        if let Ok(mut l) = LAPS.lock() {
+            match l.iter_mut().find(|e| e.0 == self.0) {
+                Some(e) => e.1 = e.1.max(us),
+                None => l.push((self.0, us)),
+            }
+        }
+    }
+}
+
+/// Times the rest of the scope it is written in (developer builds; nothing in a release build).
+#[macro_export]
+macro_rules! lap {
+    ($label:expr) => {
+        #[cfg(debug_assertions)]
+        let _lap = $crate::gpu_world::Lap::new($label);
+    };
+}
+
+/// Times a scope into [`STATS`] `update_us` (developer builds).
+#[cfg(debug_assertions)]
+pub struct UpdateTimer(std::time::Instant);
+
+#[cfg(debug_assertions)]
+impl UpdateTimer {
+    pub fn start() -> Self {
+        UpdateTimer(std::time::Instant::now())
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for UpdateTimer {
+    fn drop(&mut self) {
+        STATS.update_us.store(self.0.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 pub static STATS: Stats = Stats {
@@ -3677,6 +3751,9 @@ pub static STATS: Stats = Stats {
     prepare_us: std::sync::atomic::AtomicU32::new(0),
     paint_us: std::sync::atomic::AtomicU32::new(0),
     uploaded: std::sync::atomic::AtomicU32::new(0),
+    cpu_us: std::sync::atomic::AtomicU32::new(0),
+    lod_indices: std::sync::atomic::AtomicU64::new(0),
+    update_us: std::sync::atomic::AtomicU32::new(0),
 };
 struct Paint {
     /// The world drawing (`World::id`), and where to tell it its chunks were dropped.
@@ -3886,6 +3963,7 @@ impl egui_wgpu::CallbackTrait for Paint {
     fn paint(&self, _info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, resources: &egui_wgpu::CallbackResources) {
         let began = std::time::Instant::now();
         let Some(res) = resources.get::<Res>() else { return };
+        let mut lod_indices = 0u64;
         pass.set_bind_group(0, &res.bind, &[]);
         // A page's buffers are bound when the drawing moves to it, not for every chunk.
         let mut page = usize::MAX;
@@ -3908,6 +3986,7 @@ impl egui_wgpu::CallbackTrait for Paint {
         for ((tx, tz), g) in &res.lods {
             let (x0, z0) = (*tx as f32 * span, *tz as f32 * span);
             if g.solid > 0 && in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]) {
+                lod_indices += u64::from(g.solid);
                 bind(pass, g.page);
                 pass.draw_indexed(g.ibase..g.ibase + g.solid, g.vbase as i32, 0..1);
             }
@@ -3917,6 +3996,7 @@ impl egui_wgpu::CallbackTrait for Paint {
         for ((tx, tz), g) in &res.lods {
             let (x0, z0) = (*tx as f32 * span, *tz as f32 * span);
             if g.water > 0 && in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]) {
+                lod_indices += u64::from(g.water);
                 bind(pass, g.page);
                 pass.draw_indexed(g.ibase + g.solid..g.ibase + g.solid + g.water, g.vbase as i32, 0..1);
             }
@@ -3949,6 +4029,7 @@ impl egui_wgpu::CallbackTrait for Paint {
             pass.set_pipeline(&res.line_invert);
             pass.draw(0..*n, 0..1);
         }
+        STATS.lod_indices.store(lod_indices, std::sync::atomic::Ordering::Relaxed);
         STATS.paint_us.store(began.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
     }
 }
