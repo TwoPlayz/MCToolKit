@@ -52,6 +52,9 @@ pub struct Baked {
     pub hi: [f32; 3],
     /// It fills its whole block (some element runs from corner to corner).
     pub full: bool,
+    /// Per side (the order of the cull faces: up, down, north, south, west, east), a face of its own
+    /// covers the whole side and lies on the block's edge.
+    pub sides: [bool; 6],
 }
 
 impl Baked {
@@ -447,21 +450,26 @@ fn make(block: &str, props: &str) -> Option<Baked> {
             }
         }
     }
-    // Whole: every side has a face covering it entirely, hidden by a whole neighbor.
-    let full = alts.iter().all(|(m, _)| {
-        (0..6).all(|s| m.quads.iter().any(|q| q.cull == Some(s) && q.on_side && {
-            let (mut a, mut b) = ([1.0f32; 3], [0.0f32; 3]);
-            for c in &q.pos {
-                for k in 0..3 {
-                    a[k] = a[k].min(c[k]);
-                    b[k] = b[k].max(c[k]);
+    // A side is covered when a face on the block's edge runs across all of it (for every alternative).
+    let mut sides = [false; 6];
+    for (s, side) in sides.iter_mut().enumerate() {
+        *side = alts.iter().all(|(m, _)| {
+            m.quads.iter().any(|q| q.cull == Some(s) && q.on_side && {
+                let (mut a, mut b) = ([1.0f32; 3], [0.0f32; 3]);
+                for c in &q.pos {
+                    for k in 0..3 {
+                        a[k] = a[k].min(c[k]);
+                        b[k] = b[k].max(c[k]);
+                    }
                 }
-            }
-            (0..3).filter(|k| *k != [1, 1, 2, 2, 0, 0][s]).all(|k| a[k] < 1e-4 && b[k] > 1.0 - 1e-4)
-        }))
-    });
+                (0..3).filter(|k| *k != [1, 1, 2, 2, 0, 0][s]).all(|k| a[k] < 1e-4 && b[k] > 1.0 - 1e-4)
+            })
+        });
+    }
+    // Whole: every side is covered.
+    let full = sides.iter().all(|s| *s);
     let total = alts.iter().map(|(_, w)| *w).sum();
-    Some(Baked { alts: alts.into_iter().map(|(m, w)| (Arc::new(m), w)).collect(), total, lo, hi, full })
+    Some(Baked { alts: alts.into_iter().map(|(m, w)| (Arc::new(m), w)).collect(), total, lo, hi, full, sides })
 }
 
 // ---------------------------------------------------------------------------------------------

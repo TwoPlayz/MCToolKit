@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.8.1"
+version = "1.8.2"
 edition = "2024"
 license = "LGPL-3.0-or-later"
 rust-version = "1.85"
@@ -22,7 +22,7 @@ mctk-world = { path = "crates/mctk-world" }
 mctk-registry = { path = "crates/mctk-registry" }
 mctk-replace = { path = "crates/mctk-replace" }
 zip = { version = "2.2.0", default-features = false, features = ["deflate"] }
-flate2 = "1.0.30"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 indexmap = "2.2.6"
 thiserror = "1.0.61"
 clap = { version = "4.5.4", features = ["derive"] }
@@ -37,7 +37,10 @@ lto = "thin"
 codegen-units = 4
 strip = "symbols"
 
-# Dev builds: the dependencies (image decoding, compression) optimised, so the app is usable
-# when run from cargo run.
+# Dev builds are for testing the real thing, so they are optimised too (the checks and the F3
+# readout stay on). Without this the world meshing and drawing ran unoptimised, at a few fps.
+[profile.dev]
+opt-level = 2
+
 [profile.dev.package."*"]
 opt-level = 2

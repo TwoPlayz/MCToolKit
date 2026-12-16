@@ -1553,6 +1553,7 @@ fn prune_panel(ui: &mut Ui, ws: &mut Workspace, prune: &mut crate::pruner::Prune
     }
 }
 pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut crate::pruner::PruneTools) {
+    crate::lap!("explorer show");
     // The sky follows the biome the camera is in.
     ws.update_sky_biome();
     let full = ui.max_rect();
@@ -1669,16 +1670,28 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     // (A drag that starts on a shape's dot is the dot's, not the map's.)
     let on_dot = ws.map.hide_hover && !ws.map.shows_blocks();
     let shown = ws.map.task != Task::Prune;
-    crate::grf_boxes::sync(&child, ws, shown);
+    {
+        crate::lap!("grf sync");
+        crate::grf_boxes::sync(&child, ws, shown);
+    }
     let frame = ws.map.show_map(&mut child, prune.map_pans() && !on_dot);
     if ws.map.task == Task::Prune && !frame.street && !ws.map.shows_blocks() && prune.has_shapes() {
         prune.overlay(&mut child, ws, &frame);
     } else {
         ws.map.hide_hover = false;
     }
-    view_menu(&child, ws, &frame.response, status);
-    ws.map.show_chrome(&mut child, &frame);
-    status_bar(ui, ws, foot);
+    {
+        crate::lap!("view menu");
+        view_menu(&child, ws, &frame.response, status);
+    }
+    {
+        crate::lap!("show chrome");
+        ws.map.show_chrome(&mut child, &frame);
+    }
+    {
+        crate::lap!("status bar");
+        status_bar(ui, ws, foot);
+    }
 }
 
 /// An armor stand pose's name as shown (`tools::STAND_POSES` keeps the English one).

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use crate::{Error, WriteOptions};
 
 /// Raw key and value bytes held before a run is written.
-const RUN_LIMIT: usize = 128 * 1024 * 1024;
+const RUN_LIMIT: usize = 48 * 1024 * 1024;
 
 type Entry = (Vec<u8>, Vec<u8>);
 

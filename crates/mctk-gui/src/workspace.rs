@@ -1755,8 +1755,16 @@ impl Workspace {
         if self.sky_key == Some(key) {
             return;
         }
+        let edited = self.sky_key.is_some_and(|(_, g)| g != generation);
         self.sky_key = Some(key);
-        self.map.sky_biome = self.biome_at(eye);
+        // Moving, the biome comes from the picture of the map (a look-up in a list): reading the
+        // chunk itself decodes it from the save, which stalled every frame that crossed into a new cell.
+        // Only after the world's own changes (a biome painted) is the chunk read.
+        if edited {
+            self.map.sky_biome = self.biome_at(eye);
+        } else if let Some(b) = self.map.image_biome(eye[0], eye[2]) {
+            self.map.sky_biome = Some(b);
+        }
     }
 
     /// The biome (a Java id) at a block as the world is now, with the explorer's unsaved changes (any edition).

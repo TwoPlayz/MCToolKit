@@ -66,31 +66,32 @@ impl Scan {
             };
             for rpos in dim.regions()? {
                 let region = mctk_anvil::Region::open(dim.region_dir().join(rpos.file_name()))?;
-                for (lx, lz) in region.chunks() {
-                    if !keep(number, rpos.x * 32 + lx as i32, rpos.z * 32 + lz as i32) {
-                        continue;
-                    }
-                    let Some(nbt) = region.read_chunk(lx, lz)? else {
-                        continue;
-                    };
-                    let chunk = mctk_java::Chunk::from_nbt_read_only(nbt)?;
-                    scan.chunks += 1;
-                    for section in &chunk.sections {
-                        match &section.blocks {
-                            Some(BlockStorage::Palette(c)) => {
-                                let mut uses = vec![0u64; c.palette.len()];
-                                for &i in &c.indices {
-                                    uses[i as usize] += 1;
+                let chunks: Vec<(usize, usize)> = region.chunks().filter(|&(lx, lz)| keep(number, rpos.x * 32 + lx as i32, rpos.z * 32 + lz as i32)).collect();
+                // On every core; added up in the chunks' order, so the result does not depend on which was quicker.
+                let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+                let per = chunks.len().div_ceil(threads).max(1);
+                let region = &region;
+                let parts = std::thread::scope(|s| {
+                    let workers: Vec<_> = chunks
+                        .chunks(per)
+                        .map(|batch| {
+                            s.spawn(move || {
+                                let mut part = Scan::default();
+                                for &(lx, lz) in batch {
+                                    part.add_chunk(region, lx, lz)?;
                                 }
-                                for (state, n) in c.palette.iter().zip(uses) {
-                                    if n > 0 {
-                                        *scan.blocks.entry(state.clone()).or_insert(0) += n;
-                                    }
-                                }
-                            }
-                            Some(BlockStorage::Legacy { .. }) => scan.legacy_chunks_skipped += 1,
-                            None => {}
-                        }
+                                Ok::<_, Error>(part)
+                            })
+                        })
+                        .collect();
+                    workers.into_iter().map(|w| w.join().expect("a scanning thread")).collect::<Vec<_>>()
+                });
+                for part in parts {
+                    let part = part?;
+                    scan.chunks += part.chunks;
+                    scan.legacy_chunks_skipped += part.legacy_chunks_skipped;
+                    for (state, n) in part.blocks {
+                        *scan.blocks.entry(state).or_insert(0) += n;
                     }
                 }
             }
@@ -98,50 +99,109 @@ impl Scan {
         Ok(scan)
     }
 
+    /// Adds one chunk of a Java region file.
+    fn add_chunk(&mut self, region: &mctk_anvil::Region, lx: usize, lz: usize) -> Result<(), Error> {
+        let Some(nbt) = region.read_chunk(lx, lz)? else { return Ok(()) };
+        let chunk = mctk_java::Chunk::from_nbt_read_only(nbt)?;
+        self.chunks += 1;
+        for section in &chunk.sections {
+            match &section.blocks {
+                Some(BlockStorage::Palette(c)) => {
+                    let mut uses = vec![0u64; c.palette.len()];
+                    for &i in &c.indices {
+                        uses[i as usize] += 1;
+                    }
+                    for (state, n) in c.palette.iter().zip(uses) {
+                        if n > 0 {
+                            match self.blocks.get_mut(state) {
+                                Some(total) => *total += n,
+                                None => {
+                                    self.blocks.insert(state.clone(), n);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(BlockStorage::Legacy { .. }) => self.legacy_chunks_skipped += 1,
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Scans every subchunk of a Bedrock world (folder or `.mcworld`). Block states keep Bedrock's
     /// names, and their values are typed text as in the Bedrock registry: `b:1`, `i:3`, `s:top`.
     pub fn bedrock_world(path: impl AsRef<std::path::Path>) -> Result<Scan, Error> {
-        use mctk_bedrock::{ChunkTag, Key, SubChunk};
+        use mctk_bedrock::{ChunkTag, Key};
         let world = mctk_bedrock::BedrockWorld::open(path).map_err(|e| Error::Bedrock(e.to_string()))?;
-        let mut scan = Scan::default();
         let mut columns = std::collections::HashSet::new();
+        let mut subchunks: Vec<&[u8]> = Vec::new();
         for (key, bytes) in &world.db.entries {
             let Key::Chunk(ck) = Key::decode(key) else { continue };
             if ck.tag != ChunkTag::SubChunkPrefix {
                 continue;
             }
             columns.insert((ck.dimension.id(), ck.x, ck.z));
-            let Ok(sub) = SubChunk::parse(bytes) else { continue };
-            let Some(storage) = sub.blocks() else {
-                scan.legacy_chunks_skipped += 1;
-                continue;
-            };
-            let mut uses = vec![0u64; storage.palette.len()];
-            for &i in &storage.indices {
-                uses[i as usize] += 1;
-            }
-            for (entry, n) in storage.palette.iter().zip(uses) {
-                if n == 0 {
-                    continue;
-                }
-                let Some(name) = entry.tag.get("name").and_then(mctk_nbt::Tag::as_str) else { continue };
-                let mut state = BlockState::new(name);
-                if let Some(mctk_nbt::Tag::Compound(states)) = entry.tag.get("states") {
-                    for (k, v) in states {
-                        let text = match v {
-                            mctk_nbt::Tag::Byte(b) => format!("b:{b}"),
-                            mctk_nbt::Tag::Int(i) => format!("i:{i}"),
-                            mctk_nbt::Tag::String(s) => format!("s:{s}"),
-                            other => format!("?:{other}"),
-                        };
-                        state.properties.insert(k.clone(), text);
-                    }
-                }
+            subchunks.push(bytes);
+        }
+        // Read on every core; added up in the database's order.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let per = subchunks.len().div_ceil(threads).max(1);
+        let parts = std::thread::scope(|s| {
+            let workers: Vec<_> = subchunks
+                .chunks(per)
+                .map(|batch| {
+                    s.spawn(move || {
+                        let mut part = Scan::default();
+                        for bytes in batch {
+                            part.add_subchunk(bytes);
+                        }
+                        part
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().expect("a scanning thread")).collect::<Vec<_>>()
+        });
+        let mut scan = Scan { chunks: columns.len() as u64, ..Scan::default() };
+        for part in parts {
+            scan.legacy_chunks_skipped += part.legacy_chunks_skipped;
+            for (state, n) in part.blocks {
                 *scan.blocks.entry(state).or_insert(0) += n;
             }
         }
-        scan.chunks = columns.len() as u64;
         Ok(scan)
+    }
+
+    /// Adds one Bedrock subchunk's blocks.
+    fn add_subchunk(&mut self, bytes: &[u8]) {
+        let Ok(sub) = mctk_bedrock::SubChunk::parse(bytes) else { return };
+        let Some(storage) = sub.blocks() else {
+            self.legacy_chunks_skipped += 1;
+            return;
+        };
+        let mut uses = vec![0u64; storage.palette.len()];
+        for &i in &storage.indices {
+            uses[i as usize] += 1;
+        }
+        for (entry, n) in storage.palette.iter().zip(uses) {
+            if n == 0 {
+                continue;
+            }
+            let Some(name) = entry.tag.get("name").and_then(mctk_nbt::Tag::as_str) else { continue };
+            let mut state = BlockState::new(name);
+            if let Some(mctk_nbt::Tag::Compound(states)) = entry.tag.get("states") {
+                for (k, v) in states {
+                    let text = match v {
+                        mctk_nbt::Tag::Byte(b) => format!("b:{b}"),
+                        mctk_nbt::Tag::Int(i) => format!("i:{i}"),
+                        mctk_nbt::Tag::String(s) => format!("s:{s}"),
+                        other => format!("?:{other}"),
+                    };
+                    state.properties.insert(k.clone(), text);
+                }
+            }
+            *self.blocks.entry(state).or_insert(0) += n;
+        }
     }
 
     /// Block states the `target` registry cannot represent exactly, most used first.

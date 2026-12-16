@@ -426,6 +426,28 @@ pub struct MapView {
     panning: bool,
     drag_vel: Vec2,
     momentum: Vec2,
+    /// Looking around with the pointer held in place: where it was when the look began, to put it back
+    /// there at the end (the movement itself is read raw, so the pointer cannot leave the view).
+    look_from: Option<egui::Pos2>,
+    /// The timing readout (F3 in the 3D view): on, the frame time as an average, and what the last world update took.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    perf_on: std::cell::Cell<bool>,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    perf_dt: std::cell::Cell<f32>,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    perf_update_ms: f32,
+    /// This frame's own times (not smoothed): the block update, the low-detail update.
+    #[cfg(debug_assertions)]
+    perf_raw: (f32, f32),
+    /// The worst frame since the last log line: its time, the app thread's, the world update's and the GPU send's.
+    #[cfg(debug_assertions)]
+    perf_worst: std::cell::Cell<[f32; 6]>,
+    #[cfg(debug_assertions)]
+    perf_long: std::cell::Cell<u32>,
+    /// Developer builds: `spin` and `fly` in a dev preset turn the free camera (radians a second) and fly it forward
+    /// (blocks a second) by themselves, to measure the frame rate of a camera on the move.
+    #[cfg(debug_assertions)]
+    dev_motion: (f32, f32),
 }
 
 /// Where the map was drawn this frame, for overlays and tools.
@@ -792,6 +814,18 @@ impl MapView {
             panning: false,
             drag_vel: Vec2::ZERO,
             momentum: Vec2::ZERO,
+            look_from: None,
+            perf_on: Default::default(),
+            perf_dt: Default::default(),
+            perf_update_ms: 0.0,
+            #[cfg(debug_assertions)]
+            perf_raw: (0.0, 0.0),
+            #[cfg(debug_assertions)]
+            perf_worst: std::cell::Cell::new([0.0; 6]),
+            #[cfg(debug_assertions)]
+            perf_long: std::cell::Cell::new(0),
+            #[cfg(debug_assertions)]
+            dev_motion: (0.0, 0.0),
         }
     }
 
@@ -819,6 +853,12 @@ impl MapView {
                 ("overview", Some(n)) => self.overview = n > 0.5,
                 ("distance", Some(n)) => self.render_distance = (n as i32).clamp(2, 64),
                 ("y", Some(n)) => self.look_y = Some(n),
+                #[cfg(debug_assertions)]
+                ("perf", Some(n)) => self.perf_on.set(n > 0.5),
+                #[cfg(debug_assertions)]
+                ("spin", Some(n)) => self.dev_motion.0 = n,
+                #[cfg(debug_assertions)]
+                ("fly", Some(n)) => self.dev_motion.1 = n,
                 _ => {}
             }
         }
@@ -945,7 +985,92 @@ impl MapView {
         }
     }
 
+    /// Developer builds: writes where the camera is to mctk-camera.txt in the temp folder (when it moved, at most twice a second):
+    /// a line to use as MCTK_DEV_MAP to come back to this view, and the eye's and target's blocks.
+    #[cfg(debug_assertions)]
+    fn dev_save_camera(&self, cam: &Camera, look_y: f32) {
+        // (Not while a preset places the camera: a test run would overwrite the view the user saved.)
+        if std::env::var_os("MCTK_DEV_MAP").is_some() {
+            return;
+        }
+        thread_local! {
+            static LAST: std::cell::RefCell<(Option<Instant>, String)> = const { std::cell::RefCell::new((None, String::new())) };
+        }
+        let pitch = self.pitch_hand.map_or(0.0, |p| p - self.base_pitch());
+        let preset = format!("x={:.2};z={:.2};tilt={:.2};yaw={:.3};dolly={:.3};noclip={};y={:.2};pitch={:.3};distance={}", self.center.x, self.center.y, self.tilt, self.yaw, self.dolly, u8::from(self.noclip), look_y, pitch, self.render_distance);
+        let (eye, at) = (cam.eye(), cam.target);
+        let text = format!("{preset}\neye {:.1} {:.1} {:.1}\ntarget {:.1} {:.1} {:.1}\n", eye[0], eye[1], eye[2], at[0], at[1], at[2]);
+        LAST.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.1 != text && l.0.is_none_or(|t| t.elapsed().as_millis() >= 500) {
+                if std::fs::write(std::env::temp_dir().join("mctk-camera.txt"), &text).is_ok() {
+                    *l = (Some(Instant::now()), text);
+                }
+            }
+        });
+    }
+
     /// How far the flat map and the Top-down view are turned (north-up where they may not turn).
+    /// Developer builds: the timing readout in the corner of the 3D view (F3): frames a second, where a frame's time
+    /// goes and what the drawing was handed. Once a second the same numbers are added to mctk-perf.log in the temp folder.
+    #[cfg(debug_assertions)]
+    fn perf_draw(&self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if ctx.input(|i| i.key_pressed(egui::Key::F3)) {
+            self.perf_on.set(!self.perf_on.get());
+        }
+        if !self.perf_on.get() {
+            return;
+        }
+        let dt = ctx.input(|i| i.unstable_dt);
+        let avg = if self.perf_dt.get() == 0.0 { dt } else { self.perf_dt.get() * 0.95 + dt * 0.05 };
+        self.perf_dt.set(avg);
+        let s = &crate::gpu_world::STATS;
+        {
+            let mut w = self.perf_worst.get();
+            if dt * 1000.0 > w[0] {
+                w = [dt * 1000.0, s.cpu_us.load(Relaxed) as f32 / 1000.0, self.perf_raw.0, s.prepare_us.load(Relaxed) as f32 / 1000.0, self.perf_raw.1, s.update_us.load(Relaxed) as f32 / 1000.0];
+            }
+            self.perf_worst.set(w);
+            if dt > 0.02 {
+                self.perf_long.set(self.perf_long.get() + 1);
+            }
+        }
+        let text = format!(
+            "{:.0} fps  ({:.1} ms a frame)\napp thread {:.1} ms, world update {:.2} ms\nGPU send {:.2} ms, {} new\ndraw recording {:.2} ms\nchunks {} / {} in view, low detail {}\n{} draws, {:.2} M triangles, low detail {:.2} M",
+            1.0 / avg.max(1e-4),
+            avg * 1000.0,
+            s.cpu_us.load(Relaxed) as f32 / 1000.0,
+            self.perf_update_ms,
+            s.prepare_us.load(Relaxed) as f32 / 1000.0,
+            s.uploaded.load(Relaxed),
+            s.paint_us.load(Relaxed) as f32 / 1000.0,
+            s.seen.load(Relaxed),
+            s.chunks.load(Relaxed),
+            s.lods.load(Relaxed),
+            s.draws.load(Relaxed),
+            s.indices.load(Relaxed) as f32 / 3.0e6,
+            s.lod_indices.load(Relaxed) as f32 / 3.0e6,
+        );
+        thread_local! {
+            static LAST_LOG: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+        }
+        if LAST_LOG.with(|l| l.get()).is_none_or(|t| t.elapsed().as_secs_f32() >= 4.0) {
+            LAST_LOG.with(|l| l.set(Some(Instant::now())));
+            let laps: String = crate::gpu_world::LAPS.lock().map(|mut l| l.drain(..).filter(|e| e.1 >= 1500 || e.2 / u64::from(e.3.max(1)) >= 150).map(|e| format!(" {} avg {:.2} / worst {:.0} ms", e.0, e.2 as f32 / e.3.max(1) as f32 / 1000.0, e.1 as f32 / 1000.0)).collect()).unwrap_or_default();
+            let w = self.perf_worst.replace([0.0; 6]);
+            let line = format!("{} | worst frame {:.1} ms (app thread {:.1} of which update {:.1}, block update {:.1}, low-detail update {:.1}, GPU send {:.1}), {} frames over 20 ms, slow parts:{}\n", text.replace('\n', " | "), w[0], w[1], w[5], w[2], w[4], w[3], self.perf_long.replace(0), laps);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("mctk-perf.log")) {
+                use std::io::Write;
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        let galley = painter.layout(text, theme::regular(13.0), Color32::WHITE, 400.0);
+        let at = rect.left_top() + vec2(10.0, 10.0);
+        painter.rect_filled(Rect::from_min_size(at - vec2(6.0, 4.0), galley.size() + vec2(12.0, 8.0)), 4.0, Color32::from_black_alpha(170));
+        painter.galley(at, galley, Color32::WHITE);
+        ctx.request_repaint();
+    }
     fn map_yaw(&self) -> f32 {
         if self.can_rotate { self.yaw } else { 0.0 }
     }
@@ -1038,7 +1163,7 @@ impl MapView {
         // Up quickly (so the camera never sinks into a hill it moves onto); down only once the
         // land has stayed lower a moment, and gently (crossing a gap a block or two wide, it
         // does not dip down and back up).
-        let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+        let dt = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
         let lower = self.look_y.is_some_and(|y| want < y - 0.05);
         self.drop_wait = if lower { self.drop_wait + dt } else { 0.0 };
         if lower && self.drop_wait < 0.5 {
@@ -1526,6 +1651,12 @@ impl MapView {
     }
 
     /// The block the 3D camera is in, if the view is in 3D.
+    /// The biome of the map's picture at a block column (None where it is not drawn yet).
+    pub fn image_biome(&self, x: i32, z: i32) -> Option<String> {
+        let (img, _) = self.image.as_ref()?;
+        crate::atlas::biome_at(img, x, z)
+    }
+
     pub fn eye_block(&self) -> Option<[i32; 3]> {
         let (eye, ..) = self.camera.as_ref()?.basis();
         Some([eye[0].floor() as i32, eye[1].floor() as i32, eye[2].floor() as i32])
@@ -1674,6 +1805,7 @@ impl MapView {
     /// Draws the map and handles pan/zoom. `primary_pans` is false while a drawing tool
     /// owns the left button (the right or middle button still pans).
     pub fn show_map(&mut self, ui: &mut Ui, primary_pans: bool) -> MapFrame {
+        crate::lap!("show_map");
         let ctx = ui.ctx().clone();
         if let Some(r) = self.job.as_ref().and_then(Job::take) {
             self.job = None;
@@ -1695,6 +1827,7 @@ impl MapView {
             }
         }
         if self.job.is_some() {
+            crate::lap!("stream");
             self.stream(&ctx);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -1748,7 +1881,7 @@ impl MapView {
         // is a cut: the 3D view stays drawn a moment going out, the picture over it fading in.
         {
             let target = if wants_3d { 1.0 } else { 0.0 };
-            let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+            let dt = ui.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
             if !can_3d || self.tilt > 0.0 {
                 self.fade_3d = target;
             } else if self.fade_3d != target {
@@ -1802,7 +1935,7 @@ impl MapView {
                 let want = if self.noclip { 0.0 } else { self.street.clear_lift(img, &cam) };
                 // Up out of blocks at once; down again eased, once the way has stayed clear a
                 // moment (so passing over a lone block or gap does not bob the camera).
-                let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+                let dt = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
                 let lower = want < self.lift - 0.02;
                 self.lift_wait = if lower { self.lift_wait + dt } else { 0.0 };
                 self.lift = if let Some(k) = self.home_step {
@@ -1831,14 +1964,27 @@ impl MapView {
                                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                             }
                         }
+                        let began = Instant::now();
                         w.update(&ctx, (cam.target[0], cam.target[2]), self.render_distance);
+                        #[cfg(debug_assertions)]
+                        let mid = began.elapsed().as_secs_f32() * 1000.0;
                         w.update_lod((cam.target[0], cam.target[2]), self.render_distance);
+                        #[cfg(debug_assertions)]
+                        {
+                            self.perf_raw = (mid, began.elapsed().as_secs_f32() * 1000.0 - mid);
+                        }
+                        self.perf_update_ms = self.perf_update_ms * 0.9 + began.elapsed().as_secs_f32() * 1000.0 * 0.1;
                         if crate::gpu_world::World::can_paint(&cam) {
                             clip.add(egui::Shape::Callback(w.paint(&cam, ctx.input(|i| i.time), self.full_bright, daylight)));
                         }
                         ctx.request_repaint_after(std::time::Duration::from_millis(50));
                     }
                     None => self.street.draw(&ctx, &clip, img, &cam),
+                }
+                #[cfg(debug_assertions)]
+                {
+                    self.dev_save_camera(&cam, look.unwrap_or(64.0));
+                    self.perf_draw(&ctx, &clip, rect);
                 }
             } else {
             let frame = MapFrame {
@@ -2001,18 +2147,32 @@ impl MapView {
             // Zoomed in far enough, the land in 3D seen straight down: cliffs and trees stand,
             // and at the height looked at it lines up with the flat map exactly.
             if let Some(y) = look {
+                crate::lap!("3d world");
                 let cam = self.above_camera(rect, y);
                 self.camera = Some(cam);
                 match self.gpu.as_mut() {
                     Some(w) => {
+                        let began = Instant::now();
                         w.update(&ctx, (cam.target[0], cam.target[2]), self.render_distance);
+                        #[cfg(debug_assertions)]
+                        let mid = began.elapsed().as_secs_f32() * 1000.0;
                         w.update_lod((cam.target[0], cam.target[2]), self.render_distance);
+                        #[cfg(debug_assertions)]
+                        {
+                            self.perf_raw = (mid, began.elapsed().as_secs_f32() * 1000.0 - mid);
+                        }
+                        self.perf_update_ms = self.perf_update_ms * 0.9 + began.elapsed().as_secs_f32() * 1000.0 * 0.1;
                         if crate::gpu_world::World::can_paint(&cam) {
                             clip.add(egui::Shape::Callback(w.paint(&cam, ctx.input(|i| i.time), self.full_bright, daylight)));
                         }
                         ctx.request_repaint_after(std::time::Duration::from_millis(50));
                     }
                     None => self.street.draw(&ctx, &clip, img, &cam),
+                }
+                #[cfg(debug_assertions)]
+                {
+                    self.dev_save_camera(&cam, y);
+                    self.perf_draw(&ctx, &clip, rect);
                 }
                 // Crossing into (or out of) the Top-down view, the flat picture fades over it.
                 if self.fade_3d < 1.0 {
@@ -2058,7 +2218,18 @@ impl MapView {
         let can_tilt = can_3d;
         // (While the map is drawn again, after the Slicer changed, the 3D camera keeps its place
         // and comes back as it was once there is a picture.)
-        let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+        let dt = ui.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
+        #[cfg(debug_assertions)]
+        if self.dev_motion != (0.0, 0.0) {
+            self.yaw += self.dev_motion.0 * dt;
+            if let Some(cam) = self.camera {
+                let (_, right) = cam.ground_axes();
+                // (Along the way it faces on the ground; `right` is across, so forward is its quarter turn.)
+                self.center.x += -right[1] * self.dev_motion.1 * dt;
+                self.center.y += right[0] * self.dev_motion.1 * dt;
+            }
+            ctx.request_repaint();
+        }
         // Scrolling is gathered and eased in over the next frames, so zooming glides. Zooming in
         // past the closest Top-down view tilts into 3D; in 3D it tilts toward the horizon, then
         // comes nearer, then zooms the lens (and scrolling out undoes these in turn).
@@ -2189,7 +2360,24 @@ impl MapView {
             && ((primary_pans && response.dragged_by(egui::PointerButton::Primary))
                 || response.dragged_by(egui::PointerButton::Middle)
                 || (!street_now && response.dragged_by(egui::PointerButton::Secondary)));
-        let delta = response.drag_delta();
+        let mut delta = response.drag_delta();
+        // Looking around, or dragging to move in 3D: the pointer's raw movement turns the camera and the pointer is held at the middle
+        // of the view, so a long drag never runs it out of the view (or the window). It goes back where it
+        // was when the look ends. (Without raw movement, the drag as egui reports it.)
+        let holds = turns || (pans && street_now);
+        if holds {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+            let raw: Vec2 = ctx.input(|i| i.events.iter().filter_map(|e| if let egui::Event::MouseMoved(d) = e { Some(*d) } else { None }).fold(Vec2::ZERO, |a, b| a + b));
+            if self.look_from.is_none() {
+                self.look_from = ctx.input(|i| i.pointer.latest_pos()).or(Some(rect.center()));
+            }
+            if raw != Vec2::ZERO {
+                delta = raw / ctx.pixels_per_point();
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(rect.center()));
+        } else if let Some(from) = self.look_from.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(from));
+        }
         if turns_flat {
             self.yaw = (self.yaw - delta.x * 0.006).rem_euclid(std::f32::consts::TAU);
         }
@@ -2260,6 +2448,7 @@ impl MapView {
         self.pick_key = pick_key;
         // The block under the pointer in the 3D views, found along the pointer's ray.
         if pick_again {
+        crate::lap!("pick block");
         self.picked = match (self.camera, &self.image, response.hover_pos().filter(|p| rect.contains(*p))) {
             // The block under the pointer: among the real blocks on the GPU, else on the land.
             (Some(cam), Some((img, _)), Some(p)) => match self.gpu.as_mut() {
@@ -2278,6 +2467,7 @@ impl MapView {
         // (Not while a tool has the clicks, paint, cloud, paste, box, move: mobs are not for
         // selecting then; picking a rider is the one tool that needs them.)
         if pick_again {
+        crate::lap!("pick mob");
         self.hover_entity = match (self.camera, self.gpu.as_ref(), response.hover_pos().filter(|p| rect.contains(*p))) {
             (Some(cam), Some(w), Some(p)) if !tool_active && !turns => {
                 let before = self.picked.map_or(f32::INFINITY, |h| crate::gpu_world::hit_distance(&cam, p, &h));
@@ -3398,7 +3588,7 @@ impl MapView {
         };
         let dir = vec2(push(rect.left(), rect.right(), pointer.x), push(rect.top(), rect.bottom(), pointer.y));
         if dir != Vec2::ZERO {
-            let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+            let dt = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
             self.momentum = Vec2::ZERO;
             self.pan_by(dir * 600.0 * dt);
             ctx.request_repaint();
@@ -3530,13 +3720,19 @@ impl MapView {
 
     /// Rulers, selection, tooltip and the floating controls, drawn over any overlays.
     pub fn show_chrome(&mut self, ui: &mut Ui, frame: &MapFrame) {
-        self.sync_ghost();
+        {
+            crate::lap!("sync ghost");
+            self.sync_ghost();
+        }
         let outer = Rect::from_min_max(frame.rect.min - vec2(self.ruler, self.ruler), frame.rect.max);
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("(before chrome)");
         let p = ui.painter_at(outer);
         // On the GPU the lines in the world (block outline, chunk walls, the selection) are drawn
         // among the blocks, hidden behind them, instead of over everything.
         let to_gpu = self.gpu.is_some() && self.camera.is_some();
         if to_gpu {
+            crate::lap!("gather lines");
             crate::street_view::gather_lines();
         }
         let inside = p.with_clip_rect(frame.rect);
@@ -3552,6 +3748,8 @@ impl MapView {
         let square = |x0: f32, z0: f32, x1: f32, z1: f32| -> Vec<Pos2> {
             vec![frame.to_screen(vec2(x0, z0)), frame.to_screen(vec2(x1, z0)), frame.to_screen(vec2(x1, z1)), frame.to_screen(vec2(x0, z1))]
         };
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("c: setup");
         if self.chunk_grid {
             match (frame.street, view3d, &self.image) {
                 // In 3D: an upright line at each chunk corner, rising from the land.
@@ -3574,6 +3772,8 @@ impl MapView {
                 _ => {}
             }
         }
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("c: chunk grid");
         if self.selectable {
             if let (false, Some(cam), Some((img, _))) = (self.rules_on, view3d, &self.image) {
                 let stroke = Stroke::new(2.0_f32, green);
@@ -3583,6 +3783,8 @@ impl MapView {
                     self.street.chunk_walls(&inside, img, &cam, cx, cz, stroke, 16, up, top_y, self.land_outline);
                 }
             }
+            #[cfg(debug_assertions)]
+            crate::gpu_world::mark("c: selected chunk walls");
             // Where the clipboard would be pasted: a cyan box.
             if let (Some(p), Some(clip)) = (&self.paste, &self.clipboard) {
                 if let Some(at) = p.at {
@@ -3604,6 +3806,8 @@ impl MapView {
             // of its model, as the game's glowing (seen through what is in front too).
             // Barriers near the camera, by their icon (as the game shows them while holding one),
             // each where nothing solid is in front of it.
+            #[cfg(debug_assertions)]
+            crate::gpu_world::mark("c: paste box");
             if let (Some(cam), Some(w)) = (view3d, self.gpu.as_mut()) {
                 w.show_barriers = self.show_barriers;
                 if self.show_barriers {
@@ -3663,6 +3867,8 @@ impl MapView {
                     }
                 }
             }
+            #[cfg(debug_assertions)]
+            crate::gpu_world::mark("c: barriers");
             if let Some(cam) = view3d {
                 let same =|a: &Option<std::sync::Arc<mctk_nbt::Tag>>, b: &Option<std::sync::Arc<mctk_nbt::Tag>>| matches!((a, b), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b));
                 if let Some(e) = self.hover_entity.as_ref().filter(|_| !self.over_controls && !same(&self.hover_entity, &self.sel_entity)) {
@@ -3677,14 +3883,24 @@ impl MapView {
                 self.draw_turn_handle(&inside, &cam, frame.response.hover_pos());
                 // Lingering potion clouds, as the game shows them: particles over where they are
                 // (the world's own, and the one about to be placed).
+                #[cfg(debug_assertions)]
+                crate::gpu_world::mark("c: outlines+handles");
                 let time = ui.input(|i| i.time);
-                let clouds = self.draw_clouds(&inside, &cam, frame.rect, time);
+                let clouds = {
+                    crate::lap!("clouds");
+                    self.draw_clouds(&inside, &cam, frame.rect, time)
+                };
                 // And the swirls round mobs with effects.
-                let swirls = self.draw_mob_effects(&inside, &cam, frame.rect, time);
+                let swirls = {
+                    crate::lap!("mob effects");
+                    self.draw_mob_effects(&inside, &cam, frame.rect, time)
+                };
                 if clouds || swirls {
                     ui.ctx().request_repaint();
                 }
             }
+            #[cfg(debug_assertions)]
+            crate::gpu_world::mark("c: clouds+effects");
             // The brush: the block it would paint around, and how far it reaches (magenta).
             if let (Some(b), Some(at)) = (&self.brush, self.brush_at) {
                 let r = b.radius as f32;
@@ -3709,7 +3925,10 @@ impl MapView {
                     None => {}
                 }
             }
-            self.draw_rule_boxes(&inside, frame, view3d, ui);
+            {
+                crate::lap!("rule boxes");
+                self.draw_rule_boxes(&inside, frame, view3d, ui);
+            }
             // Handles on the selection box's faces, to drag them (in Box Select, once both
             // corners are set): every face in 3D, the four sides on the flat map.
             self.handles.clear();
@@ -3761,6 +3980,8 @@ impl MapView {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("c: brush+rules+handles+box");
         if self.selectable && !self.rules_on && view3d.is_none() && !frame.street {
             for &(cx, cz) in &self.selected {
                 let (x0, z0) = (cx as f32 * 16.0, cz as f32 * 16.0);
@@ -3887,8 +4108,11 @@ impl MapView {
             }
             i += 1;
         }
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("c: rulers");
         // Named mobs' names over their heads, as the game's name tags (near enough to read).
         if let (Some(cam), Some(w)) = (self.camera.filter(|_| frame.street && self.show_details), self.gpu.as_ref()) {
+            crate::lap!("names");
             let f = cam.focal();
             for (at, name) in w.named_entities() {
                 let Some((s, depth)) = cam.project(at) else { continue };
@@ -3902,6 +4126,8 @@ impl MapView {
                 inside.galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
             }
         }
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("c: names");
         // What the container or mob under the pointer holds, in a card by the pointer.
         // (Over everything on the view, its folded-out panels too, so nothing covers it; and not
         // while the pointer is on those, or a menu is open.)
@@ -3914,6 +4140,8 @@ impl MapView {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("c: contents card");
         if let Some(h) = frame.hover.filter(|_| !self.over_controls && !self.hide_hover) {
             // In the 3D views, the block the pointer is on (side or top), outlined as the game
             // does; its coordinates are the ones shown.
@@ -5060,17 +5288,25 @@ struct CloudDraw {
 /// The pack's pictures of the potion effect's particle (`particle/effect_0` biggest to
 /// `effect_7` smallest), loaded once and kept while the pack stays the same (none: `None`s).
 fn effect_frames(ctx: &egui::Context) -> std::sync::Arc<Vec<Option<egui::TextureHandle>>> {
-    type Kept = (Option<std::path::PathBuf>, std::sync::Arc<Vec<Option<egui::TextureHandle>>>);
+    type Kept = (Option<std::path::PathBuf>, std::sync::Arc<Vec<Option<egui::TextureHandle>>>, Instant);
     static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
-    let first = icons::pack_texture("particle/effect_0.png");
     let mut kept = KEPT.lock().expect("effect particle pictures");
-    if let Some((path, frames)) = kept.as_ref() {
+    // (Whether the resource pack changed is looked at twice a second, not every frame: finding a file
+    // in it takes a lock and a look at the disk.)
+    if let Some((_, frames, at)) = kept.as_ref() {
+        if at.elapsed().as_millis() < 500 {
+            return frames.clone();
+        }
+    }
+    let first = icons::pack_texture("particle/effect_0.png");
+    if let Some((path, frames, at)) = kept.as_mut() {
         if *path == first {
+            *at = Instant::now();
             return frames.clone();
         }
     }
     let frames = std::sync::Arc::new((0..8).map(|i| icons::pack_texture(&format!("particle/effect_{i}.png")).and_then(|f| icons::file_texture(ctx, &f))).collect::<Vec<_>>());
-    *kept = Some((first, frames.clone()));
+    *kept = Some((first, frames.clone(), Instant::now()));
     frames
 }
 

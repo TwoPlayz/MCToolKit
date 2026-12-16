@@ -849,8 +849,16 @@ fn state_at(t: &LegacyTables, at: Cells, x: i32, y: i32, z: i32) -> BlockState {
                 PANES.contains(&n) || id == 139 && (n == 139 || FENCE_GATES.contains(&n)) || SOLID.contains(&n)
             };
             if st.properties.contains_key(face) {
-                st.properties.insert(face.into(), connects.to_string());
+                // A wall's sides are `low` or `none` (not true/false as a fence's are).
+                let value = if id == 139 { if connects { "low" } else { "none" }.to_string() } else { connects.to_string() };
+                st.properties.insert(face.into(), value);
             }
+        }
+        if id == 139 {
+            // The post is left out only where the wall runs straight.
+            let sides: Vec<bool> = ["north", "east", "south", "west"].iter().map(|f| prop(&st, f) == "low").collect();
+            let straight = matches!(sides.as_slice(), [true, false, true, false] | [false, true, false, true]);
+            st.properties.insert("up".into(), (!straight).to_string());
         }
     } else if id == 55 {
         // Which sides the dust runs to: onto a neighbouring source or wire, up a block, or down.
@@ -981,6 +989,13 @@ pub(crate) struct ConvertedChunk {
 
 /// Converts one console chunk. `dimension` is the console dimension number.
 pub(crate) fn chunk(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Registry, notes: &mut Notes) -> Result<ConvertedChunk, Error> {
+    chunk_with(c, dimension, dv, reg, notes, false)
+}
+
+/// As [`chunk`]; with `keep_water` a block in water that Java cannot waterlog (a lever, a gate, a torch) still
+/// carries `waterlogged=true`, for a viewer to draw the water around it (not for a world that is written: Java has
+/// no such property on it).
+pub(crate) fn chunk_with(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Registry, notes: &mut Notes, keep_water: bool) -> Result<ConvertedChunk, Error> {
     let t = LegacyTables::get();
     let level = c.to_nbt().tag.get("Level").and_then(Tag::as_compound).ok_or_else(|| Error::Invalid("chunk without Level".into()))?;
     let height = c.height;
@@ -1037,18 +1052,52 @@ pub(crate) fn chunk(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Registry, n
         Some(Tag::ByteArray(b)) if b.len() == 256 => b.iter().map(|&v| v as u8).collect(),
         _ => vec![1; 256],
     };
+    // The blocks a Version 12 chunk holds that the one-byte tree could not: ids above 255 (seagrass, kelp,
+    // corals...) and blocks in water.
+    let view: HashMap<usize, u16> = match level.get(mctk_console::V12_VIEW_KEY) {
+        Some(Tag::IntArray(p)) => p.chunks_exact(2).map(|p| (p[0] as usize, p[1] as u16)).collect(),
+        _ => HashMap::new(),
+    };
     let mut sections = Vec::new();
     for sy in 0..height / 16 {
         let mut palette: IndexMap<BlockState, u16> = IndexMap::new();
         let mut indices = Vec::with_capacity(4096);
+        // Where in the palette a block came out, by what it was made from: making a state (its name, its
+        // properties, their place in the palette) for every block of a chunk was most of the time a console world
+        // took to read. Only blocks whose state is their own are kept: not those shaped by their neighbors.
+        let mut made: HashMap<(u8, u8, u32, u8), u16> = HashMap::new();
+        let mut last: Option<((u8, u8, u32, u8), u16)> = None;
         for y in 0..16 {
             for z in 0..16 {
                 for x in 0..16 {
                     let (wx, wy, wz) = (x as i32, (sy * 16 + y) as i32, z as i32);
                     let (id, d) = at(wx, wy, wz);
-                    let mut st = if id == 0 { BlockState::air() } else { state_at(t, &at, wx, wy, wz) };
+                    let i = (wy as usize * 16 + z) * 16 + x;
+                    let extended = view.get(&mctk_console::console_block_index(x, sy * 16 + y, z)).copied();
+                    let key = (id, d, extended.map_or(u32::MAX, u32::from), if matches!(id, 18 | 161) { distances[i] } else { 0 });
+                    // (A skull's and a flower pot's look come from their block entity.)
+                    let own = !matches!(id, 140 | 144);
+                    if own {
+                        let known = match last {
+                            Some((k, p)) if k == key => Some(p),
+                            _ => made.get(&key).copied(),
+                        };
+                        if let Some(p) = known {
+                            last = Some((key, p));
+                            indices.push(p);
+                            continue;
+                        }
+                    }
+                    // Whether shaping the state looked at any block but this one.
+                    let looked = std::cell::Cell::new(false);
+                    let watched = |ax: i32, ay: i32, az: i32| {
+                        if (ax, ay, az) != (wx, wy, wz) {
+                            looked.set(true);
+                        }
+                        at(ax, ay, az)
+                    };
+                    let mut st = if id == 0 { BlockState::air() } else { state_at(t, &watched, wx, wy, wz) };
                     if matches!(id, 18 | 161) && st.properties.contains_key("distance") {
-                        let i = (wy as usize * 16 + z) * 16 + x;
                         st.properties.insert("distance".into(), distances[i].to_string());
                     }
                     if id == 144 {
@@ -1068,10 +1117,26 @@ pub(crate) fn chunk(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Registry, n
                             }
                         }
                     }
-                    let _ = d;
+                    if let Some(value) = extended {
+                        let wet = value & mctk_console::V12_IN_WATER != 0;
+                        if (value & !mctk_console::V12_IN_WATER) >> 4 <= 255 && (value >> 4) != 257 {
+                            // an ordinary block that sits in water: the block, waterlogged
+                            // (A double slab fills its block: there is no room for the water.)
+                            let double = st.properties.get("type").is_some_and(|t| t == "double");
+                            if wet && id != 0 && !double && (keep_water || reg.blocks.get(&st.name).is_some_and(|b| b.properties.contains_key("waterlogged"))) {
+                                st.properties.insert("waterlogged".into(), "true".into());
+                            }
+                        } else if let Some(s) = crate::console_out::state_from_extended(value, reg) {
+                            st = s;
+                        }
+                    }
                     let st = crate::java_java::finalize_state(reg, PaletteStyle::IdString, st);
                     let next = palette.len() as u16;
-                    indices.push(*palette.entry(st).or_insert(next));
+                    let p = *palette.entry(st).or_insert(next);
+                    indices.push(p);
+                    if own && !looked.get() {
+                        made.insert(key, p);
+                    }
                 }
             }
         }

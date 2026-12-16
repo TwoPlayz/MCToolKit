@@ -58,6 +58,8 @@ enum Footprint {
 struct Scanned {
     plan: Plan,
     registry: Registry,
+    /// The Java world the scan made of a Bedrock source, for the conversion to use again.
+    staged: Option<Arc<route::Staged>>,
 }
 
 /// Whether the banner under the stepper (the "early and untested" notice, or another message to
@@ -447,6 +449,7 @@ impl ConverterPage {
         let target = out.clone();
         let java_version = self.java_version_name();
         let replacements =self.scanned.as_ref().map(|s| s.plan.to_map()).unwrap_or_default();
+        let staged = self.scanned.as_ref().and_then(|s| s.staged.clone());
         // The user's saves of the console converted to, for the account a player file is named after.
         let accounts = match out_ed {
             UiEdition::Xbox360 => &settings.xbox_worlds,
@@ -456,7 +459,7 @@ impl ConverterPage {
         };
         let accounts = Some(PathBuf::from(accounts)).filter(|p| p.is_dir());
         self.job = Some(Job::spawn_notifying(t!("converter.converting"), ctx, move || {
-            route_job(ed, out_ed, &src, &target, java_version, &replacements, &options, accounts.as_deref(), &p)
+            route_job(ed, out_ed, &src, &target, java_version, &replacements, &options, accounts.as_deref(), staged.as_deref(), &p)
         }));
         self.converted_for = Some(self.choice_key());
         self.progress = Some(progress);
@@ -748,7 +751,12 @@ impl ConverterPage {
         // dimensions chosen), so only those chunks are scanned: what lies beyond is left out.
         let options = self.options();
         let console = matches!(mode, 3 | 5);
-        let area = if console { format!("{:?}{:?}", options.offset, self.dims) } else { String::new() };
+        // A Bedrock world that goes through Java is scanned as these options convert it.
+        let area = match mode {
+            4 | 5 => format!("{options:?}"),
+            _ if console => format!("{:?}{:?}", options.offset, self.dims),
+            _ => String::new(),
+        };
         let key = (src.clone(), self.java_version + 1000 * BEDROCK_INDEX.load(std::sync::atomic::Ordering::Relaxed), mode, area);
         if self.scan_for.as_ref() == Some(&key) {
             return;
@@ -760,7 +768,7 @@ impl ConverterPage {
         let version = self.java_version_name();
         self.scan_job = Some(Job::spawn(t!("converter.scanning"), ctx, move || {
             let found = route::replace_plan(kind(from), kind(to), &src, version, Self::bedrock_version(), &options)?;
-            found.map(|(plan, registry)| Scanned { plan, registry }).ok_or_else(|| t!("converter.nothing_to_replace_in_a_console_save").into())
+            found.map(|(plan, registry, staged)| Scanned { plan, registry, staged: staged.map(Arc::new) }).ok_or_else(|| t!("converter.nothing_to_replace_in_a_console_save").into())
         }));
     }
 
@@ -837,8 +845,21 @@ impl ConverterPage {
                         let extra = (card.x - 680.0).max(0.0);
                         let mut scroll = self.replace_scroll;
                         let mut open: Option<usize> = None;
+                        // Only the rows in view are made (each has two pictures to look up and lay out: with hundreds of kinds of blocks,
+                        // making them all at once froze the window when the scan finished). Rows are about the same height; it is measured.
+                        let (seen_at, n_groups) = (scroll, plan.groups.len());
+                        let row_h_id = egui::Id::new("replace-row-height");
+                        let row_h: f32 = ui.ctx().data(|d| d.get_temp(row_h_id)).unwrap_or(36.0);
+                        let first = ((seen_at / row_h) as usize).saturating_sub(2).min(n_groups);
+                        let last = (((seen_at + list_h) / row_h).ceil() as usize + 2).min(n_groups);
                         widgets::scroll_list(ui, "replace-list", list_h, &mut scroll, |ui| {
-                            for i in 0..plan.groups.len() {
+                            let gap = ui.spacing().item_spacing.y;
+                            if first > 0 {
+                                ui.add_space((first as f32 * row_h - gap).max(0.0));
+                            }
+                            let mut tops: Vec<f32> = Vec::new();
+                            for i in first..last {
+                                tops.push(ui.cursor().top());
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     let g = &plan.groups[i];
@@ -872,6 +893,15 @@ impl ConverterPage {
                                         open = Some(i);
                                     }
                                 });
+                            }
+                            if tops.len() >= 2 {
+                                let measured = (tops[tops.len() - 1] - tops[0]) / (tops.len() - 1) as f32;
+                                if measured > 8.0 {
+                                    ui.ctx().data_mut(|d| d.insert_temp(row_h_id, measured));
+                                }
+                            }
+                            if last < n_groups {
+                                ui.add_space(((n_groups - last) as f32 * row_h - gap).max(0.0));
                             }
                         });
                         self.replace_scroll = scroll;
@@ -943,7 +973,7 @@ impl ConverterPage {
     /// with its picture. Apply writes the choice; Cancel or the cross leaves it as it was.
     fn replace_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.replace_dialog.take() else { return };
-        let Some(Scanned { plan, registry }) = self.scanned.as_mut() else { return };
+        let Some(Scanned { plan, registry, .. }) = self.scanned.as_mut() else { return };
         if d.group >= plan.groups.len() {
             return;
         }
@@ -1883,9 +1913,10 @@ fn route_job(
     replacements: &ReplacementMap,
     options: &ConvertOptions,
     accounts: Option<&std::path::Path>,
+    staged: Option<&route::Staged>,
     p: &Progress,
 ) -> Result<String, String> {
-    route::route(kind(ed), kind(out_ed), src, target, java_version, ConverterPage::bedrock_version(), replacements, options, accounts, p)
+    route::route(kind(ed), kind(out_ed), src, target, java_version, ConverterPage::bedrock_version(), replacements, options, accounts, staged, p)
 }
 /// The choice dialog of the REPLACE step (see `ConverterPage::replace_dialog_ui`).
 struct ReplaceDialog {
@@ -2027,6 +2058,7 @@ mod tests {
                 &ReplacementMap::default(),
                 &ConvertOptions::default(),
                 None,
+                None,
                 &Progress::default(),
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2153,6 +2185,7 @@ mod tests {
                 "26.3",
                 &page.scanned.as_ref().unwrap().plan.to_map(),
                 &ConvertOptions::default(),
+                None,
                 None,
                 &Progress::default(),
             )

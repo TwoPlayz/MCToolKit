@@ -1022,27 +1022,30 @@ pub fn render_map_with(
             })
         }
         Edition::Console => {
-            let save = ConsoleSave::open(path).map_err(|e| e.to_string())?;
+            let mut save = ConsoleSave::open(path).map_err(|e| e.to_string())?;
             let _ = progress.console_time.set(crate::gpu_world::console_time(&save));
             let want = match dimension {
                 "minecraft:the_nether" => -1,
                 "minecraft:the_end" => 1,
                 _ => 0,
             };
-            let entries: Vec<_> = save
+            let found: Vec<(i32, i32, String)> = save
                 .archive
                 .regions()
                 .into_iter()
                 .filter(|(dim, _, _, e)| *dim == want && !e.data.is_empty())
+                .map(|(_, rx, rz, e)| (rx, rz, e.name.clone()))
                 .collect();
-            // Regions are unpacked in parallel, then their chunks drawn in parallel.
-            let parsed: Vec<(i32, i32, ConsoleRegion)> = par_map(&entries, |(_, rx, rz, e)| {
-                ConsoleRegion::parse(e.data.clone())
-                    .ok()
-                    .map(|r| (*rx, *rz, r))
-                    .into_iter()
-                    .collect()
-            });
+            // Each region's data is moved out of the save (a copy of every region held a second set of the world in memory),
+            // then the chunks are drawn in parallel.
+            let mut parsed: Vec<(i32, i32, ConsoleRegion)> = Vec::new();
+            for (rx, rz, name) in found {
+                if let Some(e) = save.archive.entries.iter_mut().find(|e| e.name == name) {
+                    if let Ok(r) = ConsoleRegion::parse(std::mem::take(&mut e.data)) {
+                        parsed.push((rx, rz, r));
+                    }
+                }
+            }
             let mut all = Vec::new();
             for (rx, rz, region) in &parsed {
                 for (lx, lz) in region.chunks() {

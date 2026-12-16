@@ -106,6 +106,68 @@ pub fn world_name(path: &Path) -> String {
         .unwrap_or_else(|| "Converted World".into())
 }
 
+/// The Java world a Bedrock world goes through on its way to a Bedrock version or a console game, made once for
+/// the REPLACE scan and used again by [`route`]. Deleted when dropped.
+#[derive(Debug)]
+pub struct Staged {
+    dir: PathBuf,
+    src: PathBuf,
+    options: ConvertOptions,
+    /// The source as it was when this was made: its files, their bytes and the newest change.
+    print: (u64, u64, std::time::SystemTime),
+}
+
+impl Staged {
+    fn make(src: &Path, options: &ConvertOptions) -> Result<Staged, String> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        remove_old_stages();
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mctk-stage-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // (Taken before reading, so a change made meanwhile is seen.)
+        let staged = Staged { dir, src: src.into(), options: options.clone(), print: fingerprint(src) };
+        bedrock_to_java_job(src, &staged.dir, &ReplacementMap::default(), options, &Progress::default())?;
+        Ok(staged)
+    }
+
+    /// Whether this is what converting `src` with `options` would make now.
+    fn stands_for(&self, src: &Path, options: &ConvertOptions) -> bool {
+        self.src == src && self.options == *options && self.dir.join("level.dat").is_file() && self.print == fingerprint(src)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn fingerprint(path: &Path) -> (u64, u64, std::time::SystemTime) {
+    let mut print = (0u64, 0u64, std::time::UNIX_EPOCH);
+    let mut left = vec![path.to_path_buf()];
+    while let Some(at) = left.pop() {
+        let Ok(meta) = std::fs::metadata(&at) else { continue };
+        if meta.is_dir() {
+            left.extend(std::fs::read_dir(&at).into_iter().flatten().flatten().map(|e| e.path()));
+        } else {
+            print.0 += 1;
+            print.1 += meta.len();
+            print.2 = print.2.max(meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+        }
+    }
+    print
+}
+
+/// Stages a run that was killed left behind.
+fn remove_old_stages() {
+    for entry in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > 24 * 60 * 60));
+        if old && entry.file_name().to_string_lossy().starts_with("mctk-stage-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Converts `src` to `out_ed`, going through a temporary Java world (in the newest version, next to
 /// the output) wherever no converter goes straight there: a console save or a Bedrock world to an
 /// older Java version, a console save to Bedrock, a Bedrock world to a Bedrock world. The user
@@ -121,9 +183,12 @@ pub fn route(
     replacements: &ReplacementMap,
     options: &ConvertOptions,
     accounts: Option<&Path>,
+    staged: Option<&Staged>,
     p: &Progress,
 ) -> Result<String, String> {
     let newest = mctk_registry::builtin::java_versions()[0];
+    // The Java world the REPLACE scan already made of a Bedrock source, if it is still what would be made.
+    let staged = staged.filter(|s| ed == Edition::Bedrock && matches!(out_ed, Edition::Bedrock | Edition::Xbox360 | Edition::Ps3 | Edition::WiiU) && s.stands_for(src, options));
     let none = ReplacementMap::default();
     // What the first leg's output is passed on with: the offset was applied there already.
     let pass = ConvertOptions { offset: (0, 0), ..options.clone() };
@@ -155,7 +220,9 @@ pub fn route(
                     options.clone()
                 }
                 Edition::Bedrock => {
-                    bedrock_to_java_job(src, &stage, &none, options, p)?;
+                    if staged.is_none() {
+                        bedrock_to_java_job(src, &stage, &none, options, p)?;
+                    }
                     pass.clone()
                 }
                 _ => {
@@ -173,12 +240,13 @@ pub fn route(
                 Edition::WiiU => format!("{}.wii", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into())),
                 _ => "GAMEDATA".to_string(),
             });
-            let report = java_to_console_job(&stage, &file, platform, choices, &last, p)?;
+            let java_world = staged.map_or(stage.as_path(), |s| s.dir.as_path());
+            let report = java_to_console_job(java_world, &file, platform, choices, &last, p)?;
             if out_ed == Edition::WiiU {
                 // The Wii U companion: the world's name and a 64x64 thumbnail (its own icon, if it has one),
                 // beside the save (`<name>.wii` gets `<name>.ext`).
                 let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into());
-                mctk_console::write_wiiu_ext(&file, &name, &world_thumbnail(&stage)).map_err(|e| e.to_string())?;
+                mctk_console::write_wiiu_ext(&file, &name, &world_thumbnail(java_world)).map_err(|e| e.to_string())?;
             }
             return Ok(report);
         }
@@ -192,8 +260,11 @@ pub fn route(
             }
             // The choices were made against the Java world in between (see `ensure_scan`).
             (Edition::Bedrock, Edition::Bedrock) => {
-                bedrock_to_java_job(src, &stage, &none, options, p)?;
-                java_to_bedrock_job(&stage, target, bedrock_version, replacements, &pass, p)
+                if staged.is_none() {
+                    bedrock_to_java_job(src, &stage, &none, options, p)?;
+                }
+                let java_world = staged.map_or(stage.as_path(), |s| s.dir.as_path());
+                java_to_bedrock_job(java_world, target, bedrock_version, replacements, &pass, p)
             }
             (_, Edition::Java | Edition::Bedrock) if console => {
                 let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
@@ -489,7 +560,7 @@ pub fn replace_plan(
     java_version: &str,
     bedrock_version: &str,
     options: &ConvertOptions,
-) -> Result<Option<(Plan, Registry)>, String> {
+) -> Result<Option<(Plan, Registry, Option<Staged>)>, String> {
     if from.is_console() {
         return Ok(None);
     }
@@ -520,15 +591,15 @@ pub fn replace_plan(
     // A Bedrock world being read is read as the newest version of the game.
     let newest_bedrock = || mctk_registry::builtin::bedrock(mctk_registry::builtin::bedrock_versions()[0]).ok_or("unknown Bedrock version");
     let java = || mctk_registry::builtin::java(version).ok_or("unknown output version");
-    // The Java world a Bedrock world goes through on its way to a Bedrock version or a console game: made here, only
-    // to be scanned.
-    let through_java = || -> Result<mctk_replace::Scan, String> {
-        let stage = std::env::temp_dir().join(format!("mctk-scan-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&stage);
-        let made = bedrock_to_java_job(src, &stage, &ReplacementMap::default(), &ConvertOptions::default(), &Progress::default());
-        let scan = made.and_then(|_| mctk_replace::Scan::java_world_where(&stage, keep).map_err(|e| e.to_string()));
-        let _ = std::fs::remove_dir_all(&stage);
-        scan
+    // The Java world a Bedrock world goes through on its way to a Bedrock version or a console game, made with the
+    // options the conversion will use, so it can use it again. The offset is applied in making it.
+    let mut staged = None;
+    let mut through_java = || -> Result<mctk_replace::Scan, String> {
+        let made = Staged::make(src, options)?;
+        let in_place = move |dim: i32, cx: i32, cz: i32| !console || crate::classic_keeps(dim, cx, cz, (0, 0));
+        let scan = mctk_replace::Scan::java_world_where(&made.dir, in_place).map_err(|e| e.to_string())?;
+        staged = Some(made);
+        Ok(scan)
     };
     // The registry is what the target can hold, in the source's ids: for Bedrock output the Java-side view of the
     // game, for Bedrock input the Bedrock-side view of Java.
@@ -549,7 +620,7 @@ pub fn replace_plan(
     } else {
         Plan::build(&scan, &registry, &renames)
     };
-    Ok(Some((plan, registry)))
+    Ok(Some((plan, registry, staged)))
 }
 
 /// Who a PlayStation 3 save belongs to and how it is written.

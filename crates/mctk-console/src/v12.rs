@@ -57,10 +57,16 @@ pub const IN_WATER_KEY: &str = "MctkInWater";
 /// is written as it is (with its liquid layer when it has bit 15 set).
 pub const EXTENDED_KEY: &str = "MctkExtended";
 
+/// Optional `Level` key [`ChunkV12::to_level_tree`] adds: an `IntArray` of (tree index, value) pairs for the
+/// blocks the one-byte tree cannot hold (ids above 255, and blocks in water, bit 15 set), with the value as
+/// the file has it. For the viewer; writing a tree back ignores it.
+pub const VIEW_KEY: &str = "MctkView";
+
 /// What a cell becomes in the one-byte-id `Level` tree: its own block if the id is 1..=255; a block in
 /// water keeps the block (the water cannot be kept as well: the tree has one layer); otherwise its
 /// liquid layer if that fits (an unmapped extended id is underwater, so this keeps the water); otherwise
-/// empty.
+/// water when the block is flagged as in water (seagrass, kelp and bubble columns are, and most of them
+/// have an empty liquid layer: without this they would be holes in the sea); otherwise empty.
 pub fn tree_value(block: u16, liquid: u16) -> u16 {
     let fits = |v: u16| v != 0 && v >> 4 <= 255;
     if block >> 4 == 257 {
@@ -73,6 +79,8 @@ pub fn tree_value(block: u16, liquid: u16) -> u16 {
         block & !IN_WATER
     } else if fits(liquid) {
         liquid
+    } else if block & IN_WATER != 0 {
+        0x80
     } else {
         0
     }
@@ -290,7 +298,26 @@ impl ChunkV12 {
             }
         }
         let signed = |v: Vec<u8>| Tag::ByteArray(v.into_iter().map(|b| b as i8).collect());
+        // What the tree cannot hold, for a reader that wants it (the viewer): (tree index, value) pairs of the
+        // blocks that have an id above 255 or sit in water. The writer ignores this key.
+        let mut view = Vec::new();
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 0..256 {
+                    let c = cell(x, y, z);
+                    let b = self.blocks[c];
+                    let base = b & !IN_WATER;
+                    if base != 0 && (base >> 4 > 255 || base >> 4 == 257 || b & IN_WATER != 0) {
+                        view.push(console_block_index(x, y, z) as i32);
+                        view.push(i32::from(b));
+                    }
+                }
+            }
+        }
         let mut level = Compound::new();
+        if !view.is_empty() {
+            level.insert(VIEW_KEY.into(), Tag::IntArray(view));
+        }
         level.insert("xPos".into(), Tag::Int(self.x));
         level.insert("zPos".into(), Tag::Int(self.z));
         level.insert("LastUpdate".into(), Tag::Long(self.last_update));
@@ -392,6 +419,35 @@ impl ChunkV12 {
     }
 }
 
+/// The bytes of a Version 12 chunk with its two light arrays replaced (see [`ChunkV12::set_light`]).
+pub(crate) fn relight(bytes: &[u8], sky: &[u8], block: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut r = Reader { b: bytes, at: 0 };
+    // Version, position, the two times and the section size; then where the sections start and their sizes.
+    r.take(28 + 2 * SECTIONS)?;
+    let sections: usize = r.take(SECTIONS)?.iter().map(|b| *b as usize * 256).sum();
+    r.take(sections)?;
+    let start = r.at;
+    let mut old = vec![0u8; LIGHT_BYTES];
+    read_light(&mut r, &mut old)?;
+    read_light(&mut r, &mut old)?;
+    let (mut sky_light, mut block_light) = (vec![0u8; LIGHT_BYTES], vec![0u8; LIGHT_BYTES]);
+    for x in 0..16 {
+        for z in 0..16 {
+            for y in 0..256 {
+                let (c, t) = (cell(x, y, z), console_block_index(x, y, z));
+                set_nibble(&mut sky_light, c, nibble(sky, t));
+                set_nibble(&mut block_light, c, nibble(block, t));
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..start]);
+    write_light(&sky_light, true, &mut out);
+    write_light(&block_light, false, &mut out);
+    out.extend_from_slice(&bytes[r.at..]);
+    Ok(out)
+}
+
 // --- sections ---------------------------------------------------------------------------------
 
 fn read_section(blob: &[u8], s: usize, blocks: &mut [u16], liquid: &mut [u16]) -> Result<(), Error> {
@@ -490,8 +546,8 @@ fn encode_section(s: usize, blocks: &[u16], liquid: &[u16]) -> Option<Vec<u8>> {
         for zc in 0..4 {
             for yc in 0..4 {
                 let ci = xc * 16 + zc * 4 + yc;
-                let vals: Vec<u16> = (0..64).map(|i| blocks[at(xc, zc, yc, i)]).collect();
-                let liq: Vec<u16> = (0..64).map(|i| liquid[at(xc, zc, yc, i)]).collect();
+                let vals: [u16; 64] = std::array::from_fn(|i| blocks[at(xc, zc, yc, i)]);
+                let liq: [u16; 64] = std::array::from_fn(|i| liquid[at(xc, zc, yc, i)]);
                 // The palette in order of first appearance: each block value, then (when there is liquid)
                 // the liquid value and the empty value.
                 let mut palette: Vec<u16> = Vec::new();
@@ -540,11 +596,8 @@ fn encode_section(s: usize, blocks: &[u16], liquid: &[u16]) -> Option<Vec<u8>> {
                     for v in &padded {
                         data.extend_from_slice(&v.to_le_bytes());
                     }
-                    let mut layers: Vec<&Vec<u16>> = vec![&vals];
-                    if has_liquid {
-                        layers.push(&liq);
-                    }
-                    for layer in layers {
+                    let layers: [&[u16]; 2] = [&vals, &liq];
+                    for layer in &layers[..1 + usize::from(has_liquid)] {
                         let mut words = [0u64; 4];
                         for (i, v) in layer.iter().enumerate() {
                             let idx = palette.iter().position(|p| p == v).expect("value is in its palette");
@@ -689,6 +742,17 @@ mod tests {
         assert_eq!(tree_value(0x8000, 0x80), 0x80);
         assert_eq!(tree_value(0x9020, 0x80), 0x80);
         assert_eq!(tree_value(0x10, 0), 0x10);
+    }
+
+    #[test]
+    fn aquatic_blocks_with_an_empty_liquid_layer_are_still_water() {
+        // Seagrass (0x90E0) and bubble columns (0x9101) in a PS3 save mostly have no liquid value: the
+        // in-water bit alone says there is water, so the tree must not leave a hole.
+        assert_eq!(tree_value(0x90e0, 0), 0x80);
+        assert_eq!(tree_value(0x9101, 0), 0x80);
+        assert_eq!(tree_value(0x9020, 0), 0x80);
+        // Coral blocks (259) are not in water and have no one-byte id: they stay empty.
+        assert_eq!(tree_value(0x1030, 0), 0);
     }
 
     #[test]

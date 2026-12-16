@@ -53,38 +53,63 @@ pub fn emitted(value: u16) -> u8 {
 const SIDE: usize = 48;
 const LAYER: usize = SIDE * SIDE;
 
-/// Spreads light from where it is to the blocks around, a step dimmer each block (more through
-/// water). With `lamps`, a block that glows takes light from around it even when it is solid.
-fn spread(light: &mut [u8], cells: &[u16], lamps: bool) {
+/// Spreads light from where it is to the blocks around, a step dimmer each block (`takes`: what each
+/// cell takes from the light coming into it, 15 or more being all of it).
+fn spread(light: &mut [u8], takes: &[u8]) {
     let h = light.len() / LAYER;
-    let mut queue: std::collections::VecDeque<u32> = (0..light.len()).filter(|&i| light[i] > 1).map(|i| i as u32).collect();
+    let mut queue = std::collections::VecDeque::<u32>::new();
+    // Only the lit cells that have a neighbor to brighten: most are open sky among open sky.
+    for y in 0..h {
+        for z in 0..SIDE {
+            for x in 0..SIDE {
+                let i = y * LAYER + z * SIDE + x;
+                let here = light[i];
+                if here <= 1 {
+                    continue;
+                }
+                let brightens = |at: usize| here.saturating_sub(takes[at]) > light[at];
+                if (x > 0 && brightens(i - 1))
+                    || (x + 1 < SIDE && brightens(i + 1))
+                    || (z > 0 && brightens(i - SIDE))
+                    || (z + 1 < SIDE && brightens(i + SIDE))
+                    || (y > 0 && brightens(i - LAYER))
+                    || (y + 1 < h && brightens(i + LAYER))
+                {
+                    queue.push_back(i as u32);
+                }
+            }
+        }
+    }
     while let Some(i) = queue.pop_front() {
         let i = i as usize;
         let here = light[i];
         let (x, z, y) = (i % SIDE, i / SIDE % SIDE, i / LAYER);
-        let near = [
-            (x > 0).then(|| i - 1),
-            (x + 1 < SIDE).then(|| i + 1),
-            (z > 0).then(|| i - SIDE),
-            (z + 1 < SIDE).then(|| i + SIDE),
-            (y > 0).then(|| i - LAYER),
-            (y + 1 < h).then(|| i + LAYER),
-        ];
-        for at in near.into_iter().flatten() {
-            let mut takes = opacity(cells[at]);
-            if lamps && takes >= 15 && emitted(cells[at]) > 0 {
-                takes = 1;
-            }
-            if takes >= 15 {
-                continue;
-            }
-            let v = here.saturating_sub(takes.max(1));
+        let mut reach = |at: usize| {
+            let v = here.saturating_sub(takes[at]);
             if v > light[at] {
                 light[at] = v;
                 if v > 1 {
                     queue.push_back(at as u32);
                 }
             }
+        };
+        if x > 0 {
+            reach(i - 1);
+        }
+        if x + 1 < SIDE {
+            reach(i + 1);
+        }
+        if z > 0 {
+            reach(i - SIDE);
+        }
+        if z + 1 < SIDE {
+            reach(i + SIDE);
+        }
+        if y > 0 {
+            reach(i - LAYER);
+        }
+        if y + 1 < h {
+            reach(i + LAYER);
         }
     }
 }
@@ -118,34 +143,56 @@ pub fn light_chunk(near: &[[Option<&[u16]>; 3]; 3], sky: bool) -> (Vec<u8>, Vec<
             }
         }
     }
+    // Looked up by block id: most cells are asked about.
+    let by_id: [u8; 2048] = std::array::from_fn(|id| opacity((id as u16) << 4));
+    let mut takes: Vec<u8> = ids
+        .iter()
+        .map(|&c| {
+            let t = by_id[id_of(c) as usize];
+            if c & WET != 0 { t.max(2) } else { t.max(1) }
+        })
+        .collect();
     let mut lamp: Vec<u8> = ids.iter().map(|&id| emitted(id)).collect();
-    spread(&mut lamp, &ids, true);
-    let mut day = vec![0u8; LAYER * h];
+    // A block that glows takes light from around it even when it is solid (for the block light only).
+    let mut glowing = Vec::new();
+    for (i, &v) in lamp.iter().enumerate() {
+        if v > 0 && takes[i] >= 15 {
+            glowing.push((i, takes[i]));
+            takes[i] = 1;
+        }
+    }
+    if lamp.iter().any(|&v| v > 1) {
+        spread(&mut lamp, &takes);
+    }
+    for (i, t) in glowing {
+        takes[i] = t;
+    }
+    // Above the highest block all is open sky: one layer of it is enough to work from.
+    let day_h = (top + 1).min(h);
+    let mut day = vec![0u8; LAYER * day_h];
     if sky {
         for column in 0..LAYER {
             let mut light = 15u8;
-            for y in (0..h).rev() {
+            for y in (0..day_h).rev() {
                 let at = y * LAYER + column;
-                let mut takes = opacity(ids[at]);
-                // Once dimmed, the sky's light loses a step each block on the way down too.
-                if takes == 0 && light != 15 {
-                    takes = 1;
-                }
-                light = light.saturating_sub(takes);
+                // Open air lets the sky through undimmed; once dimmed, the light loses a step each block on
+                // the way down too.
+                let open = opacity(ids[at]) == 0 && light == 15;
+                light = light.saturating_sub(if open { 0 } else { takes[at] });
                 if light == 0 {
                     break;
                 }
                 day[at] = light;
             }
         }
-        spread(&mut day, &ids, false);
+        spread(&mut day, &takes[..LAYER * day_h]);
     }
     let pack = |values: &[u8], above: u8| {
         let mut out = vec![0u8; 32768];
         for y in 0..256 {
             for z in 0..16 {
                 for x in 0..16 {
-                    let v = if y < h { values[y * LAYER + (16 + z) * SIDE + 16 + x] } else { above };
+                    let v = values.get(y * LAYER + (16 + z) * SIDE + 16 + x).copied().unwrap_or(above);
                     let i = console_block_index(x, y, z);
                     out[i / 2] |= v << (4 * (i % 2));
                 }

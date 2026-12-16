@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 
 use indexmap::IndexMap;
 use mctk_anvil::{ChunkPos, Region};
-use mctk_console::{rle_decode, rle_encode, 
+use mctk_console::{
     ArchiveEntry, ConsoleRegionBuilder, ConsoleSave, Platform, RawConsoleChunk, SaveArchive, console_block_index,
 };
 use mctk_java::{BlockState, BlockStorage, Chunk, JavaWorld};
@@ -1274,7 +1274,7 @@ struct Ctx<'a> {
 enum Chunked {
     Skip(ConsoleReport),
     /// With the chunk's block ids (run-length encoded), for the light.
-    Done(ChunkPos, RawConsoleChunk, Vec<u8>, ConsoleReport),
+    Done(ChunkPos, RawConsoleChunk, Vec<(u16, u16)>, ConsoleReport),
 }
 
 /// A report of what a conversion to a console game changed or left out.
@@ -1517,8 +1517,7 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
     // Block entities (skulls get theirs from the block when the chunk has none).
     let mut tiles = Vec::new();
     let mut seen: std::collections::HashSet<(i32, i32, i32)> = std::collections::HashSet::new();
-    let root = chunk.to_nbt();
-    if let Some(Tag::List(l)) = root.tag.get("block_entities") {
+    if let Some(Tag::List(l)) = chunk.root_tag("block_entities") {
         for te in l.iter().filter_map(Tag::as_compound) {
             let mut te = te.clone();
             // Skulls and beds get theirs from the block, which says what kind and colour they are.
@@ -1930,6 +1929,58 @@ fn extended_family(name: &str, state: &BlockState) -> Option<u16> {
     Some(if wet { value | 0x8000 } else { value })
 }
 
+/// The Java block a value the console games hold under an id above 255 stands for: the inverse of
+/// [`extended_value`] (found by running it over every state of the blocks it knows). A value with bit 15 set
+/// (the block sits in water) gives the block waterlogged when it can be. `None` for a value it does not know.
+pub(crate) fn state_from_extended(value: u16, reg: &Registry) -> Option<BlockState> {
+    static TABLE: std::sync::OnceLock<HashMap<u16, BlockState>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut map: HashMap<u16, BlockState> = HashMap::new();
+        // The plant before the head: both are 0x9020, and the plant is the plain one.
+        let mut names: Vec<&String> = reg.blocks.keys().collect();
+        names.sort_by_key(|n| (n.as_str() != "minecraft:kelp_plant", n.as_str().to_string()));
+        for name in names {
+            let def = &reg.blocks[name];
+            let mut base = BlockState::new(name.clone());
+            for (k, v) in &def.defaults {
+                base.properties.insert(k.clone(), v.clone());
+            }
+            if extended_value(&base).is_none() {
+                continue;
+            }
+            // every combination of the block's properties (the few that matter come out the same value)
+            let mut states = vec![base];
+            for (k, values) in &def.properties {
+                states = states
+                    .iter()
+                    .flat_map(|s| {
+                        values.iter().map(move |v| {
+                            let mut n = s.clone();
+                            n.properties.insert(k.clone(), v.clone());
+                            n
+                        })
+                    })
+                    .collect();
+                if states.len() > 4096 {
+                    break;
+                }
+            }
+            for s in states {
+                if let Some(v) = extended_value(&s) {
+                    map.entry(v).or_insert(s);
+                }
+            }
+        }
+        map
+    });
+    let wet = value & 0x8000 != 0;
+    let mut state = table.get(&value).or_else(|| table.get(&(value & 0x7FFF)))?.clone();
+    if wet && reg.blocks.get(&state.name).is_some_and(|d| d.properties.contains_key("waterlogged")) {
+        state.properties.insert("waterlogged".into(), "true".into());
+    }
+    Some(state)
+}
+
 fn region_name(dim: i32, rx: i32, rz: i32) -> String {
     match dim {
         -1 => format!("DIM-1r.{rx}.{rz}.mcr"),
@@ -2081,6 +2132,29 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], progress: &Progress, work: impl Fn
     finished.into_iter().map(|(_, r)| r).collect()
 }
 
+/// A chunk's light cells (two bytes each) as (value, how many in a row): every chunk's are kept until all are
+/// lit, and columns of air or stone make long runs.
+fn runs(cells: &[u8]) -> Vec<(u16, u16)> {
+    let mut out: Vec<(u16, u16)> = Vec::new();
+    for pair in cells.chunks_exact(2) {
+        let value = u16::from_le_bytes([pair[0], pair[1]]);
+        match out.last_mut() {
+            Some((v, n)) if *v == value && *n < u16::MAX => *n += 1,
+            _ => out.push((value, 1)),
+        }
+    }
+    out.shrink_to_fit();
+    out
+}
+
+fn from_runs(runs: &[(u16, u16)]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(65_536);
+    for &(value, n) in runs {
+        out.resize(out.len() + usize::from(n), value);
+    }
+    out
+}
+
 /// The cells of a converted chunk as the light reads them, two bytes each.
 fn light_cells(tree: &NamedTag) -> Vec<u8> {
     let level = tree.tag.get("Level");
@@ -2097,9 +2171,8 @@ fn light_cells(tree: &NamedTag) -> Vec<u8> {
 }
 /// A packed chunk with its light in place, stored the way the save keeps it.
 fn relit(raw: &RawConsoleChunk, sky: &[u8], block: &[u8], codec: mctk_console::ChunkCodec, timestamp: u32) -> Result<RawConsoleChunk, Error> {
-    if let Some(mut v12) = raw.v12().map_err(Error::from)? {
-        v12.set_light(sky, block);
-        return Ok(RawConsoleChunk::from_v12(&v12, codec, timestamp).map_err(Error::from)?);
+    if let Some(lit) = raw.relit_v12(sky, block, codec, timestamp).map_err(Error::from)? {
+        return Ok(lit);
     }
     let mut tree = raw.nbt().map_err(Error::from)?;
     if let Some(level) = tree.tag.as_compound_mut().and_then(|c| c.get_mut("Level")).and_then(Tag::as_compound_mut) {
@@ -2171,7 +2244,7 @@ pub fn java_to_console(
         }
         let regions = dim.regions()?;
         progress.regions_total.fetch_add(regions.len(), Ordering::Relaxed);
-        let mut converted: BTreeMap<(i32, i32), (RawConsoleChunk, Vec<u8>)> = BTreeMap::new();
+        let mut converted: BTreeMap<(i32, i32), (RawConsoleChunk, Vec<(u16, u16)>)> = BTreeMap::new();
         for rpos in regions {
             let region = Region::open(dim.region_dir().join(rpos.file_name()))?;
             let coords: Vec<(usize, usize)> = region.chunks().collect();
@@ -2222,7 +2295,7 @@ pub fn java_to_console(
                 if offset != (0, 0) {
                     shift_chunk(&mut tree, offset);
                 }
-                let ids = rle_encode(&light_cells(&tree));
+                let ids = runs(&light_cells(&tree));
                 if !current {
                     if let Some(level) = tree.tag.as_compound_mut().and_then(|c| c.get_mut("Level")).and_then(Tag::as_compound_mut) {
                         level.shift_remove(IN_WATER_KEY);
@@ -2230,11 +2303,7 @@ pub fn java_to_console(
                     }
                 }
                 // Packed only for now: the light pass below stores each chunk for good.
-                let raw = if current {
-                    RawConsoleChunk::encode_v12(&tree, mctk_console::ChunkCodec::Deflate, timestamp)
-                } else {
-                    RawConsoleChunk::encode_compressed(&tree, 8, mctk_console::ChunkCodec::Deflate, timestamp)
-                }
+                let raw = RawConsoleChunk::held(&tree, (!current).then_some(8), timestamp)
                 .map_err(Error::from)?;
                 report.chunks += 1;
                 progress.chunk(pos.x, pos.z);
@@ -2257,14 +2326,13 @@ pub fn java_to_console(
             progress.regions_done.fetch_add(1, Ordering::Relaxed);
         }
         // Light, now that every chunk's neighbours are there to take it from and give it to.
-        let chunks: Vec<((i32, i32), &(RawConsoleChunk, Vec<u8>))> = converted.iter().map(|(at, c)| (*at, c)).collect();
+        let chunks: Vec<((i32, i32), &(RawConsoleChunk, Vec<(u16, u16)>))> = converted.iter().map(|(at, c)| (*at, c)).collect();
         let lit = in_parallel(&chunks, progress, |&((x, z), (raw, _))| -> Result<RawConsoleChunk, Error> {
             let mut near: [[Option<Vec<u16>>; 3]; 3] = Default::default();
             for (dz, row) in near.iter_mut().enumerate() {
                 for (dx, slot) in row.iter_mut().enumerate() {
                     if let Some((_, ids)) = converted.get(&(x + dx as i32 - 1, z + dz as i32 - 1)) {
-                        let bytes = rle_decode(ids, Some(131_072)).map_err(Error::from)?;
-                        *slot = Some(bytes.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect());
+                        *slot = Some(from_runs(ids));
                     }
                 }
             }
@@ -2419,6 +2487,23 @@ mod tests {
         assert_eq!(t.console_block(&magma), None, "the legacy format keeps to the ids every game build has");
         let white_concrete = BlockState::new("minecraft:white_concrete");
         assert_eq!(t.console_block_in(&white_concrete, true), Some((251, 0)));
+    }
+
+    #[test]
+    fn console_values_above_255_read_back_as_java_blocks() {
+        let reg = mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0]).unwrap();
+        let name = |v: u16| state_from_extended(v, &reg).map(|s| s.name);
+        assert_eq!(name(0x90E0).as_deref(), Some("minecraft:seagrass"));
+        assert_eq!(name(0x90E1).as_deref(), Some("minecraft:tall_seagrass"));
+        assert_eq!(name(0x9020).as_deref(), Some("minecraft:kelp_plant"));
+        assert_eq!(name(0x9023).as_deref(), Some("minecraft:kelp"));
+        assert_eq!(name(0x1110).as_deref(), Some("minecraft:blue_ice"));
+        assert_eq!(name(0x1030).as_deref(), Some("minecraft:tube_coral_block"));
+        assert_eq!(name(0x1010).as_deref(), Some("minecraft:pumpkin"));
+        // a trapdoor in water comes back waterlogged
+        let wet = state_from_extended(0x9121, &reg).unwrap();
+        assert_eq!((wet.name.as_str(), wet.properties.get("waterlogged").map(String::as_str)), ("minecraft:spruce_trapdoor", Some("true")));
+        assert!(state_from_extended(0x0000, &reg).is_none());
     }
 
     #[test]

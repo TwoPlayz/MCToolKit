@@ -549,6 +549,8 @@ fn install_update(args: &Value) -> Result<Value, String> {
         return Err(format!("this build cannot replace itself; get {} from {}", u.version, u.url));
     }
     crate::update::install(&u, &crate::update::Progress::default())?;
+    // The new build waits in the temp folder and replaces this program once it has exited.
+    crate::update::finish_on_exit();
     Ok(json!({"installed": u.version, "note": "it takes effect when MCToolKit (and this AI connection) is started again"}))
 }
 

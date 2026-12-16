@@ -26,12 +26,38 @@ pub const RADIUS: i32 = 32;
 // Setting up wgpu
 // ---------------------------------------------------------------------------------------------
 
+/// The graphics APIs to look for cards through. On Windows a real card seen through Direct3D 12 is all that is
+/// asked of: looking through Vulkan as well loads that driver too (about 50 MB of memory for the one card). Without
+/// such a card (an old one, or a remote session) every API is looked through, as before.
+fn backends() -> wgpu::Backends {
+    let all = wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL;
+    if !cfg!(windows) || std::env::var_os("WGPU_BACKEND").is_some() {
+        return all;
+    }
+    let probe = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, flags: wgpu::InstanceFlags::empty(), ..Default::default() });
+    let real = probe.enumerate_adapters(wgpu::Backends::DX12).iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
+    if real { wgpu::Backends::DX12 } else { all }
+}
+
 /// eframe's wgpu settings: any adapter will do, a real GPU before the software one (Windows'
 /// WARP), which the default choice would pass over.
 pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
     let mut options = egui_wgpu::WgpuConfiguration::default();
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
-        setup.instance_descriptor.backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL;
+        setup.instance_descriptor.backends = backends();
+        // A developer build would switch the graphics driver's debug layer on (every call checked, a good
+        // part slower than a release build, which is not what is being tested). MCTK_GPU_DEBUG=1 brings it back.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MCTK_GPU_DEBUG").is_none() {
+            setup.instance_descriptor.flags = wgpu::InstanceFlags::empty();
+        }
+        // One command for a run of chunks, where the card does it (else one for each, see `Paint::paint`).
+        let base = setup.device_descriptor.clone();
+        setup.device_descriptor = Arc::new(move |adapter: &wgpu::Adapter| {
+            let mut d = base(adapter);
+            d.required_features |= adapter.features() & wgpu::Features::MULTI_DRAW_INDIRECT;
+            d
+        });
         setup.native_adapter_selector = Some(Arc::new(|adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
             let rank = |a: &wgpu::Adapter| match a.get_info().device_type {
                 wgpu::DeviceType::DiscreteGpu => 0,
@@ -131,7 +157,7 @@ pub fn daylight(time: i64) -> f32 {
 /// section from `min_section` up, each 16 x 16 x 16 in y, z, x order.
 pub struct Blocks {
     min_section: i32,
-    sections: Vec<Option<Box<[u16]>>>,
+    sections: Vec<Option<Section>>,
     /// The saved data of its block entities (banner patterns, pot sherds...), by the block's
     /// place in the chunk (x, y, z).
     extras: HashMap<(u8, i32, u8), Arc<mctk_nbt::Tag>>,
@@ -186,6 +212,80 @@ fn block_entities(root: &mctk_nbt::Tag) -> HashMap<(u8, i32, u8), Arc<mctk_nbt::
     out
 }
 
+/// One 16 x 16 x 16 section's block numbers, kept small: nearly every section has fewer than 256 kinds of block, so each
+/// block is a byte into the section's own list of them (a section of one kind is just that), half the memory of a
+/// number each (the viewer holds thousands of chunks).
+#[derive(Clone)]
+enum Section {
+    One(u16),
+    Small { kinds: Box<[u16]>, at: Box<[u8]> },
+    Wide(Box<[u16]>),
+}
+
+impl Section {
+    /// The blocks (4096, in y, z, x order) as a section.
+    fn pack(ids: &[u16]) -> Section {
+        let first = ids[0];
+        if ids.iter().all(|&i| i == first) {
+            return Section::One(first);
+        }
+        let mut kinds: Vec<u16> = Vec::new();
+        let mut at = vec![0u8; ids.len()];
+        let (mut last, mut last_at) = (u16::MAX, 0u8);
+        for (slot, &id) in at.iter_mut().zip(ids) {
+            if id != last || kinds.is_empty() {
+                let k = match kinds.iter().position(|&x| x == id) {
+                    Some(k) => k,
+                    None if kinds.len() < 256 => {
+                        kinds.push(id);
+                        kinds.len() - 1
+                    }
+                    None => return Section::Wide(ids.into()),
+                };
+                (last, last_at) = (id, k as u8);
+            }
+            *slot = last_at;
+        }
+        Section::Small { kinds: kinds.into(), at: at.into() }
+    }
+
+    fn get(&self, i: usize) -> u16 {
+        match self {
+            Section::One(v) => *v,
+            Section::Small { kinds, at } => kinds[at[i] as usize],
+            Section::Wide(w) => w[i],
+        }
+    }
+
+    /// All 4096 blocks as a list (made in uf when the section is packed).
+    fn unpack<'a>(&'a self, buf: &'a mut [u16; 4096]) -> &'a [u16] {
+        match self {
+            Section::One(v) => {
+                buf.fill(*v);
+                buf
+            }
+            Section::Small { kinds, at } => {
+                for (slot, &k) in buf.iter_mut().zip(at.iter()) {
+                    *slot = kinds[k as usize];
+                }
+                buf
+            }
+            Section::Wide(w) => w,
+        }
+    }
+
+    /// Sets one block (making the section a plain list: only the paste preview does this).
+    fn set(&mut self, i: usize, id: u16) {
+        if !matches!(self, Section::Wide(_)) {
+            let mut buf = [0u16; 4096];
+            *self = Section::Wide(self.unpack(&mut buf).into());
+        }
+        if let Section::Wide(w) = self {
+            w[i] = id;
+        }
+    }
+}
+
 impl Blocks {
     fn get(&self, x: usize, y: i32, z: usize) -> u16 {
         let s = y.div_euclid(16) - self.min_section;
@@ -193,7 +293,7 @@ impl Blocks {
             return 0;
         }
         match &self.sections[s as usize] {
-            Some(b) => b[(y.rem_euclid(16) as usize) * 256 + z * 16 + x],
+            Some(b) => b.get((y.rem_euclid(16) as usize) * 256 + z * 16 + x),
             None => 0,
         }
     }
@@ -210,7 +310,7 @@ enum Source {
     },
     Bedrock { world: mctk_bedrock::BedrockWorld, dim: mctk_bedrock::Dimension },
     /// `dim` is the console dimension number (0, -1 the Nether, 1 the End).
-    Console { entries: HashMap<(i32, i32), Vec<u8>>, regions: Mutex<HashMap<(i32, i32), Option<Arc<mctk_console::ConsoleRegion>>>>, dim: i32 },
+    Console { regions: Mutex<HashMap<(i32, i32), Option<Arc<mctk_console::ConsoleRegion>>>>, dim: i32 },
 }
 
 fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Result<Source, String> {
@@ -230,20 +330,27 @@ fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Res
             Ok(Source::Bedrock { world, dim })
         }
         Edition::Console => {
-            let save = mctk_console::ConsoleSave::open(path).map_err(|e| e.to_string())?;
+            let mut save = mctk_console::ConsoleSave::open(path).map_err(|e| e.to_string())?;
             let want = match dimension {
                 "minecraft:the_nether" => -1,
                 "minecraft:the_end" => 1,
                 _ => 0,
             };
-            let entries = save
+            let found: Vec<(i32, i32, String)> = save
                 .archive
                 .regions()
                 .into_iter()
                 .filter(|(d, _, _, e)| *d == want && !e.data.is_empty())
-                .map(|(_, rx, rz, e)| ((rx, rz), e.data.clone()))
+                .map(|(_, rx, rz, e)| (rx, rz, e.name.clone()))
                 .collect();
-            Ok(Source::Console { entries, regions: Mutex::new(HashMap::new()), dim: want })
+            // The data is moved out of the parsed save (which is dropped after) rather than copied.
+            let mut regions = HashMap::new();
+            for (rx, rz, name) in found {
+                if let Some(e) = save.archive.entries.iter_mut().find(|e| e.name == name) {
+                    regions.insert((rx, rz), mctk_console::ConsoleRegion::parse(std::mem::take(&mut e.data)).ok().map(Arc::new));
+                }
+            }
+            Ok(Source::Console { regions: Mutex::new(regions), dim: want })
         }
     }
 }
@@ -298,10 +405,10 @@ fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk
     let chunk = mctk_java::Chunk::from_nbt_read_only(root).ok()?;
     let min = chunk.sections.iter().map(|s| s.y as i32).min()?;
     let max = chunk.sections.iter().map(|s| s.y as i32).max()?;
-    let mut sections: Vec<Option<Box<[u16]>>> = vec![None; (max - min + 1) as usize];
+    let mut sections: Vec<Option<Section>> = vec![None; (max - min + 1) as usize];
     for s in &chunk.sections {
         let sy = s.y as i32;
-        let ids: Option<Box<[u16]>> = match &s.blocks {
+        let ids: Option<Section> = match &s.blocks {
             Some(mctk_java::BlockStorage::Palette(p)) => {
                 if p.palette.iter().all(|b| b.is_air()) {
                     None
@@ -335,7 +442,7 @@ fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk
                             id
                         };
                     }
-                    Some(out.into_boxed_slice())
+                    Some(Section::pack(&out))
                 }
             }
             Some(mctk_java::BlockStorage::Legacy { ids, data }) => {
@@ -345,7 +452,7 @@ fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk
                         *slot = id_of_legacy(ids[i], data.get(i).copied().unwrap_or(0));
                     }
                 }
-                Some(out.into_boxed_slice())
+                Some(Section::pack(&out))
             }
             None => None,
         };
@@ -529,7 +636,7 @@ fn bedrock_blocks<'a>(get: &dyn Fn(&[u8]) -> Option<&'a [u8]>, dim: mctk_bedrock
     // Biomes (for grass and leaf colors), one per block.
     let d3 = get(&key(ChunkTag::Data3D, None)).and_then(|raw| mctk_bedrock::Data3D::parse(raw).ok());
     let biome_floor = lo * 16;
-    let mut sections: Vec<Option<Box<[u16]>>> = vec![None; secs.len()];
+    let mut sections: Vec<Option<Section>> = vec![None; secs.len()];
     for (si, sec) in secs.iter().enumerate() {
         let Some(sec) = sec else { continue };
         let sy = lo + si as i32;
@@ -576,7 +683,7 @@ fn bedrock_blocks<'a>(get: &dyn Fn(&[u8]) -> Option<&'a [u8]>, dim: mctk_bedrock
                 id_of_java(&s, biome)
             });
         }
-        sections[si] = Some(out.into_boxed_slice());
+        sections[si] = Some(Section::pack(&out));
     }
     Some(Blocks { min_section: lo, sections, extras, entities, barriers: Vec::new(), seen: Default::default() })
 }
@@ -608,7 +715,7 @@ pub fn ghost_chunks(clip: &crate::edit::tools::Clipboard, origin: [i32; 3], plac
                 // Sections from the lowest to the highest used.
                 if sy < b.min_section {
                     let more = (b.min_section - sy) as usize;
-                    let mut s: Vec<Option<Box<[u16]>>> = vec![None; more];
+                    let mut s: Vec<Option<Section>> = vec![None; more];
                     s.append(&mut b.sections);
                     b.sections = s;
                     b.min_section = sy;
@@ -617,8 +724,8 @@ pub fn ghost_chunks(clip: &crate::edit::tools::Clipboard, origin: [i32; 3], plac
                 if i >= b.sections.len() {
                     b.sections.resize(i + 1, None);
                 }
-                let sec = b.sections[i].get_or_insert_with(|| vec![0u16; 4096].into_boxed_slice());
-                sec[wy.rem_euclid(16) as usize * 256 + wz.rem_euclid(16) as usize * 16 + wx.rem_euclid(16) as usize] = id;
+                let sec = b.sections[i].get_or_insert(Section::One(0));
+                sec.set(wy.rem_euclid(16) as usize * 256 + wz.rem_euclid(16) as usize * 16 + wx.rem_euclid(16) as usize, id);
             }
         }
     }
@@ -815,7 +922,8 @@ pub fn search(
             for (si, sec) in b.sections.iter().enumerate() {
                 let Some(sec) = sec else { continue };
                 let sy = (b.min_section + si as i32) * 16;
-                for (i, &id) in sec.iter().enumerate() {
+                let mut buf = [0u16; 4096];
+                for (i, &id) in sec.unpack(&mut buf).iter().enumerate() {
                     if id == 0 {
                         continue;
                     }
@@ -900,7 +1008,8 @@ fn load(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits: &c
     for (si, sec) in b.sections.iter().enumerate() {
         let Some(sec) = sec else { continue };
         let sy = (b.min_section + si as i32) * 16;
-        for (i, &id) in sec.iter().enumerate() {
+        let mut buf = [0u16; 4096];
+        for (i, &id) in sec.unpack(&mut buf).iter().enumerate() {
             if id != 0 && is_barrier(id) {
                 b.barriers.push([cx * 16 + (i % 16) as i32, sy + (i / 256) as i32, cz * 16 + ((i / 16) % 16) as i32]);
             }
@@ -974,16 +1083,14 @@ fn load_raw(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits
             };
             bedrock_blocks(&get, *dim, cx, cz, &keep)
         }
-        Source::Console { entries, regions, dim } => {
+        Source::Console { regions, dim } => {
             let root = match edits.console.get(&id) {
                 Some(r) => r.clone()?,
                 None => {
                     let (rx, rz) = (cx.div_euclid(32), cz.div_euclid(32));
                     let region = {
-                        let mut r = regions.lock().ok()?;
-                        r.entry((rx, rz))
-                            .or_insert_with(|| entries.get(&(rx, rz)).and_then(|d| mctk_console::ConsoleRegion::parse(d.clone()).ok()).map(Arc::new))
-                            .clone()?
+                        let r = regions.lock().ok()?;
+                        r.get(&(rx, rz))?.clone()?
                     };
                     let raw = region.raw_chunk(cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize).ok()??;
                     raw.nbt().ok()?
@@ -1047,6 +1154,9 @@ struct Info {
     wet: bool,
     /// Drawn in code, as the game draws it (chests, banners, heads...; see `entities`).
     entity: bool,
+    /// Per side (up, down, north, south, west, east) a face of its own covers the whole side on the
+    /// block's edge (a door's, a slab's top): water beside it leaves its own face out there.
+    covers: [bool; 6],
 }
 
 /// The game's models for a block's state, by map number (once worked out).
@@ -1082,10 +1192,23 @@ fn info_of(id: u16) -> Info {
     if let Some(b) = baked_of(id) {
         i.model = true;
         i.drip = false;
-        i.solid &= b.full;
+        // A whole block's model makes it solid even when its name looks like a part of one (a
+        // double slab): the water beside it must not draw over its faces.
+        if b.full && i.group == 0 && !i.dims && matches!(i.shape, Shape::Cube(_)) {
+            i.solid = true;
+        } else {
+            i.solid &= b.full;
+        }
+        i.covers = b.sides;
         let props = world::block_props(id);
         let has = |kv: &str| props.as_deref().is_some_and(|p| p.split(',').any(|x| x == kv));
-        i.wet = has("waterlogged=true");
+        // Corals are waterlogged unless they say otherwise (a default a saved state leaves out).
+        let coral_plant = base.ends_with("_coral") || base.ends_with("_coral_fan") || base.ends_with("_coral_wall_fan");
+        i.wet = has("waterlogged=true") || (coral_plant && !has("waterlogged=false"));
+        // A block that fills its cell has no room for water in it.
+        if i.solid {
+            i.wet = false;
+        }
         i.dims |= i.wet;
         // Lit or not, by its state (furnaces, lamps, campfires, candles...).
         if has("lit=false") {
@@ -1115,8 +1238,17 @@ impl Infos {
 
 /// A block state's properties as the map keeps them: `key=value` pairs joined by commas.
 fn state_props(b: &mctk_java::BlockState) -> String {
+    static REG: std::sync::OnceLock<Option<mctk_registry::Registry>> = std::sync::OnceLock::new();
+    // A converted chunk leaves out the properties a block has by default (a door's `half=lower`, a coral's
+    // `waterlogged=true`): the model is picked by the whole state, so they are put back.
+    let reg = REG.get_or_init(|| mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0])).as_ref();
+    let full = reg.and_then(|r| r.complete_state(&b.name, b.properties.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
+    let props: Vec<(&String, &String)> = match &full {
+        Some(f) => f.iter().collect(),
+        None => b.properties.iter().collect(),
+    };
     let mut out = String::new();
-    for (k, v) in &b.properties {
+    for (k, v) in props {
         if !out.is_empty() {
             out.push(',');
         }
@@ -1142,14 +1274,14 @@ fn glow_of(base: &str) -> u8 {
 }
 
 fn info_guess(id: u16) -> Info {
-    let air = Info { shape: Shape::Air, solid: false, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: 0, drip: false, sea_plant: false, model: false, wet: false, entity: false };
+    let air = Info { shape: Shape::Air, solid: false, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: 0, drip: false, sea_plant: false, model: false, wet: false, entity: false, covers: [false; 6] };
     if id == 0 {
         return air;
     }
     let Some(name) = world::block_name(id) else { return air };
     let plain = name.split('@').next().unwrap_or(&name).to_string();
     let (base, suffix) = plain.split_once('#').map_or((plain.as_str(), None), |(b, s)| (b, Some(s)));
-    let mut info = Info { shape: Shape::Cube(1.0), solid: true, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: glow_of(base), drip: false, sea_plant: false, model: false, wet: false, entity: false };
+    let mut info = Info { shape: Shape::Cube(1.0), solid: true, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: glow_of(base), drip: false, sea_plant: false, model: false, wet: false, entity: false, covers: [false; 6] };
     if base == "pointed_dripstone" {
         return Info { shape: Shape::Cross, solid: false, drip: true, ..info };
     }
@@ -1350,7 +1482,7 @@ fn light_grid(me: &Blocks, near: &[Option<Arc<Blocks>>; 4], info: &dyn Fn(u16) -
 /// (x, z) relit, as it is now.
 pub fn console_relight(save: &std::path::Path, dim: &str, edits: &crate::edit::EditLayer, chunks: &[(i32, i32)]) -> Vec<((i32, i32), mctk_nbt::NamedTag)> {
     let Ok(source) = open_source(save, Edition::Console, dim) else { return Vec::new() };
-    let Source::Console { entries, regions, .. } = &source else { return Vec::new() };
+    let Source::Console { regions, .. } = &source else { return Vec::new() };
     // The chunk as it is now: edited, or as saved.
     let root_of = |cx: i32, cz: i32| -> Option<mctk_nbt::NamedTag> {
         if let Some(r) = edits.console.get(&(dim.to_string(), cx, cz)) {
@@ -1358,8 +1490,8 @@ pub fn console_relight(save: &std::path::Path, dim: &str, edits: &crate::edit::E
         }
         let (rx, rz) = (cx.div_euclid(32), cz.div_euclid(32));
         let region = {
-            let mut r = regions.lock().ok()?;
-            r.entry((rx, rz)).or_insert_with(|| entries.get(&(rx, rz)).and_then(|d| mctk_console::ConsoleRegion::parse(d.clone()).ok()).map(Arc::new)).clone()?
+            let r = regions.lock().ok()?;
+            r.get(&(rx, rz))?.clone()?
         };
         region.raw_chunk(cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize).ok()??.nbt().ok()
     };
@@ -1417,11 +1549,17 @@ pub fn console_relight(save: &std::path::Path, dim: &str, edits: &crate::edit::E
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vert {
     pos: [f32; 3],
-    uv: [f32; 2],
+    /// The place in the atlas, 0 to 65535 for its width and height (see [uv16]): a float each took a seventh of the
+    /// vertex, and there are millions of vertices.
+    uv: [u16; 2],
     color: [u8; 4],
     /// The sky's light and the glowing blocks' at the corner (0 to 255 for 0 to 15) and how
     /// open the corner is (0 to 255: tucked into a corner of blocks to out in the open).
     light: [u8; 4],
+}
+
+fn uv16(u: f32, v: f32) -> [u16; 2] {
+    [(u.clamp(0.0, 1.0) * 65535.0).round() as u16, (v.clamp(0.0, 1.0) * 65535.0).round() as u16]
 }
 
 /// The color that marks a line to be drawn inverted over what is behind it (the chunk under
@@ -1435,11 +1573,29 @@ const LIT: [u8; 4] = [255, 0, 255, 0];
 /// A chunk's mesh: its corners, the faces drawn solid (with see-through holes cut out) and then
 /// the see-through ones (water), and how high it reaches (for leaving out what is off screen).
 pub struct MeshData {
-    verts: Vec<Vert>,
-    solid: Vec<u32>,
-    water: Vec<u32>,
+    /// The faces drawn solid and the see-through ones (water): four corners a face, drawn as two triangles by one
+    /// list of indices shared by every mesh (see [quad_indices]), so a mesh keeps none of its own.
+    solid: Vec<Vert>,
+    water: Vec<Vert>,
     lo: f32,
     hi: f32,
+}
+
+impl MeshData {
+    fn is_empty(&self) -> bool {
+        self.solid.is_empty() && self.water.is_empty()
+    }
+}
+
+/// How many indices draw `corners` corners of faces.
+fn index_count(corners: usize) -> u32 {
+    (corners / 4 * 6) as u32
+}
+
+/// The indices that draw up to `faces` faces of four corners each: every face's two triangles.
+fn quad_indices(device: &wgpu::Device, faces: u32) -> wgpu::Buffer {
+    let indices: Vec<u32> = (0..faces).flat_map(|f| [0, 1, 2, 0, 2, 3].map(|k| f * 4 + k)).collect();
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-indices"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX })
 }
 
 /// Light on each face, as the game shades them.
@@ -1528,17 +1684,17 @@ impl Mesher<'_> {
             (rgb[2].clamp(0.0, 1.0) * 255.0) as u8,
             (alpha.clamp(0.0, 1.0) * 255.0) as u8,
         ];
-        let i = self.out.verts.len() as u32;
-        for k in 0..4 {
-            self.out.verts.push(Vert { pos: p[k], uv: [uvs[k].x, uvs[k].y], color: c, light: [light[k][0], light[k][1], light[k][2], 0] });
-            self.out.lo = self.out.lo.min(p[k][1]);
-            self.out.hi = self.out.hi.max(p[k][1]);
-        }
-        // Split along the brighter diagonal, so the shading of a corner does not streak.
+        // Split along the brighter diagonal, so the shading of a corner does not streak: the shared indices split
+        // from the first corner, so the corners are started one on for the other diagonal.
         let sum = |a: usize, b: usize| (0..3).map(|q| light[a][q] as u32 + light[b][q] as u32).sum::<u32>();
-        let tris = if sum(0, 2) < sum(1, 3) { [i + 1, i + 2, i + 3, i + 1, i + 3, i] } else { [i, i + 1, i + 2, i, i + 2, i + 3] };
-        let list = if water { &mut self.out.water } else { &mut self.out.solid };
-        list.extend_from_slice(&tris);
+        let order = if sum(0, 2) < sum(1, 3) { [1, 2, 3, 0] } else { [0, 1, 2, 3] };
+        let out = &mut self.out;
+        let list = if water { &mut out.water } else { &mut out.solid };
+        for k in order {
+            list.push(Vert { pos: p[k], uv: uv16(uvs[k].x, uvs[k].y), color: c, light: [light[k][0], light[k][1], light[k][2], 0] });
+            out.lo = out.lo.min(p[k][1]);
+            out.hi = out.hi.max(p[k][1]);
+        }
     }
 
     /// The faces of a box from `lo` to `hi`, those in `show` (top, bottom, north, south, west,
@@ -1595,6 +1751,14 @@ impl Mesher<'_> {
 /// another kind), each corner with its light and how tucked in among blocks it is. `near` are
 /// the chunks to the west, east, north and south, for the faces at its edges (a chunk not read
 /// yet counts as air there).
+/// Whether a block is a whole cube you can see through (ice, glass, slime...): water does not fill it.
+fn whole_clear(id: u16) -> bool {
+    let Some(name) = world::block_name(id) else { return false };
+    let base = name.split(['#', '@']).next().unwrap_or(&name);
+    let base = base.trim_start_matches("minecraft:");
+    matches!(base, "ice" | "frosted_ice" | "glass" | "tinted_glass" | "slime_block" | "honey_block") || base.ends_with("_stained_glass")
+}
+
 fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &Mutex<Atlas>) -> MeshData {
     let infos = std::cell::RefCell::new(Infos::default());
     let info = |id: u16| infos.borrow_mut().get(id);
@@ -1612,11 +1776,12 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
     let grid = light_grid(me, near, &info);
     profile(2, lit_at);
     let solid =|x: i32, y: i32, z: i32| info(at(x, y, z)).solid;
-    let mut m = Mesher { atlas, infos: &infos, slots: HashMap::new(), files: HashMap::new(), models: HashMap::new(), out: MeshData { verts: Vec::new(), solid: Vec::new(), water: Vec::new(), lo: f32::MAX, hi: f32::MIN } };
+    let mut m = Mesher { atlas, infos: &infos, slots: HashMap::new(), files: HashMap::new(), models: HashMap::new(), out: MeshData { solid: Vec::new(), water: Vec::new(), lo: f32::MAX, hi: f32::MIN } };
     for (s, sec) in me.sections.iter().enumerate() {
         let Some(sec) = sec else { continue };
         let sy = (me.min_section + s as i32) * 16;
-        for (i, &id) in sec.iter().enumerate() {
+        let mut buf = [0u16; 4096];
+        for (i, &id) in sec.unpack(&mut buf).iter().enumerate() {
             if id == 0 {
                 continue;
             }
@@ -1690,7 +1855,8 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                         if let Some(c) = q.cull {
                             let d = NORMALS[c];
                             let n = info(at(lx + d[0], y + d[1], lz + d[2]));
-                            if n.solid || (inf.group != 0 && n.group == inf.group) {
+                            // (Its underside against water is left out as well: the water's own face is, so no two layers share the plane.)
+                            if n.solid || (inf.group != 0 && n.group == inf.group) || (inf.group > 1 && c == 1 && (n.group == 1 || n.wet)) {
                                 continue;
                             }
                         }
@@ -1711,8 +1877,10 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                         let rgb = if q.tint { tint } else { [1.0; 3] }.map(|c| c * q.shade);
                         m.quad_uvs(p, uvs, rgb, 1.0, see_through, lights);
                     }
-                    // Waterlogged: water around it, where no water or whole block is beside.
-                    if inf.wet {
+                    // Waterlogged: water around it, where no water or whole block is beside. (Not inside a whole
+                    // see-through block, ice or glass: it cannot hold water, and a water box in it would lie on the
+                    // same planes as its own faces, two see-through layers blending in whatever order.)
+                    if inf.wet && !whole_clear(id) {
                         let water_id = world::intern("water");
                         if let Some(ws) = m.slot(water_id, Face::Top) {
                             let mut show = [false; 6];
@@ -1783,8 +1951,11 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                     let mut show = [false; 6];
                     for (k, d) in NORMALS.iter().enumerate() {
                         let n = info(at(lx + d[0], y + d[1], lz + d[2]));
-                        let same = n.group == inf.group || (water && n.wet);
-                        show[k] = !same && (!n.solid || (k == 0 && hs.iter().any(|&h| h < 1.0)));
+                        // (Against see-through blocks of another kind, ice and glass, it is left to them: two see-through layers on one plane blend in whatever order they were made.)
+                        let same = n.group == inf.group || (water && n.wet) || (n.group > 1 && !n.solid);
+                        // (A neighbor with its own face on the shared edge, as a door has, would fight the water's.)
+                        let flush = n.covers[k ^ 1];
+                        show[k] = !same && !flush && (!n.solid || (k == 0 && hs.iter().any(|&h| h < 1.0)));
                     }
                     if show == [false; 6] {
                         continue;
@@ -1817,9 +1988,20 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                             s.uv.min + egui::vec2((0.5 + u) * s.uv.width(), (0.5 + v) * s.uv.height())
                         })
                     });
-                    for (k, (p, tall)) in faces.into_iter().enumerate() {
+                    for (k, (mut p, tall)) in faces.into_iter().enumerate() {
                         if !show[k] {
                             continue;
+                        }
+                        // Against a part-block (a door's top, a stair's step) the water's face is moved a hair
+                        // into its own cell, so it does not fight the block's own face on the same plane.
+                        let d = NORMALS[k];
+                        let n = info(at(lx + d[0], y + d[1], lz + d[2]));
+                        if n.model || n.entity {
+                            for c in p.iter_mut() {
+                                for a in 0..3 {
+                                    c[a] -= d[a] as f32 * 0.002;
+                                }
+                            }
                         }
                         if let (0, Some(uvs)) = (k, top_uvs) {
                             let lights = p.map(|c| corner_light(k, c));
@@ -2113,8 +2295,8 @@ fn lod_chunk(b: &Blocks, cell: usize) -> LodChunk {
 /// cover them), in each block's color, shaded by face as the game shades blocks, with a little
 /// variation from block to block so wide land does not look painted. Water goes in see-through.
 fn lod_mesh(tile: Key, cell: usize, chunks: &[Option<Arc<LodChunk>>]) -> MeshData {
-    let mut out = MeshData { verts: Vec::new(), solid: Vec::new(), water: Vec::new(), lo: f32::MAX, hi: f32::MIN };
-    let white = { let c = Atlas::white().center(); [c.x, c.y] };
+    let mut out = MeshData { solid: Vec::new(), water: Vec::new(), lo: f32::MAX, hi: f32::MIN };
+    let white = { let c = Atlas::white().center(); uv16(c.x, c.y) };
     let per = 16 / cell;
     let n = LOD_TILE as usize * per;
     let at = |cx: i32, cz: i32| -> &[Run] {
@@ -2135,14 +2317,12 @@ fn lod_mesh(tile: Key, cell: usize, chunks: &[Option<Arc<LodChunk>>]) -> MeshDat
         let vary = 0.94 + (h.rem_euclid(1000) as f32 / 1000.0) * 0.12;
         let k = shade * if water { 1.0 } else { vary };
         let color = [(rgb[0] as f32 * k).min(255.0) as u8, (rgb[1] as f32 * k).min(255.0) as u8, (rgb[2] as f32 * k).min(255.0) as u8, if water { 170 } else { 255 }];
-        let i = out.verts.len() as u32;
+        let list = if water { &mut out.water } else { &mut out.solid };
         for v in p {
-            out.verts.push(Vert { pos: v, uv: white, color, light: [sky, 0, 255, 0] });
+            list.push(Vert { pos: v, uv: white, color, light: [sky, 0, 255, 0] });
             out.lo = out.lo.min(v[1]);
             out.hi = out.hi.max(v[1]);
         }
-        let list = if water { &mut out.water } else { &mut out.solid };
-        list.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 3]);
     };
     for cz in 0..n as i32 {
         for cx in 0..n as i32 {
@@ -2345,10 +2525,18 @@ impl World {
         let (tx, jobs) = channel::<Job>();
         let (done, rx) = channel::<Done>();
         let jobs = Arc::new(Mutex::new(jobs));
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(1, 12);
+        // Half the logical processors (the other threads of each core are the drawing's and the driver's), and
+        // below the drawing in priority: meshing a crowd of chunks must not slow the frames it is for.
+        let workers = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).clamp(1, 8);
         for _ in 0..workers {
             let (jobs, done, shared) = (jobs.clone(), done.clone(), shared.clone());
             std::thread::spawn(move || {
+                #[cfg(windows)]
+                // SAFETY: sets the priority of this thread only.
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
                 loop {
                     let job = match jobs.lock() {
                         Ok(j) => j.recv(),
@@ -2360,6 +2548,11 @@ impl World {
                         Job::Load(key) => {
                             let source = shared.source();
                             let blocks = source.as_ref().as_ref().ok().and_then(|s| shared.load(s, key));
+                            // The entities' summary the view asks for every frame is made here, off the
+                            // interface's thread (else the first frame to ask makes it, for every new chunk).
+                            if let Some(b) = &blocks {
+                                b.seen();
+                            }
                             profile(0, started);
                             Done::Loaded(key, blocks)
                         }
@@ -2641,7 +2834,9 @@ impl World {
             }
         }
         self.absent.retain(|k| (k.0 - ccx).pow(2) + (k.1 - ccz).pow(2) <= keep);
-        if self.busy > 0 || !self.pending.is_empty() {
+        // (Chunks still waiting to be sent to the GPU, see UPLOAD_BUDGET, need frames too.)
+        let unsent = self.uploads.lock().is_ok_and(|up| !up.add.is_empty());
+        if self.busy > 0 || !self.pending.is_empty() || unsent {
             ctx.request_repaint();
         }
     }
@@ -3235,20 +3430,113 @@ struct Uniform {
 
 struct GpuChunk {
     vb: wgpu::Buffer,
-    ib: wgpu::Buffer,
+    water: u32,
+}
+
+/// Chunk meshes share a few big buffers (pages) instead of one pair each: binding a pair of buffers
+/// for every chunk was most of the time a frame took (about a thousand draws), so a page is bound
+/// once and each chunk is a range of it.
+/// How long a frame may spend sending new chunks to the GPU.
+const UPLOAD_BUDGET: std::time::Duration = std::time::Duration::from_micros(1500);
+const VERT_SIZE: u64 = std::mem::size_of::<Vert>() as u64;
+const PAGE_VERTS: u32 = 1 << 20;
+
+/// The free ranges of a page's vertices or indices, by where they start.
+struct Free(Vec<(u32, u32)>);
+
+impl Free {
+    fn new(total: u32) -> Self {
+        Free(vec![(0, total)])
+    }
+
+    /// A range of `n` (the first that is long enough), or None.
+    fn take(&mut self, n: u32) -> Option<u32> {
+        let i = self.0.iter().position(|&(_, len)| len >= n)?;
+        let (start, len) = self.0[i];
+        if len == n {
+            self.0.remove(i);
+        } else {
+            self.0[i] = (start + n, len - n);
+        }
+        Some(start)
+    }
+
+    /// Puts a range back, joined to the free ranges next to it.
+    fn give(&mut self, start: u32, n: u32) {
+        let i = self.0.partition_point(|&(s, _)| s < start);
+        self.0.insert(i, (start, n));
+        if i + 1 < self.0.len() && self.0[i].0 + self.0[i].1 == self.0[i + 1].0 {
+            self.0[i].1 += self.0[i + 1].1;
+            self.0.remove(i + 1);
+        }
+        if i > 0 && self.0[i - 1].0 + self.0[i - 1].1 == self.0[i].0 {
+            self.0[i - 1].1 += self.0[i].1;
+            self.0.remove(i);
+        }
+    }
+}
+
+struct PageSpace {
+    verts: Free,
+}
+
+type Spaces = Arc<Mutex<Vec<PageSpace>>>;
+
+struct Page {
+    vb: wgpu::Buffer,
+}
+
+/// A mesh in a page: its corners from `vbase`, the solid faces' then the water's. Its room is given back when it is
+/// dropped.
+struct Placed {
+    spaces: Spaces,
+    page: usize,
+    vbase: u32,
+    vlen: u32,
     solid: u32,
     water: u32,
     lo: f32,
     hi: f32,
 }
 
+
+impl Placed {
+    /// Where the water's corners start.
+    fn water_base(&self) -> u32 {
+        self.vbase + self.solid / 6 * 4
+    }
+}
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        if let Ok(mut spaces) = self.spaces.lock() {
+            if let Some(p) = spaces.get_mut(self.page) {
+                p.verts.give(self.vbase, self.vlen);
+            }
+        }
+    }
+}
+
 /// The GPU world's pipelines, block texture and chunk meshes, kept with egui's renderer.
 struct Res {
+    pages: Vec<Page>,
+    /// The indices every mesh is drawn with (see [quad_indices]), and how many faces they reach.
+    quads: wgpu::Buffer,
+    quads_room: u32,
+    spaces: Spaces,
+    /// This frame's draws of the chunks in view, as indirect arguments (the solid ones, then the water's), and
+    /// the runs of them in one page (page, first, how many): one command draws a whole run.
+    args: Option<wgpu::Buffer>,
+    args_room: u32,
+    /// Whether one command can draw a run (else each chunk of it is drawn by its own).
+    multi: bool,
+    solid_runs: Vec<(usize, u32, u32)>,
+    water_runs: Vec<(usize, u32, u32)>,
     solid: wgpu::RenderPipeline,
     water: wgpu::RenderPipeline,
     lod: wgpu::RenderPipeline,
     lod_water: wgpu::RenderPipeline,
-    lods: HashMap<Key, GpuChunk>,
+    lods: HashMap<Key, Placed>,
     /// The paste preview: see-through blocks.
     ghost_pipe: wgpu::RenderPipeline,
     ghost: Vec<(Key, GpuChunk)>,
@@ -3261,13 +3549,56 @@ struct Res {
     uniform: wgpu::Buffer,
     texture: wgpu::Texture,
     bind: wgpu::BindGroup,
-    chunks: HashMap<Key, GpuChunk>,
+    chunks: HashMap<Key, Placed>,
     /// Which world's chunks and pictures these are (see `World::id`): one set is kept for all
     /// open worlds, so another world drawing here takes it over.
     owner: u64,
 }
 
 impl Res {
+    /// Draws `count` chunks from `first` in the indirect arguments.
+    fn draw_run(&self, pass: &mut wgpu::RenderPass<'static>, args: &wgpu::Buffer, first: u32, count: u32) {
+        if self.multi {
+            pass.multi_draw_indexed_indirect(args, u64::from(first) * 20, count);
+        } else {
+            for k in first..first + count {
+                pass.draw_indexed_indirect(args, u64::from(k) * 20);
+            }
+        }
+    }
+
+    /// Makes sure the shared indices reach a mesh of `corners` corners.
+    fn index_room(&mut self, device: &wgpu::Device, corners: usize) {
+        let faces = (corners / 4) as u32;
+        if faces > self.quads_room {
+            self.quads_room = faces.next_power_of_two();
+            self.quads = quad_indices(device, self.quads_room);
+        }
+    }
+
+    /// Sends a mesh (its solid faces' corners, then its water's) into a page with room for it, making a page when
+    /// none has.
+    fn place(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, m: &MeshData) -> Placed {
+        self.index_room(device, m.solid.len().max(m.water.len()));
+        let vlen = (m.solid.len() + m.water.len()) as u32;
+        let (page, vbase) = {
+            let mut spaces = self.spaces.lock().unwrap_or_else(|e| e.into_inner());
+            let found = spaces.iter_mut().enumerate().find_map(|(page, p)| p.verts.take(vlen).map(|vbase| (page, vbase)));
+            found.unwrap_or_else(|| {
+                // (A mesh bigger than a page gets a page of its own size.)
+                let nv = PAGE_VERTS.max(vlen);
+                let mut space = PageSpace { verts: Free::new(nv) };
+                let vbase = space.verts.take(vlen).unwrap_or(0);
+                self.pages.push(Page { vb: device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-vertices"), size: u64::from(nv) * VERT_SIZE, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }) });
+                spaces.push(space);
+                (spaces.len() - 1, vbase)
+            })
+        };
+        queue.write_buffer(&self.pages[page].vb, u64::from(vbase) * VERT_SIZE, bytemuck::cast_slice(&m.solid));
+        queue.write_buffer(&self.pages[page].vb, (u64::from(vbase) + m.solid.len() as u64) * VERT_SIZE, bytemuck::cast_slice(&m.water));
+        Placed { spaces: self.spaces.clone(), page, vbase, vlen, solid: index_count(m.solid.len()), water: index_count(m.water.len()), lo: m.lo, hi: m.hi }
+    }
+
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu-world"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3292,7 +3623,7 @@ impl Res {
         let vertex = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vert>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4, 3 => Unorm8x4],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm16x2, 2 => Unorm8x4, 3 => Unorm8x4],
         };
         let depth_format = egui_wgpu::depth_format_from_bits(24, 0).unwrap_or(wgpu::TextureFormat::Depth24Plus);
         let pipeline_masked = |entry: &str, write: bool, blend: Option<wgpu::BlendState>, topology: wgpu::PrimitiveTopology, compare: wgpu::CompareFunction, write_mask: wgpu::ColorWrites| {
@@ -3378,7 +3709,7 @@ impl Res {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        Res { solid, water, lod, lod_water, lods: HashMap::new(), ghost_pipe, ghost: Vec::new(), line, line_mark, line_invert, lines: None, inverted: None, uniform, texture, bind, chunks: HashMap::new(), owner: 0 }
+        Res { pages: Vec::new(), quads: quad_indices(device, PAGE_VERTS / 4), quads_room: PAGE_VERTS / 4, spaces: Default::default(), args: None, args_room: 0, multi: device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT), solid_runs: Vec::new(), water_runs: Vec::new(), solid, water, lod, lod_water, lods: HashMap::new(), ghost_pipe, ghost: Vec::new(), line, line_mark, line_invert, lines: None, inverted: None, uniform, texture, bind, chunks: HashMap::new(), owner: 0 }
     }
 
     /// Puts pixels in the block texture at (x, y), and the smaller copies of them in its mip
@@ -3463,6 +3794,118 @@ impl Res {
     }
 }
 
+/// What the last frame's drawing did, for the timing readout (F3 in the 3D view of a developer build).
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub struct Stats {
+    /// Chunks on the GPU, of those in view, and the low-detail tiles drawn.
+    pub chunks: std::sync::atomic::AtomicU32,
+    pub seen: std::sync::atomic::AtomicU32,
+    pub lods: std::sync::atomic::AtomicU32,
+    /// Draw calls and indices drawn.
+    pub draws: std::sync::atomic::AtomicU32,
+    pub indices: std::sync::atomic::AtomicU64,
+    /// Microseconds spent sending data to the GPU (`prepare`) and recording the drawing (`paint`).
+    pub prepare_us: std::sync::atomic::AtomicU32,
+    pub paint_us: std::sync::atomic::AtomicU32,
+    /// Chunks and tiles sent to the GPU this frame.
+    pub uploaded: std::sync::atomic::AtomicU32,
+    /// Microseconds the app's thread worked on the last frame (all of it: the windows, the world, the drawing).
+    pub cpu_us: std::sync::atomic::AtomicU32,
+    /// Indices of the low-detail land drawn (the solid ones, and the water's).
+    pub lod_indices: std::sync::atomic::AtomicU64,
+    /// Microseconds the app's own update (the windows and the world) took on the last frame.
+    pub update_us: std::sync::atomic::AtomicU32,
+}
+
+/// Developer builds: the worst time each labeled scope took since the log line was last written.
+#[cfg(debug_assertions)]
+pub static LAPS: std::sync::Mutex<Vec<(&'static str, u32, u64, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds one timing (microseconds) under a label: the worst, the sum and the count are kept.
+#[cfg(debug_assertions)]
+fn lap_add(label: &'static str, us: u32) {
+    if let Ok(mut l) = LAPS.lock() {
+        match l.iter_mut().find(|e| e.0 == label) {
+            Some(e) => {
+                e.1 = e.1.max(us);
+                e.2 += u64::from(us);
+                e.3 += 1;
+            }
+            None => l.push((label, us, u64::from(us), 1)),
+        }
+    }
+}
+
+/// Times a scope under a label into [`LAPS`]; use `lap!`.
+#[cfg(debug_assertions)]
+pub struct Lap(&'static str, std::time::Instant);
+
+#[cfg(debug_assertions)]
+impl Lap {
+    pub fn new(label: &'static str) -> Self {
+        Lap(label, std::time::Instant::now())
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Lap {
+    fn drop(&mut self) {
+        lap_add(self.0, self.1.elapsed().as_micros() as u32);
+    }
+}
+
+/// Records the time since the last mark (or the start of the thread's frame) under a label.
+#[cfg(debug_assertions)]
+pub fn mark(label: &'static str) {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let now = std::time::Instant::now();
+    if let Some(last) = LAST.with(|l| l.replace(Some(now))) {
+        lap_add(label, now.duration_since(last).as_micros() as u32);
+    }
+}
+
+/// Times the rest of the scope it is written in (developer builds; nothing in a release build).
+#[macro_export]
+macro_rules! lap {
+    ($label:expr) => {
+        #[cfg(debug_assertions)]
+        let _lap = $crate::gpu_world::Lap::new($label);
+    };
+}
+
+/// Times a scope into [`STATS`] `update_us` (developer builds).
+#[cfg(debug_assertions)]
+pub struct UpdateTimer(std::time::Instant);
+
+#[cfg(debug_assertions)]
+impl UpdateTimer {
+    pub fn start() -> Self {
+        UpdateTimer(std::time::Instant::now())
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for UpdateTimer {
+    fn drop(&mut self) {
+        STATS.update_us.store(self.0.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub static STATS: Stats = Stats {
+    chunks: std::sync::atomic::AtomicU32::new(0),
+    seen: std::sync::atomic::AtomicU32::new(0),
+    lods: std::sync::atomic::AtomicU32::new(0),
+    draws: std::sync::atomic::AtomicU32::new(0),
+    indices: std::sync::atomic::AtomicU64::new(0),
+    prepare_us: std::sync::atomic::AtomicU32::new(0),
+    paint_us: std::sync::atomic::AtomicU32::new(0),
+    uploaded: std::sync::atomic::AtomicU32::new(0),
+    cpu_us: std::sync::atomic::AtomicU32::new(0),
+    lod_indices: std::sync::atomic::AtomicU64::new(0),
+    update_us: std::sync::atomic::AtomicU32::new(0),
+};
 struct Paint {
     /// The world drawing (`World::id`), and where to tell it its chunks were dropped.
     owner: u64,
@@ -3508,6 +3951,8 @@ impl egui_wgpu::CallbackTrait for Paint {
         _encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        let began = std::time::Instant::now();
+        let mut uploaded = 0u32;
         let Some(res) = resources.get_mut::<Res>() else { return Vec::new() };
         // Another world drew here last (an other open world's view): what is on the GPU is its,
         // so it goes, and this world sends its chunks and pictures again.
@@ -3523,17 +3968,20 @@ impl egui_wgpu::CallbackTrait for Paint {
                 res.lods.clear();
                 up.clear = false;
             }
-            for k in up.remove.drain(..) {
+            let gone: Vec<Key> = up.remove.drain(..).collect();
+            for k in gone {
                 res.chunks.remove(&k);
+                // (One still waiting to be sent must not come back.)
+                up.add.retain(|(a, _)| *a != k);
             }
             if let Some(ghost) = up.ghost.take() {
                 res.ghost = ghost
                     .into_iter()
-                    .filter(|(_, m)| !m.verts.is_empty())
+                    .filter(|(_, m)| !m.water.is_empty())
                     .map(|(k, m)| {
-                        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-ghost"), contents: bytemuck::cast_slice(&m.verts), usage: wgpu::BufferUsages::VERTEX });
-                        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-ghost"), contents: bytemuck::cast_slice(&m.water), usage: wgpu::BufferUsages::INDEX });
-                        (k, GpuChunk { vb, ib, solid: 0, water: m.water.len() as u32, lo: m.lo, hi: m.hi })
+                        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-ghost"), contents: bytemuck::cast_slice(&m.water), usage: wgpu::BufferUsages::VERTEX });
+                        res.index_room(device, m.water.len());
+                        (k, GpuChunk { vb, water: index_count(m.water.len()) })
                     })
                     .collect();
             }
@@ -3541,29 +3989,31 @@ impl egui_wgpu::CallbackTrait for Paint {
                 res.lods.remove(&k);
             }
             for (k, m) in up.lod_add.drain(..) {
-                if m.verts.is_empty() {
+                uploaded += 1;
+                if m.is_empty() {
                     res.lods.remove(&k);
                     continue;
                 }
-                let mut indices = m.solid;
-                let solid = indices.len() as u32;
-                indices.extend_from_slice(&m.water);
-                let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-lod"), contents: bytemuck::cast_slice(&m.verts), usage: wgpu::BufferUsages::VERTEX });
-                let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-lod"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX });
-                res.lods.insert(k, GpuChunk { vb, ib, solid, water: m.water.len() as u32, lo: m.lo, hi: m.hi });
+                let placed = res.place(device, queue, &m);
+                res.lods.insert(k, placed);
             }
-            for (k, m) in up.add.drain(..) {
-                if m.verts.is_empty() {
+            // Only as many as fit in a share of a frame: a crowd of new chunks is sent over a few frames, not in one
+            // that stalls (the rest wait in up.add, and World::update asks for another frame).
+            let pending = std::mem::take(&mut up.add);
+            let mut rest = pending.into_iter();
+            for (k, m) in rest.by_ref() {
+                uploaded += 1;
+                if m.is_empty() {
                     res.chunks.remove(&k);
-                    continue;
+                } else {
+                    let placed = res.place(device, queue, &m);
+                    res.chunks.insert(k, placed);
                 }
-                let mut indices = m.solid;
-                let solid = indices.len() as u32;
-                indices.extend_from_slice(&m.water);
-                let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-chunk"), contents: bytemuck::cast_slice(&m.verts), usage: wgpu::BufferUsages::VERTEX });
-                let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-chunk"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX });
-                res.chunks.insert(k, GpuChunk { vb, ib, solid, water: m.water.len() as u32, lo: m.lo, hi: m.hi });
+                if began.elapsed() > UPLOAD_BUDGET {
+                    break;
+                }
             }
+            up.add.extend(rest);
         }
         // (Never waited for: a worker may hold it while it reads a picture; what is new then goes
         // up next frame. Waiting here froze the window.)
@@ -3580,7 +4030,7 @@ impl egui_wgpu::CallbackTrait for Paint {
         res.lines = None;
         res.inverted = None;
         if let Ok(lines) = self.lines.lock() {
-            let uv = { let c = Atlas::white().center(); [c.x, c.y] };
+            let uv = { let c = Atlas::white().center(); uv16(c.x, c.y) };
             // The plain lines, and those drawn inverted (marked by their color).
             for invert in [false, true] {
                 let verts: Vec<Vert> = lines
@@ -3603,36 +4053,93 @@ impl egui_wgpu::CallbackTrait for Paint {
                 }
             }
         }
+        // What is in view, nearest first: what is in front hides what is behind it from the GPU before it is
+        // shaded, and the water, drawn farthest first, blends in the right order. Drawn by indirect arguments,
+        // a command for each run of chunks in one page (a command for each chunk cost most of a frame).
+        let (mut args, mut solid_runs, mut water_runs, mut indices) = (Vec::<[u32; 5]>::new(), Vec::new(), Vec::new(), 0u64);
+        let seen_n;
+        {
+            let mut seen: Vec<(f32, &Placed)> = res
+                .chunks
+                .iter()
+                .filter(|((cx, cz), g)| in_view(&self.view_proj, [(*cx * 16) as f32, g.lo, (*cz * 16) as f32], [(*cx * 16 + 16) as f32, g.hi, (*cz * 16 + 16) as f32]))
+                .map(|((cx, cz), g)| ((*cx as f32 - self.near.0).powi(2) + (*cz as f32 - self.near.1).powi(2), g))
+                .collect();
+            seen.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            seen_n = seen.len() as u32;
+            let add = |args: &mut Vec<[u32; 5]>, runs: &mut Vec<(usize, u32, u32)>, g: &Placed, base: u32, count: u32| {
+                let at = args.len() as u32;
+                args.push([count, 1, 0, base, 0]);
+                match runs.last_mut() {
+                    Some(r) if r.0 == g.page => r.2 += 1,
+                    _ => runs.push((g.page, at, 1)),
+                }
+            };
+            for (_, g) in &seen {
+                if g.solid > 0 {
+                    add(&mut args, &mut solid_runs, g, g.vbase, g.solid);
+                    indices += u64::from(g.solid);
+                }
+            }
+            for (_, g) in seen.iter().rev() {
+                if g.water > 0 {
+                    add(&mut args, &mut water_runs, g, g.water_base(), g.water);
+                    indices += u64::from(g.water);
+                }
+            }
+        }
+        if args.len() as u32 > res.args_room {
+            res.args_room = (args.len() as u32 + 512).next_power_of_two();
+            res.args = Some(device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-draws"), size: u64::from(res.args_room) * 20, usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
+        }
+        if let (Some(buf), false) = (&res.args, args.is_empty()) {
+            queue.write_buffer(buf, 0, bytemuck::cast_slice(&args));
+        }
+        res.solid_runs = solid_runs;
+        res.water_runs = water_runs;
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            STATS.chunks.store(res.chunks.len() as u32, Relaxed);
+            STATS.seen.store(seen_n, Relaxed);
+            STATS.lods.store(res.lods.len() as u32, Relaxed);
+            STATS.draws.store(args.len() as u32, Relaxed);
+            STATS.indices.store(indices, Relaxed);
+        }
         queue.write_buffer(&res.uniform, 0, bytemuck::bytes_of(&Uniform { view_proj: self.view_proj, near: [self.near.0, self.near.1, self.near.2, 0.0], look: [if self.full_bright { 1.0 } else { 0.0 }, self.daylight, 0.0, 0.0] }));
+        STATS.uploaded.store(uploaded, std::sync::atomic::Ordering::Relaxed);
+        STATS.prepare_us.store(began.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
         Vec::new()
     }
 
     fn paint(&self, _info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, resources: &egui_wgpu::CallbackResources) {
+        let began = std::time::Instant::now();
         let Some(res) = resources.get::<Res>() else { return };
-        let seen: Vec<&GpuChunk> = res
-            .chunks
-            .iter()
-            .filter(|((cx, cz), g)| in_view(&self.view_proj, [(*cx * 16) as f32, g.lo, (*cz * 16) as f32], [(*cx * 16 + 16) as f32, g.hi, (*cz * 16 + 16) as f32]))
-            .map(|(_, g)| g)
-            .collect();
+        let mut lod_indices = 0u64;
         pass.set_bind_group(0, &res.bind, &[]);
-        pass.set_pipeline(&res.solid);
-        for g in &seen {
-            if g.solid > 0 {
-                pass.set_vertex_buffer(0, g.vb.slice(..));
-                pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..g.solid, 0, 0..1);
+        pass.set_index_buffer(res.quads.slice(..), wgpu::IndexFormat::Uint32);
+        // A page's buffers are bound when the drawing moves to it, not for every chunk.
+        let mut page = usize::MAX;
+        let mut bind = |pass: &mut wgpu::RenderPass<'static>, to: usize| {
+            if page != to {
+                page = to;
+                pass.set_vertex_buffer(0, res.pages[to].vb.slice(..));
             }
-        }
-        // The low-detail land further out (left out where the blocks are).
+        };
+        pass.set_pipeline(&res.solid);
+        if let Some(args) = &res.args {
+            for &(pg, first, count) in &res.solid_runs {
+                bind(pass, pg);
+                res.draw_run(pass, args, first, count);
+            }
+        }        // The low-detail land further out (left out where the blocks are).
         pass.set_pipeline(&res.lod);
         let span = (LOD_TILE * 16) as f32;
         for ((tx, tz), g) in &res.lods {
             let (x0, z0) = (*tx as f32 * span, *tz as f32 * span);
             if g.solid > 0 && in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]) {
-                pass.set_vertex_buffer(0, g.vb.slice(..));
-                pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..g.solid, 0, 0..1);
+                lod_indices += u64::from(g.solid);
+                bind(pass, g.page);
+                pass.draw_indexed(0..g.solid, g.vbase as i32, 0..1);
             }
         }
         // See-through water: the low-detail land's further out first, then the blocks'.
@@ -3640,17 +4147,16 @@ impl egui_wgpu::CallbackTrait for Paint {
         for ((tx, tz), g) in &res.lods {
             let (x0, z0) = (*tx as f32 * span, *tz as f32 * span);
             if g.water > 0 && in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]) {
-                pass.set_vertex_buffer(0, g.vb.slice(..));
-                pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(g.solid..g.solid + g.water, 0, 0..1);
+                lod_indices += u64::from(g.water);
+                bind(pass, g.page);
+                pass.draw_indexed(0..g.water, g.water_base() as i32, 0..1);
             }
         }
         pass.set_pipeline(&res.water);
-        for g in &seen {
-            if g.water > 0 {
-                pass.set_vertex_buffer(0, g.vb.slice(..));
-                pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(g.solid..g.solid + g.water, 0, 0..1);
+        if let Some(args) = &res.args {
+            for &(pg, first, count) in &res.water_runs {
+                bind(pass, pg);
+                res.draw_run(pass, args, first, count);
             }
         }
         // The paste preview, see-through, over the world.
@@ -3658,7 +4164,6 @@ impl egui_wgpu::CallbackTrait for Paint {
             pass.set_pipeline(&res.ghost_pipe);
             for (_, g) in &res.ghost {
                 pass.set_vertex_buffer(0, g.vb.slice(..));
-                pass.set_index_buffer(g.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..g.water, 0, 0..1);
             }
         }
@@ -3674,6 +4179,8 @@ impl egui_wgpu::CallbackTrait for Paint {
             pass.set_pipeline(&res.line_invert);
             pass.draw(0..*n, 0..1);
         }
+        STATS.lod_indices.store(lod_indices, std::sync::atomic::Ordering::Relaxed);
+        STATS.paint_us.store(began.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -3681,11 +4188,35 @@ impl egui_wgpu::CallbackTrait for Paint {
 mod tests {
     use super::*;
 
+    /// A packed section gives back every block it was made from, whether it is one kind, a few, more than a byte holds,
+    /// or one that was set after.
+    #[test]
+    fn sections_pack_and_unpack_exactly() {
+        let mut buf = [0u16; 4096];
+        let one = vec![7u16; 4096];
+        assert!(matches!(Section::pack(&one), Section::One(7)));
+        let few: Vec<u16> = (0..4096).map(|i| [0u16, 9, 4000, 65535][(i / 5) % 4]).collect();
+        let s = Section::pack(&few);
+        assert!(matches!(s, Section::Small { .. }));
+        assert_eq!(s.unpack(&mut buf), few.as_slice());
+        assert!((0..4096).all(|i| s.get(i) == few[i]));
+        let many: Vec<u16> = (0..4096).map(|i| (i % 300) as u16 + 1).collect();
+        let w = Section::pack(&many);
+        assert!(matches!(w, Section::Wide(_)));
+        assert_eq!(w.unpack(&mut buf), many.as_slice());
+        let mut set = Section::One(0);
+        set.set(300, 12);
+        assert_eq!((set.get(300), set.get(301), set.get(0)), (12, 0, 0));
+        let mut small = Section::pack(&few);
+        small.set(5, 123);
+        assert_eq!((small.get(5), small.get(6)), (123, few[6]));
+    }
+
     /// A chunk with every section of one block (or air) from section `lo` for `n` sections.
     fn chunk(lo: i32, n: usize, fill: impl Fn(usize, i32, usize) -> u16) -> Blocks {
         let sections = (0..n)
             .map(|s| {
-                let mut b = vec![0u16; 4096].into_boxed_slice();
+                let mut b = vec![0u16; 4096];
                 for y in 0..16 {
                     for z in 0..16 {
                         for x in 0..16 {
@@ -3693,7 +4224,7 @@ mod tests {
                         }
                     }
                 }
-                Some(b)
+                Some(Section::pack(&b))
             })
             .collect();
         Blocks { min_section: lo, sections, extras: HashMap::new(), entities: Vec::new(), barriers: Vec::new(), seen: Default::default() }
@@ -3752,7 +4283,8 @@ mod tests {
                 for cz in -1..3 {
                     let Some(b) = load(&s, cx, cz, None, &Default::default(), dim) else { continue };
                     for sec in b.sections.iter().flatten() {
-                        for id in sec.iter().filter(|i| **i != 0) {
+                        let mut buf = [0u16; 4096];
+                        for id in sec.unpack(&mut buf).iter().filter(|i| **i != 0) {
                             *names.entry(world::block_name(*id).unwrap_or_default()).or_default() += 1;
                         }
                     }
@@ -3772,8 +4304,10 @@ mod tests {
             let missing: Vec<&String> = java.0.keys().filter(|n| !got.0.contains_key(*n)).collect();
             let unknown: Vec<&String> = got.0.keys().filter(|n| !java.0.contains_key(*n)).collect();
             println!("{label}: {} block kinds ({} in Java); not found {missing:?}; not in Java {unknown:?}", got.0.len(), java.0.len());
-            println!("{label}: block entities {:?}\n  Java {:?}", got.1, java.1);
-            println!("{label}: entities {:?}\n  Java {:?}", got.2, java.2);
+            println!("{label}: block entities {:?}
+  Java {:?}", got.1, java.1);
+            println!("{label}: entities {:?}
+  Java {:?}", got.2, java.2);
             assert!(got.0.contains_key("dead_bush"), "{label}: dead bushes by their Java name");
             assert!(!got.0.keys().any(|n| n == "deadbush" || n == "frame" || n == "glow_frame"), "{label}: no Bedrock names left");
             // The console save holds only what the console editions had (no pots, copper,
