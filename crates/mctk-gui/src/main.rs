@@ -7,6 +7,7 @@
 
 #[macro_use]
 mod i18n;
+mod console_open;
 mod array_view;
 mod atlas;
 mod cleanup;

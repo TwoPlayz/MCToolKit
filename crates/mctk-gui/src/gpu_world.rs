@@ -124,7 +124,7 @@ pub fn world_time(path: &std::path::Path, edition: Edition) -> Option<i64> {
             let level = mctk_bedrock::LevelDat::parse(&bytes).ok()?;
             day(level.root.tag.get("Time")?)
         }
-        Edition::Console => console_time(&mctk_console::ConsoleSave::open(path).ok()?),
+        Edition::Console => crate::console_open::open(path).ok()?.time,
     }
 }
 
@@ -310,7 +310,7 @@ enum Source {
     },
     Bedrock { world: mctk_bedrock::BedrockWorld, dim: mctk_bedrock::Dimension },
     /// `dim` is the console dimension number (0, -1 the Nether, 1 the End).
-    Console { regions: Mutex<HashMap<(i32, i32), Option<Arc<mctk_console::ConsoleRegion>>>>, dim: i32 },
+    Console { save: Arc<crate::console_open::Opened>, dim: i32 },
 }
 
 fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Result<Source, String> {
@@ -330,27 +330,12 @@ fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Res
             Ok(Source::Bedrock { world, dim })
         }
         Edition::Console => {
-            let mut save = mctk_console::ConsoleSave::open(path).map_err(|e| e.to_string())?;
-            let want = match dimension {
+            let dim = match dimension {
                 "minecraft:the_nether" => -1,
                 "minecraft:the_end" => 1,
                 _ => 0,
             };
-            let found: Vec<(i32, i32, String)> = save
-                .archive
-                .regions()
-                .into_iter()
-                .filter(|(d, _, _, e)| *d == want && !e.data.is_empty())
-                .map(|(_, rx, rz, e)| (rx, rz, e.name.clone()))
-                .collect();
-            // The data is moved out of the parsed save (which is dropped after) rather than copied.
-            let mut regions = HashMap::new();
-            for (rx, rz, name) in found {
-                if let Some(e) = save.archive.entries.iter_mut().find(|e| e.name == name) {
-                    regions.insert((rx, rz), mctk_console::ConsoleRegion::parse(std::mem::take(&mut e.data)).ok().map(Arc::new));
-                }
-            }
-            Ok(Source::Console { regions: Mutex::new(regions), dim: want })
+            Ok(Source::Console { save: crate::console_open::open(path)?, dim })
         }
     }
 }
@@ -1083,15 +1068,12 @@ fn load_raw(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits
             };
             bedrock_blocks(&get, *dim, cx, cz, &keep)
         }
-        Source::Console { regions, dim } => {
+        Source::Console { save, dim } => {
             let root = match edits.console.get(&id) {
                 Some(r) => r.clone()?,
                 None => {
                     let (rx, rz) = (cx.div_euclid(32), cz.div_euclid(32));
-                    let region = {
-                        let r = regions.lock().ok()?;
-                        r.get(&(rx, rz))?.clone()?
-                    };
+                    let region = save.regions.get(&(*dim, rx, rz))?;
                     let raw = region.raw_chunk(cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize).ok()??;
                     raw.nbt().ok()?
                 }
@@ -1482,17 +1464,14 @@ fn light_grid(me: &Blocks, near: &[Option<Arc<Blocks>>; 4], info: &dyn Fn(u16) -
 /// (x, z) relit, as it is now.
 pub fn console_relight(save: &std::path::Path, dim: &str, edits: &crate::edit::EditLayer, chunks: &[(i32, i32)]) -> Vec<((i32, i32), mctk_nbt::NamedTag)> {
     let Ok(source) = open_source(save, Edition::Console, dim) else { return Vec::new() };
-    let Source::Console { regions, .. } = &source else { return Vec::new() };
+    let Source::Console { save: world, dim: number } = &source else { return Vec::new() };
     // The chunk as it is now: edited, or as saved.
     let root_of = |cx: i32, cz: i32| -> Option<mctk_nbt::NamedTag> {
         if let Some(r) = edits.console.get(&(dim.to_string(), cx, cz)) {
             return r.clone();
         }
         let (rx, rz) = (cx.div_euclid(32), cz.div_euclid(32));
-        let region = {
-            let r = regions.lock().ok()?;
-            r.get(&(rx, rz))?.clone()?
-        };
+        let region = world.regions.get(&(*number, rx, rz))?;
         region.raw_chunk(cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize).ok()??.nbt().ok()
     };
     let mut todo: Vec<(i32, i32)> = Vec::new();
