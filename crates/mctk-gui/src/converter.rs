@@ -837,8 +837,21 @@ impl ConverterPage {
                         let extra = (card.x - 680.0).max(0.0);
                         let mut scroll = self.replace_scroll;
                         let mut open: Option<usize> = None;
+                        // Only the rows in view are made (each has two pictures to look up and lay out: with hundreds of kinds of blocks,
+                        // making them all at once froze the window when the scan finished). Rows are about the same height; it is measured.
+                        let (seen_at, n_groups) = (scroll, plan.groups.len());
+                        let row_h_id = egui::Id::new("replace-row-height");
+                        let row_h: f32 = ui.ctx().data(|d| d.get_temp(row_h_id)).unwrap_or(36.0);
+                        let first = ((seen_at / row_h) as usize).saturating_sub(2).min(n_groups);
+                        let last = (((seen_at + list_h) / row_h).ceil() as usize + 2).min(n_groups);
                         widgets::scroll_list(ui, "replace-list", list_h, &mut scroll, |ui| {
-                            for i in 0..plan.groups.len() {
+                            let gap = ui.spacing().item_spacing.y;
+                            if first > 0 {
+                                ui.add_space((first as f32 * row_h - gap).max(0.0));
+                            }
+                            let mut tops: Vec<f32> = Vec::new();
+                            for i in first..last {
+                                tops.push(ui.cursor().top());
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     let g = &plan.groups[i];
@@ -872,6 +885,15 @@ impl ConverterPage {
                                         open = Some(i);
                                     }
                                 });
+                            }
+                            if tops.len() >= 2 {
+                                let measured = (tops[tops.len() - 1] - tops[0]) / (tops.len() - 1) as f32;
+                                if measured > 8.0 {
+                                    ui.ctx().data_mut(|d| d.insert_temp(row_h_id, measured));
+                                }
+                            }
+                            if last < n_groups {
+                                ui.add_space(((n_groups - last) as f32 * row_h - gap).max(0.0));
                             }
                         });
                         self.replace_scroll = scroll;
