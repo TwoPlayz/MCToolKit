@@ -59,13 +59,19 @@ pub fn set_downgrades(rows: &[(String, String)]) {
     let mut map: HashMap<String, &'static BedrockBlock> = HashMap::new();
     for (newest, older) in rows {
         if let (Some(a), Some(b)) = (parse_spec(newest), parse_spec(older)) {
+            // An older spelling of a block cannot be a different block that exists today: such a row is a
+            // mistake in the data (some versions' rows turn air into snow layers or leaves).
+            if a.name != b.name && mappings().is_bedrock_state(&b) {
+                continue;
+            }
             map.insert(bedrock_key(&a.name, &a.states), Box::leak(Box::new(b)));
         }
     }
     *DOWNGRADES.write().unwrap() = if map.is_empty() { None } else { Some(map) };
 }
 
-fn downgraded(b: &BedrockBlock) -> Option<&'static BedrockBlock> {
+/// How the version being written spells a block of the newest one, when that differs.
+pub fn downgraded(b: &BedrockBlock) -> Option<&'static BedrockBlock> {
     let guard = DOWNGRADES.read().unwrap();
     guard.as_ref()?.get(&bedrock_key(&b.name, &b.states)).copied()
 }
@@ -476,6 +482,11 @@ impl Mappings {
     /// Bedrock state for a Java state (omitted properties take their defaults). Unknown
     /// property combinations fall back to the state of the same block sharing the most
     /// properties.
+    /// Whether this is a block state of the newest version.
+    fn is_bedrock_state(&self, b: &BedrockBlock) -> bool {
+        self.bedrock_index.contains_key(&bedrock_key(&b.name, &b.states))
+    }
+
     pub fn java_to_bedrock(&self, state: &BlockState) -> Option<&BedrockBlock> {
         let found = self.java_to_bedrock_newest(state)?;
         Some(downgraded(found).unwrap_or(found))
@@ -623,5 +634,25 @@ mod tests {
         );
         assert_eq!(m.java_biome_to_bedrock("minecraft:plains"), Some(1));
         assert_eq!(m.bedrock_biome_to_java(1), Some("minecraft:plains"));
+    }
+}
+
+#[cfg(test)]
+mod downgrade_rows {
+    use super::*;
+
+    #[test]
+    fn a_row_turning_a_block_into_another_one_is_ignored() {
+        // Rows as some versions' data has them: the first is a mistake, the second a real older spelling.
+        let rows = [
+            ("minecraft:air|".to_string(), "minecraft:snow_layer|covered_bit=b:0,height=i:0".to_string()),
+            ("minecraft:andesite|".to_string(), "minecraft:stone|stone_type=s:andesite".to_string()),
+        ];
+        set_downgrades(&rows);
+        let block = |name: &str| BedrockBlock { name: name.into(), states: Compound::new() };
+        let (air, andesite) = (downgraded(&block("minecraft:air")), downgraded(&block("minecraft:andesite")));
+        set_downgrades(&[]);
+        assert!(air.is_none(), "{air:?}");
+        assert_eq!(andesite.map(|b| b.name.as_str()), Some("minecraft:stone"));
     }
 }
