@@ -394,8 +394,10 @@ fn convert(from: Edition, to: Edition, input: &Path, target: &Path, options: &Op
     let (java, bedrock) = (options.java_version()?, options.bedrock_version()?);
     // As in the app: the smart choices for what the target cannot hold, then the user's over them.
     let chosen = options.chosen()?;
+    let mut staged = None;
     let map = match route::replace_plan(from, to, input, java, bedrock, convert_options)? {
-        Some((mut plan, _)) => {
+        Some((mut plan, _, stage)) => {
+            staged = stage;
             plan.apply_map(&chosen);
             let map = plan.to_map();
             if options.list_replacements {
@@ -411,7 +413,7 @@ fn convert(from: Edition, to: Edition, input: &Path, target: &Path, options: &Op
             chosen
         }
     };
-    let summary = route::route(from, to, input, target, java, bedrock, &map, convert_options, accounts, &Progress::default())?;
+    let summary = route::route(from, to, input, target, java, bedrock, &map, convert_options, accounts, staged.as_ref(), &Progress::default())?;
     // The first line is the chunk count, then what changed or was left out.
     let mut lines = summary.lines();
     println!("{} chunks", lines.next().unwrap_or("0"));
