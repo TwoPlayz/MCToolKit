@@ -2512,6 +2512,14 @@ impl Workspace {
         mctk_console::write_package(package, &bytes, details, picture.as_deref(), keys.as_ref()).map_err(|e| e.to_string())
     }
 
+    /// Adds the saved `savegame.dat` to the Xenia emulator's saves.
+    pub fn save_to_xenia(&self, dialog: &crate::xbox_save::XboxDialog) -> Result<String, String> {
+        let save = self.console.as_ref().ok_or(t!("workspace.save_not_loaded"))?;
+        let bytes = std::fs::read(&save.source).map_err(|e| e.to_string())?;
+        let picture = self.original.parent().and_then(|p| std::fs::read(p.join("icon.png")).ok());
+        dialog.save_to_xenia(&bytes, picture.as_deref())
+    }
+
     /// Copies the saved `savegame.dat` to `dest`, keeping what was there as a backup, with the world's picture
     /// beside it.
     pub fn copy_save_to(&self, dest: &Path) -> Result<(), String> {

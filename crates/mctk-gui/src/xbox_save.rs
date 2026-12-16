@@ -1,12 +1,13 @@
 //! The Save dialog of an Xbox 360 world: as `savegame.dat`, or as a `.bin` package with the name the console
 //! lists it by and the profile, storage device and console it belongs to (which can be imported from a save or
-//! profile of the user's). The title name is the game's and is not asked for.
+//! profile of the user's). The title name is the game's and is not asked for. Or straight into the Xenia
+//! emulator, under one of its profiles.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align2, Rect, RichText, Sense, Vec2, vec2};
 
-use mctk_console::PackageDetails;
+use mctk_console::{PackageDetails, XeniaProfile};
 
 use crate::settings::Settings;
 use crate::{theme, widgets};
@@ -14,6 +15,13 @@ use crate::{theme, widgets};
 pub struct XboxDialog {
     /// A `.bin` package, rather than `savegame.dat`.
     pub bin: bool,
+    /// Into the emulator, not to a file.
+    pub xenia: bool,
+    /// The emulator's folder and its profiles, looked for when its tab is first shown.
+    folder: Option<PathBuf>,
+    profiles: Vec<XeniaProfile>,
+    profile_at: usize,
+    looked: bool,
     name: String,
     profile: String,
     device: String,
@@ -55,6 +63,11 @@ impl XboxDialog {
     pub fn new(world_name: String, package: Option<&Path>, folder: &str) -> Self {
         let mut dialog = XboxDialog {
             bin: package.is_some(),
+            xenia: false,
+            folder: None,
+            profiles: Vec::new(),
+            profile_at: 0,
+            looked: false,
             name: world_name,
             profile: String::new(),
             device: String::new(),
@@ -102,6 +115,30 @@ impl XboxDialog {
         }
     }
 
+    fn use_folder(&mut self, folder: Option<PathBuf>) {
+        self.profiles = folder.as_deref().map(|f| mctk_console::xenia_profiles(&content_of(f))).unwrap_or_default();
+        self.folder = folder;
+        self.profile_at = 0;
+        self.looked = true;
+    }
+
+    /// The emulator's folder, to be remembered.
+    pub fn xenia_folder(&self) -> Option<String> {
+        self.folder.as_ref().map(|f| f.display().to_string())
+    }
+
+    /// Adds `savegame` to the chosen profile's saves, and says where.
+    pub fn save_to_xenia(&self, savegame: &[u8], picture: Option<&[u8]>) -> Result<String, String> {
+        let (Some(folder), Some(profile)) = (&self.folder, self.profiles.get(self.profile_at)) else {
+            return Err(t!("xbox_save.no_xenia_profile").to_string());
+        };
+        let content = content_of(folder);
+        let name = self.name.trim();
+        let name = if name.is_empty() { "World" } else { name };
+        mctk_console::save_to_xenia(&content, profile, savegame, name, picture).map_err(|e| e.to_string())?;
+        Ok(t!("xbox_save.added_to_xenia", name = name, profile = label(profile)))
+    }
+
     pub fn details(&self) -> Result<PackageDetails, String> {
         Ok(PackageDetails {
             name: Some(self.name.trim().to_string()).filter(|n| !n.is_empty()),
@@ -135,9 +172,36 @@ impl XboxDialog {
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
-                    let mut kind = usize::from(self.bin);
-                    widgets::segmented(ui, &mut kind, &["savegame.dat", t!("xbox_save.bin_package")], inner, true);
+                    let mut kind = if self.xenia { 2 } else { usize::from(self.bin) };
+                    widgets::segmented(ui, &mut kind, &["savegame.dat", t!("xbox_save.bin_package"), "Xenia"], inner, true);
                     self.bin = kind == 1;
+                    self.xenia = kind == 2;
+                    if self.xenia {
+                        if !self.looked {
+                            let remembered = Some(PathBuf::from(&settings.xenia_dir)).filter(|p| mctk_console::is_xenia_folder(p));
+                            self.use_folder(remembered.or_else(|| mctk_console::find_xenia(&places())));
+                        }
+                        widgets::labeled_text(ui, t!("common.display_name"), &mut self.name, label_w, inner, "");
+                        while self.name.encode_utf16().count() > 63 {
+                            self.name.pop();
+                        }
+                        let found = match &self.folder {
+                            Some(folder) => t!("xbox_save.xenia_in", folder = folder.display()),
+                            None => t!("xbox_save.xenia_not_found").to_string(),
+                        };
+                        ui.label(RichText::new(found).size(12.5).color(theme::text_muted()));
+                        for (at, profile) in self.profiles.iter().enumerate() {
+                            ui.radio_value(&mut self.profile_at, at, label(profile));
+                        }
+                        if self.folder.is_some() && self.profiles.is_empty() {
+                            ui.label(RichText::new(t!("xbox_save.no_xenia_profile")).size(12.5).color(theme::YELLOW));
+                        }
+                        if widgets::primary(ui, t!("xbox_save.choose_xenia_folder"), vec2(inner, 38.0), true).clicked()
+                            && let Some(folder) = rfd::FileDialog::new().set_title(t!("xbox_save.choose_xenia_folder")).pick_folder()
+                        {
+                            self.use_folder(Some(folder));
+                        }
+                    }
                     if self.bin {
                         widgets::labeled_text(ui, t!("common.display_name"), &mut self.name, label_w, inner, "");
                         while self.name.encode_utf16().count() > 63 {
@@ -177,7 +241,8 @@ impl XboxDialog {
                     if let Some(e) = &self.error {
                         ui.label(RichText::new(e).size(12.5).color(theme::YELLOW));
                     }
-                    if widgets::primary(ui, t!("common.save"), vec2(inner, 38.0), true).clicked() {
+                    let ready = !self.xenia || !self.profiles.is_empty();
+                    if widgets::primary(ui, t!("common.save"), vec2(inner, 38.0), ready).clicked() {
                         match self.details() {
                             Err(e) if self.bin => self.error = Some(e),
                             _ => answer = Answer::Save,
@@ -189,6 +254,39 @@ impl XboxDialog {
         });
         answer
     }
+}
+
+fn content_of(folder: &Path) -> PathBuf {
+    let documents = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|home| PathBuf::from(home).join("Documents"));
+    mctk_console::xenia_content(folder, documents.as_deref())
+}
+
+/// Where the emulator is usually unpacked.
+fn places() -> Vec<PathBuf> {
+    let mut places = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let home = PathBuf::from(home);
+        places.extend(["Documents", "Desktop", "Downloads"].map(|f| home.join(f)));
+        places.push(home);
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        places.push(PathBuf::from(local).join("Programs"));
+    }
+    places.extend(["C:\\", "D:\\"].map(PathBuf::from));
+    places
+}
+
+/// A profile as the dialog names it.
+fn label(profile: &XeniaProfile) -> String {
+    profile.name.as_ref().map_or_else(|| profile.id(), |name| format!("{name} ({})", profile.id()))
+}
+
+/// The saves of the emulator's first profile that has some: where the account of a player is found when no
+/// folder of Xbox 360 worlds is set.
+pub fn xenia_accounts(remembered: &str) -> Option<PathBuf> {
+    let folder = Some(PathBuf::from(remembered)).filter(|p| mctk_console::is_xenia_folder(p)).or_else(|| mctk_console::find_xenia(&places()))?;
+    let content = content_of(&folder);
+    mctk_console::xenia_profiles(&content).iter().map(|p| mctk_console::xenia_saves(&content, p)).find(|p| p.is_dir())
 }
 
 /// The built-in keyvault. `None` (there is none) leaves a `.bin` unsigned.

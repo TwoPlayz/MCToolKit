@@ -645,7 +645,7 @@ impl EditorPage {
     }
 
     /// The Save dialog of an Xbox 360 world: `savegame.dat`, or that put into a `.bin` as well.
-    fn xbox_save_ui(&mut self, ctx: &egui::Context, settings: &Settings, note: &str) {
+    fn xbox_save_ui(&mut self, ctx: &egui::Context, settings: &mut Settings, note: &str) {
         let Some(ws) = self.workspaces.get_mut(self.current) else {
             self.confirm_save = false;
             return;
@@ -657,7 +657,13 @@ impl EditorPage {
             crate::xbox_save::Answer::Cancel => {}
             crate::xbox_save::Answer::Save => {
                 let name = ws.name.clone();
-                let result = if dialog.bin {
+                let result = if dialog.xenia {
+                    let dialog: &crate::xbox_save::XboxDialog = dialog;
+                    ws.save().and_then(|_| ws.save_to_xenia(dialog)).inspect(|_| {
+                        settings.xenia_dir = dialog.xenia_folder().unwrap_or_default();
+                        settings.save();
+                    })
+                } else if dialog.bin {
                     // The package the world came from, else a new one where the user says.
                     let package = ws.package().or_else(|| {
                         settings.dialog(t!("common.save_the_bin_as")).set_file_name(format!("{name}.bin")).add_filter(t!("common.xbox_360_package"), &["bin"]).save_file()

@@ -455,7 +455,10 @@ impl ConverterPage {
             UiEdition::WiiU => &settings.wiiu_worlds,
             _ => "",
         };
-        let accounts = Some(PathBuf::from(accounts)).filter(|p| p.is_dir());
+        let mut accounts = Some(PathBuf::from(accounts)).filter(|p| p.is_dir());
+        if out_ed == UiEdition::Xbox360 && accounts.is_none() {
+            accounts = crate::xbox_save::xenia_accounts(&settings.xenia_dir);
+        }
         self.job = Some(Job::spawn_notifying(t!("converter.converting"), ctx, move || {
             route_job(ed, out_ed, &src, &target, java_version, &replacements, &options, accounts.as_deref(), &p)
         }));
@@ -1791,6 +1794,21 @@ impl ConverterPage {
         match d.show(ctx, settings, None) {
             crate::xbox_save::Answer::Open => self.xbox_dialog = Some(d),
             crate::xbox_save::Answer::Cancel => {}
+            crate::xbox_save::Answer::Save if d.xenia => {
+                let Some(out) = self.out_dir.clone() else { return };
+                let picture = self.input.as_ref().map(|i| world_thumbnail(&i.0));
+                let result = std::fs::read(out.join("savegame.dat")).map_err(|e| e.to_string()).and_then(|bytes| d.save_to_xenia(&bytes, picture.as_deref()));
+                crate::jobs::finished();
+                self.status = match result {
+                    Ok(done) => {
+                        self.saved = true;
+                        settings.xenia_dir = d.xenia_folder().unwrap_or_default();
+                        settings.save();
+                        done
+                    }
+                    Err(e) => t!("converter.save_failed", e = e),
+                };
+            }
             crate::xbox_save::Answer::Save if !d.bin => self.save(settings),
             crate::xbox_save::Answer::Save => {
                 if !self.save_bin(&d, settings) {

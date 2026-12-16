@@ -26,6 +26,8 @@ pub struct Settings {
     pub bedrock_worlds: String,
     pub wiiu_worlds: String,
     pub xbox_worlds: String,
+    /// The folder of the Xenia emulator last saved into.
+    pub xenia_dir: String,
     pub ps3_worlds: String,
     pub working_dir: String,
     pub show_log: bool,
@@ -101,6 +103,7 @@ impl Default for Settings {
             bedrock_worlds: default_bedrock_worlds(),
             wiiu_worlds: String::new(),
             xbox_worlds: String::new(),
+            xenia_dir: String::new(),
             ps3_worlds: String::new(),
             working_dir: app_dir().display().to_string(),
             show_log: false,
@@ -159,6 +162,7 @@ impl Settings {
         s.bedrock_worlds = st("bedrock_worlds", &s.bedrock_worlds);
         s.wiiu_worlds = st("wiiu_worlds", &s.wiiu_worlds);
         s.xbox_worlds = st("xbox_worlds", &s.xbox_worlds);
+        s.xenia_dir = st("xenia_dir", &s.xenia_dir);
         s.ps3_worlds = st("ps3_worlds", &s.ps3_worlds);
         s.working_dir = st("working_dir", &s.working_dir);
         s.check_updates = b("check_updates", s.check_updates);
@@ -197,6 +201,7 @@ impl Settings {
             "bedrock_worlds": self.bedrock_worlds,
             "wiiu_worlds": self.wiiu_worlds,
             "xbox_worlds": self.xbox_worlds,
+            "xenia_dir": self.xenia_dir,
             "ps3_worlds": self.ps3_worlds,
             "working_dir": self.working_dir,
             "check_updates": self.check_updates,

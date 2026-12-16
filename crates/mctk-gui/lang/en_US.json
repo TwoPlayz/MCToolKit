@@ -1614,5 +1614,10 @@
   "xbox_save.fill_in_profile_id_device_id_and_console": "Fill in Profile ID, Device ID and Console ID from a save or a profile off your console.",
   "xbox_save.pick_an_xbox_360_save_or_profile": "Pick an Xbox 360 save or profile",
   "xbox_save.imported_from": "Imported from: {name}",
+  "xbox_save.xenia_in": "Xenia found in {folder}",
+  "xbox_save.xenia_not_found": "Xenia was not found. Choose its folder.",
+  "xbox_save.choose_xenia_folder": "Choose Xenia folder...",
+  "xbox_save.no_xenia_profile": "No profile in this Xenia yet. Make one in the emulator first.",
+  "xbox_save.added_to_xenia": "Added {name} to Xenia, profile {profile}",
   "xbox_save.no_keyvault_available_the_bin_is_left": "No keyvault available: the .bin is left unsigned, which a retail console rejects."
 }
