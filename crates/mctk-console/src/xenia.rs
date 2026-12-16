@@ -7,8 +7,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mctk_nbt::{Flavor, Tag};
+
 use crate::ps3_crypto::sha1;
-use crate::{Error, PACKAGE_HEADER, PackageDetails, new_package};
+use crate::{ArchiveEntry, Error, PACKAGE_HEADER, PackageDetails, SaveArchive, compress_xbox360, decompress_xbox360, new_package};
 
 /// A header is the start of a package, then the save's folder name, padded to this.
 const HEADER_LEN: usize = 0xA000;
@@ -146,6 +148,31 @@ pub fn xenia_saves(content: &Path, profile: &XeniaProfile) -> PathBuf {
     content.join(profile.id()).join(MINECRAFT).join("00000001")
 }
 
+/// `savegame` with a player file for the profile, which the game looks for by the account's number. A world
+/// converted with other accounts, or saved on another console, has none: the player of the same gamertag, else
+/// the first one, is copied to it. The files that are there stay.
+fn for_profile(savegame: &[u8], profile: &XeniaProfile) -> Result<Vec<u8>, Error> {
+    let mut archive = SaveArchive::parse(&decompress_xbox360(savegame)?)?;
+    let own = format!("players/{}.dat", u64::from_be_bytes(profile.xuid));
+    let players: Vec<&ArchiveEntry> = archive.entries.iter().filter(|e| e.name.starts_with("players/") && e.name.ends_with(".dat")).collect();
+    if players.iter().any(|e| e.name == own) {
+        return Ok(savegame.to_vec());
+    }
+    let named = |e: &&&ArchiveEntry| {
+        let tree = mctk_nbt::from_bytes(&e.data, Flavor::Java).ok();
+        tree.and_then(|t| t.tag.get("UUID").and_then(Tag::as_str).map(str::to_string)) == profile.name
+    };
+    let Some(player) = players.iter().find(named).or(players.first()) else { return Ok(savegame.to_vec()) };
+    let mut tree = mctk_nbt::from_bytes(&player.data, Flavor::Java)?;
+    if let (Tag::Compound(fields), Some(name)) = (&mut tree.tag, &profile.name) {
+        fields.insert("UUID".into(), Tag::String(name.clone()));
+    }
+    let data = mctk_nbt::to_bytes(&tree, Flavor::Java)?;
+    let entry = ArchiveEntry::new(own, data, player.timestamp);
+    archive.entries.push(entry);
+    Ok(compress_xbox360(&archive.encode()?))
+}
+
 /// `Save<year month day hour minute second>.bin`, as the game names them (in UTC).
 fn save_name(seconds: u64) -> String {
     let (days, time) = (seconds / 86_400, seconds % 86_400);
@@ -164,6 +191,7 @@ fn save_name(seconds: u64) -> String {
 /// Adds `savegame` to the profile's saves as a new one, which the game lists as `name` with `picture` (a PNG).
 /// No save that is there is touched. Returns the folder written.
 pub fn save_to_xenia(content: &Path, profile: &XeniaProfile, savegame: &[u8], name: &str, picture: Option<&[u8]>) -> Result<PathBuf, Error> {
+    let savegame = &for_profile(savegame, profile)?;
     let details = PackageDetails { name: Some(name.to_string()), profile: Some(profile.xuid), ..Default::default() };
     let mut header = new_package(savegame, &details, picture)?;
     header.truncate(PACKAGE_HEADER);
@@ -192,6 +220,28 @@ pub fn save_to_xenia(content: &Path, profile: &XeniaProfile, savegame: &[u8], na
 mod tests {
     use super::*;
 
+    fn world(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let entries = files.iter().map(|(n, d)| ArchiveEntry::new(*n, d.to_vec(), 0)).collect();
+        compress_xbox360(&SaveArchive::new(10, entries, false).encode().unwrap())
+    }
+
+    #[test]
+    fn the_profile_gets_a_player() {
+        let mine = XeniaProfile { xuid: 0xE030_0000_0000_0001u64.to_be_bytes(), name: Some("Me".into()) };
+        let player = |name: &str| {
+            let fields = [("UUID".to_string(), Tag::String(name.into()))].into_iter().collect();
+            mctk_nbt::to_bytes(&mctk_nbt::NamedTag { name: String::new(), tag: Tag::Compound(fields) }, Flavor::Java).unwrap()
+        };
+        let other = player("Other");
+        let out = for_profile(&world(&[("players/5.dat", &other)]), &mine).unwrap();
+        let archive = SaveArchive::parse(&decompress_xbox360(&out).unwrap()).unwrap();
+        let names: Vec<&str> = archive.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["players/5.dat", "players/16154411863377969153.dat"]);
+        assert_eq!(archive.entries[1].data, player("Me"));
+        // One that has it already is left as it is.
+        assert_eq!(for_profile(&out, &mine).unwrap(), out);
+    }
+
     #[test]
     fn save_names_are_dates() {
         assert_eq!(save_name(0), "Save19700101000000.bin");
@@ -203,10 +253,11 @@ mod tests {
         let content = std::env::temp_dir().join(format!("mctk-xenia-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&content);
         let profile = XeniaProfile { xuid: 0xE030_0000_0000_0001u64.to_be_bytes(), name: None };
-        let first = save_to_xenia(&content, &profile, b"one", "World", None).unwrap();
-        let second = save_to_xenia(&content, &profile, b"two", "World", None).unwrap();
+        let (one, two) = (world(&[("level.dat", b"one")]), world(&[("level.dat", b"two")]));
+        let first = save_to_xenia(&content, &profile, &one, "World", None).unwrap();
+        let second = save_to_xenia(&content, &profile, &two, "World", None).unwrap();
         assert_ne!(first, second);
-        assert_eq!(std::fs::read(first.join("savegame.dat")).unwrap(), b"one");
+        assert_eq!(std::fs::read(first.join("savegame.dat")).unwrap(), one);
         let file = second.file_name().unwrap().to_str().unwrap().to_string();
         let header = std::fs::read(content.join("E030000000000001/584111F7/Headers/00000001").join(format!("{file}.header"))).unwrap();
         assert_eq!(header.len(), HEADER_LEN);
