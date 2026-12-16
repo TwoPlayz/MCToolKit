@@ -32,6 +32,12 @@ pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
     let mut options = egui_wgpu::WgpuConfiguration::default();
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
         setup.instance_descriptor.backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL;
+        // A developer build would switch the graphics driver's debug layer on (every call checked, a good
+        // part slower than a release build, which is not what is being tested). MCTK_GPU_DEBUG=1 brings it back.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MCTK_GPU_DEBUG").is_none() {
+            setup.instance_descriptor.flags = wgpu::InstanceFlags::empty();
+        }
         // One command for a run of chunks, where the card does it (else one for each, see `Paint::paint`).
         let base = setup.device_descriptor.clone();
         setup.device_descriptor = Arc::new(move |adapter: &wgpu::Adapter| {
@@ -3689,7 +3695,22 @@ pub struct Stats {
 
 /// Developer builds: the worst time each labeled scope took since the log line was last written.
 #[cfg(debug_assertions)]
-pub static LAPS: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+pub static LAPS: std::sync::Mutex<Vec<(&'static str, u32, u64, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds one timing (microseconds) under a label: the worst, the sum and the count are kept.
+#[cfg(debug_assertions)]
+fn lap_add(label: &'static str, us: u32) {
+    if let Ok(mut l) = LAPS.lock() {
+        match l.iter_mut().find(|e| e.0 == label) {
+            Some(e) => {
+                e.1 = e.1.max(us);
+                e.2 += u64::from(us);
+                e.3 += 1;
+            }
+            None => l.push((label, us, u64::from(us), 1)),
+        }
+    }
+}
 
 /// Times a scope under a label into [`LAPS`]; use `lap!`.
 #[cfg(debug_assertions)]
@@ -3705,13 +3726,19 @@ impl Lap {
 #[cfg(debug_assertions)]
 impl Drop for Lap {
     fn drop(&mut self) {
-        let us = self.1.elapsed().as_micros() as u32;
-        if let Ok(mut l) = LAPS.lock() {
-            match l.iter_mut().find(|e| e.0 == self.0) {
-                Some(e) => e.1 = e.1.max(us),
-                None => l.push((self.0, us)),
-            }
-        }
+        lap_add(self.0, self.1.elapsed().as_micros() as u32);
+    }
+}
+
+/// Records the time since the last mark (or the start of the thread's frame) under a label.
+#[cfg(debug_assertions)]
+pub fn mark(label: &'static str) {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let now = std::time::Instant::now();
+    if let Some(last) = LAST.with(|l| l.replace(Some(now))) {
+        lap_add(label, now.duration_since(last).as_micros() as u32);
     }
 }
 

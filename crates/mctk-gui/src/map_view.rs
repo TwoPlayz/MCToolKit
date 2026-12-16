@@ -1032,7 +1032,7 @@ impl MapView {
         }
         if LAST_LOG.with(|l| l.get()).is_none_or(|t| t.elapsed().as_secs_f32() >= 4.0) {
             LAST_LOG.with(|l| l.set(Some(Instant::now())));
-            let laps: String = crate::gpu_world::LAPS.lock().map(|mut l| l.drain(..).filter(|e| e.1 >= 1500).map(|e| format!(" {} {:.0} ms", e.0, e.1 as f32 / 1000.0)).collect()).unwrap_or_default();
+            let laps: String = crate::gpu_world::LAPS.lock().map(|mut l| l.drain(..).filter(|e| e.1 >= 1500 || e.2 / u64::from(e.3.max(1)) >= 150).map(|e| format!(" {} avg {:.2} / worst {:.0} ms", e.0, e.2 as f32 / e.3.max(1) as f32 / 1000.0, e.1 as f32 / 1000.0)).collect()).unwrap_or_default();
             let w = self.perf_worst.replace([0.0; 6]);
             let line = format!("{} | worst frame {:.1} ms (app thread {:.1} of which update {:.1}, block update {:.1}, low-detail update {:.1}, GPU send {:.1}), {} frames over 20 ms, slow parts:{}\n", text.replace('\n', " | "), w[0], w[1], w[5], w[2], w[4], w[3], self.perf_long.replace(0), laps);
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("mctk-perf.log")) {
@@ -3694,6 +3694,8 @@ impl MapView {
             self.sync_ghost();
         }
         let outer = Rect::from_min_max(frame.rect.min - vec2(self.ruler, self.ruler), frame.rect.max);
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("(before chrome)");
         let p = ui.painter_at(outer);
         // On the GPU the lines in the world (block outline, chunk walls, the selection) are drawn
         // among the blocks, hidden behind them, instead of over everything.
@@ -3715,6 +3717,8 @@ impl MapView {
         let square = |x0: f32, z0: f32, x1: f32, z1: f32| -> Vec<Pos2> {
             vec![frame.to_screen(vec2(x0, z0)), frame.to_screen(vec2(x1, z0)), frame.to_screen(vec2(x1, z1)), frame.to_screen(vec2(x0, z1))]
         };
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("c: setup");
         if self.chunk_grid {
             match (frame.street, view3d, &self.image) {
                 // In 3D: an upright line at each chunk corner, rising from the land.
@@ -3737,6 +3741,8 @@ impl MapView {
                 _ => {}
             }
         }
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("c: chunk grid");
         if self.selectable {
             if let (false, Some(cam), Some((img, _))) = (self.rules_on, view3d, &self.image) {
                 let stroke = Stroke::new(2.0_f32, green);
@@ -3746,6 +3752,8 @@ impl MapView {
                     self.street.chunk_walls(&inside, img, &cam, cx, cz, stroke, 16, up, top_y, self.land_outline);
                 }
             }
+            #[cfg(debug_assertions)]
+            crate::gpu_world::mark("c: selected chunk walls");
             // Where the clipboard would be pasted: a cyan box.
             if let (Some(p), Some(clip)) = (&self.paste, &self.clipboard) {
                 if let Some(at) = p.at {
@@ -3767,6 +3775,8 @@ impl MapView {
             // of its model, as the game's glowing (seen through what is in front too).
             // Barriers near the camera, by their icon (as the game shows them while holding one),
             // each where nothing solid is in front of it.
+            #[cfg(debug_assertions)]
+            crate::gpu_world::mark("c: paste box");
             if let (Some(cam), Some(w)) = (view3d, self.gpu.as_mut()) {
                 w.show_barriers = self.show_barriers;
                 if self.show_barriers {
@@ -3826,6 +3836,8 @@ impl MapView {
                     }
                 }
             }
+            #[cfg(debug_assertions)]
+            crate::gpu_world::mark("c: barriers");
             if let Some(cam) = view3d {
                 let same =|a: &Option<std::sync::Arc<mctk_nbt::Tag>>, b: &Option<std::sync::Arc<mctk_nbt::Tag>>| matches!((a, b), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b));
                 if let Some(e) = self.hover_entity.as_ref().filter(|_| !self.over_controls && !same(&self.hover_entity, &self.sel_entity)) {
@@ -3840,6 +3852,8 @@ impl MapView {
                 self.draw_turn_handle(&inside, &cam, frame.response.hover_pos());
                 // Lingering potion clouds, as the game shows them: particles over where they are
                 // (the world's own, and the one about to be placed).
+                #[cfg(debug_assertions)]
+                crate::gpu_world::mark("c: outlines+handles");
                 let time = ui.input(|i| i.time);
                 let clouds = {
                     crate::lap!("clouds");
@@ -3854,6 +3868,8 @@ impl MapView {
                     ui.ctx().request_repaint();
                 }
             }
+            #[cfg(debug_assertions)]
+            crate::gpu_world::mark("c: clouds+effects");
             // The brush: the block it would paint around, and how far it reaches (magenta).
             if let (Some(b), Some(at)) = (&self.brush, self.brush_at) {
                 let r = b.radius as f32;
@@ -3933,6 +3949,8 @@ impl MapView {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("c: brush+rules+handles+box");
         if self.selectable && !self.rules_on && view3d.is_none() && !frame.street {
             for &(cx, cz) in &self.selected {
                 let (x0, z0) = (cx as f32 * 16.0, cz as f32 * 16.0);
@@ -4059,6 +4077,8 @@ impl MapView {
             }
             i += 1;
         }
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("c: rulers");
         // Named mobs' names over their heads, as the game's name tags (near enough to read).
         if let (Some(cam), Some(w)) = (self.camera.filter(|_| frame.street && self.show_details), self.gpu.as_ref()) {
             crate::lap!("names");
@@ -4075,6 +4095,8 @@ impl MapView {
                 inside.galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
             }
         }
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("c: names");
         // What the container or mob under the pointer holds, in a card by the pointer.
         // (Over everything on the view, its folded-out panels too, so nothing covers it; and not
         // while the pointer is on those, or a menu is open.)
@@ -4087,6 +4109,8 @@ impl MapView {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        crate::gpu_world::mark("c: contents card");
         if let Some(h) = frame.hover.filter(|_| !self.over_controls && !self.hide_hover) {
             // In the 3D views, the block the pointer is on (side or top), outlined as the game
             // does; its coordinates are the ones shown.
