@@ -58,8 +58,6 @@ enum Footprint {
 struct Scanned {
     plan: Plan,
     registry: Registry,
-    /// The Java world the scan made of a Bedrock source, for the conversion to use again.
-    staged: Option<Arc<route::Staged>>,
 }
 
 /// Whether the banner under the stepper (the "early and untested" notice, or another message to
@@ -449,7 +447,6 @@ impl ConverterPage {
         let target = out.clone();
         let java_version = self.java_version_name();
         let replacements =self.scanned.as_ref().map(|s| s.plan.to_map()).unwrap_or_default();
-        let staged = self.scanned.as_ref().and_then(|s| s.staged.clone());
         // The user's saves of the console converted to, for the account a player file is named after.
         let accounts = match out_ed {
             UiEdition::Xbox360 => &settings.xbox_worlds,
@@ -459,7 +456,7 @@ impl ConverterPage {
         };
         let accounts = Some(PathBuf::from(accounts)).filter(|p| p.is_dir());
         self.job = Some(Job::spawn_notifying(t!("converter.converting"), ctx, move || {
-            route_job(ed, out_ed, &src, &target, java_version, &replacements, &options, accounts.as_deref(), staged.as_deref(), &p)
+            route_job(ed, out_ed, &src, &target, java_version, &replacements, &options, accounts.as_deref(), &p)
         }));
         self.converted_for = Some(self.choice_key());
         self.progress = Some(progress);
@@ -768,7 +765,7 @@ impl ConverterPage {
         let version = self.java_version_name();
         self.scan_job = Some(Job::spawn(t!("converter.scanning"), ctx, move || {
             let found = route::replace_plan(kind(from), kind(to), &src, version, Self::bedrock_version(), &options)?;
-            found.map(|(plan, registry, staged)| Scanned { plan, registry, staged: staged.map(Arc::new) }).ok_or_else(|| t!("converter.nothing_to_replace_in_a_console_save").into())
+            found.map(|(plan, registry)| Scanned { plan, registry }).ok_or_else(|| t!("converter.nothing_to_replace_in_a_console_save").into())
         }));
     }
 
@@ -1913,10 +1910,9 @@ fn route_job(
     replacements: &ReplacementMap,
     options: &ConvertOptions,
     accounts: Option<&std::path::Path>,
-    staged: Option<&route::Staged>,
     p: &Progress,
 ) -> Result<String, String> {
-    route::route(kind(ed), kind(out_ed), src, target, java_version, ConverterPage::bedrock_version(), replacements, options, accounts, staged, p)
+    route::route(kind(ed), kind(out_ed), src, target, java_version, ConverterPage::bedrock_version(), replacements, options, accounts, p)
 }
 /// The choice dialog of the REPLACE step (see `ConverterPage::replace_dialog_ui`).
 struct ReplaceDialog {
@@ -2058,7 +2054,6 @@ mod tests {
                 &ReplacementMap::default(),
                 &ConvertOptions::default(),
                 None,
-                None,
                 &Progress::default(),
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2185,7 +2180,6 @@ mod tests {
                 "26.3",
                 &page.scanned.as_ref().unwrap().plan.to_map(),
                 &ConvertOptions::default(),
-                None,
                 None,
                 &Progress::default(),
             )

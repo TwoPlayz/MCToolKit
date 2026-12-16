@@ -52,7 +52,7 @@ impl BedrockReplacements {
     }
 
     /// The state to write for `s`, and what it became when it was replaced.
-    fn apply(&self, s: &BlockState) -> (BlockState, Option<String>) {
+    pub(crate) fn apply(&self, s: &BlockState) -> (BlockState, Option<String>) {
         match self.map.resolve(s, &self.view, &self.renames) {
             Some((Action::Replace(r), _)) => {
                 let text = r.to_string();
@@ -194,7 +194,7 @@ pub struct EditionReport {
 
 impl EditionReport {
     /// Adds another report's counts (and notes) to this one.
-    fn merge(&mut self, other: EditionReport) {
+    pub(crate) fn merge(&mut self, other: EditionReport) {
         for (dst, src) in [
             (&mut self.chunks, other.chunks),
             (&mut self.approximated, other.approximated),
@@ -727,6 +727,11 @@ fn int_list(values: &[i32]) -> Tag {
 type Target = ([i32; 5], i32, u32, String);
 static TARGET: std::sync::Mutex<Option<Target>> = std::sync::Mutex::new(None);
 
+/// What [`set_bedrock_target`] chose for `level.dat`; `None` for the newest version.
+pub(crate) fn bedrock_target() -> Option<Target> {
+    TARGET.lock().expect("target").clone()
+}
+
 /// Chooses the Bedrock version the next conversion writes for, from the registry of that version
 /// (see `mctk-gen bedrock-finish` for the facts it carries). A registry without them (the newest
 /// version) leaves the defaults.
@@ -1242,6 +1247,8 @@ struct Column {
     actors: Vec<Compound>,
     /// `FinalizedState`: 2 when generation finished.
     finalized: Option<i32>,
+    /// The subchunks' bytes while the column waits its turn (see [`Column::pack`]).
+    packed: Vec<u8>,
 }
 
 impl Column {
@@ -1827,7 +1834,8 @@ impl ChunkStages for BedrockToJavaStages<'_> {
             job.z + self.options.offset.1,
         );
         let mut report = EditionReport::default();
-        let source = job.col.lock().expect("column").take().expect("converted once");
+        let mut source = job.col.lock().expect("column").take().expect("converted once");
+        source.unpack()?;
         let (chunk, frames) = java_chunk(&source, dim, job.x, job.z, self.options, self.replace, &mut report)?;
         let (spawn_x, spawn_z) = self.spawn;
         let spawn_y = (job.dim_id == 0
@@ -1859,6 +1867,48 @@ impl ChunkStages for BedrockToJavaStages<'_> {
 
     fn clean(&self, _: usize, slot: &mut BedrockSlot) -> Option<JavaChunkOut> {
         slot.out.take()
+    }
+}
+
+thread_local! {
+    /// Room to pack and unpack columns in, kept by each thread: taking it afresh for every column had the threads
+    /// waiting on one another for memory, and doubled the time of a conversion.
+    static SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> = Default::default();
+}
+
+impl Column {
+    /// Packs the subchunks while the column waits its turn: together they are most of what reading a world holds.
+    fn pack(&mut self) {
+        SCRATCH.with_borrow_mut(|(plain, packed)| {
+            plain.clear();
+            for v in self.subchunks.values_mut() {
+                plain.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                plain.extend_from_slice(v);
+                *v = Vec::new();
+            }
+            packed.resize(lz4_flex::block::get_maximum_output_size(plain.len()) + 4, 0);
+            packed[..4].copy_from_slice(&(plain.len() as u32).to_le_bytes());
+            let n = lz4_flex::block::compress_into(plain, &mut packed[4..]).expect("room for the worst case");
+            self.packed = packed[..n + 4].to_vec();
+        });
+    }
+
+    fn unpack(&mut self) -> Result<(), Error> {
+        SCRATCH.with_borrow_mut(|(plain, _)| {
+            let packed = std::mem::take(&mut self.packed);
+            let bad = || Error::Invalid("a packed column does not unpack".into());
+            let (len, body) = packed.split_first_chunk::<4>().ok_or_else(bad)?;
+            plain.resize(u32::from_le_bytes(*len) as usize, 0);
+            lz4_flex::block::decompress_into(body, plain).map_err(|_| bad())?;
+            let mut rest = plain.as_slice();
+            for v in self.subchunks.values_mut() {
+                let (len, tail) = rest.split_first_chunk::<4>().ok_or_else(bad)?;
+                let (bytes, tail) = tail.split_at_checked(u32::from_le_bytes(*len) as usize).ok_or_else(bad)?;
+                *v = bytes.to_vec();
+                rest = tail;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1995,6 +2045,19 @@ fn read_columns(src: &Path, options: &ConvertOptions, report: &mut EditionReport
             col: Mutex::new(Some(col)),
         });
     }
+    // Packed on every core.
+    let per = jobs.len().div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get())).max(1);
+    std::thread::scope(|s| {
+        for batch in jobs.chunks(per) {
+            s.spawn(move || {
+                for job in batch {
+                    if let Some(col) = job.col.lock().expect("column").as_mut() {
+                        col.pack();
+                    }
+                }
+            });
+        }
+    });
     Ok(BedrockColumns { world, jobs, player, spawn: (spawn_x, spawn_y, spawn_z) })
 }
 
@@ -2076,7 +2139,8 @@ impl BedrockSource {
     /// Translates a column, once: its chunk and the entities in it.
     pub(crate) fn chunk(&self, index: usize) -> Result<(Chunk, Vec<Compound>), Error> {
         let job = &self.columns.jobs[index];
-        let source = job.col.lock().expect("column").take().expect("converted once");
+        let mut source = job.col.lock().expect("column").take().expect("converted once");
+        source.unpack()?;
         let mut report = EditionReport::default();
         let (chunk, frames) = java_chunk(&source, &DIMS[job.dim_index], job.x, job.z, &self.options, None, &mut report)?;
         let (spawn_x, _, spawn_z) = self.columns.spawn;

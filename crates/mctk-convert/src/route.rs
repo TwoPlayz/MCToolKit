@@ -106,68 +106,6 @@ pub fn world_name(path: &Path) -> String {
         .unwrap_or_else(|| "Converted World".into())
 }
 
-/// The Java world a Bedrock world goes through on its way to a Bedrock version or a console game, made once for
-/// the REPLACE scan and used again by [`route`]. Deleted when dropped.
-#[derive(Debug)]
-pub struct Staged {
-    dir: PathBuf,
-    src: PathBuf,
-    options: ConvertOptions,
-    /// The source as it was when this was made: its files, their bytes and the newest change.
-    print: (u64, u64, std::time::SystemTime),
-}
-
-impl Staged {
-    fn make(src: &Path, options: &ConvertOptions) -> Result<Staged, String> {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        remove_old_stages();
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("mctk-stage-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        // (Taken before reading, so a change made meanwhile is seen.)
-        let staged = Staged { dir, src: src.into(), options: options.clone(), print: fingerprint(src) };
-        bedrock_to_java_job(src, &staged.dir, &ReplacementMap::default(), options, &Progress::default())?;
-        Ok(staged)
-    }
-
-    /// Whether this is what converting `src` with `options` would make now.
-    fn stands_for(&self, src: &Path, options: &ConvertOptions) -> bool {
-        self.src == src && self.options == *options && self.dir.join("level.dat").is_file() && self.print == fingerprint(src)
-    }
-}
-
-impl Drop for Staged {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn fingerprint(path: &Path) -> (u64, u64, std::time::SystemTime) {
-    let mut print = (0u64, 0u64, std::time::UNIX_EPOCH);
-    let mut left = vec![path.to_path_buf()];
-    while let Some(at) = left.pop() {
-        let Ok(meta) = std::fs::metadata(&at) else { continue };
-        if meta.is_dir() {
-            left.extend(std::fs::read_dir(&at).into_iter().flatten().flatten().map(|e| e.path()));
-        } else {
-            print.0 += 1;
-            print.1 += meta.len();
-            print.2 = print.2.max(meta.modified().unwrap_or(std::time::UNIX_EPOCH));
-        }
-    }
-    print
-}
-
-/// Stages a run that was killed left behind.
-fn remove_old_stages() {
-    for entry in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
-        let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > 24 * 60 * 60));
-        if old && entry.file_name().to_string_lossy().starts_with("mctk-stage-") {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
 /// Converts `src` to `out_ed`, going through a temporary Java world (in the newest version, next to
 /// the output) wherever no converter goes straight there: a console save or a Bedrock world to an
 /// older Java version, a console save to Bedrock, a Bedrock world to a Bedrock world. The user
@@ -183,12 +121,9 @@ pub fn route(
     replacements: &ReplacementMap,
     options: &ConvertOptions,
     accounts: Option<&Path>,
-    staged: Option<&Staged>,
     p: &Progress,
 ) -> Result<String, String> {
     let newest = mctk_registry::builtin::java_versions()[0];
-    // The Java world the REPLACE scan already made of a Bedrock source, if it is still what would be made.
-    let staged = staged.filter(|s| ed == Edition::Bedrock && out_ed == Edition::Bedrock && s.stands_for(src, options));
     let none = ReplacementMap::default();
     // What the first leg's output is passed on with: the offset was applied there already.
     let pass = ConvertOptions { offset: (0, 0), ..options.clone() };
@@ -258,14 +193,13 @@ pub fn route(
                 bedrock_to_java_job(src, &stage, replacements, options, p)?;
                 java_to_java_job(&stage, target, java_version, &none, &pass, p)
             }
-            // The choices were made against the Java world in between (see `ensure_scan`).
-            (Edition::Bedrock, Edition::Bedrock) => {
-                if staged.is_none() {
-                    bedrock_to_java_job(src, &stage, &none, options, p)?;
-                }
-                let java_world = staged.map_or(stage.as_path(), |s| s.dir.as_path());
-                java_to_bedrock_job(java_world, target, bedrock_version, replacements, &pass, p)
+            // Moving the center, or raising a deep world, means shifting every coordinate the world holds, which
+            // is done on the way through Java; everything else is done in Bedrock itself.
+            (Edition::Bedrock, Edition::Bedrock) if options.offset != (0, 0) || options.depth == crate::depth::DepthMode::Raise => {
+                bedrock_to_java_job(src, &stage, &none, options, p)?;
+                java_to_bedrock_job(&stage, target, bedrock_version, replacements, &pass, p)
             }
+            (Edition::Bedrock, Edition::Bedrock) => bedrock_to_bedrock_job(src, target, bedrock_version, replacements, options, p),
             (_, Edition::Java | Edition::Bedrock) if console => {
                 let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
                 let reg = mctk_registry::builtin::java(newest).ok_or("unknown Java version")?;
@@ -490,6 +424,11 @@ pub fn java_to_bedrock_job(
     let replace = crate::BedrockReplacements::new(replacements.clone(), &bedrock);
     let report = crate::java_to_bedrock_replacing(src, dst, options, progress, Some(&replace))
         .map_err(|e| e.to_string())?;
+    Ok(bedrock_report_text(&report))
+}
+
+/// The chunk count on the first line, then the largest things that changed or were left out.
+fn bedrock_report_text(report: &crate::EditionReport) -> String {
     let mut text = report.chunks.values().sum::<usize>().to_string();
     let mut lines: Vec<(usize, String)> = Vec::new();
     for (what, n) in &report.replaced {
@@ -508,7 +447,35 @@ pub fn java_to_bedrock_job(
     if lines.len() > 6 {
         text += &format!("\nand {} more kinds", lines.len() - 6);
     }
-    Ok(text)
+    text
+}
+
+/// A Bedrock world for a Bedrock version: copied when that version is the same or newer and nothing is to change,
+/// edited where it lies otherwise.
+fn bedrock_to_bedrock_job(
+    src: &Path,
+    dst: &Path,
+    bedrock_version: &str,
+    replacements: &ReplacementMap,
+    options: &ConvertOptions,
+    progress: &Progress,
+) -> Result<String, String> {
+    let target = mctk_registry::builtin::bedrock(bedrock_version).ok_or("unknown Bedrock version")?;
+    let world = mctk_bedrock::BedrockWorld::open(src).map_err(|e| e.to_string())?;
+    let downgrade = crate::bedrock_native::is_downgrade(&world, bedrock_version);
+    if !downgrade && replacements.is_empty() && changes_nothing(options) {
+        let chunks = crate::bedrock_native::columns_of(&world).len();
+        drop(world);
+        progress.chunks_total.fetch_add(chunks, Ordering::Relaxed);
+        crate::bedrock_native::copy_bedrock_world(src, dst).map_err(|e| e.to_string())?;
+        progress.chunks_done.fetch_add(chunks, Ordering::Relaxed);
+        return Ok(format!("{chunks}\nSame or newer version, nothing to change: the world was copied as it is"));
+    }
+    crate::set_bedrock_target(&target);
+    let replace = crate::BedrockReplacements::new(replacements.clone(), &target);
+    let report = crate::bedrock_native::edit_bedrock_world(world, dst, &target, downgrade, &replace, options, progress)
+        .map_err(|e| e.to_string())?;
+    Ok(bedrock_report_text(&report))
 }
 
 pub fn fmt_int(n: usize) -> String {
@@ -565,14 +532,13 @@ pub fn replace_plan(
     java_version: &str,
     bedrock_version: &str,
     options: &ConvertOptions,
-) -> Result<Option<(Plan, Registry, Option<Staged>)>, String> {
+) -> Result<Option<(Plan, Registry)>, String> {
     if from.is_console() {
         return Ok(None);
     }
     // 0: Java to Java, 1: Java to Bedrock, 2: Bedrock to Java.
     // 3: Java to a console game.
-    // 4: Bedrock to Bedrock and 5: Bedrock to a console game, which are scanned in the Java world the conversion goes
-    // through.
+    // 4: Bedrock to Bedrock and 5: Bedrock to a console game, scanned as the Java blocks they translate to.
     let mode: u8 = match (from, to) {
         (Edition::Bedrock, Edition::Bedrock) => 4,
         (Edition::Bedrock, t) if t.is_console() => 5,
@@ -596,22 +562,21 @@ pub fn replace_plan(
     // A Bedrock world being read is read as the newest version of the game.
     let newest_bedrock = || mctk_registry::builtin::bedrock(mctk_registry::builtin::bedrock_versions()[0]).ok_or("unknown Bedrock version");
     let java = || mctk_registry::builtin::java(version).ok_or("unknown output version");
-    // The Java world a Bedrock world goes through on its way to a Bedrock version or a console game, made with the
-    // options the conversion will use, so it can use it again. The offset is applied in making it.
-    let mut staged = None;
-    let mut through_java = || -> Result<mctk_replace::Scan, String> {
-        let made = Staged::make(src, options)?;
-        let in_place = move |dim: i32, cx: i32, cz: i32| !console || crate::classic_keeps(dim, cx, cz, (0, 0));
-        let scan = mctk_replace::Scan::java_world_where(&made.dir, in_place).map_err(|e| e.to_string())?;
-        staged = Some(made);
-        Ok(scan)
-    };
     // The registry is what the target can hold, in the source's ids: for Bedrock output the Java-side view of the
     // game, for Bedrock input the Bedrock-side view of Java.
     let (registry, scan, renames) = match mode {
         1 => (crate::bedrock_view(&bedrock()?), mctk_replace::Scan::java_world(src).map_err(|e| e.to_string())?, mctk_registry::Renames::java_blocks()),
         2 => (crate::java_view(&java()?, &newest_bedrock()?), mctk_replace::Scan::bedrock_world(src).map_err(|e| e.to_string())?, mctk_registry::Renames::default()),
-        4 => (crate::bedrock_view(&bedrock()?), through_java()?, mctk_registry::Renames::java_blocks()),
+        4 => (crate::bedrock_view(&bedrock()?), {
+                // The same or a newer version has every block the world holds.
+                let world = mctk_bedrock::BedrockWorld::open(src).map_err(|e| e.to_string())?;
+                if crate::bedrock_native::is_downgrade(&world, bedrock_version) {
+                    drop(world);
+                    crate::java_bedrock::scan_as_java(src, options, |_, _, _| true).map_err(|e| e.to_string())?
+                } else {
+                    mctk_replace::Scan::default()
+                }
+            }, mctk_registry::Renames::java_blocks()),
         5 => (
             crate::legacy_registry_in(&java()?, true),
             crate::java_bedrock::scan_as_java(src, options, |dim, x, z| crate::classic_keeps(dim, x, z, (0, 0))).map_err(|e| e.to_string())?,
@@ -629,7 +594,7 @@ pub fn replace_plan(
     } else {
         Plan::build(&scan, &registry, &renames)
     };
-    Ok(Some((plan, registry, staged)))
+    Ok(Some((plan, registry)))
 }
 
 /// Who a PlayStation 3 save belongs to and how it is written.

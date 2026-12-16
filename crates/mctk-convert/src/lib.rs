@@ -2,6 +2,7 @@
 //!
 //! Implemented: Legacy Console (Xbox 360 / PS3) → Java Edition, and Java ↔ Bedrock.
 
+mod bedrock_native;
 mod bedrock_view;
 pub mod bedrock_layout;
 pub mod console_light;
