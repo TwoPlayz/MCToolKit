@@ -48,6 +48,9 @@ pub struct ConvertOptions {
     /// Bedrock to Java: the UUID of the Java account that will play the world, so the Bedrock
     /// player's inventory and pets are that account's.
     pub java_account: Option<[i32; 4]>,
+    /// To a console: a folder of the user's saves of that console, where the account a player file is named
+    /// after is found when no save beside the output says it.
+    pub console_accounts: Option<std::path::PathBuf>,
 }
 
 impl Default for ConvertOptions {
@@ -68,6 +71,7 @@ impl Default for ConvertOptions {
             console_format: ConsoleFormat::default(),
             classic_world_size: false,
             java_account: None,
+            console_accounts: None,
         }
     }
 }

@@ -349,6 +349,7 @@ impl Options {
             console_format: ConsoleFormat::Current,
             classic_world_size: true,
             java_account,
+            console_accounts: None,
         })
     }
 
@@ -535,7 +536,10 @@ fn to_console(from: Edition, a: ConsoleOutArgs) -> Result<()> {
     let _ = std::fs::remove_dir_all(&stage);
     // (The Wii U save is named after the folder it is written in.)
     let made = stage.join(&safe);
-    let result = convert(from, to, &a.input, &made, &a.options, &options, s.accounts.as_deref())
+    // The player file is named after the console account, which a save of the user's says: the folder given,
+    // else the save the identifiers come from, else one already in the output folder.
+    let accounts = s.accounts.as_deref().or(s.ids_from.as_deref()).unwrap_or(&a.output);
+    let result = convert(from, to, &a.input, &made, &a.options, &options, Some(accounts))
         .and_then(|wrote| if wrote { pack(to, &a, &made, &name, &safe) } else { Ok(()) });
     let _ = std::fs::remove_dir_all(&stage);
     result

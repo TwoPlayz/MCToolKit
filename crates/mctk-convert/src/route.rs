@@ -149,7 +149,7 @@ pub fn route(
                 _ => mctk_console::Platform::Ps3,
             };
             let reg = mctk_registry::builtin::java(newest).ok_or("unknown Java version")?;
-            let last = match ed {
+            let mut last = match ed {
                 Edition::Java => {
                     java_to_java_job(src, &stage, newest, replacements, options, p)?;
                     options.clone()
@@ -162,6 +162,7 @@ pub fn route(
                     pass.clone()
                 }
             };
+            last.console_accounts = accounts.map(Path::to_path_buf);
             // A Java world's choices were applied on the way to the Java stage; a Bedrock world's
             // were made against that stage, so the console writer applies them.
             let choices = if ed == Edition::Bedrock { replacements } else { &none };
@@ -310,6 +311,10 @@ pub fn java_to_console_job(
 /// The chunk count on the first line, then a line for each kind of thing that changed or was left out.
 fn console_report_text(report: &crate::ConsoleReport) -> String {
     let mut text = report.chunks.to_string();
+    // What happened to the player is always said, however long the list of blocks is.
+    for warning in &report.warnings {
+        text += &format!("\n{warning}");
+    }
     let mut lines: Vec<(u64, String)> = Vec::new();
     for (what, (to, n)) in &report.replaced {
         lines.push((*n, format!("{} blocks replaced: {what} -> {to}", fmt_int(*n as usize))));

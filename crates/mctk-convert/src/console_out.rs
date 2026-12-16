@@ -1286,6 +1286,8 @@ pub struct ConsoleReport {
     /// Source state to what it became, with the number of blocks.
     pub replaced: IndexMap<String, (String, u64)>,
     pub notes: Notes,
+    /// Things to always tell the user, such as what happened to the player.
+    pub warnings: Vec<String>,
     /// Chunks outside the area a console world can have.
     pub outside: u64,
     /// Chunks left out because the game had not finished generating them (see `skip_partial_chunks`).
@@ -2464,14 +2466,19 @@ fn write_console(
     // The player, in the layout read off the game. Its file is named after the console account.
     if let Some(player) = crate::console_player::java_player(level_dir)? {
         let mut owners = crate::console_player::owners(dst, platform);
+        if owners.is_empty()
+            && let Some(folder) = &options.console_accounts
+        {
+            owners = crate::console_player::owners(&folder.join("save"), platform);
+        }
         if owners.is_empty() && platform == Platform::Ps3 {
-            report.notes.add(format!("the player is saved as {}, the name an offline RPCS3 user has", crate::console_player::DEFAULT_FILE));
+            report.warnings.push(format!("the player is saved as {}, the name an offline RPCS3 user has", crate::console_player::DEFAULT_FILE));
             owners.push(crate::console_player::Owner::emulator());
         }
         if !current {
-            report.notes.add("the player's inventory is only carried over to current console saves");
+            report.warnings.push("the player's inventory is only carried over to current console saves".into());
         } else if owners.is_empty() {
-            report.notes.add("the player was not carried over: its file is named after your console account, so put a save made on your console in the output folder and convert again");
+            report.warnings.push("the player was not carried over: its file is named after your console account, so convert again with a folder of your console saves (Settings in the app, --accounts on the command line)".into());
         } else {
             CURRENT_DIALECT.with(|c| c.set(true));
             let half = if classic.is_some() { WORLD_SIZES[0].0 } else { world_size_class(&need).0 } * 8;

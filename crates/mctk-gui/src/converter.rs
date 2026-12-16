@@ -410,6 +410,7 @@ impl ConverterPage {
             console_format: mctk_convert::ConsoleFormat::Current,
             classic_world_size: true,
             java_account: mctk_convert::parse_uuid(&self.java_uuid),
+            console_accounts: None,
         }
     }
 
