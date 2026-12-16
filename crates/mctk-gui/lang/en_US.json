@@ -676,7 +676,7 @@
   "grf_view.north": "north",
   "grf_view.east": "east",
   "grf_view.facing_2": "Facing {facing}",
-  "grf_view.drag_to_turn_and_tilt_the_head": "Drag to turn and tilt the head",
+  "grf_view.drag_to_turn_and_tilt_the_head": "Drag a ring to turn or tilt, or the head for both",
   "grf_view.more_given_without_a_slot_see_advanced": "{loose} more given without a slot (see Advanced).",
   "grf_view.goal": "Goal",
   "grf_view.collect": "Collect",
