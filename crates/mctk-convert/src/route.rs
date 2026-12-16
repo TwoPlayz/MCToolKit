@@ -188,7 +188,7 @@ pub fn route(
 ) -> Result<String, String> {
     let newest = mctk_registry::builtin::java_versions()[0];
     // The Java world the REPLACE scan already made of a Bedrock source, if it is still what would be made.
-    let staged = staged.filter(|s| ed == Edition::Bedrock && matches!(out_ed, Edition::Bedrock | Edition::Xbox360 | Edition::Ps3 | Edition::WiiU) && s.stands_for(src, options));
+    let staged = staged.filter(|s| ed == Edition::Bedrock && out_ed == Edition::Bedrock && s.stands_for(src, options));
     let none = ReplacementMap::default();
     // What the first leg's output is passed on with: the offset was applied there already.
     let pass = ConvertOptions { offset: (0, 0), ..options.clone() };
@@ -219,12 +219,8 @@ pub fn route(
                     java_to_java_job(src, &stage, newest, replacements, options, p)?;
                     options.clone()
                 }
-                Edition::Bedrock => {
-                    if staged.is_none() {
-                        bedrock_to_java_job(src, &stage, &none, options, p)?;
-                    }
-                    pass.clone()
-                }
+                // Straight across, below.
+                Edition::Bedrock => options.clone(),
                 _ => {
                     let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
                     crate::console_to_modern(&save, &stage, &reg, options, p).map_err(|e| e.to_string())?;
@@ -240,13 +236,17 @@ pub fn route(
                 Edition::WiiU => format!("{}.wii", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into())),
                 _ => "GAMEDATA".to_string(),
             });
-            let java_world = staged.map_or(stage.as_path(), |s| s.dir.as_path());
-            let report = java_to_console_job(java_world, &file, platform, choices, &last, p)?;
+            let report = if ed == Edition::Bedrock {
+                let report = crate::bedrock_to_console(src, &stage, &file, platform, choices, &last, p).map_err(|e| e.to_string())?;
+                console_report_text(&report)
+            } else {
+                java_to_console_job(&stage, &file, platform, choices, &last, p)?
+            };
             if out_ed == Edition::WiiU {
                 // The Wii U companion: the world's name and a 64x64 thumbnail (its own icon, if it has one),
                 // beside the save (`<name>.wii` gets `<name>.ext`).
                 let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into());
-                mctk_console::write_wiiu_ext(&file, &name, &world_thumbnail(java_world)).map_err(|e| e.to_string())?;
+                mctk_console::write_wiiu_ext(&file, &name, &world_thumbnail(&stage)).map_err(|e| e.to_string())?;
             }
             return Ok(report);
         }
@@ -370,6 +370,11 @@ pub fn java_to_console_job(
     progress: &Progress,
 ) -> Result<String, String> {
     let report = crate::java_to_console(src, file, platform, replacements, options, progress).map_err(|e| e.to_string())?;
+    Ok(console_report_text(&report))
+}
+
+/// The chunk count on the first line, then a line for each kind of thing that changed or was left out.
+fn console_report_text(report: &crate::ConsoleReport) -> String {
     let mut text = report.chunks.to_string();
     let mut lines: Vec<(u64, String)> = Vec::new();
     for (what, (to, n)) in &report.replaced {
@@ -385,7 +390,7 @@ pub fn java_to_console_job(
     for (_, line) in lines.iter().take(6) {
         text += &format!("\n{line}");
     }
-    Ok(text)
+    text
 }
 
 /// Runs a Java to Java conversion. The result is the chunk count on the first line, then one
@@ -607,7 +612,11 @@ pub fn replace_plan(
         1 => (crate::bedrock_view(&bedrock()?), mctk_replace::Scan::java_world(src).map_err(|e| e.to_string())?, mctk_registry::Renames::java_blocks()),
         2 => (crate::java_view(&java()?, &newest_bedrock()?), mctk_replace::Scan::bedrock_world(src).map_err(|e| e.to_string())?, mctk_registry::Renames::default()),
         4 => (crate::bedrock_view(&bedrock()?), through_java()?, mctk_registry::Renames::java_blocks()),
-        5 => (crate::legacy_registry_in(&java()?, true), through_java()?, mctk_registry::Renames::java_blocks()),
+        5 => (
+            crate::legacy_registry_in(&java()?, true),
+            crate::java_bedrock::scan_as_java(src, options, |dim, x, z| crate::classic_keeps(dim, x, z, (0, 0))).map_err(|e| e.to_string())?,
+            mctk_registry::Renames::java_blocks(),
+        ),
         // What a console game can hold, in Java's names (the console game's own source says which blocks exist).
         3 => (crate::legacy_registry_in(&java()?, true), mctk_replace::Scan::java_world_where(src, keep).map_err(|e| e.to_string())?, mctk_registry::Renames::java_blocks()),
         _ => (java()?, mctk_replace::Scan::java_world(src).map_err(|e| e.to_string())?, mctk_registry::Renames::java_blocks()),

@@ -1828,36 +1828,7 @@ impl ChunkStages for BedrockToJavaStages<'_> {
         );
         let mut report = EditionReport::default();
         let source = job.col.lock().expect("column").take().expect("converted once");
-        let replaced;
-        let col = match self.replace {
-            Some(r) => {
-                replaced = r.column(&source, &mut report);
-                &replaced
-            }
-            None => &source,
-        };
-        let bare;
-        let col = if self.options.tile_entities {
-            col
-        } else {
-            bare = Column { block_entities: Vec::new(), ..col.clone() };
-            &bare
-        };
-        let (mut chunk, frames) =
-            column_to_java(ox, oz, col, dim, self.options.offset, &mut report)?;
-        // Spell every block state the way 26.x does (full states; the default state as the bare
-        // id), whatever the mapping tables produced.
-        if let Some(reg) = java_registry() {
-            for section in &mut chunk.sections {
-                if let Some(JavaStorage::Palette(c)) = &mut section.blocks {
-                    crate::java_java::remap_blocks(
-                        c,
-                        |s| (crate::java_java::finalize_state(reg, PaletteStyle::IdString, s.clone()), None),
-                        &mut indexmap::IndexMap::new(),
-                    );
-                }
-            }
-        }
+        let (chunk, frames) = java_chunk(&source, dim, job.x, job.z, self.options, self.replace, &mut report)?;
         let (spawn_x, spawn_z) = self.spawn;
         let spawn_y = (job.dim_id == 0
             && job.x == spawn_x.div_euclid(16)
@@ -1891,28 +1862,17 @@ impl ChunkStages for BedrockToJavaStages<'_> {
     }
 }
 
-/// [`bedrock_to_java`] with options and live progress.
-pub fn bedrock_to_java_with(
-    src: &Path,
-    out: &Path,
-    options: &ConvertOptions,
-    progress: &Progress,
-) -> Result<EditionReport, Error> {
-    bedrock_to_java_replacing(src, out, options, progress, None)
+/// A Bedrock world taken apart for converting: its columns (the ones that will be converted, each with its
+/// entities), the player as Bedrock keeps them, and the spawn point.
+struct BedrockColumns {
+    world: BedrockWorld,
+    jobs: Vec<BedrockJob>,
+    player: Option<Compound>,
+    spawn: (i32, i32, i32),
 }
 
-/// [`bedrock_to_java_with`] that first replaces the blocks the target Java version cannot hold,
-/// as `replacements` says (the smart default for any block it has no choice for).
-pub fn bedrock_to_java_replacing(
-    src: &Path,
-    out: &Path,
-    options: &ConvertOptions,
-    progress: &Progress,
-    replace: Option<&JavaReplacements>,
-) -> Result<EditionReport, Error> {
+fn read_columns(src: &Path, options: &ConvertOptions, report: &mut EditionReport) -> Result<BedrockColumns, Error> {
     let mut world = BedrockWorld::open(src)?;
-    fresh_dir(out)?;
-    let mut report = EditionReport::default();
     let mut columns: BTreeMap<(i32, i32, i32), Column> = BTreeMap::new();
     // Actors are stored apart from chunks: `actorprefix<uid>` holds each one and
     // `digp<x><z>[<dim>]` lists the ids in a chunk.
@@ -2004,26 +1964,12 @@ pub fn bedrock_to_java_replacing(
         homeless + actor_by_uid.len(),
     );
 
-    let timestamp = now_secs() as u32;
     let (spawn_x, spawn_y, spawn_z) = {
         let l = &world.level.root.tag;
         let g = |k: &str| l.get(k).and_then(Tag::as_i64).unwrap_or(0) as i32;
         (g("SpawnX"), g("SpawnY"), g("SpawnZ"))
     };
-    let mut java_spawn_y = None;
-    let mut regions: HashMap<(usize, RegionPos), RegionBuilder> = HashMap::new();
-    let mut entity_regions: HashMap<(usize, RegionPos), RegionBuilder> = HashMap::new();
-    let mut entity_chunks: BTreeMap<(usize, i32, i32), Vec<Compound>> = BTreeMap::new();
-    let mut ties = Vec::new();
     let dim_of =|id: i32| DIMS.iter().enumerate().find(|(_, d)| d.bedrock.id() == id);
-    let todo = columns
-        .iter()
-        .filter(|((d, _, _), c)| {
-            c.has_terrain()
-                && dim_of(*d).is_some_and(|(_, dim)| options.includes(dim.number))
-        })
-        .count();
-    progress.chunks_total.store(todo, Ordering::Relaxed);
     // Columns that will be converted; the others are only counted in the report.
     let mut jobs = Vec::new();
     for ((dim_id, x, z), col) in columns {
@@ -2049,6 +1995,176 @@ pub fn bedrock_to_java_replacing(
             col: Mutex::new(Some(col)),
         });
     }
+    Ok(BedrockColumns { world, jobs, player, spawn: (spawn_x, spawn_y, spawn_z) })
+}
+
+/// A column as the Java chunk it becomes, and the item frames it held (entities in Java, blocks in Bedrock).
+fn java_chunk(source: &Column, dim: &DimInfo, x: i32, z: i32, options: &ConvertOptions, replace: Option<&JavaReplacements>, report: &mut EditionReport) -> Result<(Chunk, Vec<Compound>), Error> {
+    let replaced;
+    let col = match replace {
+        Some(r) => {
+            replaced = r.column(source, report);
+            &replaced
+        }
+        None => source,
+    };
+    let bare;
+    let col = if options.tile_entities {
+        col
+    } else {
+        bare = Column { block_entities: Vec::new(), ..col.clone() };
+        &bare
+    };
+    let (mut chunk, frames) = column_to_java(x + options.offset.0, z + options.offset.1, col, dim, options.offset, report)?;
+    // Spell every block state the way 26.x does (full states; the default state as the bare
+    // id), whatever the mapping tables produced.
+    if let Some(reg) = java_registry() {
+        for section in &mut chunk.sections {
+            if let Some(JavaStorage::Palette(c)) = &mut section.blocks {
+                crate::java_java::remap_blocks(
+                    c,
+                    |s| (crate::java_java::finalize_state(reg, PaletteStyle::IdString, s.clone()), None),
+                    &mut indexmap::IndexMap::new(),
+                );
+            }
+        }
+    }
+    Ok((chunk, frames))
+}
+
+/// A Bedrock world as a source of Java chunks held in memory, for a writer that takes them straight (the console
+/// one): no Java world is made. The entities are translated first, as leashes and riders tie them together.
+pub(crate) struct BedrockSource {
+    columns: BedrockColumns,
+    options: ConvertOptions,
+    entities: std::collections::HashMap<(usize, i32, i32), Vec<Compound>>,
+    player: Option<Compound>,
+    /// The height of the ground at the spawn point, once its column has been translated.
+    ground: Mutex<Option<i32>>,
+}
+
+impl BedrockSource {
+    pub(crate) fn open(src: &Path, options: &ConvertOptions) -> Result<BedrockSource, Error> {
+        let mut report = EditionReport::default();
+        let columns = read_columns(src, options, &mut report)?;
+        let mut entity_chunks: BTreeMap<(usize, i32, i32), Vec<Compound>> = BTreeMap::new();
+        let mut ties = Vec::new();
+        for job in &columns.jobs {
+            let col = job.col.lock().expect("column");
+            let Some(col) = col.as_ref().filter(|_| options.entities) else { continue };
+            for e in col.actors.iter().filter_map(|a| crate::entity::actor_to_java(a, options.offset, &mut report)) {
+                let at = entity_chunk(&e).unwrap_or((job.x + options.offset.0, job.z + options.offset.1));
+                entity_chunks.entry((job.dim_index, at.0, at.1)).or_default().push(e);
+            }
+            ties.extend(col.actors.iter().filter_map(crate::entity_links::ties_of));
+        }
+        let player_id = columns.player.as_ref().and_then(|p| p.get("UniqueID")).and_then(Tag::as_i64).unwrap_or(crate::entity::PLAYER_ID);
+        let mut player = columns.player.as_ref().map(|p| crate::entity::player_to_java(p, options.offset, &mut report));
+        crate::entity_links::tie_java(&mut entity_chunks, &mut player, player_id, options.java_account, ties, &mut report);
+        Ok(BedrockSource { columns, options: options.clone(), entities: entity_chunks.into_iter().collect(), player, ground: Mutex::new(None) })
+    }
+
+    /// The columns of a dimension (0, -1 the Nether, 1 the End): each one's number and where its chunk goes.
+    pub(crate) fn columns(&self, dimension: i32) -> Vec<(usize, ChunkPos)> {
+        let (ox, oz) = self.options.offset;
+        (self.columns.jobs.iter().enumerate())
+            .filter(|(_, j)| DIMS[j.dim_index].number == dimension)
+            .map(|(i, j)| (i, ChunkPos::new(j.x + ox, j.z + oz)))
+            .collect()
+    }
+
+    /// Translates a column, once: its chunk and the entities in it.
+    pub(crate) fn chunk(&self, index: usize) -> Result<(Chunk, Vec<Compound>), Error> {
+        let job = &self.columns.jobs[index];
+        let source = job.col.lock().expect("column").take().expect("converted once");
+        let mut report = EditionReport::default();
+        let (chunk, frames) = java_chunk(&source, &DIMS[job.dim_index], job.x, job.z, &self.options, None, &mut report)?;
+        let (spawn_x, _, spawn_z) = self.columns.spawn;
+        if job.dim_id == 0 && job.x == spawn_x.div_euclid(16) && job.z == spawn_z.div_euclid(16) {
+            *self.ground.lock().expect("ground") = surface(&chunk, spawn_x, spawn_z);
+        }
+        let at = (job.dim_index, job.x + self.options.offset.0, job.z + self.options.offset.1);
+        let mut entities = self.entities.get(&at).cloned().unwrap_or_default();
+        entities.extend(frames);
+        Ok((chunk, entities))
+    }
+
+    /// Writes the level settings and the player as a Java world keeps them, for the writer to read: the only
+    /// files made on the way.
+    pub(crate) fn write_level(&self, out: &Path) -> Result<(), Error> {
+        let spawn_y = match self.columns.spawn.1 {
+            32767 => self.ground.lock().expect("ground").unwrap_or(64),
+            y => y,
+        };
+        std::fs::create_dir_all(out)?;
+        java_level_files(&self.columns.world, spawn_y, &self.options, self.player.clone(), out)
+    }
+}
+
+/// The blocks a Bedrock world holds as Java would name them (after the options), in the chunks `keep(dimension,
+/// chunk x, chunk z)` accepts: what a writer that takes the chunks straight is given.
+pub(crate) fn scan_as_java(src: &Path, options: &ConvertOptions, keep: impl Fn(i32, i32, i32) -> bool) -> Result<mctk_replace::Scan, Error> {
+    let source = BedrockSource::open(src, options)?;
+    let wanted: Vec<usize> = [0, -1, 1]
+        .into_iter()
+        .filter(|&d| options.includes(d))
+        .flat_map(|d| source.columns(d).into_iter().filter(|(_, at)| keep(d, at.x, at.z)).collect::<Vec<_>>())
+        .map(|(i, _)| i)
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let per = wanted.len().div_ceil(threads).max(1);
+    let source = &source;
+    let parts = std::thread::scope(|s| {
+        let workers: Vec<_> = wanted
+            .chunks(per)
+            .map(|batch| {
+                s.spawn(move || {
+                    let mut scan = mctk_replace::Scan::default();
+                    for &i in batch {
+                        scan.add(&source.chunk(i)?.0);
+                    }
+                    Ok::<_, Error>(scan)
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().expect("a scanning thread")).collect::<Vec<_>>()
+    });
+    let mut scan = mctk_replace::Scan::default();
+    for part in parts {
+        scan.merge(part?);
+    }
+    Ok(scan)
+}
+
+/// [`bedrock_to_java`] with options and live progress.
+pub fn bedrock_to_java_with(
+    src: &Path,
+    out: &Path,
+    options: &ConvertOptions,
+    progress: &Progress,
+) -> Result<EditionReport, Error> {
+    bedrock_to_java_replacing(src, out, options, progress, None)
+}
+
+/// [`bedrock_to_java_with`] that first replaces the blocks the target Java version cannot hold,
+/// as `replacements` says (the smart default for any block it has no choice for).
+pub fn bedrock_to_java_replacing(
+    src: &Path,
+    out: &Path,
+    options: &ConvertOptions,
+    progress: &Progress,
+    replace: Option<&JavaReplacements>,
+) -> Result<EditionReport, Error> {
+    let mut report = EditionReport::default();
+    fresh_dir(out)?;
+    let BedrockColumns { world, jobs, player, spawn: (spawn_x, spawn_y, spawn_z) } = read_columns(src, options, &mut report)?;
+    progress.chunks_total.store(jobs.len(), Ordering::Relaxed);
+    let timestamp = now_secs() as u32;
+    let mut java_spawn_y = None;
+    let mut regions: HashMap<(usize, RegionPos), RegionBuilder> = HashMap::new();
+    let mut entity_regions: HashMap<(usize, RegionPos), RegionBuilder> = HashMap::new();
+    let mut entity_chunks: BTreeMap<(usize, i32, i32), Vec<Compound>> = BTreeMap::new();
+    let mut ties = Vec::new();
     let stages = BedrockToJavaStages {
         jobs: &jobs,
         options,

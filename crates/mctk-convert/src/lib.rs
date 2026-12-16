@@ -74,7 +74,7 @@ pub fn console_biome_id(name: &str) -> Option<u8> {
     let t = legacy_tables::LegacyTables::get();
     t.console_biome(name).or_else(|| t.console_biome(&java_old::old_biome_name(name)))
 }
-pub use console_out::{ConsoleReport, classic_keeps, console_supports, current_item_text, java_to_console, legacy_registry, legacy_registry_in};
+pub use console_out::{ConsoleReport, classic_keeps, console_supports, current_item_text, java_to_console, bedrock_to_console, legacy_registry, legacy_registry_in};
 pub use legacy_up::{LegacyReport, console_to_modern};
 pub use java_java::{JavaReport, JavaTarget, ReplacedBlock, java_to_java};
 pub use java_level::{LevelData, RuleValue};

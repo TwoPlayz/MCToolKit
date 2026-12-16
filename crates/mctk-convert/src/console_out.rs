@@ -2183,9 +2183,52 @@ fn relit(raw: &RawConsoleChunk, sky: &[u8], block: &[u8], codec: mctk_console::C
     Ok(RawConsoleChunk::encode_compressed(&tree, 8, codec, timestamp).map_err(Error::from)?)
 }
 
+/// Where the chunks written to a console save come from.
+enum Source<'a> {
+    /// A 26.x Java world folder.
+    Java(&'a Path),
+    /// A Bedrock world translated chunk by chunk as it is written. Its level settings and player are put in
+    /// `level_dir` once the chunks are done.
+    Bedrock(&'a crate::java_bedrock::BedrockSource, &'a Path),
+}
+
+/// One chunk waiting to be converted.
+enum Pending {
+    Stored(mctk_anvil::RawChunk),
+    Column(usize),
+}
+
 /// Converts the 26.x Java world `src` into the console save file `dst` for `platform`.
 pub fn java_to_console(
     src: &Path,
+    dst: &Path,
+    platform: Platform,
+    map: &ReplacementMap,
+    options: &ConvertOptions,
+    progress: &Progress,
+) -> Result<ConsoleReport, Error> {
+    write_console(Source::Java(src), dst, platform, map, options, progress)
+}
+
+/// Converts the Bedrock world `src` into the console save file `dst`, chunk by chunk, without making a Java
+/// world on the way. `level_dir` receives the level settings and player (as a Java world keeps them).
+pub fn bedrock_to_console(
+    src: &Path,
+    level_dir: &Path,
+    dst: &Path,
+    platform: Platform,
+    map: &ReplacementMap,
+    options: &ConvertOptions,
+    progress: &Progress,
+) -> Result<ConsoleReport, Error> {
+    let source = crate::java_bedrock::BedrockSource::open(src, options)?;
+    // The world is moved as it is read.
+    let moved = ConvertOptions { offset: (0, 0), ..options.clone() };
+    write_console(Source::Bedrock(&source, level_dir), dst, platform, map, &moved, progress)
+}
+
+fn write_console(
+    source: Source,
     dst: &Path,
     platform: Platform,
     map: &ReplacementMap,
@@ -2204,8 +2247,10 @@ pub fn java_to_console(
     let classic = (current && options.classic_world_size).then_some(WORLD_SIZES[0]);
     // How far the converted chunks reach in each dimension, to pick the world size class.
     let mut need: HashMap<i32, i32> = HashMap::new();
-    let world = JavaWorld::open(src)?;
-    let level = read_level(src)?;
+    let world = match source {
+        Source::Java(src) => Some(JavaWorld::open(src)?),
+        Source::Bedrock(..) => None,
+    };
     let mut report = ConsoleReport::default();
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2215,20 +2260,19 @@ pub fn java_to_console(
     let mut files: Vec<ArchiveEntry> = Vec::new();
     // Blocks the overworld was raised by: the spawn point and the player go up with it.
     let raised_by = std::sync::atomic::AtomicI32::new(0);
-    for dim in &world.dimensions {
-        let number = match dim.id.as_str() {
-            "minecraft:the_nether" => -1,
-            "minecraft:the_end" => 1,
-            "minecraft:overworld" => 0,
-            _ => continue,
-        };
+    let dimensions: Vec<(i32, &str)> = match &world {
+        Some(w) => w.dimensions.iter().filter_map(|d| Some((dimension_number(&d.id)?, d.id.as_str()))).collect(),
+        None => vec![(0, "minecraft:overworld"), (1, "minecraft:the_end"), (-1, "minecraft:the_nether")],
+    };
+    for (number, id) in dimensions {
         if !options.includes(number) {
             continue;
         }
-        progress.set_dimension(&dim.id);
+        progress.set_dimension(id);
+        let dim = world.as_ref().and_then(|w| w.dimensions.iter().find(|d| d.id == id));
         // Entities live in their own region files; they are read by chunk.
         let mut entity_chunks: HashMap<(i32, i32), Vec<Tag>> = HashMap::new();
-        if let Ok(rd) = std::fs::read_dir(dim.entities_dir()) {
+        if let Some(Ok(rd)) = dim.map(|d| std::fs::read_dir(d.entities_dir())) {
             for entry in rd.flatten() {
                 let Some(rpos) = entry.file_name().to_str().and_then(mctk_anvil::RegionPos::from_file_name) else { continue };
                 let region = Region::open(entry.path())?;
@@ -2242,46 +2286,76 @@ pub fn java_to_console(
                 }
             }
         }
-        let regions = dim.regions()?;
+        // A Java world is taken a region file at a time, a Bedrock dimension in one go.
+        let regions = match dim {
+            Some(d) => d.regions()?,
+            None => vec![mctk_anvil::RegionPos { x: 0, z: 0 }],
+        };
         progress.regions_total.fetch_add(regions.len(), Ordering::Relaxed);
         let mut converted: BTreeMap<(i32, i32), (RawConsoleChunk, Vec<(u16, u16)>)> = BTreeMap::new();
         for rpos in regions {
-            let region = Region::open(dim.region_dir().join(rpos.file_name()))?;
-            let coords: Vec<(usize, usize)> = region.chunks().collect();
-            progress.chunks_total.fetch_add(coords.len(), Ordering::Relaxed);
-            // What the chunks of the region need: read here (the disk), converted on every core.
-            let mut raws: Vec<(i32, i32, mctk_anvil::RawChunk)> = Vec::with_capacity(coords.len());
-            for (lx, lz) in coords {
-                if progress.is_cancelled() {
-                    return Err(Error::Invalid("conversion stopped".into()));
-                }
-                let at = rpos.chunk(lx, lz);
-                let to = ChunkPos::new(at.x + offset.0, at.z + offset.1);
-                // A chunk outside the world is left out before it is even read.
-                let outside = !(-HALF_SIZE..HALF_SIZE).contains(&to.x)
+            // Whether a chunk lies outside the world written, which leaves it out before it is even read.
+            let outside = |to: ChunkPos| {
+                !(-HALF_SIZE..HALF_SIZE).contains(&to.x)
                     || !(-HALF_SIZE..HALF_SIZE).contains(&to.z)
                     || classic.is_some_and(|(size, scale)| {
                         let half = classic_half(number, size, scale);
                         !(-half..half).contains(&to.x) || !(-half..half).contains(&to.z)
-                    });
-                let Some(raw) = region.raw_chunk(lx, lz)? else { continue };
-                if outside {
-                    report.outside += 1;
-                    continue;
+                    })
+            };
+            // What the chunks need: read here (the disk), converted on every core.
+            let mut raws: Vec<Pending> = Vec::new();
+            match &source {
+                Source::Bedrock(bedrock, _) => {
+                    let columns = bedrock.columns(number);
+                    progress.chunks_total.fetch_add(columns.len(), Ordering::Relaxed);
+                    for (index, to) in columns {
+                        if outside(to) {
+                            report.outside += 1;
+                            continue;
+                        }
+                        raws.push(Pending::Column(index));
+                    }
                 }
-                raws.push((at.x, at.z, raw));
+                Source::Java(_) => {
+                    let Some(dim) = dim else { continue };
+                    let region = Region::open(dim.region_dir().join(rpos.file_name()))?;
+                    let coords: Vec<(usize, usize)> = region.chunks().collect();
+                    progress.chunks_total.fetch_add(coords.len(), Ordering::Relaxed);
+                    for (lx, lz) in coords {
+                        if progress.is_cancelled() {
+                            return Err(Error::Invalid("conversion stopped".into()));
+                        }
+                        let at = rpos.chunk(lx, lz);
+                        let Some(raw) = region.raw_chunk(lx, lz)? else { continue };
+                        if outside(ChunkPos::new(at.x + offset.0, at.z + offset.1)) {
+                            report.outside += 1;
+                            continue;
+                        }
+                        raws.push(Pending::Stored(raw));
+                    }
+                }
             }
-            let work = |raw: &mctk_anvil::RawChunk| -> Result<Chunked, Error> {
+            let work = |pending: &Pending| -> Result<Chunked, Error> {
                 let mut report = ConsoleReport::default();
-                let tree = raw.nbt()?;
-                if options.skip_partial_chunks && !crate::options::is_complete(crate::java_bedrock::java_status(&tree).as_deref()) {
-                    report.partial += 1;
-                    return Ok(Chunked::Skip(report));
-                }
-                let Ok(chunk) = Chunk::from_nbt(tree) else { return Ok(Chunked::Skip(report)) };
+                let (mut chunk, entities) = match (pending, &source) {
+                    (Pending::Column(index), Source::Bedrock(bedrock, _)) => {
+                        let (chunk, entities) = bedrock.chunk(*index)?;
+                        (chunk, entities.into_iter().map(Tag::Compound).collect::<Vec<_>>())
+                    }
+                    (Pending::Stored(raw), _) => {
+                        let tree = raw.nbt()?;
+                        if options.skip_partial_chunks && !crate::options::is_complete(crate::java_bedrock::java_status(&tree).as_deref()) {
+                            report.partial += 1;
+                            return Ok(Chunked::Skip(report));
+                        }
+                        let Ok(chunk) = Chunk::from_nbt(tree) else { return Ok(Chunked::Skip(report)) };
+                        let entities = entity_chunks.get(&(chunk.x, chunk.z)).cloned().filter(|_| options.entities).unwrap_or_default();
+                        (chunk, entities)
+                    }
+                    (Pending::Column(_), Source::Java(_)) => return Ok(Chunked::Skip(report)),
+                };
                 let pos = ChunkPos::new(chunk.x + offset.0, chunk.z + offset.1);
-                let entities = entity_chunks.get(&(chunk.x, chunk.z)).cloned().filter(|_| options.entities).unwrap_or_default();
-                let mut chunk = chunk;
                 let raised = if crate::depth::applies(&chunk) { crate::depth::fix(&mut chunk, options.depth) } else { 0 };
                 if number == 0 {
                     raised_by.fetch_max(raised, Ordering::Relaxed);
@@ -2309,7 +2383,7 @@ pub fn java_to_console(
                 progress.chunk(pos.x, pos.z);
                 Ok(Chunked::Done(pos, raw, ids, report))
             };
-            for out in in_parallel(&raws, progress, |(_, _, raw)| work(raw))? {
+            for out in in_parallel(&raws, progress, work)? {
                 let (pos, raw, ids, r) = match out {
                     Chunked::Skip(r) => {
                         report.merge(r);
@@ -2363,7 +2437,14 @@ pub fn java_to_console(
             }
         }
     }
-    let mut level = level;
+    let level_dir = match &source {
+        Source::Java(src) => *src,
+        Source::Bedrock(bedrock, dir) => {
+            bedrock.write_level(dir)?;
+            *dir
+        }
+    };
+    let mut level = read_level(level_dir)?;
     if let Some(g) = options.game_mode {
         level.game_type = g;
     }
@@ -2381,7 +2462,7 @@ pub fn java_to_console(
     files.push(ArchiveEntry::new("level.dat", level_bytes, 0));
 
     // The player, in the layout read off the game. Its file is named after the console account.
-    if let Some(player) = crate::console_player::java_player(src)? {
+    if let Some(player) = crate::console_player::java_player(level_dir)? {
         let mut owners = crate::console_player::owners(dst, platform);
         if owners.is_empty() && platform == Platform::Ps3 {
             report.notes.add(format!("the player is saved as {}, the name an offline RPCS3 user has", crate::console_player::DEFAULT_FILE));
@@ -2418,6 +2499,15 @@ pub fn java_to_console(
     };
     std::fs::write(dst, save.encode().map_err(Error::from)?)?;
     Ok(report)
+}
+
+fn dimension_number(id: &str) -> Option<i32> {
+    match id {
+        "minecraft:the_nether" => Some(-1),
+        "minecraft:the_end" => Some(1),
+        "minecraft:overworld" => Some(0),
+        _ => None,
+    }
 }
 
 fn shift_chunk(tree: &mut NamedTag, offset: (i32, i32)) {
