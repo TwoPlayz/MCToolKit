@@ -2474,7 +2474,7 @@ impl NbtTree {
     ) {
         let root = path.is_empty();
         if root && crate::grf_view::is_grf(tag) {
-            if ctx_menu::item(ui, Icon::Level, t!("common.edit_grf"), "", true) {
+            if ctx_menu::item(ui, Icon::File, t!("common.edit_grf"), "", true) {
                 actions.push(Action::OpenGrf);
             }
             ctx_menu::separator(ui);

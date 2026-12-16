@@ -1598,7 +1598,7 @@ fn file_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, path: &Path,
     }
     ctx_menu::context(ui, resp, |ui, cx| {
         if !is_dir && workspace::is_grf_name(&path.to_string_lossy()) {
-            if ctx_menu::item(ui, Icon::Level, t!("common.edit_grf"), "", true) {
+            if ctx_menu::item(ui, Icon::File, t!("common.edit_grf"), "", true) {
                 if let Err(e) = edit_grf(ws, DocSource::File(path.to_path_buf())) {
                     ws.file_note = e;
                 }
@@ -1913,7 +1913,7 @@ fn grf_dialog() -> rfd::FileDialog {
 fn grf_menu(ui: &mut Ui, ws: &mut Workspace, name: &str) {
     let base = name.rsplit('/').next().unwrap_or(name);
     let mut done: Option<Result<(), String>> = None;
-    if ctx_menu::item(ui, Icon::Level, t!("common.edit_grf"), "", true) {
+    if ctx_menu::item(ui, Icon::File, t!("common.edit_grf"), "", true) {
         done = Some(edit_grf(ws, DocSource::ConsoleEntry(name.to_string())));
     }
     if ctx_menu::item(ui, Icon::File, t!("editor.export_grf"), "", true) {

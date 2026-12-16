@@ -670,6 +670,7 @@
   "grf_view.health_and_food": "Health and food",
   "grf_view.facing": "Facing",
   "grf_view.tilt": "Tilt",
+  "grf_view.the_game_gives_an_empty_map": "The game puts an empty map in the first inventory slot above the hotbar. An item given in that slot replaces it.",
   "grf_view.south": "south",
   "grf_view.west": "west",
   "grf_view.north": "north",

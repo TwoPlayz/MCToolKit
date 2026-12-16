@@ -470,6 +470,18 @@ pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_max_width(640.0);
             heading(ui, t!("common.general"));
+            titled(ui, t!("settings.language"), t!("settings.the_language_the_application_is_shown"));
+            ui.add_space(-12.0);
+            // Automatic first, then every language there is a file for.
+            let automatic = t!("settings.language_automatic", name = LANGUAGES[system_language()].name);
+            let mut names = vec![automatic.as_str()];
+            names.extend(LANGUAGES.iter().map(|l| l.name));
+            let current = LANGUAGES.iter().position(|l| l.code == settings.language).map_or(0, |i| i + 1);
+            if let Some(picked) = widgets::choice(ui, "language", current, &names) {
+                settings.language = picked.checked_sub(1).map_or(AUTOMATIC, |i| LANGUAGES[i].code).to_string();
+                set_language(&settings.language);
+            }
+            ui.add_space(26.0);
             titled(ui, t!("settings.default_app"), t!("settings.set_the_default_app_to_open_when_the"));
             ui.add_space(-12.0);
             widgets::segmented(ui, &mut settings.default_app, &[t!("settings.no_default"), t!("common.nbt_editor"), t!("common.converter")], 0.0, true);
@@ -505,20 +517,6 @@ pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
             let mut pos = settings.log_right as usize;
             if widgets::segmented(ui, &mut pos, &[t!("settings.bottom"), t!("settings.right")], 0.0, true) {
                 settings.log_right = pos == 1;
-            }
-            ui.add_space(26.0);
-            ui.separator();
-
-            heading(ui, t!("settings.language"));
-            describe(ui, t!("settings.the_language_the_application_is_shown"));
-            // Automatic first, then every language there is a file for.
-            let automatic = t!("settings.language_automatic", name = LANGUAGES[system_language()].name);
-            let mut names = vec![automatic.as_str()];
-            names.extend(LANGUAGES.iter().map(|l| l.name));
-            let current = LANGUAGES.iter().position(|l| l.code == settings.language).map_or(0, |i| i + 1);
-            if let Some(picked) = widgets::choice(ui, "language", current, &names) {
-                settings.language = picked.checked_sub(1).map_or(AUTOMATIC, |i| LANGUAGES[i].code).to_string();
-                set_language(&settings.language);
             }
             ui.add_space(26.0);
             ui.separator();
