@@ -415,7 +415,7 @@ impl Styler {
                     let text = match name.as_str() {
                         "minecraft:player.hunger" => t!("common.hunger"),
                         "minecraft:player.exhaustion" => t!("info.exhaustion"),
-                        "minecraft:player.saturation" => t!("common.saturation"),
+                        "minecraft:player.saturation" => t!("info.saturation"),
                         "minecraft:player.level" => t!("common.level"),
                         "minecraft:player.experience" => t!("info.experience"),
                         _ => "",
@@ -649,6 +649,7 @@ fn day_time(ticks: i64) -> String {
     if hour >= 24 {
         hour -= 24;
     }
+    let whole = hour;
     let mut ampm = t!("common.am");
     if hour >= 12 {
         ampm = t!("common.pm");
@@ -666,7 +667,11 @@ fn day_time(ticks: i64) -> String {
     } else {
         t!("info.sunrise")
     };
-    format!("{part} {hour}{ampm}")
+    if crate::i18n::twelve_hour_clock() {
+        format!("{part} {hour}{ampm}")
+    } else {
+        format!("{part} {whole}:00")
+    }
 }
 
 /// A time in seconds since 1970 as "October 29, 2026, 03:36AM" (UTC).
@@ -690,6 +695,9 @@ fn format_time(secs: i64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + (month <= 2) as i64;
     let (h, m) = (rem / 3600, (rem % 3600) / 60);
+    if let Some(written) = crate::i18n::date_time(year, month, day, h, m) {
+        return written;
+    }
     let (h12, ampm) = match h {
         0 => (12, t!("common.am")),
         1..=11 => (h, t!("common.am")),

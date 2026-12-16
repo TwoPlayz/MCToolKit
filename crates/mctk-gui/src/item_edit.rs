@@ -97,7 +97,7 @@ pub fn slots() -> [(Option<&'static str>, &'static str); 10] {
 }
 
 pub fn operations() -> [&'static str; 3] {
-    [t!("common.add"), t!("item_edit.multiply_base"), t!("item_edit.multiply_total")]
+    [t!("item_edit.add_operation"), t!("item_edit.multiply_base"), t!("item_edit.multiply_total")]
 }
 
 /// One attribute modifier as the menu shows it.

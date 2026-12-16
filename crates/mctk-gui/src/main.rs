@@ -475,11 +475,14 @@ impl App {
             } else {
                 theme::text_muted()
             };
-            let font = if selected {
+            let mut font = if selected {
                 theme::bold(10.5)
             } else {
                 theme::regular(10.5)
             };
+            // (A longer name, in some languages, is drawn smaller to stay in the bar.)
+            let wide = p.layout_no_wrap(label.to_string(), font.clone(), tc).size().x;
+            font.size *= ((SIDEBAR - 4.0) / wide).min(1.0);
             p.text(
                 r.center() + vec2(0.0, 18.0),
                 Align2::CENTER_CENTER,
@@ -719,6 +722,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        theme::follow_language(ctx);
         #[cfg(debug_assertions)]
         let _timer = gpu_world::UpdateTimer::start();
         #[cfg(debug_assertions)]

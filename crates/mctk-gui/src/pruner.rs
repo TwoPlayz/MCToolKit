@@ -800,7 +800,7 @@ impl PruneTools {
                         match l {
                             PLayer::Box { x, z, w, h } => {
                                 pair(ui, ("X", x), ("Z", z));
-                                pair(ui, (t!("common.w"), w), (t!("pruner.h"), h));
+                                pair(ui, (t!("common.width_short"), w), (t!("pruner.h"), h));
                             }
                             PLayer::Circle { x, z, r, .. } => {
                                 pair(ui, ("X", x), ("Z", z));

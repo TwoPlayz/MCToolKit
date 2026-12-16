@@ -400,6 +400,9 @@ fn date(ms: i64) -> String {
     let (y, m, d) = civil(secs.div_euclid(86_400));
     let t = secs.rem_euclid(86_400);
     let (h, min) = (t / 3600, t % 3600 / 60);
+    if let Some(written) = crate::i18n::date_time(y, i64::from(m), i64::from(d), h, min) {
+        return written;
+    }
     let (h12, ampm) = match h {
         0 => (12, t!("common.am")),
         1..=11 => (h, t!("common.am")),

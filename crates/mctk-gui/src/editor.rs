@@ -606,7 +606,7 @@ impl EditorPage {
                     let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
                     let new = dialog.write_new(bytes, settings)?;
                     Ok(match new {
-                        Some(done) => format!("{saved}. {done}"),
+                        Some(done) => crate::i18n::two_sentences(&saved, &done),
                         None => t!("editor.no_new_save_folder_was_picked", saved = saved),
                     })
                 });
@@ -634,7 +634,7 @@ impl EditorPage {
                     }
                     Ok(match dialog.export(&ws.path, settings)? {
                         Some(done) if done.is_empty() => saved,
-                        Some(done) => format!("{saved}. {done}"),
+                        Some(done) => crate::i18n::two_sentences(&saved, &done),
                         None => t!("editor.no_place_for_the_copy_was_picked", saved = saved),
                     })
                 });

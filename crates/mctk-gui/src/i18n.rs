@@ -47,11 +47,47 @@ pub struct Language {
 /// The languages, English first (it is what missing keys fall back to).
 pub const LANGUAGES: &[Language] = &[
     Language { code: "en_US", name: "English (US)", file: include_str!("../lang/en_US.json"), plural: one_or_other },
+    Language { code: "es_ES", name: "Español (España)", file: include_str!("../lang/es_ES.json"), plural: one_or_other },
+    Language { code: "es_MX", name: "Español (México)", file: include_str!("../lang/es_MX.json"), plural: one_or_other },
+    Language { code: "fr_FR", name: "Français", file: include_str!("../lang/fr_FR.json"), plural: zero_or_one },
+    Language { code: "de_DE", name: "Deutsch", file: include_str!("../lang/de_DE.json"), plural: one_or_other },
+    Language { code: "it_IT", name: "Italiano", file: include_str!("../lang/it_IT.json"), plural: one_or_other },
+    Language { code: "pt_BR", name: "Português (Brasil)", file: include_str!("../lang/pt_BR.json"), plural: zero_or_one },
+    Language { code: "nl_NL", name: "Nederlands", file: include_str!("../lang/nl_NL.json"), plural: one_or_other },
+    Language { code: "pl_PL", name: "Polski", file: include_str!("../lang/pl_PL.json"), plural: polish },
+    Language { code: "ru_RU", name: "Русский", file: include_str!("../lang/ru_RU.json"), plural: russian },
+    Language { code: "ja_JP", name: "日本語", file: include_str!("../lang/ja_JP.json"), plural: only_other },
+    Language { code: "ko_KR", name: "한국어", file: include_str!("../lang/ko_KR.json"), plural: only_other },
+    Language { code: "zh_CN", name: "简体中文", file: include_str!("../lang/zh_CN.json"), plural: only_other },
+    Language { code: "zh_TW", name: "繁體中文", file: include_str!("../lang/zh_TW.json"), plural: only_other },
 ];
 
 /// English and many other languages: one thing, or any other number of them.
 fn one_or_other(n: u64) -> &'static str {
     if n == 1 { "one" } else { "other" }
+}
+
+/// French and Brazilian Portuguese count none as one.
+fn zero_or_one(n: u64) -> &'static str {
+    if n <= 1 { "one" } else { "other" }
+}
+
+/// Whether a count ends in 2, 3 or 4, but not in 12, 13 or 14 (the Slavic "few").
+fn ends_in_few(n: u64) -> bool {
+    (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100))
+}
+
+fn polish(n: u64) -> &'static str {
+    if n == 1 { "one" } else if ends_in_few(n) { "few" } else { "many" }
+}
+
+fn russian(n: u64) -> &'static str {
+    if n % 10 == 1 && n % 100 != 11 { "one" } else if ends_in_few(n) { "few" } else { "many" }
+}
+
+/// Japanese, Korean and Chinese have one form.
+fn only_other(_: u64) -> &'static str {
+    "other"
 }
 
 /// A language file, flattened: a plural `"key": {"one": .., "other": ..}` becomes the entries
@@ -98,6 +134,11 @@ pub fn set_language(code: &str) {
     CHOSEN.store(index, Ordering::Relaxed);
 }
 
+/// The code of the language being shown.
+pub fn code() -> &'static str {
+    LANGUAGES[CHOSEN.load(Ordering::Relaxed)].code
+}
+
 /// The language (an index into [`LANGUAGES`]) that suits the system, English when none does.
 pub fn system_language() -> usize {
     static SYSTEM: OnceLock<usize> = OnceLock::new();
@@ -114,7 +155,14 @@ fn best_match(wanted: &[String], codes: &[&str]) -> Option<usize> {
     fn split(locale: &str) -> (String, String) {
         let mut parts = locale.split(['.', '@']).next().unwrap_or("").split(['-', '_']);
         let language = parts.next().unwrap_or("").to_ascii_lowercase();
-        let region = parts.find(|p| p.len() == 2 || p.len() == 3).unwrap_or("").to_ascii_uppercase();
+        let traditional = locale.contains("Hant");
+        let mut region = parts.find(|p| p.len() == 2 || p.len() == 3).unwrap_or("").to_ascii_uppercase();
+        // Which of two writings or usages a place with no file of its own reads.
+        if language == "zh" && (traditional || region == "HK" || region == "MO") {
+            region = "TW".into();
+        } else if language == "es" && !region.is_empty() && region != "ES" {
+            region = "MX".into();
+        }
         (language, region)
     }
     wanted.iter().find_map(|locale| {
@@ -150,6 +198,36 @@ fn system_locales() -> Vec<String> {
     let mut locales: Vec<String> = set("LANGUAGE").map(|list| list.split(':').map(str::to_string).collect()).unwrap_or_default();
     locales.extend(set("LC_ALL").or_else(|| set("LC_MESSAGES")).or_else(|| set("LANG")));
     locales
+}
+
+/// A date and time as the chosen language writes them in figures, on the 24-hour clock. `None`
+/// for English, whose callers spell the month out.
+pub fn date_time(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> Option<String> {
+    written_date(code(), year, month, day, hour, minute)
+}
+
+fn written_date(code: &str, year: i64, month: i64, day: i64, hour: i64, minute: i64) -> Option<String> {
+    let date = match code {
+        "de_DE" | "pl_PL" | "ru_RU" => format!("{day:02}.{month:02}.{year},"),
+        "es_ES" | "es_MX" | "fr_FR" | "pt_BR" => format!("{day:02}/{month:02}/{year}"),
+        "it_IT" => format!("{day:02}/{month:02}/{year},"),
+        "nl_NL" => format!("{day:02}-{month:02}-{year}"),
+        "ko_KR" => format!("{year}. {month}. {day}."),
+        "ja_JP" | "zh_CN" | "zh_TW" => format!("{year}/{month:02}/{day:02}"),
+        _ => return None,
+    };
+    Some(format!("{date} {hour:02}:{minute:02}"))
+}
+
+/// Whether times of day are told on the 12-hour clock (English); the others use 24 hours.
+pub fn twelve_hour_clock() -> bool {
+    code() == "en_US"
+}
+
+/// Two messages one after the other, with the chosen language's full stop between them.
+pub fn two_sentences(first: &str, second: &str) -> String {
+    let stop = if matches!(code(), "ja_JP" | "zh_CN" | "zh_TW") { "\u{3002}" } else { ". " };
+    format!("{first}{stop}{second}")
 }
 
 /// The text for a key: the chosen language's, else English, else the key itself.
@@ -270,6 +348,51 @@ mod tests {
                 assert!(places(text).iter().all(|p| places(source).contains(p)), "{}: {key} has a place English lacks", language.code);
             }
         }
+    }
+
+    #[test]
+    fn every_language_has_every_text() {
+        let english = table(0);
+        for (index, language) in LANGUAGES.iter().enumerate().skip(1) {
+            let table = table(index);
+            for key in english.keys() {
+                match key.split_once('#') {
+                    None => assert!(table.contains_key(key), "{}: {key} is missing", language.code),
+                    Some((base, _)) => {
+                        for n in 0..=200 {
+                            let form = format!("{base}#{}", (language.plural)(n));
+                            assert!(table.contains_key(&form), "{}: {form} is missing", language.code);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn counts_as_each_language_does() {
+        assert_eq!([zero_or_one(0), zero_or_one(2)], ["one", "other"]);
+        assert_eq!([1, 2, 5, 12, 22, 21].map(polish), ["one", "few", "many", "many", "few", "many"]);
+        assert_eq!([1, 2, 5, 11, 12, 21, 22].map(russian), ["one", "few", "many", "many", "many", "one", "few"]);
+    }
+
+    #[test]
+    fn writes_dates_as_each_language_does() {
+        assert_eq!(written_date("en_US", 2026, 3, 5, 15, 7), None);
+        assert_eq!(written_date("de_DE", 2026, 3, 5, 15, 7).as_deref(), Some("05.03.2026, 15:07"));
+        assert_eq!(written_date("ko_KR", 2026, 3, 5, 0, 7).as_deref(), Some("2026. 3. 5. 00:07"));
+        // Every language but English has its own way.
+        for language in LANGUAGES.iter().skip(1) {
+            assert!(written_date(language.code, 2026, 3, 5, 15, 7).is_some(), "{}", language.code);
+        }
+    }
+
+    #[test]
+    fn picks_the_usage_a_place_reads() {
+        let codes = ["en_US", "es_ES", "es_MX", "zh_CN", "zh_TW"];
+        let pick = |wanted: &str| best_match(&[wanted.to_string()], &codes);
+        assert_eq!([pick("es-AR"), pick("es-ES"), pick("es")], [Some(2), Some(1), Some(1)]);
+        assert_eq!([pick("zh-HK"), pick("zh-Hant"), pick("zh-SG")], [Some(4), Some(4), Some(3)]);
     }
 
     #[test]

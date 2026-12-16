@@ -185,7 +185,7 @@ impl Kind {
         match self {
             Kind::Player => t!("common.inventory"),
             Kind::Ender => t!("inventory.ender_chest"),
-            Kind::Chest => t!("common.chest"),
+            Kind::Chest => t!("common.chest_container"),
             Kind::DoubleChest => t!("common.large_chest"),
             Kind::Hopper => t!("inventory.hopper"),
             Kind::Dispenser => t!("inventory.dispenser"),

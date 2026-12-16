@@ -904,7 +904,7 @@ const VALUES: [&str; 38] = [
 
 /// A code's name in words.
 fn code_name(code: &str) -> String {
-    let ps3 = [("A", t!("grf_view.cross")), ("B", t!("common.circle")), ("X", t!("grf_view.square")), ("Y", t!("grf_view.triangle")), ("LB", "L1"), ("RB", "R1"), ("LT", "L2"), ("RT", "R2"), ("LS", "L3"), ("RS", "R3"), ("BACK", t!("common.select")), ("START", t!("grf_view.start"))];
+    let ps3 = [("A", t!("grf_view.cross")), ("B", t!("grf_view.circle_button")), ("X", t!("grf_view.square")), ("Y", t!("grf_view.triangle")), ("LB", "L1"), ("RB", "R1"), ("LT", "L2"), ("RT", "R2"), ("LS", "L3"), ("RS", "R3"), ("BACK", "SELECT"), ("START", t!("grf_view.start"))];
     if let Some(button) = code.strip_prefix("CONTROLLER_VK_") {
         return ps3.iter().find(|p| p.0 == button).map_or(button, |p| p.1).to_string();
     }

@@ -259,7 +259,10 @@ fn last_played_text(utc: i64) -> String {
     let (year, month, day) = civil_date(local.div_euclid(86_400));
     let rest = local.rem_euclid(86_400);
     let (hour, minute) = (rest / 3600, rest % 3600 / 60);
-    let months = [t!("world_picker.jan"), t!("world_picker.feb"), t!("world_picker.mar"), t!("world_picker.apr"), t!("common.may"), t!("world_picker.jun"), t!("world_picker.jul"), t!("world_picker.aug"), t!("world_picker.sep"), t!("world_picker.oct"), t!("world_picker.nov"), t!("world_picker.dec")];
+    if let Some(written) = crate::i18n::date_time(year, i64::from(month), i64::from(day), hour, minute) {
+        return written;
+    }
+    let months = [t!("world_picker.jan"), t!("world_picker.feb"), t!("world_picker.mar"), t!("world_picker.apr"), t!("common.may_short"), t!("world_picker.jun"), t!("world_picker.jul"), t!("world_picker.aug"), t!("world_picker.sep"), t!("world_picker.oct"), t!("world_picker.nov"), t!("world_picker.dec")];
     format!(
         "{}:{minute:02}{}, {} {day}, {year}",
         if hour % 12 == 0 { 12 } else { hour % 12 },
