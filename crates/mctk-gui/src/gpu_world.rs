@@ -1715,7 +1715,8 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                         if let Some(c) = q.cull {
                             let d = NORMALS[c];
                             let n = info(at(lx + d[0], y + d[1], lz + d[2]));
-                            if n.solid || (inf.group != 0 && n.group == inf.group) {
+                            // (Its underside against water is left out as well: the water's own face is, so no two layers share the plane.)
+                            if n.solid || (inf.group != 0 && n.group == inf.group) || (inf.group > 1 && c == 1 && (n.group == 1 || n.wet)) {
                                 continue;
                             }
                         }
@@ -1808,7 +1809,8 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                     let mut show = [false; 6];
                     for (k, d) in NORMALS.iter().enumerate() {
                         let n = info(at(lx + d[0], y + d[1], lz + d[2]));
-                        let same = n.group == inf.group || (water && n.wet);
+                        // (Against see-through blocks of another kind, ice and glass, it is left to them: two see-through layers on one plane blend in whatever order they were made.)
+                        let same = n.group == inf.group || (water && n.wet) || (n.group > 1 && !n.solid);
                         // (A neighbor with its own face on the shared edge, as a door has, would fight the water's.)
                         let flush = n.covers[k ^ 1];
                         show[k] = !same && !flush && (!n.solid || (k == 0 && hs.iter().any(|&h| h < 1.0)));
