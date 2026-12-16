@@ -189,15 +189,35 @@ fn bedrock_key(name: &str, states: &Compound) -> String {
 
 pub struct Mappings {
     java: Vec<BlockState>,
-    bedrock: Vec<BedrockBlock>,
+    /// Each Java state's Bedrock one; states that share one share its memory too.
+    bedrock: Vec<std::sync::Arc<BedrockBlock>>,
     rank: Vec<u8>,
-    java_index: HashMap<BlockState, u32>,
+    /// Java states by a hash of them (their ids, checked against `java`): a copy of every state as the key of a map
+    /// took as much memory again as the list. `java_index_more` holds the rare states whose hash is another's.
+    java_index: HashMap<u64, u32>,
+    java_index_more: Vec<(u64, u32)>,
     java_by_name: HashMap<String, Vec<u32>>,
     java_default: HashMap<String, u32>,
     bedrock_index: HashMap<String, u32>,
     bedrock_by_name: HashMap<String, Vec<u32>>,
     biome_j2b: HashMap<String, i32>,
     biome_b2j: HashMap<i32, String>,
+}
+
+/// A hash of a state that does not depend on the order of its properties (as two states are equal then).
+fn state_hash(s: &BlockState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut sum = 0u64;
+    for (k, v) in &s.properties {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut h);
+        v.hash(&mut h);
+        sum = sum.wrapping_add(h.finish());
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.name.hash(&mut h);
+    sum.hash(&mut h);
+    h.finish()
 }
 
 /// The other spelling of a Bedrock liquid (still `water` ↔ `flowing_water`, same for lava).
@@ -319,6 +339,7 @@ impl Mappings {
             bedrock: Vec::new(),
             rank: Vec::new(),
             java_index: HashMap::new(),
+            java_index_more: Vec::new(),
             java_by_name: HashMap::new(),
             java_default: HashMap::new(),
             bedrock_index: HashMap::new(),
@@ -326,6 +347,7 @@ impl Mappings {
             biome_j2b: HashMap::new(),
             biome_b2j: HashMap::new(),
         };
+        let mut shared: HashMap<String, std::sync::Arc<BedrockBlock>> = HashMap::new();
         for (id, e) in root.tag.get("blocks")?.as_list()?.iter().enumerate() {
             let id = id as u32;
             let mut state = BlockState::new(e.get("j")?.as_str()?);
@@ -348,7 +370,7 @@ impl Mappings {
             };
             let b = corrected(&state).unwrap_or(b);
             let rank = e.get("r").and_then(Tag::as_i64).unwrap_or(0) as u8;
-            m.java_index.insert(state.clone(), id);
+            m.index_java(&state, id);
             m.java_by_name
                 .entry(state.name.clone())
                 .or_default()
@@ -358,6 +380,7 @@ impl Mappings {
             }
             // Several Java states can share one Bedrock state; prefer the closest to default.
             let key = bedrock_key(&b.name, &b.states);
+            let b = shared.entry(key.clone()).or_insert_with(|| std::sync::Arc::new(b)).clone();
             match m.bedrock_index.get(&key) {
                 Some(&prev) if m.rank[prev as usize] <= rank => {}
                 _ => {
@@ -379,6 +402,37 @@ impl Mappings {
             m.biome_j2b.insert(name, id);
         }
         Some(m)
+    }
+
+    /// Records that the Java state state has id id (a later id for the same state replaces an earlier one).
+    fn index_java(&mut self, state: &BlockState, id: u32) {
+        let h = state_hash(state);
+        match self.java_index.get(&h).copied() {
+            None => {
+                self.java_index.insert(h, id);
+            }
+            Some(other) if self.java[other as usize] == *state => {
+                self.java_index.insert(h, id);
+            }
+            Some(_) => {
+                if let Some(e) = self.java_index_more.iter_mut().find(|(hh, i)| *hh == h && self.java[*i as usize] == *state) {
+                    e.1 = id;
+                } else {
+                    self.java_index_more.push((h, id));
+                }
+            }
+        }
+    }
+
+    /// The id of exactly this Java state.
+    fn java_id(&self, state: &BlockState) -> Option<u32> {
+        let h = state_hash(state);
+        if let Some(&id) = self.java_index.get(&h) {
+            if self.java[id as usize] == *state {
+                return Some(id);
+            }
+        }
+        self.java_index_more.iter().find(|(hh, i)| *hh == h && self.java[*i as usize] == *state).map(|e| e.1)
     }
 
     pub fn java_state_count(&self) -> usize {
@@ -429,7 +483,7 @@ impl Mappings {
 
     fn java_to_bedrock_newest(&self, state: &BlockState) -> Option<&BedrockBlock> {
         let state = &self.complete_java(state);
-        if let Some(&id) = self.java_index.get(state) {
+        if let Some(id) = self.java_id(state) {
             return Some(&self.bedrock[id as usize]);
         }
         let ids = self.java_by_name.get(&state.name)?;
@@ -473,7 +527,7 @@ impl Mappings {
 
     /// Whether the Java state exists (after filling defaults), i.e. maps without fallback.
     pub fn is_known_java(&self, state: &BlockState) -> bool {
-        self.java_index.contains_key(&self.complete_java(state))
+        self.java_id(&self.complete_java(state)).is_some()
     }
 
     /// Whether the Bedrock state exists exactly as given (no fallback).
