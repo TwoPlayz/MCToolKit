@@ -127,6 +127,12 @@ impl Chunk {
         Self::parse(root, true)
     }
 
+    /// A tag of the chunk's root as it was read (not the sections, which live in [`Chunk::sections`]),
+    /// without rebuilding the whole tree as [`Chunk::to_nbt`] does.
+    pub fn root_tag(&self, key: &str) -> Option<&Tag> {
+        self.root.tag.get(key)
+    }
+
     /// Like [`Chunk::from_nbt`] for code that only reads blocks: sections keep no copy of
     /// their original NBT, so the chunk must not be written back with [`Chunk::to_nbt`].
     pub fn from_nbt_read_only(root: NamedTag) -> Result<Self, Error> {

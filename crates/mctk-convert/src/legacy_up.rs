@@ -1062,14 +1062,42 @@ pub(crate) fn chunk_with(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Regist
     for sy in 0..height / 16 {
         let mut palette: IndexMap<BlockState, u16> = IndexMap::new();
         let mut indices = Vec::with_capacity(4096);
+        // Where in the palette a block came out, by what it was made from: making a state (its name, its
+        // properties, their place in the palette) for every block of a chunk was most of the time a console world
+        // took to read. Only blocks whose state is their own are kept: not those shaped by their neighbors.
+        let mut made: HashMap<(u8, u8, u32, u8), u16> = HashMap::new();
+        let mut last: Option<((u8, u8, u32, u8), u16)> = None;
         for y in 0..16 {
             for z in 0..16 {
                 for x in 0..16 {
                     let (wx, wy, wz) = (x as i32, (sy * 16 + y) as i32, z as i32);
                     let (id, d) = at(wx, wy, wz);
-                    let mut st = if id == 0 { BlockState::air() } else { state_at(t, &at, wx, wy, wz) };
+                    let i = (wy as usize * 16 + z) * 16 + x;
+                    let extended = view.get(&mctk_console::console_block_index(x, sy * 16 + y, z)).copied();
+                    let key = (id, d, extended.map_or(u32::MAX, u32::from), if matches!(id, 18 | 161) { distances[i] } else { 0 });
+                    // (A skull's and a flower pot's look come from their block entity.)
+                    let own = !matches!(id, 140 | 144);
+                    if own {
+                        let known = match last {
+                            Some((k, p)) if k == key => Some(p),
+                            _ => made.get(&key).copied(),
+                        };
+                        if let Some(p) = known {
+                            last = Some((key, p));
+                            indices.push(p);
+                            continue;
+                        }
+                    }
+                    // Whether shaping the state looked at any block but this one.
+                    let looked = std::cell::Cell::new(false);
+                    let watched = |ax: i32, ay: i32, az: i32| {
+                        if (ax, ay, az) != (wx, wy, wz) {
+                            looked.set(true);
+                        }
+                        at(ax, ay, az)
+                    };
+                    let mut st = if id == 0 { BlockState::air() } else { state_at(t, &watched, wx, wy, wz) };
                     if matches!(id, 18 | 161) && st.properties.contains_key("distance") {
-                        let i = (wy as usize * 16 + z) * 16 + x;
                         st.properties.insert("distance".into(), distances[i].to_string());
                     }
                     if id == 144 {
@@ -1089,8 +1117,7 @@ pub(crate) fn chunk_with(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Regist
                             }
                         }
                     }
-                    let _ = d;
-                    if let Some(&value) = view.get(&mctk_console::console_block_index(x, sy * 16 + y, z)) {
+                    if let Some(value) = extended {
                         let wet = value & mctk_console::V12_IN_WATER != 0;
                         if (value & !mctk_console::V12_IN_WATER) >> 4 <= 255 && (value >> 4) != 257 {
                             // an ordinary block that sits in water: the block, waterlogged
@@ -1105,7 +1132,11 @@ pub(crate) fn chunk_with(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Regist
                     }
                     let st = crate::java_java::finalize_state(reg, PaletteStyle::IdString, st);
                     let next = palette.len() as u16;
-                    indices.push(*palette.entry(st).or_insert(next));
+                    let p = *palette.entry(st).or_insert(next);
+                    indices.push(p);
+                    if own && !looked.get() {
+                        made.insert(key, p);
+                    }
                 }
             }
         }

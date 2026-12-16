@@ -419,6 +419,35 @@ impl ChunkV12 {
     }
 }
 
+/// The bytes of a Version 12 chunk with its two light arrays replaced (see [`ChunkV12::set_light`]).
+pub(crate) fn relight(bytes: &[u8], sky: &[u8], block: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut r = Reader { b: bytes, at: 0 };
+    // Version, position, the two times and the section size; then where the sections start and their sizes.
+    r.take(28 + 2 * SECTIONS)?;
+    let sections: usize = r.take(SECTIONS)?.iter().map(|b| *b as usize * 256).sum();
+    r.take(sections)?;
+    let start = r.at;
+    let mut old = vec![0u8; LIGHT_BYTES];
+    read_light(&mut r, &mut old)?;
+    read_light(&mut r, &mut old)?;
+    let (mut sky_light, mut block_light) = (vec![0u8; LIGHT_BYTES], vec![0u8; LIGHT_BYTES]);
+    for x in 0..16 {
+        for z in 0..16 {
+            for y in 0..256 {
+                let (c, t) = (cell(x, y, z), console_block_index(x, y, z));
+                set_nibble(&mut sky_light, c, nibble(sky, t));
+                set_nibble(&mut block_light, c, nibble(block, t));
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..start]);
+    write_light(&sky_light, true, &mut out);
+    write_light(&block_light, false, &mut out);
+    out.extend_from_slice(&bytes[r.at..]);
+    Ok(out)
+}
+
 // --- sections ---------------------------------------------------------------------------------
 
 fn read_section(blob: &[u8], s: usize, blocks: &mut [u16], liquid: &mut [u16]) -> Result<(), Error> {
@@ -517,8 +546,8 @@ fn encode_section(s: usize, blocks: &[u16], liquid: &[u16]) -> Option<Vec<u8>> {
         for zc in 0..4 {
             for yc in 0..4 {
                 let ci = xc * 16 + zc * 4 + yc;
-                let vals: Vec<u16> = (0..64).map(|i| blocks[at(xc, zc, yc, i)]).collect();
-                let liq: Vec<u16> = (0..64).map(|i| liquid[at(xc, zc, yc, i)]).collect();
+                let vals: [u16; 64] = std::array::from_fn(|i| blocks[at(xc, zc, yc, i)]);
+                let liq: [u16; 64] = std::array::from_fn(|i| liquid[at(xc, zc, yc, i)]);
                 // The palette in order of first appearance: each block value, then (when there is liquid)
                 // the liquid value and the empty value.
                 let mut palette: Vec<u16> = Vec::new();
@@ -567,11 +596,8 @@ fn encode_section(s: usize, blocks: &[u16], liquid: &[u16]) -> Option<Vec<u8>> {
                     for v in &padded {
                         data.extend_from_slice(&v.to_le_bytes());
                     }
-                    let mut layers: Vec<&Vec<u16>> = vec![&vals];
-                    if has_liquid {
-                        layers.push(&liq);
-                    }
-                    for layer in layers {
+                    let layers: [&[u16]; 2] = [&vals, &liq];
+                    for layer in &layers[..1 + usize::from(has_liquid)] {
                         let mut words = [0u64; 4];
                         for (i, v) in layer.iter().enumerate() {
                             let idx = palette.iter().position(|p| p == v).expect("value is in its palette");

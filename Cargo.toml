@@ -22,7 +22,7 @@ mctk-world = { path = "crates/mctk-world" }
 mctk-registry = { path = "crates/mctk-registry" }
 mctk-replace = { path = "crates/mctk-replace" }
 zip = { version = "2.2.0", default-features = false, features = ["deflate"] }
-flate2 = "1.0.30"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 indexmap = "2.2.6"
 thiserror = "1.0.61"
 clap = { version = "4.5.4", features = ["derive"] }

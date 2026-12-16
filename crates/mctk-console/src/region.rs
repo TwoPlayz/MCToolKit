@@ -132,10 +132,39 @@ impl RawConsoleChunk {
     /// Compresses an uncompressed chunk stream the way `codec`'s platform stores it: run-length
     /// encoding, then the codec.
     fn from_stream(raw: &[u8], codec: ChunkCodec, timestamp: u32) -> Result<Self, Error> {
+        Self::from_stream_at(raw, codec, timestamp, flate2::Compression::default())
+    }
+
+    /// A Version 12 chunk with `sky` and `block` light (in [`console_block_index`](crate::console_block_index)
+    /// order) in place of its own, stored with `codec`; None when the chunk has another layout. Only the
+    /// light is rewritten: the rest of the chunk is carried over as it stands.
+    pub fn relit_v12(&self, sky: &[u8], block: &[u8], codec: ChunkCodec, timestamp: u32) -> Result<Option<Self>, Error> {
+        let bytes = self.decompress()?;
+        if !crate::v12::is_v12(&bytes) {
+            return Ok(None);
+        }
+        let mut chunk = Self::from_stream(&crate::v12::relight(&bytes, sky, block)?, codec, timestamp)?;
+        chunk.v12_layout = true;
+        Ok(Some(chunk))
+    }
+
+    /// A chunk that is only kept to be opened again (to light it): the game's layout (`version` None:
+    /// Version 12) under the lightest compression.
+    pub fn held(tag: &NamedTag, version: Option<i16>, timestamp: u32) -> Result<Self, Error> {
+        let raw = match version {
+            Some(v) => crate::compressed::encode(tag, v)?,
+            None => crate::ChunkV12::from_level_tree(tag)?.to_bytes()?,
+        };
+        let mut chunk = Self::from_stream_at(&raw, ChunkCodec::Deflate, timestamp, flate2::Compression::fast())?;
+        chunk.v12_layout = version.is_none();
+        Ok(chunk)
+    }
+
+    fn from_stream_at(raw: &[u8], codec: ChunkCodec, timestamp: u32, level: flate2::Compression) -> Result<Self, Error> {
         let rle = rle_encode(raw);
         let payload = match codec {
             ChunkCodec::Deflate => {
-                let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                let mut e = flate2::write::DeflateEncoder::new(Vec::new(), level);
                 e.write_all(&rle)?;
                 let deflated = e.finish()?;
                 let mut p = (rle.len() as u32).to_be_bytes().to_vec();
