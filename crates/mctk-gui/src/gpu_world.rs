@@ -2685,6 +2685,13 @@ impl World {
         self.unfinished
     }
 
+    /// The chunks whose blocks are meshed and on the GPU already (not waiting to be sent).
+    pub fn on_gpu(&self) -> std::collections::HashSet<Key> {
+        let Ok(up) = self.uploads.lock() else { return Default::default() };
+        let waiting: std::collections::HashSet<Key> = up.add.iter().map(|a| a.0).collect();
+        self.shown.keys().copied().filter(|k| !waiting.contains(k)).collect()
+    }
+
     /// Takes in what the workers finished and asks for the chunks within `radius` of `at` (in
     /// blocks) not read yet, nearest first; drops those well out of range. Asks egui to draw
     /// again while there is work going on.
@@ -3295,7 +3302,19 @@ impl World {
     pub fn paint(&self, cam: &Camera, time: f64, full_bright: bool, daylight: f32) -> egui::PaintCallback {
         egui_wgpu::Callback::new_paint_callback(
             cam.rect,
-            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: self.near_center, lines: self.lines.clone(), full_bright, daylight },
+            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: self.near_center, lines: self.lines.clone(), full_bright, daylight, only: None },
+        )
+    }
+}
+
+impl World {
+    /// The Prune tab's blocks: only the chunks in `only`, evenly lit as the map is, with no
+    /// low-detail land or lines. (With none it draws nothing, and still takes on new chunks.)
+    pub fn paint_only(&self, cam: &Camera, time: f64, only: std::collections::HashSet<Key>) -> egui::PaintCallback {
+        egui_wgpu::Callback::new_paint_callback(
+            cam.rect,
+            // (A reach past everything leaves the low-detail land out.)
+            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: (0.0, 0.0, 1.0e7), lines: Default::default(), full_bright: true, daylight: 1.0, only: Some(only) },
         )
     }
 }
@@ -3898,6 +3917,8 @@ struct Paint {
     lines: Arc<Mutex<Vec<([f32; 3], [f32; 3], egui::Color32)>>>,
     full_bright: bool,
     daylight: f32,
+    /// Draw only these chunks (all there are with `None`).
+    only: Option<std::collections::HashSet<Key>>,
 }
 
 /// Whether a box is at least partly inside the view (tested against the six sides of the view
@@ -4041,6 +4062,7 @@ impl egui_wgpu::CallbackTrait for Paint {
             let mut seen: Vec<(f32, &Placed)> = res
                 .chunks
                 .iter()
+                .filter(|(k, _)| self.only.as_ref().is_none_or(|o| o.contains(*k)))
                 .filter(|((cx, cz), g)| in_view(&self.view_proj, [(*cx * 16) as f32, g.lo, (*cz * 16) as f32], [(*cx * 16 + 16) as f32, g.hi, (*cz * 16 + 16) as f32]))
                 .map(|((cx, cz), g)| ((*cx as f32 - self.near.0).powi(2) + (*cz as f32 - self.near.1).powi(2), g))
                 .collect();

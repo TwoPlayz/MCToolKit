@@ -31,6 +31,16 @@ const ATLAS_END: f32 = 0.45;
 /// How much the street view tilts for each unit of scroll (in the map's zoom steps): about
 /// eight notches of a mouse wheel from top-down to fully tilted.
 const TILT_RATE: f32 = 1.2;
+/// How much faster the wheel zooms the flat map and Top-down than it moves through 3D.
+const FLAT_ZOOM: f32 = 2.5;
+/// From this zoom in the Prune tab reads the blocks, so they are there by the time they show.
+const PRELOAD_FROM: f32 = 0.5;
+/// How much scroll (in the map's zoom steps, about five notches of a mouse wheel) is taken up
+/// at the Top-down view before going on: into 3D, or back out of it, is never by accident.
+const TOP_DETENT: f32 = 0.4 * FLAT_ZOOM;
+/// The Prune tab's close view has a lens this narrow, from far off: all but orthographic, so
+/// every block stands where the flat map has its column, and the shapes drawn over it line up.
+const ORTHO_FOV: f32 = 0.5 * std::f32::consts::PI / 180.0;
 /// The nearest (in blocks) the usual 3D camera comes to what it looks at.
 const USUAL_NEAREST: f32 = 8.0;
 /// From this zoom in (pixels a block), where the flat map would stop showing the lie of the land,
@@ -403,9 +413,14 @@ pub struct MapView {
     /// than moving the camera, and how far the lens is zoomed in (1: as normal), with the lens
     /// scroll still to be eased in.
     pub noclip: bool,
-    /// How much the free camera's lens still has to zoom from the wheel (in zoom steps; out
-    /// below 0).
-    pending_lens: f32,
+    /// How fast the free camera flies (1: as usual), set with the wheel.
+    pub fly_speed: f32,
+    /// The scroll still to be taken up at the Top-down view before it tilts into 3D, and after
+    /// coming back from 3D before the map zooms out (see `TOP_DETENT`).
+    detent_in: f32,
+    detent_out: f32,
+    /// The camera was flown while the right button was down: letting it go opens no menu.
+    pub flew: bool,
     /// How far the view has gone from the flat picture into 3D (0 to 1), eased.
     fade_3d: f32,
     /// How long (seconds) the land under the camera, and the way around its eye, have been
@@ -429,6 +444,7 @@ pub struct MapView {
     /// Looking around with the pointer held in place: where it was when the look began, to put it back
     /// there at the end (the movement itself is read raw, so the pointer cannot leave the view).
     look_from: Option<egui::Pos2>,
+    moving_view: bool,
     /// The timing readout (F3 in the 3D view): on, the frame time as an average, and what the last world update took.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     perf_on: std::cell::Cell<bool>,
@@ -802,7 +818,10 @@ impl MapView {
             time_of_day: TimeOfDay::World,
             world_time: None,
             noclip: false,
-            pending_lens: 0.0,
+            fly_speed: 1.0,
+            detent_in: TOP_DETENT,
+            detent_out: 0.0,
+            flew: false,
             fade_3d: 0.0,
             drop_wait: 0.0,
             lift_wait: 0.0,
@@ -815,6 +834,7 @@ impl MapView {
             drag_vel: Vec2::ZERO,
             momentum: Vec2::ZERO,
             look_from: None,
+            moving_view: false,
             perf_on: Default::default(),
             perf_dt: Default::default(),
             perf_update_ms: 0.0,
@@ -865,7 +885,6 @@ impl MapView {
         self.pitch_hand = hand.map(|n| self.base_pitch() + n);
         self.fitted = true;
         self.pending_zoom = 0.0;
-        self.pending_lens = 0.0;
         self.momentum = Vec2::ZERO;
         self.lift = 0.0;
         // Put straight there, without the fade between the flat map and 3D.
@@ -1096,7 +1115,7 @@ impl MapView {
         self.look_y = None;
         // The free camera is for 3D: back on the map it is off.
         self.noclip = false;
-        self.pending_lens = 0.0;
+        self.detent_in = TOP_DETENT;
     }
 
     /// The street view's camera for the current tilt, turn and nearness.
@@ -1121,14 +1140,50 @@ impl MapView {
     /// The above view: the flat map zoomed in, drawn in 3D straight down, at the same scale as the
     /// flat map at the height looked at.
     fn above_camera(&self, rect: Rect, look_y: f32) -> Camera {
+        // (In the Prune tab orthographic: from far off through a narrow lens, the same scale.)
+        let fov = if self.task == Task::Prune { ORTHO_FOV } else { FOV_Y };
         Camera {
             target: [self.center.x, look_y, self.center.y],
             yaw: self.map_yaw(),
             pitch: std::f32::consts::FRAC_PI_2,
-            dist: Camera::dist_for_zoom(rect, self.zoom),
+            dist: Camera::dist_for_zoom(rect, self.zoom) * (FOV_Y * 0.5).tan() / (fov * 0.5).tan(),
             rect,
-            fov: FOV_Y,
+            fov,
         }
+    }
+
+    /// The Prune tab's blocks, over the flat map chunk by chunk as each is ready (where one is,
+    /// the map is blanked first: the picture and the water are both partly see-through). Read
+    /// from `PRELOAD_FROM` in, before they show (`look` is `None` till then).
+    fn prune_blocks(&mut self, ctx: &egui::Context, clip: &egui::Painter, frame: &MapFrame, look: Option<f32>) {
+        let rect = frame.rect;
+        let cam = self.above_camera(rect, look.unwrap_or(64.0));
+        if look.is_some() {
+            self.camera = Some(cam);
+        }
+        // What the screen will show once zoomed in this far: around the point zoomed at.
+        let mut at = self.center;
+        if let Some(a) = self.zoom_anchor.filter(|a| rect.contains(*a) && self.zoom < ABOVE_FROM) {
+            at += (a - rect.center()) / self.zoom * (1.0 - self.zoom / ABOVE_FROM);
+        }
+        // Enough for the whole screen at the furthest zoom that shows blocks.
+        let radius = ((rect.size().length() * 0.5 / ABOVE_FROM / 16.0).ceil() as i32 + 1).clamp(4, 32);
+        let Some(w) = self.gpu.as_mut() else { return };
+        w.update(ctx, (at.x, at.y), radius);
+        let ready = if look.is_some() { w.on_gpu() } else { Default::default() };
+        let mut blank = egui::Mesh::default();
+        for &(cx, cz) in &ready {
+            let lo = vec2(cx as f32 * 16.0, cz as f32 * 16.0);
+            let r = Rect::from_two_pos(frame.to_screen(lo), frame.to_screen(lo + Vec2::splat(16.0)));
+            if r.intersects(rect) {
+                blank.add_colored_rect(r, theme::bg());
+            }
+        }
+        clip.add(egui::Shape::mesh(blank));
+        if crate::gpu_world::World::can_paint(&cam) {
+            clip.add(egui::Shape::Callback(w.paint_only(&cam, ctx.input(|i| i.time), ready)));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 
     /// The height to look at: the land under the middle of the view, eased toward so the camera
@@ -1143,8 +1198,7 @@ impl MapView {
             self.look_y = Some(y);
             return y;
         }
-        // The free camera keeps its height (Space and Ctrl raise and lower it) instead of
-        // following the land.
+        // The free camera keeps its height instead of following the land.
         if self.noclip && self.tilt > 0.0 {
             if let Some(y) = self.look_y {
                 return y;
@@ -1238,10 +1292,8 @@ impl MapView {
                 self.lift = v.lift;
                 self.fade_3d = if v.tilt > 0.0 || v.zoom >= ABOVE_FROM { 1.0 } else { 0.0 };
                 self.noclip = false;
-                self.pending_lens = 0.0;
             } else if self.noclip {
                 self.noclip = false;
-                self.pending_lens = 0.0;
                 self.go_top_down();
             }
         }
@@ -1255,6 +1307,7 @@ impl MapView {
             self.cloud = None;
             self.moving = None;
             self.pick_rider = None;
+            self.sel_entity = None;
             self.fold = None;
             self.keep_flat();
             // (Already flat: what was left of leaving the free camera would zoom the map out.)
@@ -1262,12 +1315,11 @@ impl MapView {
             self.homing = false;
         }
     }
-    /// Holds the view on the flat map (the Prune tab's).
+    /// Holds the view looking straight down (the Prune tab's): never tilted or turned.
     fn keep_flat(&mut self) {
         if self.tilt > 0.0 {
             self.leave_street();
         }
-        self.zoom = self.zoom.min(ABOVE_FROM * 0.95);
     }
 
     /// Whether the blocks are shown (Top-down zoomed in, or 3D), not the flat map.
@@ -1854,7 +1906,7 @@ impl MapView {
         // once; the software view needs the whole picture first.
         let can_3d = self.image.is_some() && (self.job.is_none() || crate::gpu_world::ready(&ctx).is_some());
         let in_3d = can_3d && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
-        self.ruler = if in_3d { 0.0 } else { RULER };
+        self.ruler = if in_3d && self.task != Task::Prune { 0.0 } else { RULER };
         let rect = Rect::from_min_max(outer.min + vec2(self.ruler, self.ruler), outer.max);
         let response = ui.allocate_rect(outer, Sense::click_and_drag());
         let painter = ui.painter_at(outer);
@@ -1882,7 +1934,7 @@ impl MapView {
         {
             let target = if wants_3d { 1.0 } else { 0.0 };
             let dt = ui.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
-            if !can_3d || self.tilt > 0.0 {
+            if !can_3d || self.tilt > 0.0 || self.task == Task::Prune {
                 self.fade_3d = target;
             } else if self.fade_3d != target {
                 let step = dt / 0.3;
@@ -1908,7 +1960,8 @@ impl MapView {
         let daylight = if three_d { self.daylight() } else { 1.0 };
         let (ticks, secs) = (if three_d { self.day_ticks() } else { 6000 }, ctx.input(|i| i.time));
         // Drawing with wgpu, the 3D views are drawn on the GPU from the real blocks.
-        if three_d && crate::gpu_world::ready(&ctx).is_some() {
+        let preload = self.task == Task::Prune && self.zoom >= PRELOAD_FROM && self.image.is_some();
+        if (three_d || preload) && crate::gpu_world::ready(&ctx).is_some() {
             let fits = self.gpu.as_ref().is_some_and(|w| w.is_for(&self.path, &self.dimension, self.applied_slicer));
             if !fits {
                 self.gpu = Some(crate::gpu_world::World::new(self.path.clone(), self.edition, &self.dimension, self.applied_slicer, self.edits.clone()));
@@ -2008,7 +2061,8 @@ impl MapView {
             // (Not under the 3D view once it is fully in: where nothing is below the blocks â€” the
             // void, a sky island â€” the map's squares showed through.)
             // (While chunks are still coming in, it stays under them: no holes.)
-            let under_3d = look.is_some() && self.fade_3d >= 1.0 && self.gpu.as_ref().is_some_and(|w| !w.unfinished());
+            // (The Prune tab's map stays under its blocks, chunk by chunk: see `prune_blocks`.)
+            let under_3d = look.is_some() && self.fade_3d >= 1.0 && self.task != Task::Prune && self.gpu.as_ref().is_some_and(|w| !w.unfinished());
             if !under_3d {
                 draw_turned(&clip, tex.id(), &frame, org, org + vec2(img.width as f32, img.height as f32), Color32::WHITE);
             }
@@ -2146,7 +2200,9 @@ impl MapView {
             }
             // Zoomed in far enough, the land in 3D seen straight down: cliffs and trees stand,
             // and at the height looked at it lines up with the flat map exactly.
-            if let Some(y) = look {
+            if preload && self.gpu.is_some() {
+                self.prune_blocks(&ctx, &clip, &frame, look);
+            } else if let Some(y) = look {
                 crate::lap!("3d world");
                 let cam = self.above_camera(rect, y);
                 self.camera = Some(cam);
@@ -2215,7 +2271,11 @@ impl MapView {
         }
 
         let shift = ui.input(|i| i.modifiers.shift);
-        let can_tilt = can_3d;
+        let alt = ui.input(|i| i.modifiers.alt);
+        let can_tilt = can_3d && self.task != Task::Prune;
+        if !ui.input(|i| i.pointer.secondary_down() || i.pointer.secondary_released()) {
+            self.flew = false;
+        }
         // (While the map is drawn again, after the Slicer changed, the 3D camera keeps its place
         // and comes back as it was once there is a picture.)
         let dt = ui.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
@@ -2235,16 +2295,20 @@ impl MapView {
         // comes nearer, then zooms the lens (and scrolling out undoes these in turn).
         if response.hovered() {
             let raw = ui.input(|i| i.raw_scroll_delta.y);
-            // The free camera's wheel zooms its lens only (it stays where it is: WASD moves it).
+            // The free camera's wheel sets how fast it flies (WASD moves it).
             if raw != 0.0 && self.noclip && self.tilt > 0.0 && !self.homing {
-                self.pending_lens += raw * 0.002;
+                self.fly_speed = (self.fly_speed * (raw * 0.002).exp()).clamp(0.1, 20.0);
             } else if raw != 0.0 {
-                self.pending_zoom += raw * 0.002;
+                self.pending_zoom += raw * 0.002 * if self.tilt <= 0.0 { FLAT_ZOOM } else { 1.0 };
                 self.zoom_anchor = ui.input(|i| i.pointer.hover_pos());
                 self.homing = false;
             }
             if crate::keys::pressed(&ctx, Cmd::FaceNorth) && !ctx.wants_keyboard_input() {
                 self.yaw = 0.0;
+            }
+            if crate::keys::pressed(&ctx, Cmd::Focus) && !ctx.wants_keyboard_input() {
+                self.focus(rect);
+                ctx.request_repaint();
             }
         }
         self.home_step = None;
@@ -2264,29 +2328,35 @@ impl MapView {
         } else {
             self.homing = false;
         }
-        // The free camera flies with WASD (along the way it faces), Space (up) and Ctrl (down);
-        // Shift goes faster.
-        if self.tilt > 0.0 && self.noclip && !ctx.wants_keyboard_input() {
+        // In 3D, the free camera flies with WASD the way it faces, Space (up) and Ctrl (down);
+        // Shift goes faster. WASD in the usual camera turns the free one on.
+        let free = self.noclip;
+        if self.tilt > 0.0 && !ctx.wants_keyboard_input() {
             let (keys, fast) = ui.input(|i| {
-                let k = |c| if crate::keys::down(i, c) { 1.0 } else { 0.0 };
-                ([k(Cmd::Forward) - k(Cmd::Back), k(Cmd::Right) - k(Cmd::Left), k(Cmd::FlyUp) - k(Cmd::FlyDown)], crate::keys::down(i, Cmd::FlyFast))
+                // (Not with Ctrl held, as in Ctrl+A, unless Ctrl is itself a flying key.)
+                let shortcut = i.modifiers.command && !(free && (crate::keys::down(i, Cmd::FlyDown) || crate::keys::down(i, Cmd::FlyUp)));
+                let k = |c| if !shortcut && crate::keys::down(i, c) { 1.0 } else { 0.0 };
+                let up = if free { k(Cmd::FlyUp) - k(Cmd::FlyDown) } else { 0.0 };
+                ([k(Cmd::Forward) - k(Cmd::Back), k(Cmd::Right) - k(Cmd::Left), up], crate::keys::down(i, Cmd::FlyFast))
             });
-            // The wheel's lens zoom, eased in like a scroll.
-            if self.pending_lens != 0.0 {
-                let step = if self.pending_lens.abs() < 0.003 { self.pending_lens } else { self.pending_lens * (1.0 - (-dt * 14.0).exp()) };
-                self.pending_lens -= step;
-                self.lens = (self.lens * step.exp()).clamp(1.0, 12.0);
+            if !free && keys != [0.0; 3] && self.task == Task::Edit {
+                // Moving in Fixed Cam goes over to Free Cam, from the view as it is (which its
+                // button brings back).
+                self.flew |= ui.input(|i| i.pointer.secondary_down());
+                self.set_task(Task::FreeCam);
                 ctx.request_repaint();
-            }
-            if keys != [0.0; 3] {
-                let speed = if fast { 36.0 } else { 12.0 } * dt;
+            } else if free && keys != [0.0; 3] {
+                let speed = if fast { 36.0 } else { 12.0 } * dt * self.fly_speed;
+                if ui.input(|i| i.pointer.secondary_down()) {
+                    self.flew = true;
+                }
                 if let (Some(cam), Some(y)) = (self.camera, self.look_y) {
                     // Forward is the way the camera looks (up and down too), as an editor's
                     // flying camera; right is level; Space and Ctrl go straight up and down.
+                    let (_, right) = cam.ground_axes();
                     let eye = cam.eye();
                     let d = cam.dist.max(1e-3);
                     let fwd = [(cam.target[0] - eye[0]) / d, (cam.target[1] - eye[1]) / d, (cam.target[2] - eye[2]) / d];
-                    let (_, right) = cam.ground_axes();
                     self.center.x += (fwd[0] * keys[0] + right[0] * keys[1]) * speed;
                     self.center.y += (fwd[2] * keys[0] + right[1] * keys[1]) * speed;
                     self.look_y = Some((y + (fwd[1] * keys[0] + keys[2]) * speed).clamp(-80.0, 400.0));
@@ -2294,11 +2364,15 @@ impl MapView {
                 ctx.request_repaint();
             }
         }
-        // Dragging moves the map (and, let go while moving, it glides on and slows). Right-drag
-        // (or Shift+drag) turns the camera in 3D; in the Top-down view it starts turning from
-        // straight down, into 3D. (The flat map further out stays north-up: right-drag moves it.)
+        // Right-drag turns the camera (the free one where it is, the usual one about the point it
+        // looks at), Alt+drag orbits that point, and
+        // middle-drag (or dragging with no tool) moves the view; let go while moving, it glides on
+        // and slows. In the Top-down view a look or orbit starts from straight down, into 3D.
+        // (The flat map further out stays north-up: right-drag moves it. With the brush, Alt+drag
+        // paints.)
+        let alt_drag = alt && !(self.brush.is_some() && self.selectable);
         let street_now = self.tilt > 0.0;
-        let orbit_from_above = !street_now && self.camera.is_some() && can_tilt && response.drag_started_by(egui::PointerButton::Secondary);
+        let orbit_from_above = !street_now && self.camera.is_some() && can_tilt && (response.drag_started_by(egui::PointerButton::Secondary) || (alt_drag && response.drag_started_by(egui::PointerButton::Primary)));
         if orbit_from_above {
             // Into 3D at the same scale, straight down and facing north.
             self.dolly = (TOP_MAX / self.zoom).clamp(1.0, TOP_MAX / ABOVE_FROM);
@@ -2308,20 +2382,20 @@ impl MapView {
             self.momentum = Vec2::ZERO;
         }
         let street_now = self.tilt > 0.0;
-        let turns = street_now
-            && (response.dragged_by(egui::PointerButton::Secondary)
-                || (shift && response.dragged_by(egui::PointerButton::Primary)));
+        let orbits = street_now && alt_drag && response.dragged_by(egui::PointerButton::Primary);
+        let looks = street_now && !orbits && response.dragged_by(egui::PointerButton::Secondary);
+        let turns = looks || orbits;
         let boxing = !self.rules_on && !street_now && primary_pans && self.selectable && self.box_mode && (shift || self.marquee.is_some());
         // On the flat map further out, right-drag turns the map (where it may turn; else it moves it).
         let turns_flat = !street_now && self.camera.is_none() && self.can_rotate && response.dragged_by(egui::PointerButton::Secondary);
         // A face of the selection box dragged by its handle (in Box Select): that side moves,
         // a block at a time, instead of the map.
         let mut grabbing = false;
-        if self.rules_on && primary_pans && self.selectable {
+        if self.rules_on && primary_pans && self.selectable && !orbits {
             grabbing = self.rule_drag_input(&response);
         }
         if !self.rules_on && self.box_mode && self.selectable && primary_pans && self.box_anchor.is_none() && self.box_floor.is_none() && self.paste.is_none() && self.brush.is_none() {
-            if response.drag_started_by(egui::PointerButton::Primary) {
+            if response.drag_started_by(egui::PointerButton::Primary) && !orbits {
                 if let (Some(p), Some((lo, hi))) = (response.interact_pointer_pos(), self.sel_box) {
                     let near = self.handles.iter().filter(|h| h.2.distance(p) < 14.0).min_by(|a, b| a.2.distance(p).total_cmp(&b.2.distance(p)));
                     if let Some(&(axis, max, _, step)) = near {
@@ -2350,7 +2424,7 @@ impl MapView {
         // Alt+drag with the brush paints instead of moving the map.
         let painting = self.brush.is_some() && self.selectable && ui.input(|i| i.modifiers.alt);
         // A drag that begins on the turn handle turns the selected mob or block instead.
-        let turning = street_now && self.turn_input(&response, primary_pans);
+        let turning = street_now && !orbits && self.turn_input(&response, primary_pans);
         let pans = !turns
             && !turns_flat
             && !boxing
@@ -2361,11 +2435,11 @@ impl MapView {
                 || response.dragged_by(egui::PointerButton::Middle)
                 || (!street_now && response.dragged_by(egui::PointerButton::Secondary)));
         let mut delta = response.drag_delta();
-        // Looking around, or dragging to move in 3D: the pointer's raw movement turns the camera and the pointer is held at the middle
-        // of the view, so a long drag never runs it out of the view (or the window). It goes back where it
-        // was when the look ends. (Without raw movement, the drag as egui reports it.)
-        let holds = turns || (pans && street_now);
-        if holds {
+        // Looking around: the pointer's raw movement turns the camera and the pointer is held at
+        // the middle of the view, so a long drag never runs it out of the view (or the window). It
+        // goes back where it was when the look ends. (Without raw movement, the drag as egui
+        // reports it.)
+        if turns {
             ctx.set_cursor_icon(egui::CursorIcon::None);
             let raw: Vec2 = ctx.input(|i| i.events.iter().filter_map(|e| if let egui::Event::MouseMoved(d) = e { Some(*d) } else { None }).fold(Vec2::ZERO, |a, b| a + b));
             if self.look_from.is_none() {
@@ -2378,31 +2452,28 @@ impl MapView {
         } else if let Some(from) = self.look_from.take() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(from));
         }
+        // While the view is dragged to move it, nothing under the pointer is lit.
+        self.moving_view = pans;
         if turns_flat {
             self.yaw = (self.yaw - delta.x * 0.006).rem_euclid(std::f32::consts::TAU);
         }
-        // The free camera turns where it is (its eye stays put, the point it looks at swings
-        // round it), as an editor's camera; the usual camera turns around what it looks at.
-        // (Measured from the camera as it is now, after any flying this frame, so turning while
-        // flying keeps the flying.)
-        let eye_before = match (turns && self.noclip, self.look_y) {
+        // Looking around, the free camera turns where it is (its eye stays put, the point it looks
+        // at swings round it). (Measured from the camera as it is now, after any flying this
+        // frame, so turning while flying keeps the flying.)
+        let eye_before = match (looks && self.noclip, self.look_y) {
             (true, Some(y)) => Some(self.street_camera(rect, y).eye()),
             _ => None,
         };
         if turns {
-            // Looking around: the pointer is out of the way.
-            ctx.set_cursor_icon(egui::CursorIcon::None);
             let tau = std::f32::consts::TAU;
-            // The usual camera swings round what it looks at (drag right, the land turns right
-            // with the pointer); the free camera turns its head (drag right, look right).
-            let turn = if self.noclip { delta.x } else { -delta.x };
-            self.yaw = (self.yaw + turn * 0.006).rem_euclid(tau);
+            // Drag right, turn right; drag down, look down.
+            self.yaw = (self.yaw + delta.x * 0.006).rem_euclid(tau);
             // Up and down turns only the camera's angle: how far off it is (the scroll's) stays,
             // so looking down never backs it out and scrolling never has to undo a look. From
             // here on the scroll no longer tilts it (until back at Top-down).
             let deg = std::f32::consts::PI / 180.0;
-            let lowest = if self.noclip { -80.0 } else { 8.0 };
             let now = self.pitch_hand.unwrap_or_else(|| self.base_pitch());
+            let lowest = if self.noclip { -80.0 } else { 8.0 };
             self.pitch_hand = Some((now + delta.y * 0.004).clamp(lowest * deg, 90.0 * deg));
         }
         if let (Some(before), Some(y)) = (eye_before, self.look_y) {
@@ -2441,7 +2512,7 @@ impl MapView {
         // is asked changes: while all stay as they were, the last answer stands.
         let pointer = response.hover_pos().filter(|p| rect.contains(*p));
         let pick_key = match (self.camera, self.gpu.as_ref()) {
-            (Some(cam), Some(w)) => Some((cam, pointer.map(|p| (p.x.to_bits(), p.y.to_bits())), self.pick_liquids, w.rev, turns, tool_active)),
+            (Some(cam), Some(w)) => Some((cam, pointer.map(|p| (p.x.to_bits(), p.y.to_bits())), self.pick_liquids, w.rev, turns || self.moving_view, tool_active)),
             _ => None,
         };
         let pick_again = pick_key.is_none() || pick_key != self.pick_key;
@@ -2449,7 +2520,7 @@ impl MapView {
         // The block under the pointer in the 3D views, found along the pointer's ray.
         if pick_again {
         crate::lap!("pick block");
-        self.picked = match (self.camera, &self.image, response.hover_pos().filter(|p| rect.contains(*p))) {
+        self.picked = match (self.camera.filter(|_| self.task != Task::Prune), &self.image, response.hover_pos().filter(|p| rect.contains(*p))) {
             // The block under the pointer: among the real blocks on the GPU, else on the land.
             (Some(cam), Some((img, _)), Some(p)) => match self.gpu.as_mut() {
                 Some(w) => w.pick_with(&cam, p, self.pick_liquids),
@@ -2457,9 +2528,8 @@ impl MapView {
             },
             _ => None,
         };
-        // Turning the camera (the pointer is hidden): nothing is under it, so no block, chunk or
-        // mob is lit and no details show until the drag ends.
-        if turns {
+        // Looking around or moving: nothing is under the pointer till the drag ends.
+        if turns || self.moving_view {
             self.picked = None;
         }
         }
@@ -2468,8 +2538,8 @@ impl MapView {
         // selecting then; picking a rider is the one tool that needs them.)
         if pick_again {
         crate::lap!("pick mob");
-        self.hover_entity = match (self.camera, self.gpu.as_ref(), response.hover_pos().filter(|p| rect.contains(*p))) {
-            (Some(cam), Some(w), Some(p)) if !tool_active && !turns => {
+        self.hover_entity = match (self.camera.filter(|_| self.task != Task::Prune), self.gpu.as_ref(), response.hover_pos().filter(|p| rect.contains(*p))) {
+            (Some(cam), Some(w), Some(p)) if !tool_active && !turns && !self.moving_view => {
                 let before = self.picked.map_or(f32::INFINITY, |h| crate::gpu_world::hit_distance(&cam, p, &h));
                 w.pick_entity(&cam, p, before)
             }
@@ -3454,6 +3524,18 @@ impl MapView {
             let p = self.zoom_anchor.filter(|p| rect.contains(*p)).unwrap_or(rect.center());
             let yaw = self.map_yaw();
             let before = self.center + turn((p - rect.center()) / self.zoom, -yaw);
+            // Back from 3D, the first of the scroll out is taken up: the Top-down view stays.
+            let mut d = d;
+            if d < 0.0 {
+                self.detent_in = TOP_DETENT;
+                if !self.homing {
+                    let held = (-d).min(self.detent_out);
+                    self.detent_out -= held;
+                    d += held;
+                }
+            } else {
+                self.detent_out = 0.0;
+            }
             let want = self.zoom * d.exp();
             if want > TOP_MAX && can_tilt {
                 // As close as top-down goes: the rest of the scroll tilts (and goes on into the
@@ -3461,7 +3543,13 @@ impl MapView {
                 let used = (TOP_MAX / self.zoom).ln().max(0.0);
                 self.zoom = TOP_MAX;
                 self.center = before - turn((p - rect.center()) / self.zoom, -yaw);
-                let rest = d - used;
+                let mut rest = d - used;
+                // (As is the first of the scroll on past it.)
+                if !self.homing {
+                    let held = rest.min(self.detent_in);
+                    self.detent_in -= held;
+                    rest -= held;
+                }
                 if rest > 0.0 {
                     self.tilt = 0.001;
                     self.zoom_by(rest - 0.001 / TILT_RATE, rect, can_tilt);
@@ -3510,6 +3598,11 @@ impl MapView {
                 let tilt = self.tilt + d * TILT_RATE;
                 if tilt <= 0.0 {
                     self.leave_street();
+                    if !self.homing {
+                        self.detent_out = TOP_DETENT;
+                        // (What is left of this scroll is not to zoom the map out either.)
+                        self.pending_zoom = self.pending_zoom.max(-TOP_DETENT);
+                    }
                 } else {
                     // Unwind the turn and the hand's angle with the tilt, so the camera arrives at
                     // Top-down looking straight down (and the flat map comes back facing north).
@@ -3535,42 +3628,77 @@ impl MapView {
         self.homing = true;
     }
 
-    /// Turns the free camera on (easing into 3D up close) or off (easing back to Top-down), as
-    /// its button does; `rect` is the map's.
+    /// Turns the free camera on, starting with exactly the view there was, or off (easing back to
+    /// Top-down), as its button does; `rect` is the map's.
     pub(crate) fn set_free_camera(&mut self, on: bool, rect: Rect) {
-        // Starting from 3D, the free camera starts exactly where the camera was: how far the land
-        // brought it in, or the eye raised over a hill, are kept (instead of it dropping to the
-        // ground the moment those stop applying).
-        if on && !self.noclip && self.tilt > 0.0 {
-            if let (Some(cam), Some(y)) = (self.camera, self.look_y) {
-                let plain = self.street_camera(rect, y).dist;
-                if plain > 1e-3 {
-                    self.dolly = (self.dolly * cam.dist / plain).clamp(self.min_dolly(rect), 1.0);
-                }
-            }
-        }
-        self.noclip = on;
-        self.pending_lens = 0.0;
-        self.lift = 0.0;
-        if on {
-            self.go_near_3d(rect);
-        } else {
+        if !on {
+            self.noclip = false;
+            self.lift = 0.0;
             self.go_top_down();
+            return;
         }
+        if self.noclip {
+            return;
+        }
+        if self.tilt <= 0.0 {
+            // From Top-down (or the flat map): straight down over the same spot.
+            self.dolly = (TOP_MAX / self.zoom.max(0.01)).clamp(1.0, TOP_MAX / ABOVE_FROM);
+            self.yaw = self.map_yaw();
+            self.pitch_hand = Some(std::f32::consts::FRAC_PI_2);
+            self.tilt = 0.001;
+        } else {
+            self.pitch_hand = Some(self.pitch_hand.unwrap_or_else(|| self.base_pitch()));
+            // (A rise over a hill is taken into the height looked at.)
+            self.look_y = self.look_y.map(|y| y + self.lift);
+        }
+        self.noclip = true;
+        self.lift = 0.0;
+        // (Its wheel does not zoom, so a zoomed lens is made up for by coming nearer.)
+        self.dolly = (self.dolly / self.lens).max(self.min_dolly(rect));
+        self.lens = 1.0;
+        self.pending_zoom = 0.0;
+        self.zoom_anchor = None;
+        self.homing = false;
     }
 
-    /// Eases into the 3D view as near as the camera comes (the lens left at 1), as a 3D editor's
-    /// camera starts: for the free camera.
-    fn go_near_3d(&mut self, rect: Rect) {
+    /// The middle and the radius of what is selected: a mob, a box, or chunks.
+    fn selection_sphere(&self) -> Option<([f32; 3], f32)> {
+        if let Some(p) = self.sel_entity.as_ref().and_then(|e| tag_pos(e)) {
+            return Some(([p[0] as f32, p[1] as f32 + 1.0, p[2] as f32], 2.0));
+        }
+        let half = |a: [f32; 3], b: [f32; 3]| {
+            let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
+            (mid, (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f32>().sqrt() / 2.0)
+        };
+        if let Some((lo, hi)) = self.sel_box {
+            return Some(half(lo.map(|v| v as f32), hi.map(|v| v as f32 + 1.0)));
+        }
+        let first = *self.selected.first()?;
+        let (lo, hi) = self.selected.iter().fold((first, first), |(lo, hi), c| ((lo.0.min(c.0), lo.1.min(c.1)), (hi.0.max(c.0), hi.1.max(c.1))));
+        let y = self.look_y.unwrap_or(64.0);
+        Some(half([(lo.0 * 16) as f32, y, (lo.1 * 16) as f32], [(hi.0 * 16 + 16) as f32, y, (hi.1 * 16 + 16) as f32]))
+    }
+
+    /// Frames what is selected: the view centers on it and, in 3D, comes to where it fills a
+    /// good part of the screen.
+    fn focus(&mut self, rect: Rect) {
+        let Some((at, radius)) = self.selection_sphere() else { return };
+        self.center = vec2(at[0], at[2]);
+        self.momentum = Vec2::ZERO;
+        self.pending_zoom = 0.0;
+        self.homing = false;
+        if self.tilt <= 0.0 {
+            return;
+        }
+        // (The usual camera's height follows the land.)
+        if self.noclip {
+            self.look_y = Some(at[1]);
+        }
         self.lens = 1.0;
-        let from_top = if self.tilt <= 0.0 { (TOP_MAX / self.zoom.max(0.01)).ln().max(0.0) } else { 0.0 };
-        // As near as the usual camera comes (a few blocks off, up in the air), not the free
-        // camera's own nearest (a block off, down on the ground).
-        let nearest = (USUAL_NEAREST / (Camera::dist_for_zoom(rect, TOP_MAX) * 0.5)).min(1.0);
-        let need = from_top + (1.0 - self.tilt) / TILT_RATE + (self.dolly / nearest).ln().max(0.0);
-        self.pending_zoom = need;
-        self.zoom_anchor = None;
-        self.homing = true;
+        let want = radius * 1.4 / (FOV_Y * 0.5).sin();
+        // (How far off the camera is at a `dolly` of 1, for this tilt.)
+        let plain = self.look_y.map_or(1.0, |y| self.street_camera(rect, y).dist / self.dolly);
+        self.dolly = (want / plain.max(1e-3)).clamp(self.min_dolly(rect), 1.0);
     }
 
     /// While a tool drags something near the view's edge: scrolls that way (faster the nearer
@@ -3598,6 +3726,14 @@ impl MapView {
     /// Moves the map by a drag of `delta` screen pixels: the land under the pointer follows it.
     fn pan_by(&mut self, delta: Vec2) {
         match self.camera.filter(|_| self.tilt > 0.0) {
+            // The free camera moves in the plane of the screen, as a 3D editor's.
+            Some(cam) if self.noclip => {
+                let (_, _, right, up) = cam.basis();
+                let s = cam.drag_scale().max(0.02);
+                self.center.x += (up[0] * delta.y - right[0] * delta.x) * s;
+                self.center.y += (up[2] * delta.y - right[2] * delta.x) * s;
+                self.look_y = self.look_y.map(|y| (y + up[1] * delta.y * s).clamp(-80.0, 400.0));
+            }
             Some(cam) => {
                 let (fwd, right) = cam.ground_axes();
                 let s = cam.drag_scale();
@@ -3730,7 +3866,9 @@ impl MapView {
         let p = ui.painter_at(outer);
         // On the GPU the lines in the world (block outline, chunk walls, the selection) are drawn
         // among the blocks, hidden behind them, instead of over everything.
-        let to_gpu = self.gpu.is_some() && self.camera.is_some();
+        // (The Prune tab's close view has the flat map's marks: it lines up with them exactly.)
+        let cam3 = self.camera.filter(|_| self.task != Task::Prune);
+        let to_gpu = self.gpu.is_some() && cam3.is_some();
         if to_gpu {
             crate::lap!("gather lines");
             crate::street_view::gather_lines();
@@ -3740,7 +3878,7 @@ impl MapView {
         // In the 3D views (Top-down zoomed in, or tilted) picked chunks are drawn as the game
         // draws chunk borders, rising from the land; on the flat map as squares (turned with the
         // map when it is turned).
-        let view3d = match (self.camera, &self.image) {
+        let view3d = match (cam3, &self.image) {
             (Some(cam), Some(_)) => Some(cam),
             _ => None,
         };
@@ -4132,7 +4270,7 @@ impl MapView {
         // (Over everything on the view, its folded-out panels too, so nothing covers it; and not
         // while the pointer is on those, or a menu is open.)
         let menu_open = crate::ctx_menu::any_open(ui.ctx());
-        if !self.over_controls && !self.hide_hover && !menu_open && self.camera.is_some() && self.show_details {
+        if !self.over_controls && !self.hide_hover && !self.moving_view && !menu_open && self.camera.is_some() && self.show_details {
             if let Some(pointer) = frame.response.hover_pos().filter(|p| frame.rect.contains(*p)) {
                 if let Some(card) = self.contents_card() {
                     let top = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("explorer-contents-card")));
@@ -4142,6 +4280,10 @@ impl MapView {
         }
         #[cfg(debug_assertions)]
         crate::gpu_world::mark("c: contents card");
+        // (Set after the handles' own, so dragging the view past one keeps the hand.)
+        if self.moving_view {
+            crate::cursor::grabbing(ui.ctx());
+        }
         if let Some(h) = frame.hover.filter(|_| !self.over_controls && !self.hide_hover) {
             // In the 3D views, the block the pointer is on (side or top), outlined as the game
             // does; its coordinates are the ones shown.
@@ -4149,7 +4291,7 @@ impl MapView {
             // looking down from `OUTLINE_FROM` in.
             let picked = self.picked.filter(|_| self.camera.is_some() && (frame.street || self.zoom >= OUTLINE_FROM));
             let (bx, bz) = picked.map_or((h.x.floor() as i64, h.y.floor() as i64), |k| (k.x as i64, k.z as i64));
-            if let (Some(cam), Some(k)) = (self.camera, picked) {
+            if let (Some(cam), Some(k), false) = (self.camera, picked, self.moving_view) {
                 Street::outline(&p.with_clip_rect(frame.rect), &cam, &k);
             }
             // The chunk under the pointer's walls: on the GPU drawn inverted over what is behind
@@ -4157,7 +4299,7 @@ impl MapView {
             let wall = if to_gpu { Stroke::new(2.0_f32, crate::gpu_world::INVERT_LINE) } else { Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(0x14, 0x18, 0x1C, 220)) };
             // (Not while a box is being made or a face of it dragged: the box is what matters.)
             // (The highlight can be hidden in Top-down and 3D; the flat map always has it.)
-            let show_chunk = !self.rules_on && (self.chunk_highlight || self.camera.is_none()) && self.box_anchor.is_none() && self.box_floor.is_none() && self.box_drag.is_none();
+            let show_chunk = !self.moving_view && !self.rules_on && (self.chunk_highlight || self.camera.is_none()) && self.box_anchor.is_none() && self.box_floor.is_none() && self.box_drag.is_none();
             let _pointer = if frame.street {
                 if let (true, Some(cam), Some((img, _))) = (show_chunk, self.camera, &self.image) {
                     let stroke = wall;
@@ -4170,12 +4312,13 @@ impl MapView {
                 // The chunk under the pointer: on the land in the 3D view, else a square.
                 let (cx, cz) = ((h.x / 16.0).floor(), (h.y / 16.0).floor());
                 let inside = p.with_clip_rect(frame.rect);
-                match (self.camera, &self.image) {
+                match (cam3, &self.image) {
                     (Some(cam), Some((img, _))) => {
                         if show_chunk {
                             self.street.chunk_walls(&inside, img, &cam, cx as i32, cz as i32, wall, 2, 4, world_top(&self.dimension), self.land_outline);
                         }
                     }
+                    _ if self.moving_view => {}
                     _ => {
                         // Its four corners as they fall on the screen (the map may be turned), a
                         // light line inside a dark one so it shows on any ground.
@@ -4796,9 +4939,9 @@ impl MapView {
                 m.surrender_focus(base.with(("dim", i)));
             }
         });
-        // How far the lens is zoomed in, while it is.
-        if frame.street && self.lens > 1.01 {
-            let text = t!("map_view.zoom", lens = format!("{:.1}", self.lens));
+        // The free camera's speed, or how far the lens is zoomed in while it is.
+        if frame.street && (self.noclip || self.lens > 1.01) {
+            let text = if self.noclip { t!("map_view.fly_speed", speed = format!("{:.1}", self.fly_speed)) } else { t!("map_view.zoom", lens = format!("{:.1}", self.lens)) };
             let galley = ui.painter().layout_no_wrap(text, theme::regular(13.0), theme::text());
             let at = pos2(frame.rect.center().x - galley.size().x / 2.0, frame.rect.top() + 14.0);
             let back = Rect::from_min_size(at - vec2(10.0, 5.0), galley.size() + vec2(20.0, 10.0));

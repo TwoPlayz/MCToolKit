@@ -48,11 +48,26 @@ The app's shortcuts are listed by pressing `?` and can be changed in Settings, K
 
 ### World Explorer
 
-The **Edit** tab changes the world, the **Prune** tab removes chunks. Orbit a point with **Fixed
-Cam** or fly with **Free Cam**, and drop back to the flat map with **Top-down**. The tools are down
+The **Edit** tab changes the world, the **Prune** tab removes chunks. **Fixed Cam** follows the
+land and **Free Cam** goes anywhere; drop back to the flat map with **Top-down**. The tools are down
 the left of the view and the chosen tool's settings on the right. Every change can be undone
 (Ctrl+Z, or right-click Undo for the list of steps) and is written back, with a backup, when you
 save.
+
+Both cameras are controlled like a 3D editor's scene view:
+
+| In 3D | Does |
+| --- | --- |
+| Right-drag | Look around |
+| W A S D | Fly the way you look, switching to Free Cam if needed (Shift: faster; Space up, Ctrl down) |
+| Alt+drag | Orbit the point looked at (with the Brush, Alt+drag paints instead) |
+| Middle-drag, or drag with the Select tool | Move the view |
+| Scroll | Zoom (Free Cam: change the flying speed) |
+| F | Focus on the selection |
+
+Scrolling past the Top-down view takes a few notches, so it does not tilt into 3D by accident. In
+the **Prune** tab the closest zoom shows the blocks from straight above, without perspective, and
+the camera never turns.
 
 - **Select and edit.** Click a block, a mob or a box of blocks. The right-click menu moves it,
   turns it (or drag the turn handle), sets block states (a stair's shape, a door's hinge...),

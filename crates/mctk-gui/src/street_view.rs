@@ -108,7 +108,9 @@ impl Camera {
         let (eye, fwd, right, up) = self.basis();
         let aspect = self.rect.width() / self.rect.height().max(1.0);
         let f = 1.0 / (self.fov * 0.5).tan();
-        let (near, far) = (0.1_f32, 5000.0_f32);
+        // (An all but orthographic camera is very far off: its depths are kept around what it
+        // looks at, or they would have no precision there.)
+        let (near, far) = if self.fov < 0.1 { ((self.dist - 1000.0).max(0.1), self.dist + 3000.0) } else { (0.1_f32, 5000.0_f32) };
         let (a, b) = (far / (far - near), -near * far / (far - near));
         let rows = [
             [right[0] * f / aspect, right[1] * f / aspect, right[2] * f / aspect, -dot(right, eye) * f / aspect],

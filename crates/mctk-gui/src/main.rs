@@ -17,6 +17,7 @@ mod hex_editor;
 mod info;
 mod chunk_preview;
 mod cloud;
+mod cursor;
 mod converter;
 mod db_browser;
 mod ctx_menu;

@@ -952,7 +952,9 @@ fn capitalized(s: &str) -> String {
 fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut String) {
     use crate::map_view::MenuTarget;
     if resp.secondary_clicked() {
-        ws.map.menu_target = if ws.map.shows_blocks() { ws.map.pointed() } else { None };
+        // (No menu in the Prune tab, or on letting go of the button the camera was flown with.)
+        let menu = ws.map.shows_blocks() && !ws.map.flew && ws.map.task != crate::map_view::Task::Prune;
+        ws.map.menu_target = if menu { ws.map.pointed() } else { None };
         // The menu is for what is selected: a right-click selects what it is on (a block already
         // inside the box selected keeps the box).
         match ws.map.menu_target.clone() {
@@ -1509,24 +1511,8 @@ fn prune_panel(ui: &mut Ui, ws: &mut Workspace, prune: &mut crate::pruner::Prune
         ui.checkbox(&mut ws.optimize_on_save, t!("explorer_ui.optimize_on_save")).on_hover_text(t!("explorer_ui.when_the_world_is_saved_write_its"));
     }
     ui.add_space(4.0);
-    // Only on the flat map (zoomed out past Top-down): zoomed in, the clicks are the block
-    // tools', so the Prune tools are grayed out.
-    let flat = !ws.map.shows_blocks();
-    if !flat {
-        prune.drop_tool();
-        ui.add(egui::Label::new(egui::RichText::new(t!("explorer_ui.zoom_out_to_the_map_to_prune_chunks")).size(12.5).color(theme::text_muted())).wrap());
-        ui.add_space(4.0);
-    }
-    let pressed = ui
-        .scope(|ui| {
-            if !flat {
-                ui.disable();
-                ui.multiply_opacity(0.4);
-            }
-            prune.tool_panel(ui, inner, bedrock)
-        })
-        .inner;
-    if pressed && flat {
+    let pressed = prune.tool_panel(ui, inner, bedrock);
+    if pressed {
         match prune.picked_chunks(bedrock) {
             None => *status = t!("explorer_ui.still_reading_the_worlds_chunks_try_again").into(),
             Some(v) if v.is_empty() => *status = t!("explorer_ui.draw_a_shape_over_the_chunks_to_delete").into(),
@@ -1668,14 +1654,14 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     // unwinds on the way back down.
     ws.map.can_rotate = false;
     // (A drag that starts on a shape's dot is the dot's, not the map's.)
-    let on_dot = ws.map.hide_hover && !ws.map.shows_blocks();
+    let on_dot = ws.map.hide_hover && ws.map.task == Task::Prune;
     let shown = ws.map.task != Task::Prune;
     {
         crate::lap!("grf sync");
         crate::grf_boxes::sync(&child, ws, shown);
     }
     let frame = ws.map.show_map(&mut child, prune.map_pans() && !on_dot);
-    if ws.map.task == Task::Prune && !frame.street && !ws.map.shows_blocks() && prune.has_shapes() {
+    if ws.map.task == Task::Prune && !frame.street && prune.has_shapes() {
         prune.overlay(&mut child, ws, &frame);
     } else {
         ws.map.hide_hover = false;
