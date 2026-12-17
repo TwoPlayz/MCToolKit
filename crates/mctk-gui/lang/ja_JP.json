@@ -142,7 +142,8 @@
   "common.width_short": "幅",
   "common.copied": "コピーしました",
   "common.that_name_is_already_used": "その名前はすでに使われています",
-  "common.and_between": " と ",
+  "common.and_between": "と",
+  "common.list_comma": "、",
   "common.save_not_loaded": "セーブデータが読み込まれていません",
   "array_view.grid": "グリッド",
   "array_view.map_image": "地図画像",
@@ -188,17 +189,23 @@
   "array_view.new_values_are_zero_a_shorter_array_drops": "追加される値は0です。短くすると末尾が削除されます",
   "array_view.edit_as_text": "テキストで編集…",
   "array_view.the_range_as_numbers": "範囲を数値の並びとしてコピーします",
-  "array_view.copied_values": "{from}個の値をコピーしました",
+  "array_view.copied_values": {
+    "other": "{from}個の値をコピーしました"
+  },
   "array_view.replace_the_array_with_a_file_of_byte_big": "{width}バイトのビッグエンディアン値のファイルで配列を置き換えます",
   "array_view.export": "エクスポート…",
   "array_view.save_the_array_as_byte_big_endian_values": "配列を{width}バイトのビッグエンディアン値として保存します",
   "array_view.import_array": "配列をインポート",
-  "array_view.imported_values_into": "{name}に{values}個の値をインポートしました",
+  "array_view.imported_values_into": {
+    "other": "{name}に{values}個の値をインポートしました"
+  },
   "array_view.export_array": "配列をエクスポート",
   "array_view.exported_values": "{values}個の値をエクスポートしました",
   "array_view.as_text": "{name} (テキスト)",
   "array_view.values_to_numbers_separated_by_spaces": "値{from}〜{to}。数値は空白、コンマ、改行で区切ります。16進数は0xを付けます。",
-  "array_view.values_written": "{n}個の値を書き込みました",
+  "array_view.values_written": {
+    "other": "{n}個の値を書き込みました"
+  },
   "bedrock_save.save_bedrock_world": "統合版ワールドを保存",
   "bedrock_save.world_folder": "ワールドフォルダー",
   "bedrock_save.mcworld_file": ".mcworldファイル",
@@ -721,6 +728,7 @@
   "grf_view.end_of_color": "色指定の終了",
   "grf_view.circle_button": "○",
   "grf_view.cross": "×",
+  "grf_view.turn_angle": "回転",
   "grf_view.square": "□",
   "grf_view.triangle": "△",
   "grf_view.start": "START",
@@ -848,7 +856,9 @@
   "hex_editor.replace_the_bytes_with_the_contents_of_a": "バイト列をファイルの内容で置き換えます",
   "hex_editor.auto": "自動",
   "hex_editor.import_bytes": "バイト列をインポート",
-  "hex_editor.imported_bytes": "{b}バイトをインポートしました",
+  "hex_editor.imported_bytes": {
+    "other": "{b}バイトをインポートしました"
+  },
   "hex_editor.export_bytes": "バイト列をエクスポート",
   "hex_editor.exported_bytes": "{bytes}バイトをエクスポートしました",
   "info.rain_toggles_in": "{value}後に雨の状態が切り替わる",
@@ -864,7 +874,9 @@
   "info.in_bed": "ベッドにいる",
   "info.just_woke_up": "起きたばかり",
   "info.blocks_fallen": "落下ブロック数",
-  "info.blocks_fallen_2": "{i64}ブロック落下",
+  "info.blocks_fallen_2": {
+    "other": "{i64}ブロック落下"
+  },
   "info.hearts_of_damage": " (ハート{value}個分のダメージ)",
   "info.to_next_xp_level": "次のレベルまでの進行度: {i64}%",
   "info.total_lifetime_xp_usually_the_same_as": "累計経験値。通常はスコアと同じです",
@@ -900,18 +912,18 @@
   "info.fire_extinguishes_in": "{value}後に消火",
   "info.drowning": "溺れている",
   "info.of_air": "空気の残り{value}",
-  "info.day": " 日 ",
-  "info.days": " 日 ",
-  "info.hour": " 時間 ",
-  "info.hours": " 時間 ",
-  "info.minute": " 分 ",
-  "info.minutes": " 分 ",
-  "info.second": " 秒",
-  "info.seconds": " 秒",
-  "info.days_2": "{days}日 ",
-  "info.hours_2": "{value}時間 ",
-  "info.minutes_2": "{value}分 ",
-  "info.seconds_2": "{value}秒",
+  "info.n_days": {
+    "other": "{n}日"
+  },
+  "info.n_hours": {
+    "other": "{n}時間"
+  },
+  "info.n_minutes": {
+    "other": "{n}分"
+  },
+  "info.n_seconds": {
+    "other": "{n}秒"
+  },
   "info.noon": "正午",
   "info.sunset": "日没",
   "info.midnight": "真夜中",
@@ -1175,7 +1187,9 @@
   "nbt_view.list_2": "list",
   "nbt_view.compound_2": "compound",
   "nbt_view.end": "end",
-  "nbt_view.seconds": "{s}秒",
+  "nbt_view.seconds": {
+    "other": "{s}秒"
+  },
   "nbt_view.minutes": "{value}分",
   "nbt_view.hours": "{value}時間",
   "nbt_view.days": "{value}日",
@@ -1287,6 +1301,7 @@
   "pruner.polygon_click_the_corners_on_the_map": "多角形: マップ上で頂点をクリックし、右クリックで最後の点を置きます",
   "pruner.split_drag_a_line_on_the_map_the_side_to": "分割: マップ上で線をドラッグすると、その右側が選択されます",
   "pruner.inverted": "反転",
+  "pruner.mode_normal": "通常",
   "pruner.remove_layer": "レイヤーを削除",
   "pruner.h": "高さ",
   "pruner.angle": "角度",

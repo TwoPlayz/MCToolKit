@@ -419,7 +419,7 @@ fn date(ms: i64) -> String {
 fn duration(ticks: i64) -> String {
     let s = ticks / 20;
     match s {
-        0..=59 => t!("nbt_view.seconds", s = s),
+        0..=59 => tn!("nbt_view.seconds", s, s = s),
         60..=3599 => t!("nbt_view.minutes", value = s / 60),
         3600..=86_399 => t!("nbt_view.hours", value = format!("{:.1}", s as f64 / 3600.0)),
         _ => t!("nbt_view.days", value = format!("{:.1}", s as f64 / 86_400.0)),

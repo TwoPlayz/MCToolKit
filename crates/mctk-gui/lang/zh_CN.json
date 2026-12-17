@@ -142,7 +142,8 @@
   "common.width_short": "宽",
   "common.copied": "已复制",
   "common.that_name_is_already_used": "该名称已被使用",
-  "common.and_between": " 和 ",
+  "common.and_between": "和",
+  "common.list_comma": "、",
   "common.save_not_loaded": "存档未加载",
   "array_view.grid": "网格",
   "array_view.map_image": "地图图像",
@@ -188,17 +189,23 @@
   "array_view.new_values_are_zero_a_shorter_array_drops": "新增的值为 0；缩短数组会丢弃末尾的值",
   "array_view.edit_as_text": "以文本编辑…",
   "array_view.the_range_as_numbers": "以数字形式显示该范围",
-  "array_view.copied_values": "已复制 {from} 个值",
+  "array_view.copied_values": {
+    "other": "已复制 {from} 个值"
+  },
   "array_view.replace_the_array_with_a_file_of_byte_big": "用包含 {width} 字节大端序数值的文件替换数组",
   "array_view.export": "导出…",
   "array_view.save_the_array_as_byte_big_endian_values": "将数组保存为 {width} 字节大端序数值",
   "array_view.import_array": "导入数组",
-  "array_view.imported_values_into": "已将 {values} 个值导入 {name}",
+  "array_view.imported_values_into": {
+    "other": "已将 {values} 个值导入 {name}"
+  },
   "array_view.export_array": "导出数组",
   "array_view.exported_values": "已导出 {values} 个值",
   "array_view.as_text": "{name}（文本形式）",
   "array_view.values_to_numbers_separated_by_spaces": "第 {from} 到 {to} 个值。数字以空格、逗号或换行分隔；十六进制以 0x 开头。",
-  "array_view.values_written": "已写入 {n} 个值",
+  "array_view.values_written": {
+    "other": "已写入 {n} 个值"
+  },
   "bedrock_save.save_bedrock_world": "保存基岩版世界",
   "bedrock_save.world_folder": "世界文件夹",
   "bedrock_save.mcworld_file": ".mcworld 文件",
@@ -721,6 +728,7 @@
   "grf_view.end_of_color": "颜色结束",
   "grf_view.circle_button": "圆形",
   "grf_view.cross": "叉形",
+  "grf_view.turn_angle": "旋转",
   "grf_view.square": "方形",
   "grf_view.triangle": "三角形",
   "grf_view.start": "Start 键",
@@ -848,7 +856,9 @@
   "hex_editor.replace_the_bytes_with_the_contents_of_a": "用文件内容替换字节",
   "hex_editor.auto": "自动",
   "hex_editor.import_bytes": "导入字节",
-  "hex_editor.imported_bytes": "已导入 {b} 字节",
+  "hex_editor.imported_bytes": {
+    "other": "已导入 {b} 字节"
+  },
   "hex_editor.export_bytes": "导出字节",
   "hex_editor.exported_bytes": "已导出 {bytes} 字节",
   "info.rain_toggles_in": "距降雨状态切换还有 {value}",
@@ -864,7 +874,9 @@
   "info.in_bed": "在床上",
   "info.just_woke_up": "刚刚醒来",
   "info.blocks_fallen": "已坠落格数",
-  "info.blocks_fallen_2": "已坠落 {i64} 格",
+  "info.blocks_fallen_2": {
+    "other": "已坠落 {i64} 格"
+  },
   "info.hearts_of_damage": " (伤害 {value} 颗心)",
   "info.to_next_xp_level": "距下一经验等级的进度：{i64}%",
   "info.total_lifetime_xp_usually_the_same_as": "累计获得的经验总量。通常与分数相同",
@@ -900,18 +912,18 @@
   "info.fire_extinguishes_in": "距火焰熄灭还有 {value}",
   "info.drowning": "正在溺水",
   "info.of_air": "剩余氧气：{value}",
-  "info.day": " 天 ",
-  "info.days": " 天 ",
-  "info.hour": " 小时 ",
-  "info.hours": " 小时 ",
-  "info.minute": " 分钟 ",
-  "info.minutes": " 分钟 ",
-  "info.second": " 秒",
-  "info.seconds": " 秒",
-  "info.days_2": "{days} 天 ",
-  "info.hours_2": "{value} 小时 ",
-  "info.minutes_2": "{value} 分钟 ",
-  "info.seconds_2": "{value} 秒",
+  "info.n_days": {
+    "other": "{n} 天"
+  },
+  "info.n_hours": {
+    "other": "{n} 小时"
+  },
+  "info.n_minutes": {
+    "other": "{n} 分钟"
+  },
+  "info.n_seconds": {
+    "other": "{n} 秒"
+  },
   "info.noon": "中午",
   "info.sunset": "日落",
   "info.midnight": "午夜",
@@ -1175,7 +1187,9 @@
   "nbt_view.list_2": "列表",
   "nbt_view.compound_2": "复合",
   "nbt_view.end": "结束",
-  "nbt_view.seconds": "{s} 秒",
+  "nbt_view.seconds": {
+    "other": "{s} 秒"
+  },
   "nbt_view.minutes": "{value} 分钟",
   "nbt_view.hours": "{value} 小时",
   "nbt_view.days": "{value} 天",
@@ -1287,6 +1301,7 @@
   "pruner.polygon_click_the_corners_on_the_map": "多边形：在地图上单击各顶点；右键单击放置最后一个",
   "pruner.split_drag_a_line_on_the_map_the_side_to": "分割：在地图上拖出一条线；选取其右侧区域",
   "pruner.inverted": "反选",
+  "pruner.mode_normal": "正常",
   "pruner.remove_layer": "移除图层",
   "pruner.h": "高",
   "pruner.angle": "角度",

@@ -2437,7 +2437,7 @@ impl Workspace {
                 .filter(|(n, _)| *n > 0)
                 .map(|(n, what)| crate::i18n::counted(n, what))
                 .collect();
-            if parts.is_empty() { t!("common.saved_your_changes").to_string() } else { t!("workspace.saved", value = parts.join(t!("common.and_between"))) }
+            if parts.is_empty() { t!("common.saved_your_changes").to_string() } else { t!("workspace.saved", value = crate::i18n::list(&parts)) }
         };
         if optimize {
             let after = dir_size(&self.path.join("db"));

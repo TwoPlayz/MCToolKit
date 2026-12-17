@@ -1303,7 +1303,7 @@ fn tools<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut Vec<E>, o
                 }
                 if ui.button(t!("common.copy")).on_hover_text(t!("array_view.the_range_as_numbers")).clicked() {
                     ui.ctx().copy_text(text_of(&values[from..to]));
-                    out.note = Some(t!("array_view.copied_values", from = to - from));
+                    out.note = Some(tn!("array_view.copied_values", to - from, from = to - from));
                 }
                 if ui
                     .add_enabled(editable, egui::Button::new(t!("common.import")))
@@ -1337,7 +1337,7 @@ fn import<E: Elem>(p: &Panel, values: &mut Vec<E>, st: &mut State, out: &mut Out
             out.snapshot = true;
             out.changed = true;
             *values = b.chunks_exact(E::WIDTH).map(E::from_be).collect();
-            out.note = Some(t!("array_view.imported_values_into", values = values.len(), name = p.name));
+            out.note = Some(tn!("array_view.imported_values_into", values.len(), values = values.len(), name = p.name));
             st.page = 0;
             st.to = None;
             st.new_len = None;
@@ -1410,7 +1410,7 @@ fn text_window<E: Elem>(
                 out.changed = true;
                 let n = new.len();
                 values.splice(from..to, new);
-                out.note = Some(t!("array_view.values_written", n = n));
+                out.note = Some(tn!("array_view.values_written", n, n = n));
                 st.to = None;
                 st.new_len = None;
                 return;

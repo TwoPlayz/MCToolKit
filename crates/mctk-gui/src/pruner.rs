@@ -727,7 +727,7 @@ impl PruneTools {
         if widgets::segmented(
             ui,
             &mut mode,
-            &[t!("common.normal"), t!("pruner.inverted")],
+            &[t!("pruner.mode_normal"), t!("pruner.inverted")],
             panel.width(),
             true,
         ) {

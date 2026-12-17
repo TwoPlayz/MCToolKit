@@ -351,7 +351,7 @@ impl HexEditor {
                 out.note = Some(t!("common.the_file_is_bytes_not_a_whole_number_of", b = b.len(), width = self.width));
             }
             Ok(b) => {
-                out.note = Some(t!("hex_editor.imported_bytes", b = b.len()));
+                out.note = Some(tn!("hex_editor.imported_bytes", b.len(), b = b.len()));
                 self.bytes = b;
                 self.cursor = 0;
                 self.anchor = None;

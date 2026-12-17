@@ -153,6 +153,6 @@ impl BedrockDialog {
             pack(&dest)?;
             saved.push(dest.display().to_string());
         }
-        Ok(Some(t!("bedrock_save.saved_to", value = saved.join(t!("common.and_between")))))
+        Ok(Some(t!("bedrock_save.saved_to", value = crate::i18n::list(&saved))))
     }
 }

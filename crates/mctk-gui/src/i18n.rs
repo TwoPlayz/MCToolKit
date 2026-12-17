@@ -227,6 +227,14 @@ pub fn twelve_hour_clock() -> bool {
     code() == "en_US"
 }
 
+/// Items as a list: commas between them, and the word for "and" before the last.
+pub fn list(items: &[String]) -> String {
+    match items {
+        [most @ .., last] if !most.is_empty() => format!("{}{}{last}", most.join(text("common.list_comma")), text("common.and_between")),
+        _ => items.concat(),
+    }
+}
+
 /// Two messages one after the other, with the chosen language's full stop between them.
 pub fn two_sentences(first: &str, second: &str) -> String {
     let stop = if matches!(code(), "ja_JP" | "zh_CN" | "zh_TW") { "\u{3002}" } else { ". " };

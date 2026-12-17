@@ -142,7 +142,8 @@
   "common.width_short": "寬",
   "common.copied": "已複製",
   "common.that_name_is_already_used": "該名稱已被使用",
-  "common.and_between": " 和 ",
+  "common.and_between": "和",
+  "common.list_comma": "、",
   "common.save_not_loaded": "存檔未載入",
   "array_view.grid": "網格",
   "array_view.map_image": "地圖影像",
@@ -188,17 +189,23 @@
   "array_view.new_values_are_zero_a_shorter_array_drops": "新增的值為零；縮短陣列會捨棄尾端",
   "array_view.edit_as_text": "以文字編輯…",
   "array_view.the_range_as_numbers": "以數字表示的範圍",
-  "array_view.copied_values": "已複製 {from} 個值",
+  "array_view.copied_values": {
+    "other": "已複製 {from} 個值"
+  },
   "array_view.replace_the_array_with_a_file_of_byte_big": "以 {width} 位元組大端序數值的檔案取代陣列",
   "array_view.export": "匯出…",
   "array_view.save_the_array_as_byte_big_endian_values": "將陣列儲存為 {width} 位元組大端序數值",
   "array_view.import_array": "匯入陣列",
-  "array_view.imported_values_into": "已將 {values} 個值匯入 {name}",
+  "array_view.imported_values_into": {
+    "other": "已將 {values} 個值匯入 {name}"
+  },
   "array_view.export_array": "匯出陣列",
   "array_view.exported_values": "已匯出 {values} 個值",
   "array_view.as_text": "{name}（文字）",
   "array_view.values_to_numbers_separated_by_spaces": "第 {from} 至 {to} 個值。數字以空格、逗號或換行分隔；十六進位請加 0x。",
-  "array_view.values_written": "已寫入 {n} 個值",
+  "array_view.values_written": {
+    "other": "已寫入 {n} 個值"
+  },
   "bedrock_save.save_bedrock_world": "儲存基岩版世界",
   "bedrock_save.world_folder": "世界資料夾",
   "bedrock_save.mcworld_file": ".mcworld 檔案",
@@ -721,6 +728,7 @@
   "grf_view.end_of_color": "顏色結束",
   "grf_view.circle_button": "圓形",
   "grf_view.cross": "叉號",
+  "grf_view.turn_angle": "旋轉",
   "grf_view.square": "方形",
   "grf_view.triangle": "三角形",
   "grf_view.start": "Start",
@@ -848,7 +856,9 @@
   "hex_editor.replace_the_bytes_with_the_contents_of_a": "以檔案內容取代位元組",
   "hex_editor.auto": "自動",
   "hex_editor.import_bytes": "匯入位元組",
-  "hex_editor.imported_bytes": "已匯入 {b} 個位元組",
+  "hex_editor.imported_bytes": {
+    "other": "已匯入 {b} 個位元組"
+  },
   "hex_editor.export_bytes": "匯出位元組",
   "hex_editor.exported_bytes": "已匯出 {bytes} 個位元組",
   "info.rain_toggles_in": "降雨狀態切換倒數：{value}",
@@ -864,7 +874,9 @@
   "info.in_bed": "在床上",
   "info.just_woke_up": "剛起床",
   "info.blocks_fallen": "墜落格數",
-  "info.blocks_fallen_2": "已墜落 {i64} 格",
+  "info.blocks_fallen_2": {
+    "other": "已墜落 {i64} 格"
+  },
   "info.hearts_of_damage": " （{value} 顆心的傷害）",
   "info.to_next_xp_level": "下一經驗等級進度 {i64}%",
   "info.total_lifetime_xp_usually_the_same_as": "累計獲得的總經驗值。通常與分數相同",
@@ -900,18 +912,18 @@
   "info.fire_extinguishes_in": "火焰將於 {value}後熄滅",
   "info.drowning": "溺水中",
   "info.of_air": "剩餘空氣：{value}",
-  "info.day": " 天 ",
-  "info.days": " 天 ",
-  "info.hour": " 小時 ",
-  "info.hours": " 小時 ",
-  "info.minute": " 分鐘 ",
-  "info.minutes": " 分鐘 ",
-  "info.second": " 秒",
-  "info.seconds": " 秒",
-  "info.days_2": "{days} 天 ",
-  "info.hours_2": "{value} 小時 ",
-  "info.minutes_2": "{value} 分鐘 ",
-  "info.seconds_2": "{value} 秒",
+  "info.n_days": {
+    "other": "{n} 天"
+  },
+  "info.n_hours": {
+    "other": "{n} 小時"
+  },
+  "info.n_minutes": {
+    "other": "{n} 分鐘"
+  },
+  "info.n_seconds": {
+    "other": "{n} 秒"
+  },
   "info.noon": "中午",
   "info.sunset": "傍晚",
   "info.midnight": "午夜",
@@ -1175,7 +1187,9 @@
   "nbt_view.list_2": "清單",
   "nbt_view.compound_2": "複合",
   "nbt_view.end": "結束",
-  "nbt_view.seconds": "{s} 秒",
+  "nbt_view.seconds": {
+    "other": "{s} 秒"
+  },
   "nbt_view.minutes": "{value} 分鐘",
   "nbt_view.hours": "{value} 小時",
   "nbt_view.days": "{value} 天",
@@ -1287,6 +1301,7 @@
   "pruner.polygon_click_the_corners_on_the_map": "多邊形：在地圖上按一下各頂點；按右鍵放置最後一點",
   "pruner.split_drag_a_line_on_the_map_the_side_to": "分割：在地圖上拖曳出線條；選取其右側",
   "pruner.inverted": "反向",
+  "pruner.mode_normal": "正常",
   "pruner.remove_layer": "移除圖層",
   "pruner.h": "高",
   "pruner.angle": "角度",

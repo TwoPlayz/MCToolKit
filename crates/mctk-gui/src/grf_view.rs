@@ -455,7 +455,7 @@ fn player_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
                 head(ui, player);
                 // Boxes of one size, so the card does not move as the numbers change.
                 egui::Grid::new("grf-angles").min_col_width(0.0).show(ui, |ui| {
-                    angle_box(ui, player, "yRot", t!("common.turn"), TURN_COLOR, -360.0..=360.0);
+                    angle_box(ui, player, "yRot", t!("grf_view.turn_angle"), TURN_COLOR, -360.0..=360.0);
                     angle_box(ui, player, "xRot", t!("grf_view.tilt"), TILT_COLOR, -90.0..=90.0);
                 });
             }
@@ -1657,7 +1657,7 @@ fn about(key: &str) -> (&str, &'static str) {
         "spawnX" => (t!("grf_view.spawn_x"), t!("grf_view.east_west_position_in_blocks")),
         "spawnY" => (t!("grf_view.spawn_y"), t!("grf_view.height_in_blocks")),
         "spawnZ" => (t!("grf_view.spawn_z"), t!("grf_view.north_south_position_in_blocks")),
-        "yRot" => (t!("common.turn"), t!("grf_view.which_way_the_player_faces_0_south_90")),
+        "yRot" => (t!("grf_view.turn_angle"), t!("grf_view.which_way_the_player_faces_0_south_90")),
         "xRot" => (t!("grf_view.tilt"), t!("grf_view.looking_up_negative_or_down_positive")),
         // (Swapped in the game: see `player_page`.)
         "health" => (t!("grf_view.food"), t!("grf_view.half_drumsticks_20_is_full")),

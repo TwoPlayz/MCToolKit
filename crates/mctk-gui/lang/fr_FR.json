@@ -143,6 +143,7 @@
   "common.copied": "Copié",
   "common.that_name_is_already_used": "Ce nom est déjà utilisé",
   "common.and_between": " et ",
+  "common.list_comma": ", ",
   "common.save_not_loaded": "la sauvegarde n'est pas chargée",
   "array_view.grid": "Grille",
   "array_view.map_image": "Image de la carte",
@@ -188,17 +189,26 @@
   "array_view.new_values_are_zero_a_shorter_array_drops": "Les nouvelles valeurs valent zéro ; raccourcir le tableau supprime les dernières",
   "array_view.edit_as_text": "Modifier en mode texte…",
   "array_view.the_range_as_numbers": "La plage sous forme de nombres",
-  "array_view.copied_values": "Valeurs copiées : {from}",
+  "array_view.copied_values": {
+    "one": "Valeurs copiées : {from}",
+    "other": "Valeurs copiées : {from}"
+  },
   "array_view.replace_the_array_with_a_file_of_byte_big": "Remplacer le tableau par un fichier de valeurs big-endian sur {width} octet(s)",
   "array_view.export": "Exporter…",
   "array_view.save_the_array_as_byte_big_endian_values": "Enregistrer le tableau en valeurs big-endian sur {width} octet(s)",
   "array_view.import_array": "Importer un tableau",
-  "array_view.imported_values_into": "Valeurs importées dans {name} : {values}",
+  "array_view.imported_values_into": {
+    "one": "Valeurs importées dans {name} : {values}",
+    "other": "Valeurs importées dans {name} : {values}"
+  },
   "array_view.export_array": "Exporter le tableau",
   "array_view.exported_values": "Valeurs exportées : {values}",
   "array_view.as_text": "{name} en mode texte",
   "array_view.values_to_numbers_separated_by_spaces": "Valeurs {from} à {to}. Nombres séparés par des espaces, des virgules ou des retours à la ligne ; 0x pour l'hexadécimal.",
-  "array_view.values_written": "Valeurs écrites : {n}",
+  "array_view.values_written": {
+    "one": "Valeurs écrites : {n}",
+    "other": "Valeurs écrites : {n}"
+  },
   "bedrock_save.save_bedrock_world": "Enregistrer le monde Bedrock",
   "bedrock_save.world_folder": "Dossier du monde",
   "bedrock_save.mcworld_file": "Fichier .mcworld",
@@ -731,6 +741,7 @@
   "grf_view.end_of_color": "Fin de la couleur",
   "grf_view.circle_button": "Rond",
   "grf_view.cross": "Croix",
+  "grf_view.turn_angle": "Rotation",
   "grf_view.square": "Carré",
   "grf_view.triangle": "Triangle",
   "grf_view.start": "Start",
@@ -858,7 +869,10 @@
   "hex_editor.replace_the_bytes_with_the_contents_of_a": "Remplacer les octets par le contenu d'un fichier",
   "hex_editor.auto": "Auto",
   "hex_editor.import_bytes": "Importer des octets",
-  "hex_editor.imported_bytes": "Octets importés : {b}",
+  "hex_editor.imported_bytes": {
+    "one": "Octets importés : {b}",
+    "other": "Octets importés : {b}"
+  },
   "hex_editor.export_bytes": "Exporter les octets",
   "hex_editor.exported_bytes": "Octets exportés : {bytes}",
   "info.rain_toggles_in": "Pluie : changement dans {value}",
@@ -874,7 +888,10 @@
   "info.in_bed": "Au lit",
   "info.just_woke_up": "Vient de se réveiller",
   "info.blocks_fallen": "Hauteur de chute (en blocs)",
-  "info.blocks_fallen_2": "Hauteur de chute (en blocs) : {i64}",
+  "info.blocks_fallen_2": {
+    "one": "Hauteur de chute (en blocs) : {i64}",
+    "other": "Hauteur de chute (en blocs) : {i64}"
+  },
   "info.hearts_of_damage": " (dégâts en cœurs : {value})",
   "info.to_next_xp_level": "{i64} % vers le niveau d'XP suivant",
   "info.total_lifetime_xp_usually_the_same_as": "XP totale accumulée. Généralement identique au score",
@@ -910,18 +927,22 @@
   "info.fire_extinguishes_in": "Le feu s'éteint dans {value}",
   "info.drowning": "Noyade",
   "info.of_air": "{value} d'air",
-  "info.day": " j, ",
-  "info.days": " j, ",
-  "info.hour": " h, ",
-  "info.hours": " h, ",
-  "info.minute": " min, ",
-  "info.minutes": " min, ",
-  "info.second": " s",
-  "info.seconds": " s",
-  "info.days_2": "{days} j, ",
-  "info.hours_2": "{value} h, ",
-  "info.minutes_2": "{value} min, ",
-  "info.seconds_2": "{value} s",
+  "info.n_days": {
+    "one": "{n} jour",
+    "other": "{n} jours"
+  },
+  "info.n_hours": {
+    "one": "{n} heure",
+    "other": "{n} heures"
+  },
+  "info.n_minutes": {
+    "one": "{n} minute",
+    "other": "{n} minutes"
+  },
+  "info.n_seconds": {
+    "one": "{n} seconde",
+    "other": "{n} secondes"
+  },
   "info.noon": "Midi",
   "info.sunset": "Coucher du soleil",
   "info.midnight": "Minuit",
@@ -1185,7 +1206,10 @@
   "nbt_view.list_2": "liste",
   "nbt_view.compound_2": "composé",
   "nbt_view.end": "fin",
-  "nbt_view.seconds": "{s} s",
+  "nbt_view.seconds": {
+    "one": "{s} s",
+    "other": "{s} s"
+  },
   "nbt_view.minutes": "{value} min",
   "nbt_view.hours": "{value} h",
   "nbt_view.days": "{value} j",
@@ -1297,6 +1321,7 @@
   "pruner.polygon_click_the_corners_on_the_map": "Polygone : cliquez sur les sommets sur la carte ; le clic droit place le dernier",
   "pruner.split_drag_a_line_on_the_map_the_side_to": "Diviser : tracez une ligne sur la carte ; le côté à sa droite est sélectionné",
   "pruner.inverted": "Inversé",
+  "pruner.mode_normal": "Normal",
   "pruner.remove_layer": "Retirer la couche",
   "pruner.h": "H",
   "pruner.angle": "Angle",
