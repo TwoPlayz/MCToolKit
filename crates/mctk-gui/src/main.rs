@@ -60,6 +60,7 @@ mod street_view;
 mod theme;
 mod toasts;
 mod update;
+mod update_ui;
 mod widgets;
 mod workspace;
 mod world;
@@ -109,7 +110,7 @@ struct App {
     toasts: toasts::Toasts,
     last_statuses: [String; 4],
     zoom: f32,
-    update_check: Option<jobs::Job<Option<update::Update>>>,
+    updates: update_ui::Updates,
     /// The screen shown while the app starts (see `splash`).
     splash: Option<splash::Splash>,
     /// Asking whether to save before closing; and the answer was to close (no asking again).
@@ -159,11 +160,13 @@ impl App {
             2 => Some(Page::Converter),
             _ => None,
         };
-        let update_check = (settings.check_updates && developing)
-            .then(|| jobs::Job::spawn(t!("common.update_check"), &cc.egui_ctx, update::check));
+        let mut updates = update_ui::Updates::default();
+        if settings.check_updates && developing {
+            updates.check(&cc.egui_ctx);
+        }
         let mut app = App {
             page,
-            update_check,
+            updates,
             splash,
             converter: converter::ConverterPage::new(&settings),
             settings,
@@ -390,6 +393,20 @@ impl App {
                     "max" => ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
                     _ => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
                 }
+            }
+        }
+        // While there is a newer release, a banner left of the window's buttons opens the dialog.
+        if let Some(u) = self.updates.available() {
+            let text = t!("update.banner", version = u.version);
+            let galley = ui.painter().layout_no_wrap(text, theme::regular(13.0), Color32::WHITE);
+            let size = vec2(galley.size().x + 24.0, 24.0);
+            let r = Rect::from_min_size(pos2(x - 8.0 - size.x, rect.center().y - size.y / 2.0), size);
+            let resp = ui.interact(r, egui::Id::new("update-banner"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let fill = if resp.hovered() { theme::accent_hover() } else { theme::accent() };
+            ui.painter().rect_filled(r, theme::radius(12), fill);
+            ui.painter().galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
+            if resp.clicked() {
+                self.updates.ask();
             }
         }
         if drag.double_clicked() {
@@ -675,6 +692,7 @@ impl App {
                 self.confirm_quit = false;
                 match failed {
                     Some(e) => {
+                        self.updates.restart = false;
                         self.log.push(e.clone());
                         self.toasts.push(ctx, e);
                     }
@@ -686,7 +704,10 @@ impl App {
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
-            Some(_) => self.confirm_quit = false,
+            Some(_) => {
+                self.confirm_quit = false;
+                self.updates.restart = false;
+            }
             None => {}
         }
     }
@@ -818,19 +839,14 @@ impl eframe::App for App {
         if let Some(sp) = self.splash.as_mut() {
             match sp.step(ctx) {
                 splash::Outcome::Waiting => {}
-                splash::Outcome::Relaunch => {
-                    update::relaunch();
-                    std::process::exit(0);
-                }
-                splash::Outcome::Ready(found, notes) => {
+                splash::Outcome::Ready(found, checking, notes) => {
                     use_mappings(&self.settings);
                     self.log.extend(notes);
-                    // One that could not be installed here (not Windows, a folder that cannot be
-                    // written to): said, with where to get it.
                     if let Some(u) = found {
-                        let text = t!("main.mctoolkit_is_available_but_could_not_be", version = u.version, url = u.url);
-                        self.log.push(text.clone());
-                        self.toasts.push(ctx, text);
+                        self.updates.found(u);
+                    }
+                    if let Some(check) = checking {
+                        self.updates.wait_for(check);
                     }
                     self.splash = None;
                     // The rest of the game files, fetched ahead of use in the background.
@@ -838,15 +854,8 @@ impl eframe::App for App {
                 }
             }
         }
-        if let Some(r) = self.update_check.as_ref().and_then(jobs::Job::take) {
-            self.update_check = None;
-            match r {
-                Ok(Some(u)) => {
-                    self.log.push(t!("main.mctoolkit_is_available", version = u.version, url = u.url));
-                }
-                Ok(None) => self.log.push(t!("common.mctoolkit_is_up_to_date").into()),
-                Err(e) => self.log.push(t!("common.update_check_failed", e = e)),
-            }
+        if let Some(line) = self.updates.poll() {
+            self.log.push(line);
         }
         // A finished conversion, prune or save blinks the taskbar button when the window is
         // in the background; Windows stops it once the window is focused again.
@@ -858,8 +867,14 @@ impl eframe::App for App {
         Self::resize_edges(ctx);
         self.quit_dialog(ctx);
         // (Cancelled or failed: the app stays open.)
-        if self.editor.quit_answer.take() == Some(true) {
-            self.quit_after_saving(ctx);
+        match self.editor.quit_answer.take() {
+            Some(true) => self.quit_after_saving(ctx),
+            Some(false) => self.updates.restart = false,
+            None => {}
+        }
+        // The new build is downloaded: close as usual (so unsaved worlds are asked about first).
+        if self.splash.is_none() && !self.confirm_quit && self.updates.show(ctx, self.converter.converting()) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         {
             lap!("log+toasts");
@@ -945,7 +960,7 @@ impl eframe::App for App {
                         }
                     }
                     Page::Settings => {
-                        settings::page(&mut child, &mut self.settings);
+                        settings::page(&mut child, &mut self.settings, &mut self.updates);
                     }
                 }
             });
@@ -986,6 +1001,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.settings.save();
+        if self.updates.restart {
+            update::relaunch();
+        }
     }
 }
 

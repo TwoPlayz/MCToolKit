@@ -46,15 +46,19 @@ pub struct EditorPage {
 
 /// A row of buttons in the middle of the dialog; the index of the one clicked.
 fn centered_buttons(ui: &mut Ui, buttons: &[(Option<Icon>, &str)]) -> Option<usize> {
-    const WIDTH: f32 = 116.0;
     const GAP: f32 = 8.0;
-    let total = buttons.len() as f32 * WIDTH + buttons.len().saturating_sub(1) as f32 * GAP;
+    // All one width, wider when a label (in some languages) needs it.
+    let width = buttons.iter().fold(116.0_f32, |w, (icon, label)| {
+        let text = ui.painter().layout_no_wrap(label.to_string(), theme::regular(14.0 * theme::ui_scale()), theme::text()).size().x;
+        w.max(text + if icon.is_some() { 50.0 } else { 24.0 })
+    });
+    let total = buttons.len() as f32 * width + buttons.len().saturating_sub(1) as f32 * GAP;
     let mut picked = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
         for (i, (icon, label)) in buttons.iter().enumerate() {
-            if widgets::button(ui, *icon, label, WIDTH, true).clicked() {
+            if widgets::button(ui, *icon, label, width, true).clicked() {
                 picked = Some(i);
             }
         }

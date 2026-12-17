@@ -1,5 +1,5 @@
-//! Updates: asks GitHub for the latest release when the app starts and, when it is newer than
-//! the running version, downloads the Windows build from that release and puts it in the place
+//! Updates: asks GitHub for the latest release and, when it is newer than the running version and
+//! the user says so (see `update_ui`), downloads the Windows build from that release and puts it in the place
 //! of the running one (the old file is kept beside it until the next start, then removed), so the
 //! app restarts as the new version. Where that cannot be done (another system, a folder the
 //! user cannot write to) the release page is offered instead.
@@ -22,7 +22,7 @@ pub struct Update {
     pub asset: Option<(String, u64)>,
 }
 
-/// How far a download has come (for the splash screen).
+/// How far a download has come (for the dialog).
 #[derive(Default)]
 pub struct Progress {
     pub done: AtomicU64,
@@ -44,6 +44,13 @@ fn agent() -> ureq::Agent {
 
 /// The newest release when it is newer than this build, `None` when up to date.
 pub fn check() -> Result<Option<Update>, String> {
+    // Developer builds: MCTK_FAKE_UPDATE=<version> finds that release, to see the dialog and the
+    // banner. Its download does not exist, so nothing is installed.
+    #[cfg(debug_assertions)]
+    if let Ok(version) = std::env::var("MCTK_FAKE_UPDATE") {
+        let asset = format!("https://github.com/{REPO}/releases/download/v{version}/none.zip");
+        return Ok(Some(Update { version, url: releases_url(), asset: Some((asset, 0)) }));
+    }
     let body = agent()
         .get(&format!("https://api.github.com/repos/{REPO}/releases/latest"))
         .set("User-Agent", concat!("MCToolKit/", env!("CARGO_PKG_VERSION")))

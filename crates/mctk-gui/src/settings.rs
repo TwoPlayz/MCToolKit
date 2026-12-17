@@ -463,7 +463,7 @@ fn ai_setup(ui: &mut Ui) {
 }
 
 /// The Settings page. Returns true when something changed (and was saved).
-pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
+pub fn page(ui: &mut Ui, settings: &mut Settings, updates: &mut crate::update_ui::Updates) -> bool {
     let before = settings.clone();
     egui::ScrollArea::vertical().auto_shrink(false).drag_to_scroll(false).show(ui, |ui| {
         ui.add_space(6.0);
@@ -508,6 +508,9 @@ pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
             ui.add_space(20.0);
             widgets::toggle_bold(ui, &mut settings.check_updates, t!("settings.check_for_updates_on_startup"));
             describe(ui, t!("settings.ask_github_for_the_newest_mctoolkit"));
+            ui.add_space(-10.0);
+            updates.settings_row(ui);
+            ui.add_space(20.0);
             widgets::toggle_bold(ui, &mut settings.hide_messages, t!("settings.hide_non_warning_messages"));
             describe(ui, t!("settings.only_show_the_messages_in_the_corner_that"));
             widgets::toggle_bold(ui, &mut settings.show_log, t!("settings.show_debug_log"));

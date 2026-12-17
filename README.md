@@ -355,10 +355,11 @@ The command line, and messages and report lines from the conversion libraries, a
 ## Updates
 
 A start-up screen checks GitHub for a newer release and the game assets for the newest
-Minecraft. On Windows a newer release is downloaded, put in place of the running program and
-started (the old file is removed on the next start); elsewhere, or if the program's folder is
-not writable, a message says where to download it. Turn it off in Settings →
-General → *Check for Updates on Startup*.
+Minecraft. When there is a newer release, a dialog offers *Update Now* or *Later*, and a banner
+in the title bar opens it again. *Later* asks again at the next start. On Windows *Update Now*
+downloads the release, puts it in place of the running program and restarts; elsewhere it opens
+the download page. Settings → General has a *Check for Updates* button, and
+*Check for Updates on Startup* turns the start-up check off.
 
 ## Credits and data sources
 

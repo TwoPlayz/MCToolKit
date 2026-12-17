@@ -294,6 +294,11 @@ impl ConverterPage {
         self.source_stamp = Some((path, now));
     }
 
+    /// Whether a conversion is running.
+    pub fn converting(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// Lets go of the world: back to choosing one. Not while it is being converted.
     pub fn reset(&mut self) -> bool {
         if self.job.is_some() {
