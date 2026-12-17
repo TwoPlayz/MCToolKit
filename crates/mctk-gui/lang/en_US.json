@@ -270,7 +270,7 @@
   "converter.game_mode": "Game Mode",
   "converter.no_change": "No Change",
   "converter.difficulty": "Difficulty",
-  "converter.skip_partially_generated_chunks": "Skip Partially-Generated Chunks",
+  "converter.skip_partially_generated_chunks": "Skip Partially Generated Chunks",
   "converter.leave_out_chunks_the_game_had_not": "Leave out chunks the game had not finished generating",
   "converter.allow_older_chunk_versions": "Allow Older Chunk Versions",
   "converter.off_leaves_out_chunks_saved_by_a_version": "Off leaves out chunks saved by a version older than the world's own (Java sources)",
