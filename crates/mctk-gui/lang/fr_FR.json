@@ -1385,6 +1385,8 @@
   "settings.no_default": "Aucun",
   "settings.theme": "Thème",
   "settings.how_the_application_looks_as_windows_is": "Apparence de l'application : selon le réglage de Windows (clair ou sombre), ou toujours sombre ou claire.",
+  "settings.reduce_motion": "Réduire les animations",
+  "settings.turn_off_animations": "Désactive les animations : les pages, les boîtes de dialogue et les messages apparaissent immédiatement, et la carte se déplace sans glisser.",
   "settings.system": "Système",
   "settings.dark": "Sombre",
   "settings.light": "Clair",

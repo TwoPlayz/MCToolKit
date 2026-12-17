@@ -1385,6 +1385,8 @@
   "settings.no_default": "Ninguna",
   "settings.theme": "Tema",
   "settings.how_the_application_looks_as_windows_is": "El aspecto de la aplicación: según Windows (claro u oscuro), o siempre oscuro o claro.",
+  "settings.reduce_motion": "Reducir movimiento",
+  "settings.turn_off_animations": "Desactiva las animaciones: las páginas, los diálogos y los mensajes aparecen al instante, y el mapa se mueve sin deslizarse.",
   "settings.system": "Sistema",
   "settings.dark": "Oscuro",
   "settings.light": "Claro",

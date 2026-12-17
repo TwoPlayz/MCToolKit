@@ -75,7 +75,7 @@ impl Ps3Dialog {
         let d = self;
         let (mut close, mut save) = (false, false);
         // The frame, title bar and close cross of the open-a-world dialogs.
-        let modal = egui::Modal::new(egui::Id::new("ps3-save-dialog")).frame(
+        let modal = crate::motion::modal(ctx, egui::Id::new("ps3-save-dialog")).frame(
             egui::Frame::new()
                 .fill(theme::card())
                 .stroke(egui::Stroke::new(1.0_f32, theme::border()))

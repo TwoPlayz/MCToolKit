@@ -1365,6 +1365,8 @@
   "settings.no_default": "不指定",
   "settings.theme": "主题",
   "settings.how_the_application_looks_as_windows_is": "应用的外观：跟随 Windows 设置（浅色或深色），或始终使用深色或浅色。",
+  "settings.reduce_motion": "减弱动态效果",
+  "settings.turn_off_animations": "关闭动画：页面、对话框和消息会立即显示，地图移动时不再带有惯性滑动。",
   "settings.system": "跟随系统",
   "settings.dark": "深色",
   "settings.light": "浅色",

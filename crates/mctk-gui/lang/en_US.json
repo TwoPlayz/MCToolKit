@@ -1385,6 +1385,8 @@
   "settings.no_default": "No Default",
   "settings.theme": "Theme",
   "settings.how_the_application_looks_as_windows_is": "How the application looks: as Windows is set (light or dark), or always dark or light.",
+  "settings.reduce_motion": "Reduce Motion",
+  "settings.turn_off_animations": "Turns off animations: pages, dialogs and messages appear at once, and the map moves without gliding.",
   "settings.system": "System",
   "settings.dark": "Dark",
   "settings.light": "Light",

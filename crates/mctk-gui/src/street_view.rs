@@ -1129,7 +1129,8 @@ impl Street {
         };
         painter.add(egui::Shape::Mesh(mesh));
         // Water, lava, fire and the like move as in the game.
-        if let Some(wait) = self.atlas.animate(ctx.input(|i| i.time)) {
+        // (Reduce Motion: the first frames stay, and nothing asks to be drawn again.)
+        if let Some(wait) = self.atlas.animate(crate::motion::clock(ctx)).filter(|_| !crate::motion::reduced()) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.clamp(0.01, 1.0)));
         }
     }

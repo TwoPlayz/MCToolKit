@@ -5,7 +5,7 @@
 
 use eframe::egui::{self, Align2, Color32, Sense, pos2, vec2};
 
-use crate::theme;
+use crate::{motion, theme};
 /// One message in the corner, and when it appeared (egui time).
 pub struct Toast {
     id: u64,
@@ -67,7 +67,7 @@ impl Toasts {
             return;
         }
         let now = ctx.input(|i| i.time);
-        let delay = if self.list.is_empty() { 0.0 } else { PUSH_SECS };
+        let delay = if self.list.is_empty() || motion::reduced() { 0.0 } else { PUSH_SECS };
         self.list.push(Toast { id: self.next, text, since: now, frames: 0, delay, rect: None, closing: false });
         self.next += 1;
         if self.list.len() > MAX_TOASTS {
@@ -107,10 +107,12 @@ impl Toasts {
             if age >= TOAST_SECS {
                 continue;
             }
-            animating |= age < t.delay + OPEN_SECS || TOAST_SECS - age < CLOSE_SECS;
-            let open = ease((age - t.delay) / OPEN_SECS).min(ease((TOAST_SECS - age) / CLOSE_SECS)) as f32;
+            // (Reduce Motion: there at once, whole, and gone at once.)
+            let still = motion::reduced();
+            animating |= !still && (age < t.delay + OPEN_SECS || TOAST_SECS - age < CLOSE_SECS);
+            let open = if still { 1.0 } else { ease((age - t.delay) / OPEN_SECS).min(ease((TOAST_SECS - age) / CLOSE_SECS)) as f32 };
             let error = is_error(&t.text);
-            let y = ctx.animate_value_with_time(egui::Id::new(("editor-toast-y", t.id)), top, PUSH_SECS as f32);
+            let y = ctx.animate_value_with_time(egui::Id::new(("editor-toast-y", t.id)), top, motion::secs(PUSH_SECS as f32));
             let fade = if over { 0.25 } else { 0.85 };
             let mut closed = false;
             let shown = egui::Area::new(area_id)
@@ -161,7 +163,7 @@ impl Toasts {
             if closed {
                 // Rolls up now.
                 t.closing = true;
-                t.since = now - (TOAST_SECS - CLOSE_SECS);
+                t.since = now - if motion::reduced() { TOAST_SECS } else { TOAST_SECS - CLOSE_SECS };
                 ctx.request_repaint();
             }
             // A new toast is drawn over the older ones it pushes down.

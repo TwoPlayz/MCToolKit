@@ -1365,6 +1365,8 @@
   "settings.no_default": "不指定",
   "settings.theme": "佈景主題",
   "settings.how_the_application_looks_as_windows_is": "應用程式外觀：依 Windows 設定（淺色或深色），或固定使用深色或淺色。",
+  "settings.reduce_motion": "減少動態效果",
+  "settings.turn_off_animations": "關閉動畫：頁面、對話框和訊息會立即顯示，地圖移動時不再有慣性滑動。",
   "settings.system": "系統",
   "settings.dark": "深色",
   "settings.light": "淺色",

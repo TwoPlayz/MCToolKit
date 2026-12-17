@@ -644,6 +644,8 @@ impl ConverterPage {
         self.card_w = (on_screen / scale).min(inner.width() - 8.0).max(680.0);
         self.room_h = inner.height();
         let mut measured: Option<(usize, f32)> = None;
+        // Each step fades and rises into place (the page is a layer of its own).
+        let arriving = crate::motion::enter(&ctx, egui::Id::new("converter-enter"), self.step);
         egui::Area::new(egui::Id::new("converter-step"))
             .order(egui::Order::Middle)
             .fixed_pos(egui::Pos2::ZERO)
@@ -651,8 +653,9 @@ impl ConverterPage {
             .movable(false)
             .show(&ctx, |ui| {
                 ui.set_clip_rect(inner);
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner.translate(crate::motion::rise(arriving))));
                 child.set_clip_rect(inner);
+                child.multiply_opacity(arriving);
                 // A step taller than the window scrolls; its bar is always in view then, so a card
                 // that runs past the bottom is seen to continue.
                 egui::ScrollArea::vertical()
@@ -810,7 +813,8 @@ impl ConverterPage {
                     }
                     (None, None) => {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            let (mark, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                            crate::motion::spinner(ui, mark, theme::text_muted());
                             ui.label(
                                 RichText::new(t!("converter.scanning_the_world_for_blocks_cannot_hold", version = version))
                                     .color(theme::text_muted()),
@@ -984,7 +988,7 @@ impl ConverterPage {
             return;
         }
         let (mut close, mut apply) = (false, false);
-        let modal = egui::Modal::new(egui::Id::new("replace-dialog")).frame(
+        let modal = crate::motion::modal(ctx, egui::Id::new("replace-dialog")).frame(
             egui::Frame::new()
                 .fill(theme::card())
                 .stroke(egui::Stroke::new(1.0_f32, theme::border()))

@@ -1365,6 +1365,8 @@
   "settings.no_default": "기본 앱 없음",
   "settings.theme": "테마",
   "settings.how_the_application_looks_as_windows_is": "앱 화면 모양: Windows 설정(밝게 또는 어둡게)에 따르거나, 항상 어둡게 또는 밝게 표시합니다.",
+  "settings.reduce_motion": "동작 줄이기",
+  "settings.turn_off_animations": "애니메이션을 끕니다. 페이지, 대화 상자, 메시지가 바로 나타나고 지도는 미끄러지지 않고 움직입니다.",
   "settings.system": "시스템",
   "settings.dark": "어둡게",
   "settings.light": "밝게",

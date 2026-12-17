@@ -126,7 +126,9 @@ impl Splash {
         p.rect_filled(bar, 3.0, theme::button());
         let t = ui.input(|i| i.time) as f32;
         let seg = 100.0;
-        let x = (t * 0.9).rem_euclid(1.0) * (bar.width() + seg) - seg;
+        // (Reduce Motion: it rests in the middle.)
+        let along = if crate::motion::reduced() { 0.5 } else { (t * 0.9).rem_euclid(1.0) };
+        let x = along * (bar.width() + seg) - seg;
         let r = Rect::from_min_max(pos2(bar.left() + x.max(0.0), bar.top()), pos2(bar.left() + (x + seg).min(bar.width()), bar.bottom()));
         if r.width() > 0.0 {
             p.rect_filled(r, 3.0, theme::accent());
@@ -157,7 +159,7 @@ impl Splash {
             if *step == Step::Done {
                 icons::paint(ui.painter(), mark, Icon::Check, theme::accent());
             } else {
-                ui.put(mark, egui::Spinner::new().size(14.0).color(theme::accent()));
+                crate::motion::spinner(ui, mark, theme::accent());
             }
             ui.painter().galley(pos2(left + 26.0, y - galley.size().y / 2.0), galley, theme::text());
         }

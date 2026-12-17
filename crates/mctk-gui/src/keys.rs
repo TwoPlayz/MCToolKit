@@ -339,7 +339,7 @@ pub fn sheet(ctx: &egui::Context, open: &mut bool) -> bool {
         .open(&mut shown)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .anchor(egui::Align2::CENTER_CENTER, crate::motion::window_offset(ctx, "keys-sheet"))
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
                 egui::Grid::new("keys-sheet").num_columns(2).spacing([40.0, 4.0]).show(ui, |ui| {

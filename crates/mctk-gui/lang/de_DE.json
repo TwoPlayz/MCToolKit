@@ -1385,6 +1385,8 @@
   "settings.no_default": "Kein Standard",
   "settings.theme": "Design",
   "settings.how_the_application_looks_as_windows_is": "Erscheinungsbild der Anwendung: wie in Windows eingestellt (hell oder dunkel) oder immer dunkel bzw. hell.",
+  "settings.reduce_motion": "Bewegung reduzieren",
+  "settings.turn_off_animations": "Schaltet Animationen aus: Seiten, Dialoge und Meldungen erscheinen sofort, und die Karte bewegt sich ohne Nachgleiten.",
   "settings.system": "System",
   "settings.dark": "Dunkel",
   "settings.light": "Hell",

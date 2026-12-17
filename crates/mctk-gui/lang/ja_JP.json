@@ -1365,6 +1365,8 @@
   "settings.no_default": "指定なし",
   "settings.theme": "テーマ",
   "settings.how_the_application_looks_as_windows_is": "アプリケーションの外観: Windowsの設定 (ライトまたはダーク) に合わせるか、常にダークかライトにします。",
+  "settings.reduce_motion": "視差効果を減らす",
+  "settings.turn_off_animations": "アニメーションをオフにします。ページ、ダイアログ、メッセージはすぐに表示され、地図は慣性なしで動きます。",
   "settings.system": "システム",
   "settings.dark": "ダーク",
   "settings.light": "ライト",

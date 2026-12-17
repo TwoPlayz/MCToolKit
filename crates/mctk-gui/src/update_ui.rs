@@ -166,7 +166,7 @@ fn download_dialog(ctx: &egui::Context, u: &update::Update, progress: &update::P
     ctx.request_repaint_after(std::time::Duration::from_millis(50));
     let (done, total) = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
     let megabytes = |n: u64| format!("{:.1}", n as f64 / 1_048_576.0);
-    egui::Modal::new(egui::Id::new("update-download")).show(ctx, |ui| {
+    crate::motion::modal(ctx, egui::Id::new("update-download")).show(ctx, |ui| {
         ui.set_width(340.0);
         ui.vertical_centered(|ui| {
             ui.label(egui::RichText::new(t!("update.update_available")).size(18.0).color(theme::strong()));

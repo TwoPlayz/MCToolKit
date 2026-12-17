@@ -49,6 +49,7 @@ mod keys;
 mod map_view;
 mod mapping_update;
 mod mcp;
+mod motion;
 mod nbt_view;
 mod pruner;
 mod ps3_save;
@@ -470,16 +471,20 @@ impl App {
             let r = Rect::from_min_size(pos2(rect.left(), top), vec2(SIDEBAR, 64.0));
             let resp = ui.interact(r, egui::Id::new(("side", label)), Sense::click());
             let selected = current == Some(page);
+            let hover = motion::hover(ui.ctx(), &resp);
+            let lit = motion::glide(ui.ctx(), resp.id.with("selected"), if selected { 1.0 } else { 0.0 });
             let p = ui.painter();
-            if selected {
-                p.rect_filled(r, 0.0, theme::deep());
+            if !selected {
+                p.rect_filled(r, 0.0, theme::card().gamma_multiply(hover));
+            }
+            if lit > 0.0 {
+                p.rect_filled(r, 0.0, theme::deep().gamma_multiply(lit));
+                // (The mark at the edge grows out from the middle.)
                 p.rect_filled(
-                    Rect::from_min_size(r.min, vec2(2.5, r.height())),
+                    Rect::from_center_size(pos2(r.left() + 1.25, r.center().y), vec2(2.5, r.height() * lit)),
                     0.0,
                     accent,
                 );
-            } else if resp.hovered() {
-                p.rect_filled(r, 0.0, theme::card());
             }
             let ic = if selected { accent } else { theme::text_muted() };
             icons::paint(
@@ -602,32 +607,21 @@ impl App {
             let resp = ui
                 .interact(r, egui::Id::new(("home", label)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
+            let hover = motion::hover(ui.ctx(), &resp);
+            let face = motion::pressed(ui.ctx(), &resp, r);
             let p = ui.painter();
-            p.rect_filled(
-                r,
-                theme::radius(6),
-                if resp.hovered() {
-                    theme::button_hover()
-                } else {
-                    theme::card()
-                },
-            );
+            p.rect_filled(face, theme::radius(6), motion::mix(theme::card(), theme::button_hover(), hover));
             p.rect_stroke(
-                r,
+                face,
                 theme::radius(6),
-                Stroke::new(
-                    1.0_f32,
-                    if resp.hovered() {
-                        theme::chip()
-                    } else {
-                        theme::border()
-                    },
-                ),
+                Stroke::new(1.0_f32, motion::mix(theme::border(), theme::chip(), hover)),
                 egui::StrokeKind::Inside,
             );
+            // (The picture lifts a little under the pointer; not with Reduce Motion.)
+            let lift = if motion::reduced() { 0.0 } else { 3.0 * hover };
             icons::paint(
                 p,
-                Rect::from_center_size(r.center() - vec2(0.0, 18.0), Vec2::splat(80.0)),
+                Rect::from_center_size(r.center() - vec2(0.0, 18.0 + lift), Vec2::splat(80.0)),
                 icon,
                 accent,
             );
@@ -788,6 +782,7 @@ impl eframe::App for App {
         };
         theme::set_accent(accent);
         ctx.style_mut(|s| s.visuals.selection.bg_fill = theme::accent());
+        motion::apply(ctx, self.settings.reduce_motion);
         toasts::set_only_warnings(self.settings.hide_messages);
         // The theme the settings ask for (System: as Windows is set, followed while running).
         let light = match self.settings.theme {
@@ -897,9 +892,12 @@ impl eframe::App for App {
                     sp.draw(ui, body);
                     return;
                 }
+                // Each page fades and rises into place as it is come to (from the splash screen too).
+                let arriving = motion::enter(ui.ctx(), egui::Id::new("page-enter"), self.page.map(|p| p as u8));
                 let Some(page) = self.page else {
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body.translate(motion::rise(arriving))));
                     self.home(&mut child);
+                    motion::veil(ui.painter(), body, arriving);
                     return;
                 };
                 let mut side = ui.new_child(egui::UiBuilder::new().max_rect(body));
@@ -941,7 +939,7 @@ impl eframe::App for App {
                     body = rest;
                 }
                 // (Each child needs its own id, or their scroll areas share one state.)
-                let mut child = ui.new_child(egui::UiBuilder::new().id_salt("page").max_rect(body));
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt("page").max_rect(body.translate(motion::rise(arriving))));
                 child.set_clip_rect(body);
                 match page {
                     Page::Editor => {
@@ -963,6 +961,7 @@ impl eframe::App for App {
                         settings::page(&mut child, &mut self.settings, &mut self.updates);
                     }
                 }
+                motion::veil(ui.painter(), body, arriving);
             });
         if let Some((picker, purpose)) = &mut self.picker {
             match picker.show(ctx, &mut self.settings) {

@@ -78,7 +78,7 @@ pub(crate) fn dialog(
     enter_first: bool,
 ) -> Option<Option<usize>> {
     let mut picked = None;
-    let shown = egui::Modal::new(egui::Id::new(id)).show(ctx, |ui| {
+    let shown = crate::motion::modal(ctx, egui::Id::new(id)).show(ctx, |ui| {
         ui.set_width(340.0);
         ui.vertical_centered(|ui| {
             ui.label(egui::RichText::new(title).size(18.0).color(theme::strong()));
@@ -370,12 +370,15 @@ impl EditorPage {
             _ => theme::BLUE,
         };
         let mut done = false;
-        let shown = egui::Modal::new(egui::Id::new("editor-notice")).show(ctx, |ui| {
+        let pop = crate::motion::enter(ctx, egui::Id::new("notice-pop"), (&title, &body));
+        let shown = crate::motion::modal(ctx, egui::Id::new("editor-notice")).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 24.0, color.gamma_multiply(0.18));
-                icons::paint(ui.painter(), r.shrink(12.0), icon, color);
+                // (The mark grows into place: what was done, seen to be done.)
+                let size = 0.5 + 0.5 * pop;
+                ui.painter().circle_filled(r.center(), 24.0 * size, color.gamma_multiply(0.18));
+                icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(24.0 * size)), icon, color);
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(&title).size(18.0).color(theme::strong()));
                 ui.add_space(2.0);
@@ -523,6 +526,9 @@ impl EditorPage {
             }
             return request;
         }
+        // Another world, another view of it or another tab arrives as a page does.
+        let shown = self.workspaces.get(self.current).map(|ws| (self.current, ws.show_explorer, ws.active.and_then(|i| ws.docs.get(i)).map(|d| d.uid)));
+        let arriving = crate::motion::changed(ui.ctx(), egui::Id::new("editor-enter"), shown);
         self.left_panel(ui, settings);
         let full = ui.max_rect();
         // (Never inside out, in a window narrower than the panel.)
@@ -531,7 +537,8 @@ impl EditorPage {
         let Some(ws) = self.workspaces.get_mut(self.current) else {
             return request;
         };
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area.translate(crate::motion::rise(arriving))));
+        child.set_clip_rect(area.intersect(ui.clip_rect()));
         if ws.show_explorer {
             // The view's options are the app's: taken from the settings, and saved when changed.
             if ws.map.options_seen.as_ref() != Some(&settings.view) {
@@ -549,6 +556,7 @@ impl EditorPage {
         } else {
             tabs(&mut child, ws, full_precision, settings, &mut self.status);
         }
+        crate::motion::veil(ui.painter(), area, arriving);
         request
     }
 
@@ -1759,7 +1767,7 @@ fn file_rename_dialog(ui: &Ui, ws: &mut Workspace) {
     egui::Window::new(t!("common.rename"))
         .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .anchor(Align2::CENTER_CENTER, crate::motion::window_offset(&ctx, "file-rename"))
         .show(&ctx, |ui| {
             let field = egui::Id::new("file-rename-field");
             let mut edit = egui::TextEdit::singleline(&mut name).id(field).show(ui);
@@ -2291,7 +2299,7 @@ fn tabs(
         }
     }
     ws.tab_scroll = ws.tab_scroll.clamp(0.0, max_scroll);
-    let off =ctx.animate_value_with_time(egui::Id::new("tab-scroll"), ws.tab_scroll, if held.is_some() { 0.0 } else { 0.12 });
+    let off =ctx.animate_value_with_time(egui::Id::new("tab-scroll"), ws.tab_scroll, if held.is_some() { 0.0 } else { crate::motion::secs(0.12) });
     let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(view).id_salt("tab-strip"));
     tui.set_clip_rect(view);
     // The dragged tab is drawn last, over the others.
@@ -2313,7 +2321,7 @@ fn tabs(
         let x = ctx.animate_value_with_time(
             egui::Id::new(("tab-x", d.uid)),
             target_x,
-            if is_held { 0.0 } else { 0.12 },
+            if is_held { 0.0 } else { crate::motion::secs(0.12) },
         );
         let r = Rect::from_min_size(pos2(x, strip.top() + 4.0), vec2(w, 36.0));
         // Keyed by the tab, not its position, so a drag keeps hold of it while tabs reorder.

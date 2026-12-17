@@ -1,4 +1,4 @@
-﻿//! Custom-painted controls.
+//! Custom-painted controls.
 
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Id, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
@@ -6,6 +6,7 @@ use eframe::egui::{
 };
 
 use crate::icons::{self, Icon};
+use crate::motion;
 use crate::theme;
 
 /// A rounded panel (`#232830` with a hairline border).
@@ -102,16 +103,15 @@ fn button_sized(
             Sense::hover()
         },
     );
+    let hover = motion::hover(ui.ctx(), &resp);
     let fill = if !enabled {
         theme::tile()
     } else if green {
-        if resp.hovered() { theme::accent_hover() } else { theme::accent() }
-    } else if resp.hovered() {
-        theme::button_hover()
+        motion::mix(theme::accent(), theme::accent_hover(), hover)
     } else {
-        theme::button()
+        motion::mix(theme::button(), theme::button_hover(), hover)
     };
-    ui.painter().rect_filled(rect, theme::radius(4), fill);
+    ui.painter().rect_filled(motion::pressed(ui.ctx(), &resp, rect), theme::radius(4), fill);
     let color = if enabled && green {
         Color32::WHITE
     } else if enabled {
@@ -154,14 +154,13 @@ pub fn primary(ui: &mut Ui, text: &str, size: Vec2, enabled: bool) -> Response {
             Sense::hover()
         },
     );
+    let hover = motion::hover(ui.ctx(), &resp);
     let fill = if !enabled {
         theme::button()
-    } else if resp.hovered() {
-        theme::accent_hover()
     } else {
-        theme::accent()
+        motion::mix(theme::accent(), theme::accent_hover(), hover)
     };
-    ui.painter().rect_filled(rect, theme::radius(5), fill);
+    ui.painter().rect_filled(motion::pressed(ui.ctx(), &resp, rect), theme::radius(5), fill);
     let color = if enabled {
         Color32::WHITE
     } else {
@@ -180,14 +179,12 @@ pub fn primary(ui: &mut Ui, text: &str, size: Vec2, enabled: bool) -> Response {
 /// Large gray button with big text (Start Over, Stop Conversion).
 pub fn big_button(ui: &mut Ui, text: &str, size: Vec2) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if resp.hovered() {
-        theme::button_hover()
-    } else {
-        theme::button()
-    };
-    ui.painter().rect_filled(rect, theme::radius(5), fill);
+    let hover = motion::hover(ui.ctx(), &resp);
+    let fill = motion::mix(theme::button(), theme::button_hover(), hover);
+    let face = motion::pressed(ui.ctx(), &resp, rect);
+    ui.painter().rect_filled(face, theme::radius(5), fill);
     ui.painter().rect_stroke(
-        rect,
+        face,
         theme::radius(5),
         Stroke::new(1.0_f32, theme::chip()),
         StrokeKind::Inside,
@@ -205,8 +202,8 @@ pub fn big_button(ui: &mut Ui, text: &str, size: Vec2) -> Response {
 /// The big button for stopping something: red.
 pub fn stop_button(ui: &mut Ui, text: &str, size: Vec2) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if resp.hovered() { theme::RED } else { theme::RED.gamma_multiply(0.85) };
-    ui.painter().rect_filled(rect, theme::radius(5), fill);
+    let fill = theme::RED.gamma_multiply(0.85 + 0.15 * motion::hover(ui.ctx(), &resp));
+    ui.painter().rect_filled(motion::pressed(ui.ctx(), &resp, rect), theme::radius(5), fill);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, theme::regular(18.0), Color32::WHITE);
     resp
 }
@@ -299,9 +296,20 @@ pub fn segmented(
         widths.iter_mut().for_each(|w| *w *= width / natural);
     }
     let total: f32 = widths.iter().sum();
-    let (rect, _) = ui.allocate_exact_size(vec2(total, 30.0 * k), Sense::hover());
+    let (rect, whole) = ui.allocate_exact_size(vec2(total, 30.0 * k), Sense::hover());
     ui.painter()
         .rect_filled(rect, theme::radius(4), theme::deep());
+    // (The lit segment slides to the one picked, from where the choice stood last frame.)
+    let lit = (*selected < widths.len()).then(|| {
+        let left: f32 = widths[..*selected].iter().sum();
+        let left = motion::glide(ui.ctx(), whole.id.with("left"), left);
+        let width = motion::glide(ui.ctx(), whole.id.with("width"), widths[*selected]);
+        Rect::from_min_size(rect.min + vec2(left, 0.0), vec2(width, rect.height())).shrink(1.0)
+    });
+    if let Some(r) = lit {
+        ui.painter().rect_filled(r, theme::radius(4), theme::card());
+        ui.painter().rect_stroke(r, theme::radius(4), Stroke::new(1.2_f32, theme::accent()), StrokeKind::Inside);
+    }
     let mut x = rect.left();
     let mut changed = false;
     for (i, (opt, w)) in options.iter().zip(&widths).enumerate() {
@@ -321,18 +329,10 @@ pub fn segmented(
             changed = true;
         }
         let sel = *selected == i;
-        if sel {
+        let hover = motion::hover(ui.ctx(), &resp);
+        if !sel && enabled && hover > 0.0 {
             ui.painter()
-                .rect_filled(r.shrink(1.0), theme::radius(4), theme::card());
-            ui.painter().rect_stroke(
-                r.shrink(1.0),
-                theme::radius(4),
-                Stroke::new(1.2_f32, theme::accent()),
-                StrokeKind::Inside,
-            );
-        } else if resp.hovered() && enabled {
-            ui.painter()
-                .rect_filled(r.shrink(1.0), theme::radius(4), theme::tile());
+                .rect_filled(r.shrink(1.0), theme::radius(4), theme::tile().gamma_multiply(hover));
         }
         let color = match (sel, enabled) {
             (true, true) => theme::strong(),
@@ -612,21 +612,23 @@ pub fn tile(
             Sense::hover()
         },
     );
+    let hover = motion::hover(ui.ctx(), &resp);
     let fill = if selected {
         theme::accent()
-    } else if resp.hovered() && enabled {
-        theme::button_hover()
+    } else if enabled {
+        motion::mix(theme::tile(), theme::button_hover(), hover)
     } else {
         theme::tile()
     };
+    let face = motion::pressed(ui.ctx(), &resp, rect);
     let corners = if attached {
         egui::CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 }
     } else {
         theme::radius(5)
     };
-    ui.painter().rect_filled(rect, corners, fill);
+    ui.painter().rect_filled(face, corners, fill);
     ui.painter().rect_stroke(
-        rect,
+        face,
         corners,
         Stroke::new(1.0_f32, theme::border()),
         StrokeKind::Inside,
@@ -772,9 +774,10 @@ pub fn labeled_field(ui: &mut Ui, label: &str, value: &mut f64, total: f32, spee
 pub fn square_icon_button(ui: &mut Ui, icon: Icon, tooltip: &str) -> Response {
     let k = theme::ui_scale();
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0 * k), Sense::click());
-    if resp.hovered() {
+    let hover = motion::hover(ui.ctx(), &resp);
+    if hover > 0.0 {
         ui.painter()
-            .rect_filled(rect, theme::radius(4), theme::wash(28));
+            .rect_filled(rect, theme::radius(4), theme::wash(28).gamma_multiply(hover));
     }
     icons::paint(
         ui.painter(),

@@ -1385,6 +1385,8 @@
   "settings.no_default": "Geen standaard",
   "settings.theme": "Thema",
   "settings.how_the_application_looks_as_windows_is": "Hoe de app eruitziet: zoals Windows is ingesteld (licht of donker), of altijd donker of licht.",
+  "settings.reduce_motion": "Beweging verminderen",
+  "settings.turn_off_animations": "Zet animaties uit: pagina's, dialoogvensters en meldingen verschijnen meteen en de kaart beweegt zonder na te glijden.",
   "settings.system": "Systeem",
   "settings.dark": "Donker",
   "settings.light": "Licht",

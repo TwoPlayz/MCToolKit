@@ -1385,6 +1385,8 @@
   "settings.no_default": "Nessuna",
   "settings.theme": "Tema",
   "settings.how_the_application_looks_as_windows_is": "Aspetto dell'applicazione: come impostato in Windows (chiaro o scuro), oppure sempre scuro o chiaro.",
+  "settings.reduce_motion": "Riduci movimento",
+  "settings.turn_off_animations": "Disattiva le animazioni: pagine, finestre di dialogo e messaggi appaiono subito e la mappa si muove senza scivolare.",
   "settings.system": "Sistema",
   "settings.dark": "Scuro",
   "settings.light": "Chiaro",

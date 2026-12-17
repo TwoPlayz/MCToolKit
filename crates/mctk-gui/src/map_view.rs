@@ -1181,7 +1181,7 @@ impl MapView {
         }
         clip.add(egui::Shape::mesh(blank));
         if crate::gpu_world::World::can_paint(&cam) {
-            clip.add(egui::Shape::Callback(w.paint_only(&cam, ctx.input(|i| i.time), ready)));
+            clip.add(egui::Shape::Callback(w.paint_only(&cam, crate::motion::clock(ctx), ready)));
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
@@ -1934,7 +1934,7 @@ impl MapView {
         {
             let target = if wants_3d { 1.0 } else { 0.0 };
             let dt = ui.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
-            if !can_3d || self.tilt > 0.0 || self.task == Task::Prune {
+            if !can_3d || self.tilt > 0.0 || self.task == Task::Prune || crate::motion::reduced() {
                 self.fade_3d = target;
             } else if self.fade_3d != target {
                 let step = dt / 0.3;
@@ -1958,7 +1958,7 @@ impl MapView {
         }
         // How bright the sky's light is for the time of day chosen.
         let daylight = if three_d { self.daylight() } else { 1.0 };
-        let (ticks, secs) = (if three_d { self.day_ticks() } else { 6000 }, ctx.input(|i| i.time));
+        let (ticks, secs) = (if three_d { self.day_ticks() } else { 6000 }, crate::motion::clock(&ctx));
         // Drawing with wgpu, the 3D views are drawn on the GPU from the real blocks.
         let preload = self.task == Task::Prune && self.zoom >= PRELOAD_FROM && self.image.is_some();
         if (three_d || preload) && crate::gpu_world::ready(&ctx).is_some() {
@@ -2013,7 +2013,7 @@ impl MapView {
                         if cam.pitch < 80f32.to_radians() {
                             crate::street_view::sky(&clip, &cam, daylight, ticks, &self.dimension, secs, self.sky_biome.as_deref());
                             // (The clouds drift.)
-                            if self.dimension == DIMS[0] || self.sky_biome.is_some() {
+                            if !crate::motion::reduced() && (self.dimension == DIMS[0] || self.sky_biome.is_some()) {
                                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                             }
                         }
@@ -2028,7 +2028,7 @@ impl MapView {
                         }
                         self.perf_update_ms = self.perf_update_ms * 0.9 + began.elapsed().as_secs_f32() * 1000.0 * 0.1;
                         if crate::gpu_world::World::can_paint(&cam) {
-                            clip.add(egui::Shape::Callback(w.paint(&cam, ctx.input(|i| i.time), self.full_bright, daylight)));
+                            clip.add(egui::Shape::Callback(w.paint(&cam, crate::motion::clock(&ctx), self.full_bright, daylight)));
                         }
                         ctx.request_repaint_after(std::time::Duration::from_millis(50));
                     }
@@ -2219,7 +2219,7 @@ impl MapView {
                         }
                         self.perf_update_ms = self.perf_update_ms * 0.9 + began.elapsed().as_secs_f32() * 1000.0 * 0.1;
                         if crate::gpu_world::World::can_paint(&cam) {
-                            clip.add(egui::Shape::Callback(w.paint(&cam, ctx.input(|i| i.time), self.full_bright, daylight)));
+                            clip.add(egui::Shape::Callback(w.paint(&cam, crate::motion::clock(&ctx), self.full_bright, daylight)));
                         }
                         ctx.request_repaint_after(std::time::Duration::from_millis(50));
                     }
@@ -2315,7 +2315,8 @@ impl MapView {
         if self.pending_zoom != 0.0 {
             // The Top-down button eases home more slowly than a scroll.
             let rate = if self.homing { 11.0 } else { 14.0 };
-            let step = if self.pending_zoom.abs() < 0.003 {
+            // (Reduce Motion: there at once.)
+            let step = if self.pending_zoom.abs() < 0.003 || crate::motion::reduced() {
                 self.pending_zoom
             } else {
                 self.pending_zoom * (1.0 - (-dt * rate).exp())
@@ -2493,7 +2494,7 @@ impl MapView {
             // Let go: what speed the drag had carries on. (Not when something else took the
             // drag over, a shape's dot or a box's face: letting that go leaves the map still.)
             self.panning = false;
-            if !response.dragged() && self.drag_vel.length() > 120.0 {
+            if !response.dragged() && self.drag_vel.length() > 120.0 && !crate::motion::reduced() {
                 self.momentum = self.drag_vel;
             }
             self.drag_vel = Vec2::ZERO;
@@ -4023,7 +4024,7 @@ impl MapView {
                 // (the world's own, and the one about to be placed).
                 #[cfg(debug_assertions)]
                 crate::gpu_world::mark("c: outlines+handles");
-                let time = ui.input(|i| i.time);
+                let time = crate::motion::clock(ui.ctx());
                 let clouds = {
                     crate::lap!("clouds");
                     self.draw_clouds(&inside, &cam, frame.rect, time)
@@ -4033,7 +4034,7 @@ impl MapView {
                     crate::lap!("mob effects");
                     self.draw_mob_effects(&inside, &cam, frame.rect, time)
                 };
-                if clouds || swirls {
+                if (clouds || swirls) && !crate::motion::reduced() {
                     ui.ctx().request_repaint();
                 }
             }

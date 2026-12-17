@@ -78,7 +78,7 @@ impl BedrockDialog {
 
     pub fn show(&mut self, ctx: &egui::Context, note: Option<&str>) -> Answer {
         let mut answer = Answer::Open;
-        let modal = egui::Modal::new(egui::Id::new("bedrock-save-dialog")).frame(
+        let modal = crate::motion::modal(ctx, egui::Id::new("bedrock-save-dialog")).frame(
             egui::Frame::new()
                 .fill(theme::card())
                 .stroke(egui::Stroke::new(1.0_f32, theme::border()))

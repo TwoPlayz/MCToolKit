@@ -4727,7 +4727,7 @@ impl NbtTree {
             egui::Window::new(t!("nbt_view.rename_tag"))
                 .collapsible(false)
                 .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .anchor(Align2::CENTER_CENTER, crate::motion::window_offset(ui.ctx(), "tag-rename"))
                 .show(ui.ctx(), |ui| {
                     let field = Id::new("rename-field");
                     let mut edit = egui::TextEdit::singleline(&mut name).id(field).show(ui);

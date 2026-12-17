@@ -1425,6 +1425,8 @@
   "settings.no_default": "Brak",
   "settings.theme": "Motyw",
   "settings.how_the_application_looks_as_windows_is": "Wygląd aplikacji: zgodny z ustawieniami Windows (jasny lub ciemny) albo zawsze ciemny lub jasny.",
+  "settings.reduce_motion": "Ogranicz ruch",
+  "settings.turn_off_animations": "Wyłącza animacje: strony, okna dialogowe i komunikaty pojawiają się od razu, a mapa przesuwa się bez poślizgu.",
   "settings.system": "Systemowy",
   "settings.dark": "Ciemny",
   "settings.light": "Jasny",

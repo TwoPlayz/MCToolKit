@@ -1425,6 +1425,8 @@
   "settings.no_default": "Не задано",
   "settings.theme": "Тема",
   "settings.how_the_application_looks_as_windows_is": "Оформление программы: как задано в Windows (светлое или темное) либо всегда темное или светлое.",
+  "settings.reduce_motion": "Уменьшить движение",
+  "settings.turn_off_animations": "Отключает анимацию: страницы, диалоги и сообщения появляются сразу, а карта движется без скольжения по инерции.",
   "settings.system": "Системная",
   "settings.dark": "Темная",
   "settings.light": "Светлая",

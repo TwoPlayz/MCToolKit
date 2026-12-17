@@ -714,7 +714,7 @@ impl WorldPicker {
     pub fn show(&mut self, ctx: &egui::Context, settings: &mut Settings) -> Picked {
         let mut result = Picked::Nothing;
         let size = vec2(520.0, 650.0f32.min(ctx.screen_rect().height() - 40.0));
-        let modal = egui::Modal::new(egui::Id::new("world-picker")).frame(
+        let modal = crate::motion::modal(ctx, egui::Id::new("world-picker")).frame(
             egui::Frame::new()
                 .fill(theme::card())
                 .stroke(Stroke::new(1.0_f32, theme::border()))

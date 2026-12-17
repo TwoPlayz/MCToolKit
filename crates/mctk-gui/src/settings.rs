@@ -15,6 +15,8 @@ pub struct Settings {
     pub default_app: usize,
     /// The look: 0 as Windows is set (light or dark), 1 dark, 2 light.
     pub theme: usize,
+    /// No animations: pages, dialogs, messages and the map's glide all change at once.
+    pub reduce_motion: bool,
     /// The code of the language the app is shown in (`i18n::LANGUAGES`), or `i18n::AUTOMATIC`.
     pub language: String,
     pub remember_position: bool,
@@ -94,6 +96,7 @@ impl Default for Settings {
         Settings {
             default_app: 0,
             theme: 0,
+            reduce_motion: false,
             language: AUTOMATIC.into(),
             remember_position: true,
             window: None,
@@ -145,6 +148,7 @@ impl Settings {
             s.default_app = 1;
         }
         s.theme = v.get("theme").and_then(Value::as_u64).unwrap_or(0).min(2) as usize;
+        s.reduce_motion = b("reduce_motion", s.reduce_motion);
         if let Some(code) = v.get("language").and_then(Value::as_str) {
             s.language = code.to_string();
         }
@@ -192,6 +196,7 @@ impl Settings {
         let v = json!({
             "default_app": self.default_app,
             "theme": self.theme,
+            "reduce_motion": self.reduce_motion,
             "language": self.language,
             "remember_position": self.remember_position,
             "window": self.window,
@@ -490,6 +495,8 @@ pub fn page(ui: &mut Ui, settings: &mut Settings, updates: &mut crate::update_ui
             ui.add_space(-12.0);
             widgets::segmented(ui, &mut settings.theme, &[t!("settings.system"), t!("settings.dark"), t!("settings.light")], 0.0, true);
             ui.add_space(26.0);
+            widgets::toggle_bold(ui, &mut settings.reduce_motion, t!("settings.reduce_motion"));
+            describe(ui, t!("settings.turn_off_animations"));
             widgets::toggle_bold(ui, &mut settings.remember_position, t!("settings.remember_application_position"));
             describe(ui, t!("settings.open_the_application_at_the_same_position"));
             widgets::toggle_bold(ui, &mut settings.remember_dirs, t!("settings.remember_previously_visited_directories"));
