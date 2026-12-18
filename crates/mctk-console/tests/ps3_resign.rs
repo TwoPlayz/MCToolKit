@@ -25,7 +25,16 @@ fn random_from_fixture() -> Ps3Random {
 #[test]
 fn param_sfo_matches_the_real_file() {
     let built = build_param_sfo("NPUB31419--261121141221", "ps3").unwrap();
-    assert_eq!(built, fixture("a_param.sfo"));
+    // The fixture is another converter's file. Ours follows a save a PS3 wrote instead in exactly three
+    // places: PARAMS is 1,024 bytes (the entry's used length, at 88), its bytes 3 and 4 are 2 and 2 (not 3
+    // and 3), and byte 12 is 1. Everything else, the field table and all the text, must match.
+    let mut expected = fixture("a_param.sfo");
+    expected[88..92].copy_from_slice(&1024u32.to_le_bytes());
+    let params = 1368;
+    expected[params + 3] = 0x02;
+    expected[params + 4] = 0x02;
+    expected[params + 12] = 0x01;
+    assert_eq!(built, expected);
 }
 
 #[test]
