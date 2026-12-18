@@ -26,7 +26,7 @@ mod xenia;
 mod xsign;
 pub mod keyvault;
 
-pub use archive::{ArchiveEntry, SaveArchive};
+pub use archive::{ArchiveEntry, SaveArchive, is_player_entry, player_id};
 pub use grf::{GrfCodec, GrfPacking, grf_for_platform, grf_for_world, grf_new, grf_read, grf_write, is_grf};
 pub use loc::{Language, Loc, pck_find, pck_replace};
 pub use chunk::{ConsoleChunk, console_block_index};

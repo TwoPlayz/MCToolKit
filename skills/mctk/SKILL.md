@@ -54,7 +54,14 @@ Place the block, then `set_block_entity` with Java SNBT (current format, convert
 
 - Chest: `{Items:[{Slot:0b,id:"minecraft:bread",count:16}]}`
 - Enchanted item in it: `components:{"minecraft:enchantments":{"minecraft:sharpness":5}}`
-- Sign: `{front_text:{messages:["Line 1","Line 2","",""]}}`
+- Sign: use `set_sign_text {pos, front:["Line 1","&cRed line","",""], back:[...], color:"blue", glowing:true}`.
+  Codes: `&0`-`&f` colors, `&l` bold, `&o` italic, `&n` underline, `&m` strikethrough, `&k` the scrambled text that
+  animates in the game, `&r` reset. A line fits 90 px of the game's font (about 15 letters); longer ones come back in
+  `warnings`. `color` is the text's dye (default black). It works in every edition.
+- Books are items: put a `writable_book` (book and quill) or `written_book` in a chest or inventory with
+  `set_block_entity` / `nbt_set`. Limits: 1024 characters a page and 100 pages for a book and quill; a signed book's
+  title is 32 characters. The same `§` codes work in a signed book's pages. The app's NBT Editor has Edit Sign and
+  Edit Book screens for people.
 
 `edit_block` sets a spawner's mob, a lock, a beacon's powers and an end gateway's exit.
 
@@ -83,6 +90,13 @@ Give `pos` exactly as `get_entities` returns it.
 - `run_command` runs MCToolKit's command line: convert between editions, prune chunks, game rule files, console
   saves. Run it with `--help` first for the options. Outputs must be new paths.
 - `list_backups` / `restore_backup` if something went wrong after saving.
+- `get_settings` / `set_setting` for the app's own options (world folders, language, theme, Reduce Motion, Discord Rich Presence `discord_presence` (the app shows the kind of work and edition on the user's Discord profile, never a world name; ask before turning it on for them), graphics
+  API `renderer`: auto, vulkan, dx12 or gl, used from the next start, key bindings). Change one only when the user asked. `check_for_updates` is safe; `install_update` replaces the program
+  and takes effect when MCToolKit is next started, so ask first.
+
+Players are drawn in the app's World Explorer where they were saved, but they are not entities of a chunk:
+`get_entities` does not list them and `update_entity` cannot move them. Use `nbt_documents` and `nbt_set` on the
+player's own document (`Pos`, `Rotation`, `Dimension`, `Inventory`).
 
 ## Limits
 
@@ -90,4 +104,17 @@ Give `pos` exactly as `get_entities` returns it.
 - Bedrock and newer console armor stands have 13 numbered poses. Those games store nothing else, so free limb angles
   are not possible there.
 - Bedrock potion clouds cannot hide their particles.
-- No Xbox 360 `.bin` writing (it signs with a private key): save a `savegame.dat`, and the user packs it in the app.
+- An Xbox 360 `.bin` (`convert ... --bin`) is signed only with the user's own key vault; without one it is unsigned and
+  a console will not take it. Without `--bin` the result is a `savegame.dat`.
+
+## Console saves (`run_command`: `convert`)
+
+- Every console target (Xbox 360, PS3, Wii U) is written as UMT writes it: archive version 10, Version 12 chunks.
+  Console to console re-encodes the chunks the same way, so no world is left in an older layout.
+- PS3: the console only reads the player file named after its own account, `P_<machine>_<user>_.dat`. Give
+  `--ids-from <a PS3 save folder of the user's own account>` and the players are renamed to it and the account id, PSID
+  and user id are copied (otherwise the emulator's `P_ffffffffffff_00000001_.dat`). `--unencrypted` is for RPCS3.
+- A PS3 save is signed here, but one hash in `PARAM.SFO` is bound to the console. If the PS3 reports corrupted data,
+  the user re-signs the folder on the console (Apollo), or nothing in the world is at fault.
+- The save's thumbnail is the world's own `icon.png` at 64x64 and the menu icon is MCToolKit's logo; `--icon` and
+  `--thumb` override them. `--ids-from` never changes the pictures.

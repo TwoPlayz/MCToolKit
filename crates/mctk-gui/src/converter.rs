@@ -1546,9 +1546,11 @@ impl ConverterPage {
                             ui.add_space(20.0);
                             if widgets::primary(ui, t!("converter.save_world"), vec2(200.0, 50.0), true).clicked()
                             {
-                                let name = self.input.as_ref().map_or(t!("converter.my_converted_world").into(), |i| world_name(&i.0));
+                                // The name the world gives itself, else the folder it is in.
+                                let name = self.input.as_ref().map_or(t!("converter.my_converted_world").into(), |i| route::world_title(&i.0).unwrap_or_else(|| world_name(&i.0)));
                                 if self.output == Some(UiEdition::Ps3) {
-                                    self.ps3_dialog = Some(crate::ps3_save::Ps3Dialog::new(name));
+                                    let dialog = crate::ps3_save::Ps3Dialog::new(name);
+                                    self.ps3_dialog = Some(match self.input.as_ref() { Some(i) => dialog.with_world(i.0.clone()), None => dialog });
                                 } else if self.output == Some(UiEdition::Xbox360) {
                                     let package = self.input.as_ref().and_then(|i| mctk_console::package_of(&i.0));
                                     self.xbox_dialog = Some(crate::xbox_save::XboxDialog::new(name, package.as_deref(), &settings.xbox_worlds));
@@ -1831,7 +1833,7 @@ impl ConverterPage {
     /// file to save as was picked).
     fn save_bin(&mut self, d: &crate::xbox_save::XboxDialog, settings: &Settings) -> bool {
         let Some(out) = self.out_dir.clone() else { return false };
-        let name = self.input.as_ref().map_or(t!("converter.converted_world").into(), |i| world_name(&i.0));
+        let name = self.input.as_ref().map_or(t!("converter.converted_world").into(), |i| route::world_title(&i.0).unwrap_or_else(|| world_name(&i.0)));
         let mut dialog = rfd::FileDialog::new().set_title(t!("common.save_the_bin_as")).set_file_name(t!("converter.bin", name = name)).add_filter(t!("common.xbox_360_package"), &["bin"]);
         if std::path::Path::new(&settings.xbox_worlds).is_dir() {
             dialog = dialog.set_directory(&settings.xbox_worlds);

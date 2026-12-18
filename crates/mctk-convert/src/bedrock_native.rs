@@ -450,7 +450,6 @@ pub(crate) fn edit_bedrock_world(
             .collect();
         workers.into_iter().map(|w| w.join().expect("a converting thread")).collect::<Vec<_>>()
     });
-    drop(queue);
     drop(records);
     for result in results {
         let (part, remove) = result?;

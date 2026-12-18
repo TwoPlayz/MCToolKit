@@ -204,9 +204,41 @@ impl SaveArchive {
     }
 }
 
+/// Whether an archive entry is a player's file: any `.dat` in a `players` folder (Xbox 360 and Wii U name it
+/// `players/<account number>.dat`) or named `P_<machine>_<user>_.dat` (PS3, in the root of the save, or beside
+/// the others). Case does not matter, and neither does what folder the game put it in.
+pub fn is_player_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if !lower.ends_with(".dat") || lower.starts_with("data/") {
+        return false;
+    }
+    let mut parts = lower.rsplit('/');
+    let base = parts.next().unwrap_or_default();
+    base != "level.dat" && (base.starts_with("p_") || parts.any(|dir| dir == "players"))
+}
+
+/// What a console save calls a player, as the list shows it: the file's name without the folder or `.dat`
+/// (the account number on Xbox 360 and Wii U, `P_<machine>_<user>_` on PS3).
+pub fn player_id(name: &str) -> &str {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    base.len().checked_sub(4).filter(|&n| base.is_char_boundary(n) && base[n..].eq_ignore_ascii_case(".dat")).map_or(base, |n| &base[..n])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn players_are_found_whatever_the_console_calls_them() {
+        for yes in ["players/16140915336005524396.dat", "P_ffffffffffff_00000001_.dat", "players/Steve.dat", "Players/7.DAT", "sub/P_abc_00000002_.dat", "players/x/1.dat"] {
+            assert!(is_player_entry(yes), "{yes}");
+        }
+        for no in ["level.dat", "players/level.dat", "data/villages.dat", "data/P_1.dat", "map_1.dat", "r.0.0.mcr", "players/1.dat_old", "requiredGameRules.grf", "players"] {
+            assert!(!is_player_entry(no), "{no}");
+        }
+        assert_eq!(player_id("players/16140915336005524396.dat"), "16140915336005524396");
+        assert_eq!(player_id("P_ffffffffffff_00000001_.dat"), "P_ffffffffffff_00000001_");
+        assert_eq!(player_id("players/Ünï.DAT"), "Ünï");
+    }
 
     #[test]
     fn round_trips_and_relays_out_edits() {

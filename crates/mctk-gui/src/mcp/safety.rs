@@ -154,7 +154,7 @@ pub fn backups(app_dir: &Path) -> Vec<Value> {
             Some((v["time"].as_u64().unwrap_or(0), v))
         })
         .collect();
-    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.sort_by_key(|a| std::cmp::Reverse(a.0));
     out.into_iter().map(|(_, v)| v).collect()
 }
 

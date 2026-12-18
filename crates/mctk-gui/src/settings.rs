@@ -17,11 +17,21 @@ pub struct Settings {
     pub theme: usize,
     /// No animations: pages, dialogs, messages and the map's glide all change at once.
     pub reduce_motion: bool,
+    /// Show what the app is being used for on the user's Discord profile (see `presence`).
+    pub discord_presence: bool,
+    /// The graphics API: "auto", "vulkan", "dx12" or "gl" (see renderer). Used from the next start.
+    pub renderer: String,
     /// The code of the language the app is shown in (`i18n::LANGUAGES`), or `i18n::AUTOMATIC`.
     pub language: String,
     pub remember_position: bool,
     /// Outer window position and size.
     pub window: Option<[f32; 4]>,
+    /// The window was maximized when the app was last closed (`window` is then the size it
+    /// goes back to).
+    pub window_maximized: bool,
+    /// Where the maximized window was (so the next start can open there, hidden, and only then be
+    /// maximized: a window maximized as it is made shows for a moment first).
+    pub window_full: Option<[f32; 4]>,
     pub remember_dirs: bool,
     pub last_dir: Option<PathBuf>,
     pub java_worlds: String,
@@ -97,9 +107,13 @@ impl Default for Settings {
             default_app: 0,
             theme: 0,
             reduce_motion: false,
+            discord_presence: true,
+            renderer: "auto".into(),
             language: AUTOMATIC.into(),
             remember_position: true,
             window: None,
+            window_maximized: false,
+            window_full: None,
             remember_dirs: true,
             last_dir: None,
             java_worlds: java,
@@ -149,15 +163,22 @@ impl Settings {
         }
         s.theme = v.get("theme").and_then(Value::as_u64).unwrap_or(0).min(2) as usize;
         s.reduce_motion = b("reduce_motion", s.reduce_motion);
+        s.discord_presence = b("discord_presence", s.discord_presence);
+        s.renderer = crate::renderer::parse(&st("renderer", "auto")).unwrap_or("auto").to_string();
         if let Some(code) = v.get("language").and_then(Value::as_str) {
             s.language = code.to_string();
         }
         s.remember_position = b("remember_position", s.remember_position);
+        s.window_maximized = b("window_maximized", s.window_maximized);
         s.window = v.get("window").and_then(Value::as_array).and_then(|a| {
             let f: Vec<f32> = a
                 .iter()
                 .filter_map(|x| x.as_f64().map(|x| x as f32))
                 .collect();
+            (f.len() == 4).then(|| [f[0], f[1], f[2], f[3]])
+        });
+        s.window_full = v.get("window_full").and_then(Value::as_array).and_then(|a| {
+            let f: Vec<f32> = a.iter().filter_map(|x| x.as_f64().map(|x| x as f32)).collect();
             (f.len() == 4).then(|| [f[0], f[1], f[2], f[3]])
         });
         s.remember_dirs = b("remember_dirs", s.remember_dirs);
@@ -197,9 +218,13 @@ impl Settings {
             "default_app": self.default_app,
             "theme": self.theme,
             "reduce_motion": self.reduce_motion,
+            "discord_presence": self.discord_presence,
+            "renderer": self.renderer,
             "language": self.language,
             "remember_position": self.remember_position,
             "window": self.window,
+            "window_maximized": self.window_maximized,
+            "window_full": self.window_full,
             "remember_dirs": self.remember_dirs,
             "last_dir": self.last_dir.as_ref().map(|p| p.display().to_string()),
             "java_worlds": self.java_worlds,
@@ -497,6 +522,15 @@ pub fn page(ui: &mut Ui, settings: &mut Settings, updates: &mut crate::update_ui
             ui.add_space(26.0);
             widgets::toggle_bold(ui, &mut settings.reduce_motion, t!("settings.reduce_motion"));
             describe(ui, t!("settings.turn_off_animations"));
+            widgets::toggle_bold(ui, &mut settings.discord_presence, t!("settings.discord_presence"));
+            describe(ui, t!("settings.discord_presence_description"));
+            titled(ui, t!("settings.graphics"), t!("settings.graphics_description"));
+            ui.add_space(-12.0);
+            let mut api = crate::renderer::NAMES.iter().position(|n| *n == settings.renderer).unwrap_or(0);
+            if widgets::segmented(ui, &mut api, &[t!("settings.graphics_auto"), "Vulkan", "DirectX 12", "OpenGL"], 0.0, true) {
+                settings.renderer = crate::renderer::NAMES[api].to_string();
+            }
+            ui.add_space(26.0);
             widgets::toggle_bold(ui, &mut settings.remember_position, t!("settings.remember_application_position"));
             describe(ui, t!("settings.open_the_application_at_the_same_position"));
             widgets::toggle_bold(ui, &mut settings.remember_dirs, t!("settings.remember_previously_visited_directories"));

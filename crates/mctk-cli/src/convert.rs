@@ -578,10 +578,20 @@ fn pack(to: Edition, a: &ConsoleOutArgs, made: &Path, name: &str, safe: &str) ->
             if let Some(v) = s.user_id {
                 ids.user_id = v;
             }
-            let icon = read(&s.icon)?.or_else(|| from.and_then(|f| route::read_case_insensitive(f, "ICON0.png"))).unwrap_or_else(route::default_ps3_icon);
-            let thumb = read(&s.thumb)?.or_else(|| from.and_then(|f| route::read_case_insensitive(f, "THUMB"))).unwrap_or_else(|| route::default_png(64, 64));
+            // MCToolKit's logo unless --icon / --thumb say otherwise: --ids-from is for the account, not the images.
+            let icon = read(&s.icon)?.unwrap_or_else(route::default_ps3_icon);
+            // (The thumbnail is UMT's: the world's own picture at 64x64, else the logo.)
+            let thumb = read(&s.thumb)?.unwrap_or_else(|| route::world_thumbnail(&a.input));
             let save = route::Ps3Save { ids, unencrypted: s.unencrypted };
-            let folder = route::ps3_save_folder(std::fs::read(gamedata)?, icon, thumb, region, name, &save)?;
+            // Players are named after the accounts of the save the identifiers come from.
+            let mut gamedata = std::fs::read(gamedata)?;
+            if let Some(f) = from
+                && let Some((renamed, n)) = mctk_convert::rename_ps3_players(&gamedata, f)?
+            {
+                println!("{n} player file(s) named after the accounts of {}", f.display());
+                gamedata = renamed;
+            }
+            let folder = route::ps3_save_folder(gamedata, icon, thumb, region, name, &save)?;
             let dest = mctk_console::write_save_folder(output, &folder)?;
             println!("wrote {} ({})", dest.display(), if s.unencrypted { "unencrypted, for an emulator" } else { "signed" });
         }

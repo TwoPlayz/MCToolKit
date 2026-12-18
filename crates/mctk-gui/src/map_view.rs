@@ -1,4 +1,4 @@
-//! The world map used by the World Explorer and the Pruner: rulers, pan and zoom, a
+﻿//! The world map used by the World Explorer and the Pruner: rulers, pan and zoom, a
 //! chunk/block tooltip, the Locate bar, dimension buttons and the Slicer.
 
 use std::path::PathBuf;
@@ -37,10 +37,12 @@ const FLAT_ZOOM: f32 = 2.5;
 const PRELOAD_FROM: f32 = 0.5;
 /// How much scroll (in the map's zoom steps, about five notches of a mouse wheel) is taken up
 /// at the Top-down view before going on: into 3D, or back out of it, is never by accident.
-const TOP_DETENT: f32 = 0.4 * FLAT_ZOOM;
+const TOP_DETENT: f32 = 0.2 * FLAT_ZOOM;
 /// The Prune tab's close view has a lens this narrow, from far off: all but orthographic, so
 /// every block stands where the flat map has its column, and the shapes drawn over it line up.
 const ORTHO_FOV: f32 = 0.5 * std::f32::consts::PI / 180.0;
+/// How much of the tilt (0 to 1) it takes the lens to widen from orthographic to perspective.
+const TILT_LENS: f32 = 0.3;
 /// The nearest (in blocks) the usual 3D camera comes to what it looks at.
 const USUAL_NEAREST: f32 = 8.0;
 /// From this zoom in (pixels a block), where the flat map would stop showing the lie of the land,
@@ -320,6 +322,8 @@ pub struct MapView {
     box_floor: Option<([i32; 3], [i32; 3])>,
     /// Set by the selected entity's Delete: where it stands; the page removes it.
     pub entity_delete_request: Option<[f64; 3]>,
+    /// Set by a selected player's Edit button: the player (see `MctkPlayer`); the page opens its file.
+    pub edit_player_request: Option<std::sync::Arc<mctk_nbt::Tag>>,
     /// The control folded out (0 search, 1 view options, 2 dimension), and whether a click
     /// pinned it open (else it folds back when the pointer leaves it).
     fold: Option<(u8, bool)>,
@@ -388,6 +392,13 @@ pub struct MapView {
     /// Whether the chunk under the pointer is outlined in Top-down and 3D (the user can hide it
     /// there; back on the flat map it comes back on).
     chunk_highlight: bool,
+    /// The blocks around the view have all been read since the 3D view was last zoomed into (the
+    /// note that they are loading is for that first wait, not for every move after it).
+    blocks_settled: bool,
+    /// The note at the top that the blocks are loading is shown (kept till they are in).
+    blocks_note: bool,
+    /// A note is shown at the top of the view (the zoom and speed note goes under it).
+    top_note: bool,
     dolly: f32,
     look_y: Option<f32>,
     /// The 3D camera drawn with this frame (the street view, or the above view of the flat map
@@ -776,6 +787,7 @@ impl MapView {
             sel_entity: None,
             box_floor: None,
             entity_delete_request: None,
+            edit_player_request: None,
             fold: None,
             fold_panel: None,
             find: Find::default(),
@@ -806,6 +818,9 @@ impl MapView {
             overview: false,
             overview_zoom: 1.0,
             chunk_highlight: true,
+            blocks_settled: false,
+            blocks_note: false,
+            top_note: false,
             dolly: 1.0,
             look_y: None,
             camera: None,
@@ -1021,11 +1036,10 @@ impl MapView {
         let text = format!("{preset}\neye {:.1} {:.1} {:.1}\ntarget {:.1} {:.1} {:.1}\n", eye[0], eye[1], eye[2], at[0], at[1], at[2]);
         LAST.with(|l| {
             let mut l = l.borrow_mut();
-            if l.1 != text && l.0.is_none_or(|t| t.elapsed().as_millis() >= 500) {
-                if std::fs::write(std::env::temp_dir().join("mctk-camera.txt"), &text).is_ok() {
+            if l.1 != text && l.0.is_none_or(|t| t.elapsed().as_millis() >= 500)
+                && std::fs::write(std::env::temp_dir().join("mctk-camera.txt"), &text).is_ok() {
                     *l = (Some(Instant::now()), text);
                 }
-            }
         });
     }
 
@@ -1126,7 +1140,16 @@ impl MapView {
         let lowest = if self.noclip { -80.0 } else { 8.0 };
         let pitch = self.pitch_hand.unwrap_or_else(|| self.base_pitch()).clamp(lowest * deg, 90.0 * deg);
         let dist = Camera::dist_for_zoom(rect, TOP_MAX) * (1.0 - 0.5 * e) * self.dolly;
-        Camera { target: [self.center.x, look_y, self.center.y], yaw: self.yaw, pitch, dist, rect, fov: FOV_Y / self.lens }
+        // The lens widens from the orthographic top-down view into the usual perspective over the
+        // first part of the tilt, the camera coming in as it does so (the scale at the height
+        // looked at stays), so the change from one to the other is not a jump.
+        let full = (FOV_Y / self.lens * 0.5).tan();
+        // (The free camera is always perspective.)
+        let s = if self.noclip { 1.0 } else { (self.tilt / TILT_LENS).clamp(0.0, 1.0) };
+        let s = s * s * (3.0 - 2.0 * s);
+        let narrow = (ORTHO_FOV * 0.5).tan();
+        let wide = narrow + (full - narrow) * s;
+        Camera { target: [self.center.x, look_y, self.center.y], yaw: self.yaw, pitch, dist: dist * full / wide, rect, fov: 2.0 * wide.atan() }
     }
 
     /// The camera's tilt for the street view's tilt alone (before any turned by hand): straight
@@ -1140,8 +1163,9 @@ impl MapView {
     /// The above view: the flat map zoomed in, drawn in 3D straight down, at the same scale as the
     /// flat map at the height looked at.
     fn above_camera(&self, rect: Rect, look_y: f32) -> Camera {
-        // (In the Prune tab orthographic: from far off through a narrow lens, the same scale.)
-        let fov = if self.task == Task::Prune { ORTHO_FOV } else { FOV_Y };
+        // (Orthographic, as the flat map is: from far off through a narrow lens, the same scale.
+        // The street view, once tilted, has the usual perspective.)
+        let fov = ORTHO_FOV;
         Camera {
             target: [self.center.x, look_y, self.center.y],
             yaw: self.map_yaw(),
@@ -1564,6 +1588,35 @@ impl MapView {
         }));
     }
 
+    /// A player was turned: their chunk is read again so the map shows it.
+    pub fn player_turned(&mut self, at: [f64; 3]) {
+        if let Some(g) = &mut self.gpu {
+            g.refresh_chunks(&[((at[0] / 16.0).floor() as i32, (at[2] / 16.0).floor() as i32)]);
+        }
+    }
+
+    /// Turns the map to `at` (in `dimension`, when that is known) and centers it there.
+    pub fn locate(&mut self, dimension: Option<&str>, at: [f64; 3]) {
+        if let Some(d) = dimension.filter(|d| *d != self.dimension) {
+            self.dimension = d.to_string();
+            self.invalidate();
+            self.error = None;
+            self.selected.clear();
+            self.fold = None;
+        }
+        self.center = vec2(at[0] as f32, at[2] as f32);
+        self.momentum = Vec2::ZERO;
+        self.pending_zoom = 0.0;
+        self.homing = false;
+        // (Not fitted to the whole map when its picture arrives: this is where it is to be.)
+        self.fitted = true;
+        if self.camera.is_none() {
+            self.zoom = self.zoom.max(4.0);
+        }
+        // A street view looks at that height; the usual camera follows the land there.
+        self.look_y = if self.noclip { Some(at[1] as f32) } else { None };
+    }
+
     /// Goes to something Find found and selects it (a block as a one-block box; a mob as the
     /// selected mob).
     fn go_to_found(&mut self, f: &crate::gpu_world::Found) {
@@ -1906,7 +1959,8 @@ impl MapView {
         // once; the software view needs the whole picture first.
         let can_3d = self.image.is_some() && (self.job.is_none() || crate::gpu_world::ready(&ctx).is_some());
         let in_3d = can_3d && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
-        self.ruler = if in_3d && self.task != Task::Prune { 0.0 } else { RULER };
+        // (Looking straight down it is the flat map's view, orthographic, with its rulers and pointer.)
+        self.ruler = if in_3d && self.tilt > 0.0 { 0.0 } else { RULER };
         let rect = Rect::from_min_max(outer.min + vec2(self.ruler, self.ruler), outer.max);
         let response = ui.allocate_rect(outer, Sense::click_and_drag());
         let painter = ui.painter_at(outer);
@@ -1929,19 +1983,9 @@ impl MapView {
             self.task = Task::Edit;
         }
         let wants_3d = can_3d && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
-        // Eased between the flat picture and the 3D view (a third of a second), so neither way
-        // is a cut: the 3D view stays drawn a moment going out, the picture over it fading in.
-        {
-            let target = if wants_3d { 1.0 } else { 0.0 };
-            let dt = ui.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
-            if !can_3d || self.tilt > 0.0 || self.task == Task::Prune || crate::motion::reduced() {
-                self.fade_3d = target;
-            } else if self.fade_3d != target {
-                let step = dt / 0.3;
-                self.fade_3d = if target > self.fade_3d { (self.fade_3d + step).min(1.0) } else { (self.fade_3d - step).max(0.0) };
-                ctx.request_repaint();
-            }
-        }
+        // Looking straight down, the blocks show over the flat map chunk by chunk (see
+        // `prune_blocks`) instead of a fade, so there is nothing to ease between.
+        self.fade_3d = if wants_3d { 1.0 } else { 0.0 };
         let three_d = wants_3d || self.fade_3d > 0.0;
         let look = if three_d {
             Some(self.ease_look_y(&ctx))
@@ -1960,7 +2004,9 @@ impl MapView {
         let daylight = if three_d { self.daylight() } else { 1.0 };
         let (ticks, secs) = (if three_d { self.day_ticks() } else { 6000 }, crate::motion::clock(&ctx));
         // Drawing with wgpu, the 3D views are drawn on the GPU from the real blocks.
-        let preload = self.task == Task::Prune && self.zoom >= PRELOAD_FROM && self.image.is_some();
+        // (Every tab reads the blocks in from `PRELOAD_FROM`, so the 3D view is ready by the time
+        // it shows; the Prune tab also draws them over the flat map from there.)
+        let preload = self.zoom >= PRELOAD_FROM && self.image.is_some() && self.tilt <= 0.0;
         if (three_d || preload) && crate::gpu_world::ready(&ctx).is_some() {
             let fits = self.gpu.as_ref().is_some_and(|w| w.is_for(&self.path, &self.dimension, self.applied_slicer));
             if !fits {
@@ -2062,7 +2108,7 @@ impl MapView {
             // void, a sky island â€” the map's squares showed through.)
             // (While chunks are still coming in, it stays under them: no holes.)
             // (The Prune tab's map stays under its blocks, chunk by chunk: see `prune_blocks`.)
-            let under_3d = look.is_some() && self.fade_3d >= 1.0 && self.task != Task::Prune && self.gpu.as_ref().is_some_and(|w| !w.unfinished());
+            let under_3d = look.is_some() && self.fade_3d >= 1.0 && self.tilt > 0.0 && self.task != Task::Prune &&self.gpu.as_ref().is_some_and(|w| !w.unfinished());
             if !under_3d {
                 draw_turned(&clip, tex.id(), &frame, org, org + vec2(img.width as f32, img.height as f32), Color32::WHITE);
             }
@@ -2270,6 +2316,31 @@ impl MapView {
             );
         }
 
+        // The same note while the blocks of the 3D view are still being read in.
+        // Only for the first wait after zooming in, when a good many chunks are to come (and the
+        // view stands still): moving about reads chunks all the time, which needs no note, and a
+        // note flickering in and out would only distract.
+        let todo = self.gpu.as_ref().map_or(0, |w| w.todo());
+        if !(three_d || preload) {
+            self.blocks_settled = false;
+            self.blocks_note = false;
+        } else if self.gpu.is_some() {
+            if todo == 0 {
+                self.blocks_settled = true;
+                self.blocks_note = false;
+            } else if !self.blocks_settled && todo >= 40 {
+                self.blocks_note = true;
+            }
+        }
+        self.top_note = self.job.is_some() && self.image.is_some();
+        if self.job.is_none() && self.image.is_some() && self.blocks_note {
+            self.top_note = true;
+            let r = Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(170.0, 26.0));
+            painter.rect_filled(r, theme::radius(4), theme::card());
+            painter.text(r.center(), Align2::CENTER_CENTER, t!("map_view.loading_blocks"), theme::regular(13.0), theme::text_muted());
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+
         let shift = ui.input(|i| i.modifiers.shift);
         let alt = ui.input(|i| i.modifiers.alt);
         let can_tilt = can_3d && self.task != Task::Prune;
@@ -2299,7 +2370,10 @@ impl MapView {
             if raw != 0.0 && self.noclip && self.tilt > 0.0 && !self.homing {
                 self.fly_speed = (self.fly_speed * (raw * 0.002).exp()).clamp(0.1, 20.0);
             } else if raw != 0.0 {
-                self.pending_zoom += raw * 0.002 * if self.tilt <= 0.0 { FLAT_ZOOM } else { 1.0 };
+                // (Once the blocks show, in the orthographic Top-down view, it is twice as fast: the
+                // way on into 3D took too many notches.)
+                let rate = if self.tilt > 0.0 { 1.0 } else if self.zoom >= ABOVE_FROM { FLAT_ZOOM * 2.0 } else { FLAT_ZOOM };
+                self.pending_zoom += raw * 0.002 * rate;
                 self.zoom_anchor = ui.input(|i| i.pointer.hover_pos());
                 self.homing = false;
             }
@@ -2360,7 +2434,7 @@ impl MapView {
                     let fwd = [(cam.target[0] - eye[0]) / d, (cam.target[1] - eye[1]) / d, (cam.target[2] - eye[2]) / d];
                     self.center.x += (fwd[0] * keys[0] + right[0] * keys[1]) * speed;
                     self.center.y += (fwd[2] * keys[0] + right[1] * keys[1]) * speed;
-                    self.look_y = Some((y + (fwd[1] * keys[0] + keys[2]) * speed).clamp(-80.0, 400.0));
+                    self.look_y = Some((y + (fwd[1] * keys[0] + keys[2]) * speed).clamp(-4096.0, 4096.0));
                 }
                 ctx.request_repaint();
             }
@@ -3525,6 +3599,16 @@ impl MapView {
             let p = self.zoom_anchor.filter(|p| rect.contains(*p)).unwrap_or(rect.center());
             let yaw = self.map_yaw();
             let before = self.center + turn((p - rect.center()) / self.zoom, -yaw);
+            // The point under the pointer stays under it while zooming the flat map, but the 3D view
+            // that follows zooms about the middle of the screen: so the closer the zoom comes to
+            // the tilt, the less the pointer holds the place, and the change into 3D does not
+            // slide the view.
+            let c0 = self.center;
+            let hold = |zoom: f32, center: Vec2| {
+                let k = ((TOP_MAX - zoom) / (TOP_MAX - ABOVE_FROM)).clamp(0.0, 1.0);
+                let k = k * k * (3.0 - 2.0 * k);
+                c0 + (center - c0) * k
+            };
             // Back from 3D, the first of the scroll out is taken up: the Top-down view stays.
             let mut d = d;
             if d < 0.0 {
@@ -3543,7 +3627,7 @@ impl MapView {
                 // 3D view's own stages).
                 let used = (TOP_MAX / self.zoom).ln().max(0.0);
                 self.zoom = TOP_MAX;
-                self.center = before - turn((p - rect.center()) / self.zoom, -yaw);
+                self.center = hold(self.zoom, before - turn((p - rect.center()) / self.zoom, -yaw));
                 let mut rest = d - used;
                 // (As is the first of the scroll on past it.)
                 if !self.homing {
@@ -3552,12 +3636,20 @@ impl MapView {
                     rest -= held;
                 }
                 if rest > 0.0 {
+                    // The scroll was gathered at the flat map's speed, several times the 3D
+                    // view's: what is left of it (here and still to come) is brought down to
+                    // that speed, or a quick scroll past Top-down went far into 3D.
+                    let slow = FLAT_ZOOM * 2.0;
+                    rest /= slow;
+                    if !self.homing && self.pending_zoom > 0.0 {
+                        self.pending_zoom /= slow;
+                    }
                     self.tilt = 0.001;
                     self.zoom_by(rest - 0.001 / TILT_RATE, rect, can_tilt);
                 }
             } else {
                 self.zoom = want.clamp(0.03, TOP_MAX);
-                self.center = before - turn((p - rect.center()) / self.zoom, -yaw);
+                self.center = hold(self.zoom, before - turn((p - rect.center()) / self.zoom, -yaw));
             }
             return;
         }
@@ -3643,7 +3735,8 @@ impl MapView {
         }
         if self.tilt <= 0.0 {
             // From Top-down (or the flat map): straight down over the same spot.
-            self.dolly = (TOP_MAX / self.zoom.max(0.01)).clamp(1.0, TOP_MAX / ABOVE_FROM);
+            // (Not yet zoomed in to where the 3D view begins: it starts from there, over the same spot.)
+            self.dolly = (TOP_MAX / self.zoom.max(ABOVE_FROM)).clamp(1.0, TOP_MAX / ABOVE_FROM);
             self.yaw = self.map_yaw();
             self.pitch_hand = Some(std::f32::consts::FRAC_PI_2);
             self.tilt = 0.001;
@@ -3733,7 +3826,7 @@ impl MapView {
                 let s = cam.drag_scale().max(0.02);
                 self.center.x += (up[0] * delta.y - right[0] * delta.x) * s;
                 self.center.y += (up[2] * delta.y - right[2] * delta.x) * s;
-                self.look_y = self.look_y.map(|y| (y + up[1] * delta.y * s).clamp(-80.0, 400.0));
+                self.look_y = self.look_y.map(|y| (y + up[1] * delta.y * s).clamp(-4096.0, 4096.0));
             }
             Some(cam) => {
                 let (fwd, right) = cam.ground_axes();
@@ -3868,7 +3961,8 @@ impl MapView {
         // On the GPU the lines in the world (block outline, chunk walls, the selection) are drawn
         // among the blocks, hidden behind them, instead of over everything.
         // (The Prune tab's close view has the flat map's marks: it lines up with them exactly.)
-        let cam3 = self.camera.filter(|_| self.task != Task::Prune);
+        // (So does the Top-down view of every tab: orthographic, it lines up with them exactly.)
+        let cam3 = self.camera.filter(|_| self.task != Task::Prune && self.tilt > 0.0);
         let to_gpu = self.gpu.is_some() && cam3.is_some();
         if to_gpu {
             crate::lap!("gather lines");
@@ -4944,19 +5038,11 @@ impl MapView {
         if frame.street && (self.noclip || self.lens > 1.01) {
             let text = if self.noclip { t!("map_view.fly_speed", speed = format!("{:.1}", self.fly_speed)) } else { t!("map_view.zoom", lens = format!("{:.1}", self.lens)) };
             let galley = ui.painter().layout_no_wrap(text, theme::regular(13.0), theme::text());
-            let at = pos2(frame.rect.center().x - galley.size().x / 2.0, frame.rect.top() + 14.0);
+            // (Under the note that the map or the blocks are loading, when that is shown.)
+            let at = pos2(frame.rect.center().x - galley.size().x / 2.0, frame.rect.top() + 14.0 + if self.top_note { 36.0 } else { 0.0 });
             let back = Rect::from_min_size(at - vec2(10.0, 5.0), galley.size() + vec2(20.0, 10.0));
             ui.painter().rect_filled(back, theme::radius(5), theme::deep_alpha(210));
             ui.painter().galley(at, galley, theme::text());
-        }
-        if self.job.is_some() {
-            ui.painter().text(
-                frame.rect.right_bottom() - vec2(12.0, 10.0),
-                Align2::RIGHT_BOTTOM,
-                t!("map_view.rendering"),
-                theme::regular(12.0),
-                theme::text_muted(),
-            );
         }
     }
 
@@ -5649,7 +5735,25 @@ impl MapView {
             let name = crate::naming::mob_name(c);
             let mut grids = Vec::new();
             // What it wears and holds (living things and armor stands).
-            if c.contains_key("Health") || id.ends_with("armor_stand") {
+            if c.contains_key("MctkPlayer") {
+                // A player wears what its inventory holds in slots 100 to 103 (feet to head), holds the
+                // hotbar slot selected, and the off hand in -106.
+                let inv = c.get("Inventory").and_then(mctk_nbt::Tag::as_list);
+                let held = c.get("SelectedItemSlot").and_then(mctk_nbt::Tag::as_i64).unwrap_or(0);
+                let slot = |n: i64| {
+                    inv.into_iter()
+                        .flat_map(|l| l.iter())
+                        .filter_map(mctk_nbt::Tag::as_compound)
+                        .find(|s| s.get("Slot").and_then(mctk_nbt::Tag::as_i64) == Some(n))
+                        .and_then(crate::mob_edit::stack_of)
+                };
+                use crate::mob_edit::Slot;
+                let gear: Vec<CardSlot> = [(Slot::Head, 103), (Slot::Chest, 102), (Slot::Legs, 101), (Slot::Feet, 100), (Slot::MainHand, held), (Slot::OffHand, -106)]
+                    .into_iter()
+                    .map(|(s, n)| CardSlot { item: slot(n), empty: Some(s.empty_picture()) })
+                    .collect();
+                grids.push((gear.len(), gear));
+            } else if c.contains_key("Health") || id.ends_with("armor_stand") {
                 let gear: Vec<CardSlot> = crate::mob_edit::equipment(c, None).into_iter().map(|(s, item)| CardSlot { item, empty: Some(s.empty_picture()) }).collect();
                 if !gear.is_empty() {
                     grids.push((gear.len(), gear));
@@ -5657,7 +5761,25 @@ impl MapView {
             }
             // Its own inventory (villagers, piglins, allays) and a chest it carries (donkeys,
             // minecarts with chests: from slot 2 for the animals, past their saddle and armor).
-            if c.contains_key("Inventory") {
+            if c.contains_key("MctkPlayer") {
+                // A player's: the pack, then the hotbar (what they wear and hold is above).
+                let inv = c.get("Inventory").and_then(mctk_nbt::Tag::as_list);
+                let slots = |from: i64, to: i64| -> Vec<CardSlot> {
+                    (from..to)
+                        .map(|n| CardSlot {
+                            item: inv
+                                .into_iter()
+                                .flat_map(|l| l.iter())
+                                .filter_map(mctk_nbt::Tag::as_compound)
+                                .find(|s| s.get("Slot").and_then(mctk_nbt::Tag::as_i64) == Some(n))
+                                .and_then(crate::mob_edit::stack_of),
+                            empty: None,
+                        })
+                        .collect()
+                };
+                grids.push((9, slots(9, 36)));
+                grids.push((9, slots(0, 9)));
+            } else if c.contains_key("Inventory") {
                 grids.push((9, list_slots(c.get("Inventory"), 0, 0)));
             }
             if c.contains_key("Items") {

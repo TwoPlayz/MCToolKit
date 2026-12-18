@@ -179,6 +179,9 @@ pub fn encode(tree: &NamedTag, version: i16) -> Result<Vec<u8>, Error> {
     out.extend_from_slice(&(int("xPos")? as i32).to_be_bytes());
     out.extend_from_slice(&(int("zPos")? as i32).to_be_bytes());
     out.extend_from_slice(&int("LastUpdate").unwrap_or(0).to_be_bytes());
+    if version >= 9 {
+        out.extend_from_slice(&int("InhabitedTime").unwrap_or(0).to_be_bytes());
+    }
     let blocks = array("Blocks", 65536)?;
     for half in blocks.chunks(32768) {
         store_blocks(half, &mut out);
@@ -204,10 +207,13 @@ pub fn encode(tree: &NamedTag, version: i16) -> Result<Vec<u8>, Error> {
 
 pub fn decode(bytes: &[u8]) -> Result<NamedTag, Error> {
     let mut r = Reader { bytes, at: 0 };
-    let _version = r.take(2)?;
+    let version = i16::from_be_bytes(r.take(2)?.try_into().unwrap());
     let x = r.int()?;
     let z = r.int()?;
     let time = i64::from_be_bytes(r.take(8)?.try_into().unwrap());
+    // From version 9 on (the Xbox 360 and PS3 games of 2016) the chunk also counts how long players
+    // were in it, right after the time: eight more bytes, which made every such chunk read as cut short.
+    let inhabited = if version >= 9 { Some(i64::from_be_bytes(r.take(8)?.try_into().unwrap())) } else { None };
 
     let mut ids = Vec::with_capacity(65536);
     for _ in 0..2 {
@@ -226,6 +232,9 @@ pub fn decode(bytes: &[u8]) -> Result<NamedTag, Error> {
     level.insert("xPos".into(), Tag::Int(x));
     level.insert("zPos".into(), Tag::Int(z));
     level.insert("LastUpdate".into(), Tag::Long(time));
+    if let Some(inhabited) = inhabited {
+        level.insert("InhabitedTime".into(), Tag::Long(inhabited));
+    }
     level.insert("Blocks".into(), signed(ids));
     level.insert("Data".into(), signed(data));
     level.insert("SkyLight".into(), signed(sky));
@@ -275,5 +284,21 @@ mod tests {
         assert_eq!(back, t);
         back = decode(&encode(&back, 8).unwrap()).unwrap();
         assert_eq!(back, t);
+    }
+
+    /// Chunks of version 9 and 10 (a genuine Xbox 360 save of the later title updates) carry the
+    /// inhabited time after the time; without reading it every chunk of such a save was "cut short".
+    #[test]
+    fn later_versions_keep_the_inhabited_time() {
+        let mut t = tree();
+        if let Tag::Compound(root) = &mut t.tag {
+            if let Some(Tag::Compound(level)) = root.get_mut("Level") {
+                level.insert("InhabitedTime".into(), Tag::Long(4242));
+            }
+        }
+        for version in [9, 10] {
+            let back = decode(&encode(&t, version).unwrap()).unwrap();
+            assert_eq!(back, t, "version {version}");
+        }
     }
 }

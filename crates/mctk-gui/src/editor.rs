@@ -526,8 +526,8 @@ impl EditorPage {
             }
             return request;
         }
-        // Another world, another view of it or another tab arrives as a page does.
-        let shown = self.workspaces.get(self.current).map(|ws| (self.current, ws.show_explorer, ws.active.and_then(|i| ws.docs.get(i)).map(|d| d.uid)));
+        // Another world or another view of it arrives as a page does. (Tabs fade, in `tabs`.)
+        let shown = self.workspaces.get(self.current).map(|ws| (self.current, ws.show_explorer));
         let arriving = crate::motion::changed(ui.ctx(), egui::Id::new("editor-enter"), shown);
         self.left_panel(ui, settings);
         let full = ui.max_rect();
@@ -1119,9 +1119,19 @@ impl EditorPage {
                                 // the profile service has been asked about it.
                                 let profile = heads::profile(&settings.working_dir().join("heads"), &label, ui.ctx());
                                 let img = profile.as_ref().and_then(|p| p.head.clone());
-                                let shown = profile.as_ref().map_or(label.as_str(), |p| p.name.as_str());
-                                let resp =
+                                // A console save's players are named after the account or file; the
+                                // UUID inside the file is what they are shown as (read once).
+                                let inside = match &src {
+                                    DocSource::ConsoleEntry(entry) => console_uuid(ui, ws, entry),
+                                    _ => None,
+                                };
+                                let shown = inside.as_deref().unwrap_or_else(|| profile.as_ref().map_or(label.as_str(), |p| p.name.as_str()));
+                                let mut resp =
                                     file_row_img(ui, 1, img.as_deref(), Icon::User, shown, None);
+                                // The file itself, which the row no longer names.
+                                if let DocSource::ConsoleEntry(entry) = &src {
+                                    resp = resp.on_hover_text(entry.rsplit('/').next().unwrap_or(entry));
+                                }
                                 match &src {
                                     DocSource::File(p) => file_ctx(ui, ws, &resp, p, false),
                                     other => entry_ctx(ui, ws, &resp, other),
@@ -1388,8 +1398,15 @@ fn console_rows(
                 }
             }
         } else {
-            let (img, icon) = kind_icon(ui, settings, name, name.starts_with("players/"));
-            let resp = file_row_img(ui, depth, img.as_deref(), icon, base, None);
+            let is_player = mctk_console::is_player_entry(name);
+            let (img, icon) = kind_icon(ui, settings, name, is_player);
+            // A player's file is listed by the UUID inside it (as in the player list); hovering
+            // shows the file.
+            let inside = if is_player { console_uuid(ui, ws, name) } else { None };
+            let mut resp = file_row_img(ui, depth, img.as_deref(), icon, inside.as_deref().unwrap_or(base), None);
+            if inside.is_some() {
+                resp = resp.on_hover_text(base);
+            }
             let source = DocSource::ConsoleEntry(name.clone());
             entry_ctx(ui, ws, &resp, &source);
             if resp.clicked() {
@@ -1398,6 +1415,17 @@ fn console_rows(
         }
     }
     out
+}
+
+/// The `UUID` inside a console save's player file, read once and kept.
+fn console_uuid(ui: &Ui, ws: &Workspace, entry: &str) -> Option<String> {
+    let id = egui::Id::new(("console-player-uuid", &ws.path, entry));
+    if let Some(found) = ui.ctx().data(|d| d.get_temp::<Option<String>>(id)) {
+        return found;
+    }
+    let found = ws.console_player_uuid(entry);
+    ui.ctx().data_mut(|d| d.insert_temp(id, found.clone()));
+    found
 }
 
 /// The icon of a file in ALL FILES: a map or a player gets the picture used in its own section.
@@ -1637,6 +1665,7 @@ fn file_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, path: &Path,
             if ctx_menu::painted(ui, t!("common.edit_inventory"), "", true, ctx_menu::item_icon("chest")) {
                 open_player_inventory(ws, DocSource::File(path.to_path_buf()));
             }
+            player_locate_menu(ui, ws, &DocSource::File(path.to_path_buf()));
             player_effects_menu(ui, cx, ws, &DocSource::File(path.to_path_buf()));
         }
         if name.starts_with("map_") && name.ends_with(".dat") && ctx_menu::item(ui, Icon::File, t!("common.open_map_editor"), "", true) {
@@ -1672,6 +1701,28 @@ fn file_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, path: &Path,
 
 /// `Status Effects ▸` for a player's file or record: the effects on them now, read from it, and
 /// a change made opens it and is made there (so it can be undone and saved).
+/// "Locate in Explorer" for a player's file: the World Explorer at where they stand (in their dimension).
+fn player_locate_menu(ui: &mut Ui, ws: &mut Workspace, source: &DocSource) {
+    let Some(root) = ws.peek_root(source) else { return };
+    // (A world's `level.dat` keeps its player under Data.)
+    let p = if root.contains_key("Pos") { Some(&root) } else { root.get("Data").and_then(|d| d.get("Player")).and_then(mctk_nbt::Tag::as_compound) };
+    let Some(p) = p else { return };
+    let pos: Vec<f64> = p.get("Pos").and_then(mctk_nbt::Tag::as_list).map(|l| l.iter().filter_map(mctk_nbt::Tag::as_f64).collect()).unwrap_or_default();
+    if pos.len() != 3 {
+        return;
+    }
+    let dim = match (p.get("Dimension"), p.get("DimensionId")) {
+        (Some(mctk_nbt::Tag::String(s)), _) => Some(s.trim_start_matches("minecraft:").to_string()),
+        (Some(t), _) => t.as_i64().map(|n| if n == -1 { "the_nether" } else if n == 1 { "the_end" } else { "overworld" }.to_string()),
+        (None, Some(t)) => t.as_i64().map(|n| if n == 1 { "the_nether" } else if n == 2 { "the_end" } else { "overworld" }.to_string()),
+        _ => None,
+    };
+    if ctx_menu::item(ui, Icon::ChunkGrid, t!("nbt_view.locate_in_explorer"), "", true) {
+        ws.map.locate(dim.as_deref(), [pos[0], pos[1], pos[2]]);
+        ws.show_explorer = true;
+    }
+}
+
 fn player_effects_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, ws: &mut Workspace, source: &DocSource) {
     let Some(c) = ws.peek_root(source) else { return };
     let version = c.get("DataVersion").and_then(mctk_nbt::Tag::as_i64);
@@ -1872,7 +1923,7 @@ fn entry_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, source: &Do
         _ => false,
     };
     let is_player = match source {
-        DocSource::ConsoleEntry(n) => n.starts_with("players/"),
+        DocSource::ConsoleEntry(n) => mctk_console::is_player_entry(n),
         DocSource::BedrockKey(k) => k.as_slice() == b"~local_player" || k.starts_with(b"player_"),
         _ => false,
     };
@@ -1885,6 +1936,7 @@ fn entry_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, source: &Do
             if ctx_menu::painted(ui, t!("common.edit_inventory"), "", true, ctx_menu::item_icon("chest")) {
                 open_player_inventory(ws, source.clone());
             }
+            player_locate_menu(ui, ws, source);
             player_effects_menu(ui, cx, ws, source);
             ctx_menu::separator(ui);
         }
@@ -2160,7 +2212,7 @@ fn tab_icon(ui: &Ui, settings: &Settings, d: &workspace::Doc) -> (Option<PathBuf
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             kind_icon(ui, settings, name, is_player_file(name))
         }
-        DocSource::ConsoleEntry(name) => kind_icon(ui, settings, name, name.starts_with("players/")),
+        DocSource::ConsoleEntry(name) => kind_icon(ui, settings, name, mctk_console::is_player_entry(name)),
         DocSource::BedrockKey(k) => {
             let name = String::from_utf8_lossy(k).to_string();
             if name.starts_with("map_") {
@@ -2183,6 +2235,16 @@ fn tab_title(d: &workspace::Doc) -> String {
         let file = p.file_name().and_then(|n| n.to_str());
         if let Some(label) = file.and_then(player_label) {
             return label;
+        }
+    }
+    // A console save's player file: the `UUID` inside it, not the account's file name.
+    if let DocSource::ConsoleEntry(name) = &d.source {
+        if mctk_console::is_player_entry(name) {
+            if let Some(mctk_nbt::Tag::String(s)) = d.tree.root.tag.get("UUID") {
+                if !s.is_empty() {
+                    return s.clone();
+                }
+            }
         }
     }
     d.title.clone()
@@ -2438,8 +2500,14 @@ fn tabs(
         }
     }
     let body = Rect::from_min_max(pos2(full.left(), strip.bottom()), full.max);
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+    // Each tab's tree has ids of its own, so it keeps its place while another is looked at.
+    let salt = ws.active.and_then(|i| ws.docs.get(i)).map(|d| d.uid);
+    // Another tab's tree fades in (not on a reorder: the tab is the same one). One clock per
+    // world, so going to another world is only the page's arrival, not this as well.
+    let arriving = crate::motion::changed(ui.ctx(), egui::Id::new(("tab-enter", &ws.path)), salt);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("doc", salt)));
     let mut map_request = None;
+    let mut locate = None;
     match ws.active.and_then(|i| ws.docs.get_mut(i)) {
         Some(d) => {
             d.tree.deletable = matches!(
@@ -2454,6 +2522,7 @@ fn tabs(
                 ws.pending_delete = vec![d.source.clone()];
             }
             map_request = d.tree.open_map_request.take();
+            locate = d.tree.locate_request.take();
         }
         None => {
             child.painter().text(
@@ -2464,6 +2533,12 @@ fn tabs(
                 theme::text_dim(),
             );
         }
+    }
+    crate::motion::veil(ui.painter(), body, arriving);
+    // "Locate in Explorer": the World Explorer opens at that place.
+    if let Some((dimension, at)) = locate {
+        ws.map.locate(dimension.as_deref(), at);
+        ws.show_explorer = true;
     }
     // A map item asked for its map: the file in this world named after it.
     if let Some(name) = map_request {

@@ -1107,7 +1107,22 @@ fn humanoid_parts(id: &str, r: &Mat, riding: bool) -> Option<Humanoid> {
 /// Zombies, skeletons, piglins and the like: the humanoid body with each one's texture,
 /// limbs and extras.
 fn humanoid(b: &mut Builder, e: &Tag, id: &str, r: &Mat) {
-    let _ = e;
+    // A player: Steve's head, torso and arms (skin all the way down them, hanging relaxed, not
+    // out in front) on the zombie's legs.
+    if id == "player" {
+        let parts = humanoid_parts(id, r, e.get("MctkMount").is_some()).expect("a humanoid");
+        let zombie = Tex::new("entity/zombie/zombie", 64.0, 64.0);
+        let steve = Tex::new("entity/player/wide/steve", 64.0, 64.0);
+        b.cube(&parts.head, &steve, 0.0, 0.0, [-4.0, -8.0, -4.0], [8.0, 8.0, 8.0], 0.0, false);
+        b.cube(&parts.head, &steve, 32.0, 0.0, [-4.0, -8.0, -4.0], [8.0, 8.0, 8.0], 0.5, false);
+        // (Steve's torso, whose top is skin under the head: the zombie's is green there.)
+        b.cube(&parts.body, &steve, 16.0, 16.0, [-4.0, 0.0, -2.0], [8.0, 12.0, 4.0], 0.0, false);
+        b.cube(&parts.rarm, &steve, 40.0, 16.0, [-3.0, -2.0, -2.0], [4.0, 12.0, 4.0], 0.0, false);
+        b.cube(&parts.larm, &steve, 32.0, 48.0, [-1.0, -2.0, -2.0], [4.0, 12.0, 4.0], 0.0, false);
+        b.cube(&parts.rleg, &zombie, 0.0, 16.0, [-2.0, 0.0, -2.0], [4.0, 12.0, 4.0], 0.0, false);
+        b.cube(&parts.lleg, &zombie, 0.0, 16.0, [-2.0, 0.0, -2.0], [4.0, 12.0, 4.0], 0.0, true);
+        return;
+    }
     let (file, h, skinny, wide_left) = match id {
         "zombie" | "giant" => ("entity/zombie/zombie", 64.0, false, false),
         "husk" => ("entity/zombie/husk", 64.0, false, false),

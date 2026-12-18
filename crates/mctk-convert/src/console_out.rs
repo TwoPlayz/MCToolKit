@@ -2136,6 +2136,9 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], progress: &Progress, work: impl Fn
 
 /// A chunk's light cells (two bytes each) as (value, how many in a row): every chunk's are kept until all are
 /// lit, and columns of air or stone make long runs.
+/// A converted chunk and its runs of cells.
+type Converted = (RawConsoleChunk, Vec<(u16, u16)>);
+
 fn runs(cells: &[u8]) -> Vec<(u16, u16)> {
     let mut out: Vec<(u16, u16)> = Vec::new();
     for pair in cells.chunks_exact(2) {
@@ -2182,7 +2185,7 @@ fn relit(raw: &RawConsoleChunk, sky: &[u8], block: &[u8], codec: mctk_console::C
             level.insert(k.into(), Tag::ByteArray(v.iter().map(|&b| b as i8).collect()));
         }
     }
-    Ok(RawConsoleChunk::encode_compressed(&tree, 8, codec, timestamp).map_err(Error::from)?)
+    RawConsoleChunk::encode_compressed(&tree, 8, codec, timestamp).map_err(Error::from)
 }
 
 /// Where the chunks written to a console save come from.
@@ -2294,7 +2297,7 @@ fn write_console(
             None => vec![mctk_anvil::RegionPos { x: 0, z: 0 }],
         };
         progress.regions_total.fetch_add(regions.len(), Ordering::Relaxed);
-        let mut converted: BTreeMap<(i32, i32), (RawConsoleChunk, Vec<(u16, u16)>)> = BTreeMap::new();
+        let mut converted: BTreeMap<(i32, i32), Converted> = BTreeMap::new();
         for rpos in regions {
             // Whether a chunk lies outside the world written, which leaves it out before it is even read.
             let outside = |to: ChunkPos| {
@@ -2402,7 +2405,7 @@ fn write_console(
             progress.regions_done.fetch_add(1, Ordering::Relaxed);
         }
         // Light, now that every chunk's neighbours are there to take it from and give it to.
-        let chunks: Vec<((i32, i32), &(RawConsoleChunk, Vec<(u16, u16)>))> = converted.iter().map(|(at, c)| (*at, c)).collect();
+        let chunks: Vec<((i32, i32), &Converted)> = converted.iter().map(|(at, c)| (*at, c)).collect();
         let lit = in_parallel(&chunks, progress, |&((x, z), (raw, _))| -> Result<RawConsoleChunk, Error> {
             let mut near: [[Option<Vec<u16>>; 3]; 3] = Default::default();
             for (dz, row) in near.iter_mut().enumerate() {

@@ -214,7 +214,7 @@ fn back_up(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_console(mut save: Box<ConsoleSave>, name: &str, data: Vec<u8>) -> Result<PathBuf> {
+fn write_console(mut save: ConsoleSave, name: &str, data: Vec<u8>) -> Result<PathBuf> {
     save.archive.entries.iter_mut().find(|e| e.name == name).ok_or("the file left the save")?.data = data;
     let bytes = save.encode()?;
     let target = save.source.clone();
@@ -261,7 +261,7 @@ fn write(source: Source, root: &NamedTag) -> Result<PathBuf> {
             builder.write(file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")), pos.region())?;
             Ok(file)
         }
-        Source::Entry { save, name, format } => write_console(save, &name, format.encode(root)?),
+        Source::Entry { save, name, format } => write_console(*save, &name, format.encode(root)?),
         Source::ConsoleChunk { save, entry, x, z } => {
             let data = &save.archive.entries.iter().find(|e| e.name == entry).ok_or("region missing")?.data;
             let region = ConsoleRegion::parse(data.clone())?;
@@ -271,7 +271,7 @@ fn write(source: Source, root: &NamedTag) -> Result<PathBuf> {
             }
             builder.set(x.rem_euclid(32) as usize, z.rem_euclid(32) as usize, Some(RawConsoleChunk::encode(root, save.platform.chunk_codec(), now)?));
             let built = builder.build()?;
-            write_console(save, &entry, built)
+            write_console(*save, &entry, built)
         }
         Source::Bedrock { world, key } => {
             if !world.is_dir() {

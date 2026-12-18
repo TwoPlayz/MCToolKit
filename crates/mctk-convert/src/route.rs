@@ -61,6 +61,23 @@ pub fn world_thumbnail(world: &Path) -> Vec<u8> {
     scaled.unwrap_or_else(|| default_png(64, 64))
 }
 
+/// The name a world gives itself: the `LevelName` of a Java world, the `levelname.txt` of a Bedrock one, the
+/// sub-title of a PS3 save folder. `None` when it has none (the caller falls back to [`world_name`]).
+pub fn world_title(world: &Path) -> Option<String> {
+    let clean = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Ok((_, level)) = mctk_nbt::read_file(world.join("level.dat"), mctk_nbt::Flavor::Java)
+        && let Some(name) = level.tag.get("Data").and_then(|d| d.get("LevelName")).and_then(mctk_nbt::Tag::as_str)
+        && let Some(name) = clean(name.to_string())
+    {
+        return Some(name);
+    }
+    if let Some(name) = std::fs::read_to_string(world.join("levelname.txt")).ok().and_then(clean) {
+        return Some(name);
+    }
+    let folder = if world.is_file() { world.parent()? } else { world };
+    mctk_console::read_sfo_title(&read_case_insensitive(folder, "PARAM.SFO")?).and_then(clean)
+}
+
 /// A file of a genuine save folder, whose names are not consistently cased (`ICON0.PNG`).
 pub fn read_case_insensitive(dir: &Path, name: &str) -> Option<Vec<u8>> {
     std::fs::read_dir(dir)
@@ -686,4 +703,24 @@ pub fn resign_after_change(gamedata: &Path) -> Result<(), String> {
         mctk_console::unprotect_save_folder(folder).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    /// A world's own name is what the console save dialog starts with
+    /// (its `level.dat`'s name, not its folder's).
+    #[test]
+    fn a_worlds_own_name() {
+        let dir = std::env::temp_dir().join(format!("mctk-title-{}", std::process::id())).join("folder-name");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(world_title(&dir), None);
+        let data = mctk_nbt::Compound::from([("LevelName".to_string(), mctk_nbt::Tag::String("My Island".into()))]);
+        let root = mctk_nbt::NamedTag { name: String::new(), tag: mctk_nbt::Tag::Compound(mctk_nbt::Compound::from([("Data".to_string(), mctk_nbt::Tag::Compound(data))])) };
+        std::fs::write(dir.join("level.dat"), mctk_nbt::to_bytes(&root, mctk_nbt::Flavor::Java).unwrap()).unwrap();
+        assert_eq!(world_title(&dir).as_deref(), Some("My Island"));
+
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
 }

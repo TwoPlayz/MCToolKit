@@ -827,6 +827,67 @@ fn get_block_entities(ws: &Workspace, args: &Value) -> Result<Value, String> {
     })
 }
 
+/// `&c` (the way people type formatting codes) as the game's `§c`.
+fn section_codes(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('&', Some(n)) if n.is_ascii_hexdigit() || "klmnorKLMNOR".contains(*n) => out.push('§'),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// A sign's text: lines (with `&c` or `§c` formatting codes), the dye and glow, for one or both
+/// faces, put into the sign's block entity (see `set_block_entity`).
+fn set_sign_text(ws: &mut Workspace, args: &Value) -> Result<Value, String> {
+    let quote = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
+    let mut warnings = Vec::new();
+    let mut side = |name: &str, key: &str| -> Result<Option<String>, String> {
+        let Some(list) = args[key].as_array() else { return Ok(None) };
+        if list.len() > 4 {
+            return Err(format!("`{key}` has {} lines; a sign has 4", list.len()));
+        }
+        let mut msgs = Vec::new();
+        for i in 0..4 {
+            let line = section_codes(list.get(i).and_then(Value::as_str).unwrap_or(""));
+            let px = crate::rich_text::width(&line);
+            if px > 90 {
+                warnings.push(format!("{name} line {} is {px} px wide; the game fits 90 (it would be cut off)", i + 1));
+            }
+            msgs.push(quote(&json!({"text": line}).to_string()));
+        }
+        let color = args["color"].as_str().unwrap_or("black");
+        const DYES: [&str; 16] = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"];
+        if !DYES.contains(&color) {
+            return Err(format!("color must be one of {}", DYES.join(", ")));
+        }
+        let glow = args["glowing"].as_bool().unwrap_or(false) as u8;
+        Ok(Some(format!("{{messages:[{}],color:\"{color}\",has_glowing_text:{glow}b}}", msgs.join(","))))
+    };
+    let front = side("front", "front")?;
+    let back = side("back", "back")?;
+    let mut parts = Vec::new();
+    if let Some(f) = front {
+        parts.push(format!("front_text:{f}"));
+    }
+    if let Some(b) = back {
+        parts.push(format!("back_text:{b}"));
+    }
+    if parts.is_empty() {
+        return Err("give `front` and/or `back`: a list of up to 4 lines".into());
+    }
+    let mut a = args.clone();
+    a["nbt"] = Value::String(format!("{{{}}}", parts.join(",")));
+    let mut done = set_block_entity(ws, &a)?;
+    if !warnings.is_empty() {
+        done["warnings"] = json!(warnings);
+    }
+    Ok(done)
+}
+
 fn set_block_entity(ws: &mut Workspace, args: &Value) -> Result<Value, String> {
     let dim = dimension(args)?;
     let p = point(&args["pos"], "pos")?;
@@ -899,7 +960,7 @@ fn source(ws: &mut Workspace, args: &Value) -> Result<DocSource, String> {
     if doc == "level" {
         return Ok(ws.level_source());
     }
-    if let Some((_, s)) = ws.players().into_iter().chain(ws.maps()).find(|(n, _)| n == doc) {
+    if let Some((_, s)) = ws.players().into_iter().chain(ws.maps()).find(|(n, _)| n == doc || (doc.strip_suffix(".dat") == Some(n.as_str()))) {
         return Ok(s);
     }
     if let Some(at) = doc.strip_prefix("chunk:") {
@@ -1297,7 +1358,7 @@ pub fn world_tool(ws: &mut Workspace, name: &str, args: &Value) -> Result<Value,
             let Some(size) = ws.map.clipboard.as_ref().map(|c| c.size) else {
                 return Err("copy, cut or import_schematic something first".into());
             };
-            let (lo, hi) = landing(origin, size.map(|v| v as i32), placement(args));
+            let (lo, hi) = landing(origin, size.map(|v| v), placement(args));
             all_generated(ws, &dim, lo, hi)?;
             run(ws, &dim, None, EditTool::Paste { origin, place: placement(args), with_air: args["include_air"].as_bool().unwrap_or(false) })
         }
@@ -1356,6 +1417,7 @@ pub fn world_tool(ws: &mut Workspace, name: &str, args: &Value) -> Result<Value,
         "spawn_entity" => spawn_entity(ws, args),
         "update_entity" => update_entity(ws, args),
         "set_block_entity" => set_block_entity(ws, args),
+        "set_sign_text" => set_sign_text(ws, args),
         "import_schematic" => {
             let path = std::path::PathBuf::from(text(args, "file")?);
             let placing = ws.map.paste.take();

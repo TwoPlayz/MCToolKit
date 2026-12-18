@@ -180,8 +180,10 @@ pub fn build_param_sfo(directory_name: &str, world_name: &str) -> Result<Vec<u8>
     if world_name.len() >= 128 {
         return Err(bad("PS3 world name longer than 127 bytes"));
     }
-    let mut params = vec![0u8; 1016];
-    params[..5].copy_from_slice(&[0x01, 0x05, 0x01, 0x03, 0x03]);
+    // As a console wrote it (a save of the game on a PS3, 2026): 1,024 bytes, the account id at 48.
+    let mut params = vec![0u8; 1024];
+    params[..5].copy_from_slice(&[0x01, 0x05, 0x01, 0x02, 0x02]);
+    params[12] = 0x01;
     params[20] = 0x01;
     let fields = [
         SfoField { key: "ACCOUNT_ID", fmt: SFO_FMT_BINARY, max: 16, data: vec![0; 8] },
@@ -253,6 +255,8 @@ pub struct Ps3Ids {
 const PARAMS_USER: usize = 24;
 const PARAMS_PSID: usize = 28;
 const PARAMS_USER_AGAIN: usize = 44;
+/// The account id again, as 16 characters of text: the console checks it against the account that opens the save.
+const PARAMS_ACCOUNT: usize = 48;
 
 fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -316,13 +320,31 @@ pub fn patch_sfo_title(sfo: &mut [u8], name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Sets the used length in the index entry whose data starts at `at`.
+fn set_field_len(sfo: &mut [u8], at: usize, len: u32) {
+    let word = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    let data_table = word(sfo, 12);
+    for i in 0..word(sfo, 16) {
+        let entry = 20 + 16 * i;
+        if data_table + word(sfo, entry + 12) == at {
+            sfo[entry + 4..entry + 8].copy_from_slice(&len.to_le_bytes());
+        }
+    }
+}
+
 /// Writes `ids` into a `PARAM.SFO`.
 pub fn patch_sfo_ids(sfo: &mut [u8], ids: &Ps3Ids) -> Result<(), Error> {
     ids.check()?;
     let (at, max) = sfo_field_range(sfo, "ACCOUNT_ID").ok_or_else(|| bad("PARAM.SFO has no ACCOUNT_ID"))?;
     sfo[at..at + max].fill(0);
-    let text = ids.account_id.to_ascii_uppercase();
+    // Kept as given: a console compares the text it wrote, so an imported id must come back unchanged.
+    let text = &ids.account_id;
     sfo[at..at + text.len().min(max)].copy_from_slice(&text.as_bytes()[..text.len().min(max)]);
+    // The index says how many bytes of the room are in use. The template says 8 (an empty id); the
+    // 16 digits of a real one are cut to 8 by every tool that honours it (Apollo showed half an id).
+    if !text.is_empty() {
+        set_field_len(sfo, at, text.len().min(max) as u32);
+    }
     let (at, max) = sfo_field_range(sfo, "PARAMS").ok_or_else(|| bad("PARAM.SFO has no PARAMS"))?;
     if max < PARAMS_USER_AGAIN + 4 {
         return Err(bad("PARAMS is too short"));
@@ -338,6 +360,15 @@ pub fn patch_sfo_ids(sfo: &mut [u8], ids: &Ps3Ids) -> Result<(), Error> {
         }
     }
     params[PARAMS_PSID..PARAMS_PSID + 16].copy_from_slice(&psid);
+    if max >= PARAMS_ACCOUNT + 16 {
+        params[PARAMS_ACCOUNT..PARAMS_ACCOUNT + 16].fill(0);
+        let text = ids.account_id.as_bytes();
+        params[PARAMS_ACCOUNT..PARAMS_ACCOUNT + text.len().min(16)].copy_from_slice(&text[..text.len().min(16)]);
+    }
+    // A console's own PARAMS is the whole 1,024 bytes; an older template said 1,016.
+    if max >= 1024 {
+        set_field_len(sfo, at, 1024);
+    }
     Ok(())
 }
 
@@ -348,7 +379,7 @@ pub fn read_sfo_ids(sfo: &[u8]) -> Ps3Ids {
         let raw = &sfo[at..at + max];
         let text: String = raw.iter().take_while(|b| **b != 0).map(|b| *b as char).collect();
         if is_hex(&text, 16) {
-            ids.account_id = text.to_ascii_uppercase();
+            ids.account_id = text;
         }
     }
     if let Some((at, max)) = sfo_field_range(sfo, "PARAMS") {
@@ -748,7 +779,8 @@ pub fn build_save_folder(
         directory_name,
         files: vec![
             ("GAMEDATA", gamedata),
-            ("ICON0.png", icon_png),
+            // Upper case, as the console writes it (its file system tells the two apart).
+            ("ICON0.PNG", icon_png),
             ("METADATA", metadata.to_vec()),
             ("PARAM.PFD", pfd),
             ("PARAM.SFO", sfo),
@@ -864,7 +896,17 @@ mod tests {
         assert_eq!(read_sfo_ids(&sfo), Ps3Ids::default());
         patch_sfo_ids(&mut sfo, &ids).unwrap();
         assert_eq!(sfo.len(), 2736);
-        assert_eq!(read_sfo_ids(&sfo), Ps3Ids { account_id: "0123456789ABCDEF".into(), ..ids.clone() });
+        assert_eq!(read_sfo_ids(&sfo), ids);
+        // The index entry says 16 bytes are used, so a tool reading by that length sees the whole id
+        // (it said 8 and Apollo showed half of it).
+        let entry = (0..11).map(|i| 20 + 16 * i).find(|&e| sfo_field_range(&sfo, "ACCOUNT_ID").is_some_and(|(at, _)|
+            u32::from_le_bytes(sfo[e + 12..e + 16].try_into().unwrap()) as usize + u32::from_le_bytes(sfo[12..16].try_into().unwrap()) as usize == at)).unwrap();
+        assert_eq!(u32::from_le_bytes(sfo[entry + 4..entry + 8].try_into().unwrap()), 16);
+        // PARAMS is the console's 1,024 bytes and repeats the account id as text at 48, as a save the PS3 wrote does.
+        let (params, max) = sfo_field_range(&sfo, "PARAMS").unwrap();
+        assert_eq!(max, 1024);
+        assert_eq!(&sfo[params + 48..params + 64], b"0123456789abcdef");
+        assert_eq!(&sfo[params..params + 5], &[1, 5, 1, 2, 2]);
         assert!(patch_sfo_ids(&mut sfo, &Ps3Ids { psid: "12".into(), ..Ps3Ids::default() }).is_err());
         // A signed folder is signed again over the new PARAM.SFO.
         let random = Ps3Random::generate();

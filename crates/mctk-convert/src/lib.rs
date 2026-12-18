@@ -26,7 +26,7 @@ mod java_entities;
 mod java_era;
 mod java_items;
 pub use java_items::Notes;
-pub use console_move::{Moved, console_to_console};
+pub use console_move::{Moved, console_to_console, rename_ps3_players};
 mod java_java;
 mod java_level;
 mod java_numeric;

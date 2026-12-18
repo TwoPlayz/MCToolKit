@@ -330,6 +330,78 @@ pub fn is_block_entity(block: &str) -> bool {
         || block.ends_with("copper_golem_statue")
 }
 
+/// The words on a standing or wall sign, as the game's font draws them just in front of the
+/// board (both faces where it has two). The sign itself comes from its model.
+pub fn sign_text(block: &str, props: &str, extra: &Tag) -> Vec<EQuad> {
+    let Some(c) = extra.as_compound() else { return Vec::new() };
+    if !block.ends_with("_sign") || block.contains("hanging") {
+        return Vec::new();
+    }
+    let wall = block.contains("wall");
+    // Which way the front faces (x, z), and where the board is.
+    let front = if wall {
+        match prop(props, "facing").unwrap_or("north") {
+            "south" => (0.0f32, 1.0f32),
+            "east" => (1.0, 0.0),
+            "west" => (-1.0, 0.0),
+            _ => (0.0, -1.0),
+        }
+    } else {
+        let r: f32 = prop(props, "rotation").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        let a = r * std::f32::consts::PI / 8.0;
+        (-a.sin(), a.cos())
+    };
+    let (off, mid) = if wall { (-0.4375f32, 0.5208f32) } else { (0.0, 0.8333) };
+    const S: f32 = 0.010416667;
+    let tex = Tex::new("font/ascii", 128.0, 128.0);
+    let mut out = Vec::new();
+    for (face, side) in crate::rich_text::sign_sides(c).iter().enumerate() {
+        let sgn = if face == 0 { 1.0 } else { -1.0 };
+        let n = (front.0 * sgn, front.1 * sgn);
+        // To the right as seen from the front.
+        let right = (n.1, -n.0);
+        let at = |along: f32, up: f32, lift: f32| -> [f32; 3] {
+            [0.5 + front.0 * off + n.0 * (0.052 + lift) + right.0 * along, mid + up, 0.5 + front.1 * off + n.1 * (0.052 + lift) + right.1 * along]
+        };
+        // The dye, darkened as the game does for its text (black stays black); glowing text is bright.
+        let dye_rgb = if side.color == "black" { [0.0; 3] } else {
+            let d = dye(&side.color);
+            let k = if side.glow { 1.0 } else { 0.4 };
+            [d[0] * k, d[1] * k, d[2] * k]
+        };
+        for (i, line) in side.lines.iter().enumerate() {
+            let runs = crate::rich_text::runs_coded(line);
+            let total: u32 = runs.iter().map(crate::rich_text::run_width).sum::<u32>().saturating_sub(1);
+            let mut x = -(total as f32) / 2.0;
+            let top = (20.0 - 10.0 * i as f32) * S;
+            for r in &runs {
+                let tint = r.rgb.unwrap_or(dye_rgb);
+                for ch in r.text.chars() {
+                    let w = crate::rich_text::glyph(ch);
+                    if let Some((gw, col, row)) = w {
+                        if ch != ' ' {
+                            let (u0, v0) = (col as f32 * 8.0 / 128.0, row as f32 * 8.0 / 128.0);
+                            let (u1, v1) = ((col as f32 * 8.0 + gw as f32) / 128.0, (row as f32 * 8.0 + 8.0) / 128.0);
+                            for extra_px in 0..(1 + r.bold as u32) {
+                                let (l, rr) = ((x + extra_px as f32) * S, (x + extra_px as f32 + gw as f32) * S);
+                                out.push(EQuad {
+                                    pos: [at(l, top, 0.0), at(rr, top, 0.0), at(rr, top - 8.0 * S, 0.0), at(l, top - 8.0 * S, 0.0)],
+                                    uv: [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+                                    tex: tex.file.clone(),
+                                    tint,
+                                    shade: 1.0,
+                                });
+                            }
+                        }
+                    }
+                    x += w.map_or(5, |g| g.0) as f32 + 1.0 + r.bold as u32 as f32;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The quads for a block drawn in code, by its bare id and state, with its saved data (`extra`)
 /// where it has any. `None` for a block drawn otherwise.
 pub fn block_entity(block: &str, props: &str, extra: Option<&Tag>) -> Option<Vec<EQuad>> {

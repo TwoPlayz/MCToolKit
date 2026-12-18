@@ -14,6 +14,8 @@ pub struct Opened {
     pub regions: BTreeMap<(i32, i32, i32), ConsoleRegion>,
     /// The world's time, as the save has it.
     pub time: Option<i64>,
+    /// The players' files, read (they say where each stood when the world was saved).
+    pub players: Vec<(String, mctk_nbt::NamedTag)>,
 }
 
 /// What tells one state of the file from another: when it was written and how long it is.
@@ -45,6 +47,16 @@ pub fn open(path: &Path) -> Result<Arc<Opened>, String> {
         .filter(|(_, _, _, e)| !e.data.is_empty())
         .map(|(d, x, z, e)| (d, x, z, e.name.clone()))
         .collect();
+    let players: Vec<(String, mctk_nbt::NamedTag)> = save
+        .archive
+        .entries
+        .iter()
+        .filter(|e| mctk_console::is_player_entry(&e.name))
+        .filter_map(|e| {
+            let (_, raw) = mctk_nbt::decompress(&e.data).ok()?;
+            Some((e.name.clone(), mctk_nbt::from_bytes(&raw, mctk_nbt::Flavor::Java).ok()?))
+        })
+        .collect();
     // The data is moved out of the parsed save (which is dropped here) rather than copied.
     let mut regions = BTreeMap::new();
     for (d, x, z, name) in found {
@@ -54,7 +66,7 @@ pub fn open(path: &Path) -> Result<Arc<Opened>, String> {
             regions.insert((d, x, z), region);
         }
     }
-    let save = Arc::new(Opened { regions, time });
+    let save = Arc::new(Opened { regions, time, players });
     open.retain(|(p, _, _)| p != path);
     open.push((path.to_path_buf(), now, Arc::downgrade(&save)));
     Ok(save)

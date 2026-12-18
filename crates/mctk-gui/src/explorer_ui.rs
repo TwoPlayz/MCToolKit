@@ -624,7 +624,12 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
         if pos.len() == 3 && roomy {
             muted(ui, t!("explorer_ui.at", value = format!("{:.1}", pos[0]), value2 = format!("{:.1}", pos[1]), value3 = format!("{:.1}", pos[2])));
         }
-        if ui.button(t!("common.delete")).on_hover_text(t!("explorer_ui.remove_it_undo_brings_it_back")).clicked() && pos.len() == 3 {
+        // (A player is changed in its own file, not deleted from a chunk.)
+        if c.contains_key("MctkPlayer") {
+            if ui.button(t!("explorer_ui.edit_player")).clicked() {
+                map.edit_player_request = Some(e.clone());
+            }
+        } else if ui.button(t!("common.delete")).on_hover_text(t!("explorer_ui.remove_it_undo_brings_it_back")).clicked() && pos.len() == 3 {
             let mount = c.get("MctkMount").and_then(mctk_nbt::Tag::as_list).map(|l| l.iter().filter_map(mctk_nbt::Tag::as_f64).collect::<Vec<_>>()).filter(|v| v.len() == 3);
             run_tool = Some(match mount {
                 Some(m) => {
@@ -764,6 +769,14 @@ fn run_view_requests(ws: &mut Workspace, status: &mut String) {
     if let Some(p) = ws.map.entity_delete_request.take() {
         tool = Some(EditTool::DeleteEntity(p));
     }
+    // A player picked to be edited opens in a tab, as in the NBT Editor.
+    if let Some(e) = ws.map.edit_player_request.take() {
+        if let Some(source) = player_source(ws.edition, &e) {
+            if let Err(m) = ws.open_doc(source) {
+                *status = m;
+            }
+        }
+    }
     if let Some((center, stroke)) = ws.map.brush_request.take() {
         if let Some(b) = &ws.map.brush {
             tool = Some(match &b.biome {
@@ -806,7 +819,16 @@ fn run_view_requests(ws: &mut Workspace, status: &mut String) {
     // (A turn goes on every frame the handle moves: it says nothing, or it would fill the corner
     // with messages; only what went wrong is said.)
     let mut quiet = false;
-    if let Some(o) = ws.map.rotate_request.take() {
+    // A player is not in a chunk: turning them changes their own file (as an edit in its tab).
+    let turning_player = match (&ws.map.rotate_request, &ws.map.sel_entity) {
+        (Some(crate::map_view::RotateOrder::Entity { .. }), Some(e)) if e.get("MctkPlayer").is_some() => Some(e.clone()),
+        _ => None,
+    };
+    if let (Some(e), Some(crate::map_view::RotateOrder::Entity { yaw, stroke, .. })) = (turning_player, ws.map.rotate_request.take()) {
+        if let Err(m) = turn_player(ws, &e, yaw, stroke) {
+            *status = m;
+        }
+    } else if let Some(o) = ws.map.rotate_request.take() {
         use crate::map_view::RotateOrder;
         quiet = true;
         tool = Some(match o {
@@ -941,7 +963,52 @@ fn lock_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, key: &str) -> Option<String> {
     })
 }
 
+/// The file or record a player shown in the 3D view was read from (named by its `MctkPlayer`).
+fn player_source(edition: crate::world_picker::UiEdition, e: &mctk_nbt::Tag) -> Option<crate::workspace::DocSource> {
+    use crate::workspace::DocSource;
+    let from = e.get("MctkPlayer").and_then(mctk_nbt::Tag::as_str)?;
+    Some(match edition {
+        crate::world_picker::UiEdition::Java => DocSource::File(std::path::PathBuf::from(from)),
+        crate::world_picker::UiEdition::Bedrock => DocSource::BedrockKey(from.as_bytes().to_vec()),
+        _ => DocSource::ConsoleEntry(from.to_string()),
+    })
+}
+
 /// "waterlogged" as "Waterlogged".
+/// Turns a player to face `yaw`: in the document of their own file (opened behind the Explorer
+/// if it is not open), where it can be undone and saved, and on the map at once.
+fn turn_player(ws: &mut crate::workspace::Workspace, e: &mctk_nbt::Tag, yaw: f32, stroke: bool) -> Result<(), String> {
+    use mctk_nbt::{List, Tag, TagType};
+    let source = player_source(ws.edition, e).ok_or_else(|| t!("explorer_ui.edit_player").to_string())?;
+    let (active, show) = (ws.active, ws.show_explorer);
+    ws.open_doc(source.clone())?;
+    ws.active = active;
+    ws.show_explorer = show;
+    let i = ws.docs.iter().position(|d| d.source == source).ok_or_else(|| t!("explorer_ui.edit_player").to_string())?;
+    let mut root = ws.docs[i].tree.root.tag.clone();
+    // (A world's `level.dat` keeps its player under Data.)
+    let holder = if root.get("Pos").is_some() {
+        Some(&mut root)
+    } else {
+        match &mut root {
+            Tag::Compound(c) => c.get_mut("Data").and_then(Tag::as_compound_mut).and_then(|d| d.get_mut("Player")),
+            _ => None,
+        }
+    };
+    let Some(Tag::Compound(p)) = holder else { return Ok(()) };
+    let pitch = p.get("Rotation").and_then(Tag::as_list).and_then(|l| l.get(1)).and_then(Tag::as_f64).unwrap_or(0.0) as f32;
+    let list = List::from_tags(TagType::Float, vec![Tag::Float(yaw), Tag::Float(pitch)]).map_err(|e| e.to_string())?;
+    p.insert("Rotation".into(), Tag::List(list));
+    ws.docs[i].tree.replace_tag(root, stroke);
+    if let Some(from) = e.get("MctkPlayer").and_then(Tag::as_str) {
+        crate::gpu_world::set_player_turn(from, yaw);
+    }
+    if let Some(at) = e.get("Pos").and_then(Tag::as_list).map(|l| l.iter().filter_map(Tag::as_f64).collect::<Vec<_>>()).filter(|v| v.len() == 3) {
+        ws.map.player_turned([at[0], at[1], at[2]]);
+    }
+    Ok(())
+}
+
 fn capitalized(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + c.as_str()).replace('_', " ")
@@ -983,6 +1050,8 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
     let mut edit_inventory: Option<[i32; 3]> = None;
     let mut edit_mob_inventory: Option<[f64; 3]> = None;
     let mut edit_mob_trades: Option<[f64; 3]> = None;
+    let mut edit_player: Option<crate::workspace::DocSource> = None;
+    let edition = ws.edition;
     // Only Java worlds say what rides what in a form we can write.
     let can_ride = ws.edition == crate::world_picker::UiEdition::Java;
     // (The consoles name entities their own old way: changing one's kind is left to its tab.)
@@ -1005,6 +1074,13 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                 ctx_menu::separator(ui);
                 if ctx_menu::item(ui, Icon::MobRemove, t!("common.delete"), t!("common.del"), true) {
                     tool = Some(EditTool::DeleteEntity(*pos));
+                }
+            }
+            // A player is not in any chunk: it is shown where it was saved, and changed in its own file.
+            MenuTarget::Entity(e, _) if e.get("MctkPlayer").is_some() => {
+                title(ui, crate::item_picker::display_name("minecraft:player"));
+                if ctx_menu::item(ui, Icon::User, t!("explorer_ui.edit_player"), "", true) {
+                    edit_player = player_source(edition, e);
                 }
             }
             MenuTarget::Entity(e, pos) => {
@@ -1370,6 +1446,11 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
         *status = match said {
             Ok(m) | Err(m) => m,
         };
+    }
+    if let Some(source) = edit_player {
+        if let Err(m) = ws.open_doc(source) {
+            *status = m;
+        }
     }
     if let Some(c) = open {
         crate::editor::open_chunks(ws, &[c], status);
