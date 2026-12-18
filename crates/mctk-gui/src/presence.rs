@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// MCToolKit's application in the Discord developer portal (its "Application ID"). It needs a
 /// large image uploaded there under `ART`. `MCTK_DISCORD_APP_ID` replaces it (for testing).
-const APP_ID: &str = "";
+const APP_ID: &str = "1583417137471426680";
 const ART: &str = "mctoolkit";
 
 /// What to show; `None` shows nothing.
