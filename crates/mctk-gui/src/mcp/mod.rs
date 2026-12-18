@@ -260,7 +260,13 @@ fn definitions() -> Vec<Value> {
         in_world(true, json!({"pos": pos("the block"), "nbt": text("Java SNBT, merged in"), "form": {"type": "string", "enum": ["java", "native"], "description": "native: the SNBT is already in the world edition's own format"}, "remove_keys": names("tags to remove")})),
         &["pos"],
     );
-    add("import_schematic", "Load a .schem, .nbt, .mcstructure or .schematic file into the clipboard; then paste it.", in_world(true, json!({"file": text("the file")})), &["file"]);
+    add(
+        "set_sign_text",
+        "Write a sign's text (place the sign first). `front` and/or `back` are lists of up to 4 lines. Formatting codes work in any line: &0-&9 &a-&f colors (&c red), &l bold, &o italic, &n underlined, &m strikethrough, &k scrambled text that animates in the game, &r resets (§ works too). A line fits 90 px of the game's font (about 15 letters): longer ones are reported in `warnings`. `color` is the text's dye (default black) and `glowing` makes it glow.",
+        in_world(true, json!({"pos": pos("the sign"), "front": {"type": "array", "items": {"type": "string"}, "description": "up to 4 lines"}, "back": {"type": "array", "items": {"type": "string"}, "description": "up to 4 lines"}, "color": text("dye name, e.g. red"), "glowing": flag("glowing text")})),
+        &["pos"],
+    );
+    add("import_schematic","Load a .schem, .nbt, .mcstructure or .schematic file into the clipboard; then paste it.", in_world(true, json!({"file": text("the file")})), &["file"]);
     add(
         "export_schematic",
         "Save a box as a schematic file.",
@@ -291,7 +297,7 @@ fn definitions() -> Vec<Value> {
     add("list_entities", "Entity names.", search(), &[]);
     add("list_biomes", "Biome names.", search(), &[]);
     add("get_settings", "The app's settings an AI may see.", json!({}), &[]);
-    add("set_setting", "Change one app setting. Key bindings: name key_binding, value {\"command\": \"tool_fill\", \"key\": \"G\"} (commands are in get_settings; \"default\" resets).", json!({"name": text("see get_settings"), "value": {"description": "the new value"}}), &["name", "value"]);
+    add("set_setting", "Change one app setting (renderer: auto, vulkan, dx12 or gl, used from the next start). Key bindings: name key_binding, value {\"command\": \"tool_fill\", \"key\": \"G\"} (commands are in get_settings; \"default\" resets).", json!({"name": text("see get_settings"), "value": {"description": "the new value"}}), &["name", "value"]);
     add("check_for_updates", "Whether a newer MCToolKit release exists.", json!({}), &[]);
     add("install_update", "Download the newest release and replace the program. Only when the user asked for it.", json!({"confirm": flag("must be true")}), &["confirm"]);
     add("update_mappings", "Fetch newer block, item and entity mappings (what the app does at startup).", json!({}), &[]);

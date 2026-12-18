@@ -108,7 +108,9 @@ impl Camera {
         let (eye, fwd, right, up) = self.basis();
         let aspect = self.rect.width() / self.rect.height().max(1.0);
         let f = 1.0 / (self.fov * 0.5).tan();
-        let (near, far) = (0.1_f32, 5000.0_f32);
+        // (An all but orthographic camera is very far off: its depths are kept around what it
+        // looks at, or they would have no precision there.)
+        let (near, far) = if self.fov < 0.1 || self.dist > 1500.0 { ((self.dist - 1000.0).max(0.1), self.dist + 3000.0) } else { (0.1_f32, 5000.0_f32) };
         let (a, b) = (far / (far - near), -near * far / (far - near));
         let rows = [
             [right[0] * f / aspect, right[1] * f / aspect, right[2] * f / aspect, -dot(right, eye) * f / aspect],
@@ -1127,7 +1129,8 @@ impl Street {
         };
         painter.add(egui::Shape::Mesh(mesh));
         // Water, lava, fire and the like move as in the game.
-        if let Some(wait) = self.atlas.animate(ctx.input(|i| i.time)) {
+        // (Reduce Motion: the first frames stay, and nothing asks to be drawn again.)
+        if let Some(wait) = self.atlas.animate(crate::motion::clock(ctx)).filter(|_| !crate::motion::reduced()) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.clamp(0.01, 1.0)));
         }
     }

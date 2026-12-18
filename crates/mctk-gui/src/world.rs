@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use mctk_anvil::Region;
 use mctk_bedrock::{BedrockWorld, ChunkTag, Key, SubChunk, SubChunkBody};
-use mctk_console::{ConsoleChunk, ConsoleRegion, ConsoleSave, console_block_index};
+use mctk_console::{ConsoleChunk, console_block_index};
 use mctk_nbt::Tag;
 use mctk_java::{BlockStorage, Chunk, JavaWorld};
 #[cfg(test)]
@@ -1022,32 +1022,15 @@ pub fn render_map_with(
             })
         }
         Edition::Console => {
-            let mut save = ConsoleSave::open(path).map_err(|e| e.to_string())?;
-            let _ = progress.console_time.set(crate::gpu_world::console_time(&save));
+            let save = crate::console_open::open(path)?;
+            let _ = progress.console_time.set(save.time);
             let want = match dimension {
                 "minecraft:the_nether" => -1,
                 "minecraft:the_end" => 1,
                 _ => 0,
             };
-            let found: Vec<(i32, i32, String)> = save
-                .archive
-                .regions()
-                .into_iter()
-                .filter(|(dim, _, _, e)| *dim == want && !e.data.is_empty())
-                .map(|(_, rx, rz, e)| (rx, rz, e.name.clone()))
-                .collect();
-            // Each region's data is moved out of the save (a copy of every region held a second set of the world in memory),
-            // then the chunks are drawn in parallel.
-            let mut parsed: Vec<(i32, i32, ConsoleRegion)> = Vec::new();
-            for (rx, rz, name) in found {
-                if let Some(e) = save.archive.entries.iter_mut().find(|e| e.name == name) {
-                    if let Ok(r) = ConsoleRegion::parse(std::mem::take(&mut e.data)) {
-                        parsed.push((rx, rz, r));
-                    }
-                }
-            }
             let mut all = Vec::new();
-            for (rx, rz, region) in &parsed {
+            for (&(_, rx, rz), region) in save.regions.range((want, i32::MIN, i32::MIN)..=(want, i32::MAX, i32::MAX)) {
                 for (lx, lz) in region.chunks() {
                     all.push((rx * 32 + lx as i32, rz * 32 + lz as i32, (region, lx, lz)));
                 }

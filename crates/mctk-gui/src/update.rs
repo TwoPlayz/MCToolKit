@@ -1,5 +1,5 @@
-//! Updates: asks GitHub for the latest release when the app starts and, when it is newer than
-//! the running version, downloads the Windows build from that release and puts it in the place
+//! Updates: asks GitHub for the latest release and, when it is newer than the running version and
+//! the user says so (see `update_ui`), downloads the Windows build from that release and puts it in the place
 //! of the running one (the old file is kept beside it until the next start, then removed), so the
 //! app restarts as the new version. Where that cannot be done (another system, a folder the
 //! user cannot write to) the release page is offered instead.
@@ -22,7 +22,7 @@ pub struct Update {
     pub asset: Option<(String, u64)>,
 }
 
-/// How far a download has come (for the splash screen).
+/// How far a download has come (for the dialog).
 #[derive(Default)]
 pub struct Progress {
     pub done: AtomicU64,
@@ -44,6 +44,13 @@ fn agent() -> ureq::Agent {
 
 /// The newest release when it is newer than this build, `None` when up to date.
 pub fn check() -> Result<Option<Update>, String> {
+    // Developer builds: MCTK_FAKE_UPDATE=<version> finds that release, to see the dialog and the
+    // banner. Its download does not exist, so nothing is installed.
+    #[cfg(debug_assertions)]
+    if let Ok(version) = std::env::var("MCTK_FAKE_UPDATE") {
+        let asset = format!("https://github.com/{REPO}/releases/download/v{version}/none.zip");
+        return Ok(Some(Update { version, url: releases_url(), asset: Some((asset, 0)) }));
+    }
     let body = agent()
         .get(&format!("https://api.github.com/repos/{REPO}/releases/latest"))
         .set("User-Agent", concat!("MCToolKit/", env!("CARGO_PKG_VERSION")))
@@ -59,11 +66,29 @@ pub fn check() -> Result<Option<Update>, String> {
     Ok(is_newer(tag, env!("CARGO_PKG_VERSION")).then(|| Update { version: tag.trim_start_matches(['v', 'V']).to_string(), url, asset: pick_asset(&v) }))
 }
 
-/// The release's Windows zip, from its `assets`.
+/// How this build's release zip is named at its end: `MCToolKit-v1.2.3-<this>.zip`. The 64-bit
+/// build is `windows-x64`, the 32-bit one `win32-x86` (not "windows", so a program from before
+/// there were two never takes it for its own update). `None` where releases have no build for
+/// this kind of computer (it is told to use the release page).
+fn asset_tag() -> Option<&'static str> {
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        Some("windows-x64")
+    } else if cfg!(all(windows, target_arch = "x86")) {
+        Some("win32-x86")
+    } else {
+        None
+    }
+}
+
+/// The release's zip for this kind of computer, from its `assets`.
 fn pick_asset(release: &Value) -> Option<(String, u64)> {
+    pick_asset_for(release, asset_tag()?)
+}
+
+fn pick_asset_for(release: &Value, tag: &str) -> Option<(String, u64)> {
     release.get("assets")?.as_array()?.iter().find_map(|a| {
         let name = a.get("name")?.as_str()?.to_lowercase();
-        if !(name.ends_with(".zip") && name.contains("windows")) {
+        if !name.ends_with(&format!("-{tag}.zip")) {
             return None;
         }
         Some((a.get("browser_download_url")?.as_str()?.to_string(), a.get("size").and_then(Value::as_u64).unwrap_or(0)))
@@ -234,7 +259,7 @@ fn is_newer(latest: &str, current: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{finish, is_newer, pick_asset, staging_dir};
+    use super::{finish, is_newer, pick_asset_for, staging_dir};
 
     #[test]
     fn the_update_is_staged_in_the_temp_folder() {
@@ -264,13 +289,24 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_zip_is_the_download() {
+    fn the_zip_for_this_kind_of_computer_is_the_download() {
         let release: serde_json::Value = serde_json::from_str(
             r#"{"assets":[{"name":"notes.txt","browser_download_url":"https://x/notes","size":1},
             {"name":"MCToolKit-v0.2.0-windows-x64.zip","browser_download_url":"https://github.com/o/r/releases/download/v0.2.0/a.zip","size":123}]}"#,
         )
         .unwrap();
-        assert_eq!(pick_asset(&release), Some(("https://github.com/o/r/releases/download/v0.2.0/a.zip".into(), 123)));
-        assert_eq!(pick_asset(&serde_json::json!({"assets": []})), None);
+        assert_eq!(pick_asset_for(&release, "windows-x64"), Some(("https://github.com/o/r/releases/download/v0.2.0/a.zip".into(), 123)));
+        assert_eq!(pick_asset_for(&serde_json::json!({"assets": []}), "windows-x64"), None);
+        // Each build takes its own zip, whatever the order of the assets.
+        let both: serde_json::Value = serde_json::from_str(
+            r#"{"assets":[{"name":"MCToolKit-v1.9.1-win32-x86.zip","browser_download_url":"https://x/32","size":1},
+            {"name":"MCToolKit-v1.9.1-linux-x64.zip","browser_download_url":"https://x/lin","size":2},
+            {"name":"MCToolKit-v1.9.1-windows-x64.zip","browser_download_url":"https://x/64","size":3}]}"#,
+        )
+        .unwrap();
+        assert_eq!(pick_asset_for(&both, "windows-x64").unwrap().0, "https://x/64");
+        assert_eq!(pick_asset_for(&both, "win32-x86").unwrap().0, "https://x/32");
+        // The old rule (any zip with "windows" in its name) would not have taken the 32-bit one.
+        assert!(!"MCToolKit-v1.9.1-win32-x86.zip".contains("windows"));
     }
 }

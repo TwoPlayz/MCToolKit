@@ -15,17 +15,31 @@ pub struct Settings {
     pub default_app: usize,
     /// The look: 0 as Windows is set (light or dark), 1 dark, 2 light.
     pub theme: usize,
+    /// No animations: pages, dialogs, messages and the map's glide all change at once.
+    pub reduce_motion: bool,
+    /// Show what the app is being used for on the user's Discord profile (see `presence`).
+    pub discord_presence: bool,
+    /// The graphics API: "auto", "vulkan", "dx12" or "gl" (see renderer). Used from the next start.
+    pub renderer: String,
     /// The code of the language the app is shown in (`i18n::LANGUAGES`), or `i18n::AUTOMATIC`.
     pub language: String,
     pub remember_position: bool,
     /// Outer window position and size.
     pub window: Option<[f32; 4]>,
+    /// The window was maximized when the app was last closed (`window` is then the size it
+    /// goes back to).
+    pub window_maximized: bool,
+    /// Where the maximized window was (so the next start can open there, hidden, and only then be
+    /// maximized: a window maximized as it is made shows for a moment first).
+    pub window_full: Option<[f32; 4]>,
     pub remember_dirs: bool,
     pub last_dir: Option<PathBuf>,
     pub java_worlds: String,
     pub bedrock_worlds: String,
     pub wiiu_worlds: String,
     pub xbox_worlds: String,
+    /// The folder of the Xenia emulator last saved into.
+    pub xenia_dir: String,
     pub ps3_worlds: String,
     pub working_dir: String,
     pub show_log: bool,
@@ -92,15 +106,21 @@ impl Default for Settings {
         Settings {
             default_app: 0,
             theme: 0,
+            reduce_motion: false,
+            discord_presence: true,
+            renderer: "auto".into(),
             language: AUTOMATIC.into(),
             remember_position: true,
             window: None,
+            window_maximized: false,
+            window_full: None,
             remember_dirs: true,
             last_dir: None,
             java_worlds: java,
             bedrock_worlds: default_bedrock_worlds(),
             wiiu_worlds: String::new(),
             xbox_worlds: String::new(),
+            xenia_dir: String::new(),
             ps3_worlds: String::new(),
             working_dir: app_dir().display().to_string(),
             show_log: false,
@@ -142,15 +162,23 @@ impl Settings {
             s.default_app = 1;
         }
         s.theme = v.get("theme").and_then(Value::as_u64).unwrap_or(0).min(2) as usize;
+        s.reduce_motion = b("reduce_motion", s.reduce_motion);
+        s.discord_presence = b("discord_presence", s.discord_presence);
+        s.renderer = crate::renderer::parse(&st("renderer", "auto")).unwrap_or("auto").to_string();
         if let Some(code) = v.get("language").and_then(Value::as_str) {
             s.language = code.to_string();
         }
         s.remember_position = b("remember_position", s.remember_position);
+        s.window_maximized = b("window_maximized", s.window_maximized);
         s.window = v.get("window").and_then(Value::as_array).and_then(|a| {
             let f: Vec<f32> = a
                 .iter()
                 .filter_map(|x| x.as_f64().map(|x| x as f32))
                 .collect();
+            (f.len() == 4).then(|| [f[0], f[1], f[2], f[3]])
+        });
+        s.window_full = v.get("window_full").and_then(Value::as_array).and_then(|a| {
+            let f: Vec<f32> = a.iter().filter_map(|x| x.as_f64().map(|x| x as f32)).collect();
             (f.len() == 4).then(|| [f[0], f[1], f[2], f[3]])
         });
         s.remember_dirs = b("remember_dirs", s.remember_dirs);
@@ -159,6 +187,7 @@ impl Settings {
         s.bedrock_worlds = st("bedrock_worlds", &s.bedrock_worlds);
         s.wiiu_worlds = st("wiiu_worlds", &s.wiiu_worlds);
         s.xbox_worlds = st("xbox_worlds", &s.xbox_worlds);
+        s.xenia_dir = st("xenia_dir", &s.xenia_dir);
         s.ps3_worlds = st("ps3_worlds", &s.ps3_worlds);
         s.working_dir = st("working_dir", &s.working_dir);
         s.check_updates = b("check_updates", s.check_updates);
@@ -188,15 +217,21 @@ impl Settings {
         let v = json!({
             "default_app": self.default_app,
             "theme": self.theme,
+            "reduce_motion": self.reduce_motion,
+            "discord_presence": self.discord_presence,
+            "renderer": self.renderer,
             "language": self.language,
             "remember_position": self.remember_position,
             "window": self.window,
+            "window_maximized": self.window_maximized,
+            "window_full": self.window_full,
             "remember_dirs": self.remember_dirs,
             "last_dir": self.last_dir.as_ref().map(|p| p.display().to_string()),
             "java_worlds": self.java_worlds,
             "bedrock_worlds": self.bedrock_worlds,
             "wiiu_worlds": self.wiiu_worlds,
             "xbox_worlds": self.xbox_worlds,
+            "xenia_dir": self.xenia_dir,
             "ps3_worlds": self.ps3_worlds,
             "working_dir": self.working_dir,
             "check_updates": self.check_updates,
@@ -458,13 +493,25 @@ fn ai_setup(ui: &mut Ui) {
 }
 
 /// The Settings page. Returns true when something changed (and was saved).
-pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
+pub fn page(ui: &mut Ui, settings: &mut Settings, updates: &mut crate::update_ui::Updates) -> bool {
     let before = settings.clone();
     egui::ScrollArea::vertical().auto_shrink(false).drag_to_scroll(false).show(ui, |ui| {
         ui.add_space(6.0);
         egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_max_width(640.0);
             heading(ui, t!("common.general"));
+            titled(ui, t!("settings.language"), t!("settings.the_language_the_application_is_shown"));
+            ui.add_space(-12.0);
+            // Automatic first, then every language there is a file for.
+            let automatic = t!("settings.language_automatic", name = LANGUAGES[system_language()].name);
+            let mut names = vec![automatic.as_str()];
+            names.extend(LANGUAGES.iter().map(|l| l.name));
+            let current = LANGUAGES.iter().position(|l| l.code == settings.language).map_or(0, |i| i + 1);
+            if let Some(picked) = widgets::choice(ui, "language", current, &names) {
+                settings.language = picked.checked_sub(1).map_or(AUTOMATIC, |i| LANGUAGES[i].code).to_string();
+                set_language(&settings.language);
+            }
+            ui.add_space(26.0);
             titled(ui, t!("settings.default_app"), t!("settings.set_the_default_app_to_open_when_the"));
             ui.add_space(-12.0);
             widgets::segmented(ui, &mut settings.default_app, &[t!("settings.no_default"), t!("common.nbt_editor"), t!("common.converter")], 0.0, true);
@@ -472,6 +519,17 @@ pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
             titled(ui, t!("settings.theme"), t!("settings.how_the_application_looks_as_windows_is"));
             ui.add_space(-12.0);
             widgets::segmented(ui, &mut settings.theme, &[t!("settings.system"), t!("settings.dark"), t!("settings.light")], 0.0, true);
+            ui.add_space(26.0);
+            widgets::toggle_bold(ui, &mut settings.reduce_motion, t!("settings.reduce_motion"));
+            describe(ui, t!("settings.turn_off_animations"));
+            widgets::toggle_bold(ui, &mut settings.discord_presence, t!("settings.discord_presence"));
+            describe(ui, t!("settings.discord_presence_description"));
+            titled(ui, t!("settings.graphics"), t!("settings.graphics_description"));
+            ui.add_space(-12.0);
+            let mut api = crate::renderer::NAMES.iter().position(|n| *n == settings.renderer).unwrap_or(0);
+            if widgets::segmented(ui, &mut api, &[t!("settings.graphics_auto"), "Vulkan", "DirectX 12", "OpenGL"], 0.0, true) {
+                settings.renderer = crate::renderer::NAMES[api].to_string();
+            }
             ui.add_space(26.0);
             widgets::toggle_bold(ui, &mut settings.remember_position, t!("settings.remember_application_position"));
             describe(ui, t!("settings.open_the_application_at_the_same_position"));
@@ -491,6 +549,9 @@ pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
             ui.add_space(20.0);
             widgets::toggle_bold(ui, &mut settings.check_updates, t!("settings.check_for_updates_on_startup"));
             describe(ui, t!("settings.ask_github_for_the_newest_mctoolkit"));
+            ui.add_space(-10.0);
+            updates.settings_row(ui);
+            ui.add_space(20.0);
             widgets::toggle_bold(ui, &mut settings.hide_messages, t!("settings.hide_non_warning_messages"));
             describe(ui, t!("settings.only_show_the_messages_in_the_corner_that"));
             widgets::toggle_bold(ui, &mut settings.show_log, t!("settings.show_debug_log"));
@@ -500,20 +561,6 @@ pub fn page(ui: &mut Ui, settings: &mut Settings) -> bool {
             let mut pos = settings.log_right as usize;
             if widgets::segmented(ui, &mut pos, &[t!("settings.bottom"), t!("settings.right")], 0.0, true) {
                 settings.log_right = pos == 1;
-            }
-            ui.add_space(26.0);
-            ui.separator();
-
-            heading(ui, t!("settings.language"));
-            describe(ui, t!("settings.the_language_the_application_is_shown"));
-            // Automatic first, then every language there is a file for.
-            let automatic = t!("settings.language_automatic", name = LANGUAGES[system_language()].name);
-            let mut names = vec![automatic.as_str()];
-            names.extend(LANGUAGES.iter().map(|l| l.name));
-            let current = LANGUAGES.iter().position(|l| l.code == settings.language).map_or(0, |i| i + 1);
-            if let Some(picked) = widgets::choice(ui, "language", current, &names) {
-                settings.language = picked.checked_sub(1).map_or(AUTOMATIC, |i| LANGUAGES[i].code).to_string();
-                set_language(&settings.language);
             }
             ui.add_space(26.0);
             ui.separator();

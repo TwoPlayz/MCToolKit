@@ -328,7 +328,7 @@ impl Doc {
                 }
             }
             DocSource::BedrockKey(k) => name(&String::from_utf8_lossy(k)),
-            DocSource::ConsoleEntry(e) if e.starts_with("players/") => PLAYER,
+            DocSource::ConsoleEntry(e) if mctk_console::is_player_entry(e) => PLAYER,
             DocSource::ConsoleEntry(e) => name(e),
             DocSource::JavaChunk { .. }
             | DocSource::BedrockChunk { .. }
@@ -535,7 +535,7 @@ impl Workspace {
             show_explorer: false,
             world_changed: false,
             optimize_on_save: false,
-            expanded: HashSet::from(["level".to_string(), "grf".to_string()]),
+            expanded: HashSet::from(["level".to_string()]),
             selected_file: None,
             file_clip: None,
             selected_files: Vec::new(),
@@ -1083,27 +1083,12 @@ impl Workspace {
         let mut out = Vec::new();
         match self.edition {
             UiEdition::Java => {
-                for dir in ["players/data", "playerdata"] {
-                    if let Ok(rd) = std::fs::read_dir(self.path.join(dir)) {
-                        for e in rd.flatten() {
-                            let p = e.path();
-                            if p.extension().is_some_and(|x| x == "dat") {
-                                out.push((
-                                    p.file_stem()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                        .to_string(),
-                                    DocSource::File(p),
-                                ));
-                            }
-                        }
-                    }
-                }
+                out = java_players(&self.path);
             }
             UiEdition::Bedrock => {
                 if let Some(w) = &self.bedrock {
                     for k in w.db.entries.keys() {
-                        if k == b"~local_player" || k.starts_with(b"player_") {
+                        if is_bedrock_player_key(k) {
                             out.push((
                                 String::from_utf8_lossy(k).to_string(),
                                 DocSource::BedrockKey(k.clone()),
@@ -1115,11 +1100,10 @@ impl Workspace {
             _ => {
                 if let Some(s) = &self.console {
                     for e in &s.archive.entries {
-                        let base = e.name.rsplit('/').next().unwrap_or(&e.name);
-                        if e.name.ends_with(".dat")
-                            && (e.name.starts_with("players/") || base.starts_with("P_"))
-                        {
-                            out.push((base.to_string(), DocSource::ConsoleEntry(e.name.clone())));
+                        // Listed by the identifier the save uses for the player (the account
+                        // number, or `P_<machine>_<user>_` on PS3), wherever the game put the file.
+                        if mctk_console::is_player_entry(&e.name) {
+                            out.push((mctk_console::player_id(&e.name).to_string(), DocSource::ConsoleEntry(e.name.clone())));
                         }
                     }
                 }
@@ -1127,6 +1111,18 @@ impl Workspace {
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    /// The `UUID` a console save keeps inside a player's file (their name or identifier as the
+    /// game wrote it), if the file has one.
+    pub fn console_player_uuid(&self, entry: &str) -> Option<String> {
+        let e = self.console.as_ref()?.archive.get(entry)?;
+        let (_, raw) = mctk_nbt::decompress(&e.data).ok()?;
+        let root = mctk_nbt::from_bytes(&raw, Flavor::Java).ok()?;
+        match root.tag.as_compound()?.get("UUID")? {
+            Tag::String(s) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        }
     }
 
     pub fn maps(&self) -> Vec<(String, DocSource)> {
@@ -2437,7 +2433,7 @@ impl Workspace {
                 .filter(|(n, _)| *n > 0)
                 .map(|(n, what)| crate::i18n::counted(n, what))
                 .collect();
-            if parts.is_empty() { t!("common.saved_your_changes").to_string() } else { t!("workspace.saved", value = parts.join(t!("common.and_between"))) }
+            if parts.is_empty() { t!("common.saved_your_changes").to_string() } else { t!("workspace.saved", value = crate::i18n::list(&parts)) }
         };
         if optimize {
             let after = dir_size(&self.path.join("db"));
@@ -2510,6 +2506,14 @@ impl Workspace {
         let keys = keyvault.map(|b| mctk_console::KeyVault::parse(b).map_err(|e| e.to_string())).transpose()?;
         let picture = self.original.parent().and_then(|p| std::fs::read(p.join("icon.png")).ok());
         mctk_console::write_package(package, &bytes, details, picture.as_deref(), keys.as_ref()).map_err(|e| e.to_string())
+    }
+
+    /// Adds the saved `savegame.dat` to the Xenia emulator's saves.
+    pub fn save_to_xenia(&self, dialog: &crate::xbox_save::XboxDialog) -> Result<String, String> {
+        let save = self.console.as_ref().ok_or(t!("workspace.save_not_loaded"))?;
+        let bytes = std::fs::read(&save.source).map_err(|e| e.to_string())?;
+        let picture = self.original.parent().and_then(|p| std::fs::read(p.join("icon.png")).ok());
+        dialog.save_to_xenia(&bytes, picture.as_deref())
     }
 
     /// Copies the saved `savegame.dat` to `dest`, keeping what was there as a backup, with the world's picture
@@ -2603,4 +2607,56 @@ pub struct FileMarquee {
 /// Whether a file's name says it is a game rules file.
 pub(crate) fn is_grf_name(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".grf")
+}
+
+/// The player files of a Java world: `players/data` (26.x), `playerdata` (1.7.6 to 1.21) and the plain
+/// `players` folder of older worlds (named after the player), whatever the case of `.dat`. `.dat_old`
+/// backups are not players of their own.
+pub(crate) fn java_players(world: &Path) -> Vec<(String, DocSource)> {
+    let mut out = Vec::new();
+    for dir in ["players/data", "playerdata", "players"] {
+        let Ok(rd) = std::fs::read_dir(world.join(dir)) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dat")) {
+                out.push((p.file_stem().unwrap_or_default().to_string_lossy().to_string(), DocSource::File(p)));
+            }
+        }
+    }
+    out
+}
+
+/// Whether a Bedrock database key holds a player: the host (`~local_player`) and every other player
+/// (`player_<id>`, `player_server_<id>`).
+pub(crate) fn is_bedrock_player_key(k: &[u8]) -> bool {
+    k == b"~local_player" || k.starts_with(b"player_")
+}
+
+#[cfg(test)]
+mod player_list_tests {
+    use super::*;
+
+    #[test]
+    fn java_players_come_from_every_folder_the_versions_use() {
+        let root = std::env::temp_dir().join(format!("mctk-java-players-{}", std::process::id()));
+        for (dir, files) in [("players/data", &["a.dat", "a.dat_old"][..]), ("playerdata", &["b.dat", "c.DAT"]), ("players", &["Steve.dat"])] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            for f in files {
+                std::fs::write(root.join(dir).join(f), b"x").unwrap();
+            }
+        }
+        // `players/data` is a folder inside `players`, not a player.
+        let mut names: Vec<String> = java_players(&root).into_iter().map(|p| p.0).collect();
+        names.sort();
+        assert_eq!(names, ["Steve", "a", "b", "c"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bedrock_players_are_the_host_and_every_player_key() {
+        for yes in [&b"~local_player"[..], b"player_1234", b"player_server_abcd"] {
+            assert!(is_bedrock_player_key(yes));
+        }
+        assert!(!is_bedrock_player_key(b"map_1") && !is_bedrock_player_key(b"actorprefix"));
+    }
 }

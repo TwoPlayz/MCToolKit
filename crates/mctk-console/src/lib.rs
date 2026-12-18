@@ -22,10 +22,11 @@ mod save;
 mod stfs;
 mod v12;
 mod xmem;
+mod xenia;
 mod xsign;
 pub mod keyvault;
 
-pub use archive::{ArchiveEntry, SaveArchive};
+pub use archive::{ArchiveEntry, SaveArchive, is_player_entry, player_id};
 pub use grf::{GrfCodec, GrfPacking, grf_for_platform, grf_for_world, grf_new, grf_read, grf_write, is_grf};
 pub use loc::{Language, Loc, pck_find, pck_replace};
 pub use chunk::{ConsoleChunk, console_block_index};
@@ -43,6 +44,7 @@ pub use region::{ChunkCodec, ConsoleRegion, ConsoleRegionBuilder, RawConsoleChun
 pub use rle::{rle_decode, rle_encode};
 pub use stfs::{PACKAGE_HEADER, extract_savegame, is_package, package_file, package_name, package_of, package_picture, replace_file, unpacked_from, write_package};
 pub use stfs::{PackageDetails, new_package, package_details};
+pub use xenia::{XeniaProfile, find_xenia, is_xenia_folder, save_to_xenia, xenia_content, xenia_profiles, xenia_saves};
 pub use xsign::KeyVault;
 pub use save::{
     ConsoleSave, Platform, compress_ps3_gamedata, compress_windows64, compress_wiiu, compress_xbox360,

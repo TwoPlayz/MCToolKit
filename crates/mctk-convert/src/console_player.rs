@@ -67,6 +67,15 @@ impl Owner {
     }
 }
 
+/// The players of one save of the console: a file, or a PS3 save folder.
+pub(crate) fn owners_of(save: &Path, platform: Platform) -> Vec<Owner> {
+    let Ok(opened) = ConsoleSave::peek(save) else { return Vec::new() };
+    if opened.platform != platform {
+        return Vec::new();
+    }
+    opened.archive.entries.iter().filter(|e| mctk_console::is_player_entry(&e.name)).map(owner).collect()
+}
+
 /// The players of the newest save of the same console at or next to where this one is written: the game names
 /// each file after the console account, so only a save of theirs can say what it is.
 pub(crate) fn owners(output: &Path, platform: Platform) -> Vec<Owner> {
@@ -85,7 +94,7 @@ pub(crate) fn owners(output: &Path, platform: Platform) -> Vec<Owner> {
             if opened.platform != platform {
                 continue;
             }
-            let player = |n: &str| n.ends_with(".dat") && (n.starts_with("players/") || n.starts_with("P_"));
+            let player = mctk_console::is_player_entry;
             let found: Vec<Owner> = opened.archive.entries.iter().filter(|e| player(&e.name)).map(owner).collect();
             if !found.is_empty() {
                 newest = Some((modified, found));
@@ -169,7 +178,7 @@ pub(crate) fn player_to_console(mut p: Compound, place: &Placement, owner: &Owne
         pos = vec![f64::from(place.spawn[0]) + 0.5, f64::from(place.spawn[1]), f64::from(place.spawn[2]) + 0.5];
     }
 
-    let mode = place.game_mode.map_or_else(|| int(&p, "playerGameType") as i32, |m| m);
+    let mode = place.game_mode.unwrap_or_else(|| int(&p, "playerGameType") as i32);
     let mut abilities = p.get("abilities").and_then(Tag::as_compound).cloned().unwrap_or_default();
     if place.game_mode.is_some() {
         let creative = i8::from(mode == 1);

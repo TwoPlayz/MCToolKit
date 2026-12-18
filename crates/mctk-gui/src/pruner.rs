@@ -727,7 +727,7 @@ impl PruneTools {
         if widgets::segmented(
             ui,
             &mut mode,
-            &[t!("common.normal"), t!("pruner.inverted")],
+            &[t!("pruner.mode_normal"), t!("pruner.inverted")],
             panel.width(),
             true,
         ) {
@@ -800,7 +800,7 @@ impl PruneTools {
                         match l {
                             PLayer::Box { x, z, w, h } => {
                                 pair(ui, ("X", x), ("Z", z));
-                                pair(ui, (t!("common.w"), w), (t!("pruner.h"), h));
+                                pair(ui, (t!("common.width_short"), w), (t!("pruner.h"), h));
                             }
                             PLayer::Circle { x, z, r, .. } => {
                                 pair(ui, ("X", x), ("Z", z));

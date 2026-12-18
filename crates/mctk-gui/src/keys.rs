@@ -33,7 +33,7 @@ commands! {
     Help, "help", t!("keys.show_the_shortcuts"), "Questionmark", t!("common.general");
     ToolSelect, "tool_select", t!("common.select"), "V", t!("keys.world_explorer_tools");
     ToolBox, "tool_box", t!("common.box_select"), "X", t!("keys.world_explorer_tools");
-    ToolFill, "tool_fill", t!("common.fill"), "F", t!("keys.world_explorer_tools");
+    ToolFill, "tool_fill", t!("common.fill"), "G", t!("keys.world_explorer_tools");
     ToolReplace, "tool_replace", t!("common.replace"), "H", t!("keys.world_explorer_tools");
     ToolPlace, "tool_place", t!("common.place"), "P", t!("keys.world_explorer_tools");
     ToolBrush, "tool_brush", t!("common.brush"), "B", t!("keys.world_explorer_tools");
@@ -52,6 +52,7 @@ commands! {
     NudgeUp, "nudge_up", t!("keys.nudge_up"), "PageUp", t!("keys.placing_and_moving");
     NudgeDown, "nudge_down", t!("keys.nudge_down"), "PageDown", t!("keys.placing_and_moving");
     FaceNorth, "face_north", t!("keys.face_north"), "N", t!("keys.view_and_free_cam");
+    Focus, "focus", t!("keys.focus_on_the_selection"), "F", t!("keys.view_and_free_cam");
     Forward, "fly_forward", t!("keys.fly_forward"), "W", t!("keys.view_and_free_cam");
     Back, "fly_back", t!("keys.fly_back"), "S", t!("keys.view_and_free_cam");
     Left, "fly_left", t!("keys.fly_left"), "A", t!("keys.view_and_free_cam");
@@ -62,7 +63,7 @@ commands! {
 }
 
 /// Shortcuts that are the system's (the clipboard) or the mouse's: listed, not changed.
-fn fixed() -> [(&'static str, &'static str); 7] {
+fn fixed() -> [(&'static str, &'static str); 9] {
     [
     (t!("common.copy"), "Ctrl+C"),
     (t!("common.cut"), "Ctrl+X"),
@@ -70,6 +71,8 @@ fn fixed() -> [(&'static str, &'static str); 7] {
     (t!("keys.add_to_the_selection"), "Shift+click"),
     (t!("keys.paint_along"), "Alt+drag"),
     (t!("keys.look_around_3d"), "Right-drag"),
+    (t!("keys.orbit_3d"), "Alt+drag"),
+    (t!("keys.move_the_view"), "Middle-drag"),
     (t!("common.zoom"), "Scroll"),
 ]
 }
@@ -336,7 +339,7 @@ pub fn sheet(ctx: &egui::Context, open: &mut bool) -> bool {
         .open(&mut shown)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .anchor(egui::Align2::CENTER_CENTER, crate::motion::window_offset(ctx, "keys-sheet"))
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
                 egui::Grid::new("keys-sheet").num_columns(2).spacing([40.0, 4.0]).show(ui, |ui| {

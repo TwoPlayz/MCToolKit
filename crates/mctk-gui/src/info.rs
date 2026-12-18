@@ -300,7 +300,7 @@ impl Styler {
             let mut text = if *v == 0.0 {
                 t!("info.blocks_fallen").to_string()
             } else if *v > 0.0 {
-                t!("info.blocks_fallen_2", i64 = v.floor() as i64)
+                tn!("info.blocks_fallen_2", v.floor() as i64, i64 = v.floor() as i64)
             } else {
                 String::new()
             };
@@ -415,7 +415,7 @@ impl Styler {
                     let text = match name.as_str() {
                         "minecraft:player.hunger" => t!("common.hunger"),
                         "minecraft:player.exhaustion" => t!("info.exhaustion"),
-                        "minecraft:player.saturation" => t!("common.saturation"),
+                        "minecraft:player.saturation" => t!("info.saturation"),
                         "minecraft:player.level" => t!("common.level"),
                         "minecraft:player.experience" => t!("info.experience"),
                         _ => "",
@@ -597,16 +597,15 @@ fn ticks_to_time(ticks: f64, plural_aware: bool) -> String {
     let mins = (secs.floor() as i64) / 60;
     let hours = mins / 60;
     let days = hours / 24;
-    let unit = |n: i64, one: &str, many: &str| if plural_aware && n == 1 { one.to_string() } else { many.to_string() };
-    let mut out = String::new();
+    let mut parts = Vec::new();
     if days > 0 {
-        out += &format!("{days}{}", unit(days, t!("info.day"), t!("info.days")));
+        parts.push(tn!("info.n_days", days, n = days));
     }
     if hours > 0 {
-        out += &format!("{}{}", hours % 24, unit(hours % 24, t!("info.hour"), t!("info.hours")));
+        parts.push(tn!("info.n_hours", hours % 24, n = hours % 24));
     }
     if mins > 0 {
-        out += &format!("{}{}", mins % 60, unit(mins % 60, t!("info.minute"), t!("info.minutes")));
+        parts.push(tn!("info.n_minutes", mins % 60, n = mins % 60));
     }
     if secs > 0.0 {
         let s = secs.rem_euclid(60.0);
@@ -617,29 +616,31 @@ fn ticks_to_time(ticks: f64, plural_aware: bool) -> String {
         } else {
             trim_zero(s as f32)
         };
-        out += &format!("{text}{}", if plural_aware && s <= 1.0 { t!("info.second") } else { t!("info.seconds") });
+        // (A part of a second takes the form for a few: "1.5 seconds".)
+        let form = if s.fract() == 0.0 { s as u64 } else { 2 };
+        parts.push(tn!("info.n_seconds", form, n = text));
     }
-    out
+    parts.join(t!("common.list_comma"))
 }
 
 /// Whole seconds as days, hours, minutes and seconds.
 fn long_time(secs: i64) -> String {
     let (mins, hours) = (secs / 60, secs / 3600);
     let days = hours / 24;
-    let mut out = String::new();
+    let mut parts = Vec::new();
     if days > 0 {
-        out += &t!("info.days_2", days = days);
+        parts.push(tn!("info.n_days", days, n = days));
     }
     if hours > 0 {
-        out += &t!("info.hours_2", value = hours % 24);
+        parts.push(tn!("info.n_hours", hours % 24, n = hours % 24));
     }
     if mins > 0 {
-        out += &t!("info.minutes_2", value = mins % 60);
+        parts.push(tn!("info.n_minutes", mins % 60, n = mins % 60));
     }
     if secs > 0 {
-        out += &t!("info.seconds_2", value = secs % 60);
+        parts.push(tn!("info.n_seconds", secs % 60, n = secs % 60));
     }
-    out
+    parts.join(t!("common.list_comma"))
 }
 
 /// The time of day a Java `DayTime` tick count is (0 is 6 AM).
@@ -649,6 +650,7 @@ fn day_time(ticks: i64) -> String {
     if hour >= 24 {
         hour -= 24;
     }
+    let whole = hour;
     let mut ampm = t!("common.am");
     if hour >= 12 {
         ampm = t!("common.pm");
@@ -666,7 +668,11 @@ fn day_time(ticks: i64) -> String {
     } else {
         t!("info.sunrise")
     };
-    format!("{part} {hour}{ampm}")
+    if crate::i18n::twelve_hour_clock() {
+        format!("{part} {hour}{ampm}")
+    } else {
+        format!("{part} {whole}:00")
+    }
 }
 
 /// A time in seconds since 1970 as "October 29, 2026, 03:36AM" (UTC).
@@ -690,6 +696,9 @@ fn format_time(secs: i64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + (month <= 2) as i64;
     let (h, m) = (rem / 3600, (rem % 3600) / 60);
+    if let Some(written) = crate::i18n::date_time(year, month, day, h, m) {
+        return written;
+    }
     let (h12, ampm) = match h {
         0 => (12, t!("common.am")),
         1..=11 => (h, t!("common.am")),
@@ -722,7 +731,7 @@ mod tests {
     #[test]
     fn times_read_naturally() {
         assert_eq!(ticks_to_time(20.0 * 90.0, true), "1 minute, 30 seconds");
-        assert_eq!(long_time(3_700), "1 hours, 1 minutes, 40 seconds");
+        assert_eq!(long_time(3_700), "1 hour, 1 minute, 40 seconds");
         assert_eq!(day_time(6000), "Noon 12PM");
         assert_eq!(format_time(1_793_245_010), "October 29, 2026, 03:36AM");
     }

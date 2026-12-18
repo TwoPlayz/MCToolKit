@@ -212,6 +212,15 @@ fn number_box(ui: &mut Ui, rule: &mut Compound, key: &str, label: &str, range: s
     }
 }
 
+/// A [`number_box`] of a fixed size.
+fn angle_box(ui: &mut Ui, rule: &mut Compound, key: &str, label: &str, color: Color32, range: std::ops::RangeInclusive<f64>) {
+    ui.label(egui::RichText::new(label).color(color));
+    let mut v = number(rule, key, 0.0);
+    if ui.add_sized(vec2(56.0, 20.0), egui::DragValue::new(&mut v).range(range).speed(0.25).max_decimals(2)).changed() {
+        set(rule, key, Some(written(v)));
+    }
+}
+
 /// Which items count for a message: every type of the item, or only the ones carrying a tag (the
 /// number an `AddItem` rule puts on what it hands out, as the tutorial's goals do).
 fn collect_match(ui: &mut Ui, item: &mut Compound, row: usize) {
@@ -393,6 +402,14 @@ fn world_page(ui: &mut Ui, root: &mut Compound) {
 
 // ---- Player Defaults
 
+/// The width of the facing card's column.
+const FACING: f32 = 240.0;
+
+/// Where the game puts the empty map it gives a new player (the first slot above the hotbar), and
+/// the map's number. An item given in that slot takes its place.
+const MAP_SLOT: i64 = 9;
+const EMPTY_MAP: i64 = 395;
+
 fn player_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
     let mut on = child(root, "LevelRules").is_some_and(|l| find(l, "UpdatePlayer").is_some());
     if widgets::toggle_bold(ui, &mut on, t!("grf_view.player_defaults")).changed() {
@@ -425,8 +442,10 @@ fn player_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
         });
         card(ui, |ui| {
             if group_switch(ui, player, t!("grf_view.health_and_food"), &[("health", "20"), ("food", "20")]) {
-                meter(ui, player, "health", "gui/sprites/hud/heart/", ["container", "half", "full"]);
-                meter(ui, player, "food", "gui/sprites/hud/", ["food_empty", "food_half", "food_full"]);
+                // The game reads these the other way round from their names (seen in game): `food`
+                // sets the hearts and `health` the drumsticks.
+                meter(ui, player, "food", t!("grf_view.health"), "gui/sprites/hud/heart/", ["container", "half", "full"]);
+                meter(ui, player, "health", t!("grf_view.food"), "gui/sprites/hud/", ["food_empty", "food_half", "food_full"]);
             }
         });
     };
@@ -434,21 +453,22 @@ fn player_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
         card(ui, |ui| {
             if group_switch(ui, player, t!("grf_view.facing"), &[("yRot", "0"), ("xRot", "0")]) {
                 head(ui, player);
-                ui.horizontal_wrapped(|ui| {
-                    number_box(ui, player, "yRot", t!("common.turn"), -360.0..=360.0, 0.0);
-                    number_box(ui, player, "xRot", t!("grf_view.tilt"), -90.0..=90.0, 0.0);
+                // Boxes of one size, so the card does not move as the numbers change.
+                egui::Grid::new("grf-angles").min_col_width(0.0).show(ui, |ui| {
+                    angle_box(ui, player, "yRot", t!("grf_view.turn_angle"), TURN_COLOR, -360.0..=360.0);
+                    angle_box(ui, player, "xRot", t!("grf_view.tilt"), TILT_COLOR, -90.0..=90.0);
                 });
             }
         });
     };
-    if ui.available_width() >= 500.0 {
+    if ui.available_width() >= 530.0 {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(270.0);
                 left(ui, player);
             });
             ui.vertical(|ui| {
-                ui.set_width(200.0);
+                ui.set_width(FACING);
                 right(ui, player);
             });
         });
@@ -460,7 +480,7 @@ fn player_page(ui: &mut Ui, root: &mut Compound, state: &mut State) {
 }
 
 /// Ten hearts or drumsticks: click or drag along them to set the value (0 to 20).
-fn meter(ui: &mut Ui, rule: &mut Compound, key: &str, folder: &str, pictures: [&str; 3]) {
+fn meter(ui: &mut Ui, rule: &mut Compound, key: &str, label: &str, folder: &str, pictures: [&str; 3]) {
     let size = 20.0;
     let (r, resp) = ui.allocate_exact_size(vec2(size * 10.0, size), Sense::click_and_drag());
     if let Some(p) = resp.interact_pointer_pos() {
@@ -485,33 +505,140 @@ fn meter(ui: &mut Ui, rule: &mut Compound, key: &str, folder: &str, pictures: [&
             ui.painter().circle_filled(cell.center(), size * 0.35, color);
         }
     }
-    resp.on_hover_text(format!("{key}: {}", written(v)));
+    resp.on_hover_text(format!("{label}: {}", written(v)));
 }
 
-/// Which way the player faces, as a head to turn: drag it (0 is south, as in the game).
+/// Where the head and its rings are seen from: a little to the side and above.
+const CAMERA: (f32, f32) = (30.0, 20.0);
+/// The picture of the head, and how many points of it one block is (see `icons::render_fixed`).
+const PICTURE: f32 = 230.0;
+const BLOCK: f32 = PICTURE * 0.625 * 1.05;
+/// The rings' radii, in blocks, and their colors (an editor's green for turning, red for tipping).
+const RINGS: [f32; 2] = [0.55, 0.47];
+const TURN_COLOR: Color32 = Color32::from_rgb(0x5C, 0xB8, 0x3C);
+const TILT_COLOR: Color32 = Color32::from_rgb(0xE0, 0x52, 0x4A);
+
+/// A ring being dragged: which one, the way along it that was grabbed, and the angle so far.
+#[derive(Clone, Copy)]
+struct Held {
+    ring: usize,
+    along: Vec2,
+    angle: f32,
+}
+
+/// The point at `angle` degrees of a ring (0 turns, 1 tips), from the head's middle, as the
+/// camera sees it: right, down, and how near.
+fn ring_point(ring: usize, angle: f32, yaw: f32) -> (Vec2, f32) {
+    let (sa, ca) = angle.to_radians().sin_cos();
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let r = RINGS[ring];
+    let (x, y, z) = if ring == 0 { (-sa * r, 0.0, ca * r) } else { (-ca * sy * r, -sa * r, ca * cy * r) };
+    let (sv, cv) = CAMERA.0.to_radians().sin_cos();
+    let (su, cu) = CAMERA.1.to_radians().sin_cos();
+    let (x, z) = (x * cv + z * sv, -x * sv + z * cv);
+    let (y, z) = (y * cu - z * su, y * su + z * cu);
+    (vec2(x, -y) * BLOCK, z)
+}
+
+/// The ring under `at` (measured from the head's middle), with the angle there.
+fn ring_at(at: Vec2, yaw: f32) -> Option<(usize, f32)> {
+    let mut best: Option<(f32, f32, usize, f32)> = None;
+    for ring in 0..2 {
+        for step in 0..180 {
+            let angle = step as f32 * 2.0;
+            let (p, near) = ring_point(ring, angle, yaw);
+            let far = (p - at).length();
+            // Where two are as close, the one in front.
+            if far <= 8.0 && best.is_none_or(|(d, z, ..)| far < d - 2.0 || (far < d + 2.0 && near > z)) {
+                best = Some((far, near, ring, angle));
+            }
+        }
+    }
+    best.map(|(_, _, ring, angle)| (ring, angle))
+}
+
+/// One half of the rings: what is behind the head is drawn before it, faint.
+fn paint_rings(painter: &egui::Painter, middle: egui::Pos2, yaw: f32, pitch: f32, front: bool, lit: Option<usize>) {
+    for (ring, color) in [TURN_COLOR, TILT_COLOR].into_iter().enumerate() {
+        let width = if lit == Some(ring) { 4.0 } else { 2.0 };
+        let color = if front { color } else { color.gamma_multiply(0.35) };
+        for step in 0..72 {
+            let (a, near_a) = ring_point(ring, step as f32 * 5.0, yaw);
+            let (b, near_b) = ring_point(ring, (step + 1) as f32 * 5.0, yaw);
+            if (near_a + near_b >= 0.0) == front {
+                painter.line_segment([middle + a, middle + b], egui::Stroke::new(width, color));
+            }
+        }
+        // The knob: where the player looks.
+        let (at, near) = ring_point(ring, if ring == 0 { yaw } else { pitch }, yaw);
+        if (near >= 0.0) == front {
+            painter.circle_filled(middle + at, width + 2.5, color);
+        }
+    }
+}
+
+/// Which way the player faces, as a head to turn (0 is south, as in the game): drag a ring to
+/// turn or tilt alone, or the head for both.
 fn head(ui: &mut Ui, rule: &mut Compound) {
-    let (r, resp) = ui.allocate_exact_size(vec2(150.0, 130.0), Sense::click_and_drag());
+    let (r, resp) = ui.allocate_exact_size(vec2(FACING - 24.0, 180.0), Sense::click_and_drag());
+    let middle = r.center() - vec2(0.0, 8.0);
     let (mut yaw, mut pitch) = (number(rule, "yRot", 0.0), number(rule, "xRot", 0.0));
+    let wrap = |v: f64| (v + 180.0).rem_euclid(360.0) - 180.0;
+    let id = ui.id().with("grf-ring");
+    let mut held: Option<Held> = ui.data(|d| d.get_temp(id));
+    if resp.drag_started() {
+        let pressed = ui.input(|i| i.pointer.press_origin());
+        held = pressed.and_then(|p| ring_at(p - middle, yaw as f32)).map(|(ring, angle)| {
+            let along = ring_point(ring, angle + 1.0, yaw as f32).0 - ring_point(ring, angle - 1.0, yaw as f32).0;
+            Held { ring, along: along.normalized(), angle: if ring == 0 { yaw as f32 } else { pitch as f32 } }
+        });
+    }
     if resp.dragged() {
         let d = resp.drag_delta();
         if d != Vec2::ZERO {
-            yaw -= f64::from(d.x) * 1.5;
-            yaw = (yaw + 180.0).rem_euclid(360.0) - 180.0;
-            pitch = (pitch + f64::from(d.y)).clamp(-90.0, 90.0);
-            set(rule, "yRot", Some(written(yaw.round())));
-            set(rule, "xRot", Some(written(pitch.round())));
+            match &mut held {
+                Some(h) => {
+                    h.angle += (d.dot(h.along) / (RINGS[h.ring] * BLOCK)).to_degrees();
+                    if h.ring == 0 {
+                        yaw = wrap(f64::from(h.angle));
+                        set(rule, "yRot", Some(written(yaw.round())));
+                    } else {
+                        h.angle = h.angle.clamp(-90.0, 90.0);
+                        pitch = f64::from(h.angle);
+                        set(rule, "xRot", Some(written(pitch.round())));
+                    }
+                }
+                None => {
+                    yaw = wrap(yaw - f64::from(d.x) * 1.5);
+                    pitch = (pitch + f64::from(d.y)).clamp(-90.0, 90.0);
+                    set(rule, "yRot", Some(written(yaw.round())));
+                    set(rule, "xRot", Some(written(pitch.round())));
+                }
+            }
         }
     }
+    if resp.drag_stopped() {
+        held = None;
+    }
+    ui.data_mut(|d| match held {
+        Some(h) => d.insert_temp(id, h),
+        None => d.remove::<Held>(id),
+    });
+    let lit = held.map(|h| h.ring).or_else(|| resp.hover_pos().and_then(|p| ring_at(p - middle, yaw as f32)).map(|(ring, _)| ring));
     ui.painter().rect_filled(r, theme::radius(4), theme::deep());
-    paint_head(ui, r, yaw as f32, pitch as f32);
+    let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    paint_rings(&painter, middle, yaw as f32, pitch as f32, false, lit);
+    paint_head(ui, r, middle, yaw as f32, pitch as f32);
+    paint_rings(&painter, middle, yaw as f32, pitch as f32, true, lit);
     let side = [t!("grf_view.south"), t!("grf_view.south_west"), t!("grf_view.west"), t!("grf_view.north_west"), t!("grf_view.north"), t!("grf_view.north_east"), t!("grf_view.east"), t!("grf_view.south_east")];
     let facing = side[((yaw.rem_euclid(360.0) / 45.0).round() as usize) % 8];
     ui.painter().text(r.center_bottom() - vec2(0.0, 4.0), Align2::CENTER_BOTTOM, t!("grf_view.facing_2", facing = facing), theme::regular(12.0), theme::text_muted());
-    resp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text(t!("grf_view.drag_to_turn_and_tilt_the_head"));
+    let cursor = if held.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab };
+    resp.on_hover_cursor(cursor).on_hover_text(t!("grf_view.drag_to_turn_and_tilt_the_head"));
 }
 
 /// The game's own player head item, turned `yaw` and tipped `pitch` degrees.
-fn paint_head(ui: &Ui, r: Rect, yaw: f32, pitch: f32) {
+fn paint_head(ui: &Ui, r: Rect, middle: egui::Pos2, yaw: f32, pitch: f32) {
     let id = egui::Id::new("grf-head");
     let key = (yaw.round() as i32, pitch.round() as i32);
     let kept: Option<((i32, i32), egui::TextureHandle)> = ui.data(|d| d.get_temp(id));
@@ -529,13 +656,13 @@ fn paint_head(ui: &Ui, r: Rect, yaw: f32, pitch: f32) {
                     *p = [x + 0.5, y + 0.5, z + 0.5];
                 }
             }
-            let Some(picture) = icons::render_fixed(&quads, 230) else { return };
+            let Some(picture) = icons::render_fixed_from(&quads, PICTURE as usize, CAMERA) else { return };
             let t = ui.ctx().load_texture("grf-head", picture, egui::TextureOptions::LINEAR);
             ui.data_mut(|d| d.insert_temp(id, (key, t.clone())));
             t
         }
     };
-    let area = Rect::from_center_size(r.center() - vec2(0.0, 6.0), Vec2::splat(230.0));
+    let area = Rect::from_center_size(middle, Vec2::splat(PICTURE));
     ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).image(texture.id(), area, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }
 
@@ -565,7 +692,29 @@ fn stacks(player: &Compound) -> Tag {
         }
         let _ = out.push(Tag::Compound(c));
     }
+    // The game's own map, shown so that it is known about; it is not a rule.
+    if !out.iter().filter_map(Tag::as_compound).any(|c| c.get("Slot").and_then(Tag::as_i64) == Some(MAP_SLOT)) {
+        let mut c = Compound::default();
+        c.insert("id".into(), Tag::Short(EMPTY_MAP as i16));
+        c.insert("Damage".into(), Tag::Short(0));
+        c.insert("Count".into(), Tag::Byte(1));
+        c.insert("Slot".into(), Tag::Byte(MAP_SLOT as i8));
+        c.insert("GrfDefault".into(), Tag::Byte(1));
+        let _ = out.push(Tag::Compound(c));
+    }
     Tag::List(out)
+}
+
+/// Whether a stack is still the game's own map, as [`stacks`] added it (moved or not).
+fn is_default_map(stack: &Compound) -> bool {
+    let is = |k: &str, v: i64| stack.get(k).and_then(Tag::as_i64) == Some(v);
+    stack.contains_key("GrfDefault") && is("id", EMPTY_MAP) && is("Count", 1) && is("Damage", 0) && !stack.contains_key("tag")
+}
+
+/// The slot the screen shows the game's own map in, if it does.
+fn default_map_slot(stacks: &Tag) -> Option<i64> {
+    let Tag::List(stacks) = stacks else { return None };
+    stacks.iter().filter_map(Tag::as_compound).find(|c| is_default_map(c)).and_then(|c| c.get("Slot").and_then(Tag::as_i64))
 }
 
 /// Writes the screen's stacks back as `AddItem` rules.
@@ -574,7 +723,7 @@ fn put_stacks(player: &mut Compound, stacks: &Tag) {
     let slotted = |r: &Tag| r.as_compound().is_some_and(|r| name_of(r) == "AddItem" && get(r, "slot").is_some());
     let mut rules: Vec<Tag> = old.iter().filter(|r| !slotted(r)).cloned().collect();
     let Tag::List(stacks) = stacks else { return };
-    for stack in stacks.iter().filter_map(Tag::as_compound) {
+    for stack in stacks.iter().filter_map(Tag::as_compound).filter(|s| !is_default_map(s)) {
         let id = match stack.get("id") {
             Some(Tag::String(s)) => mctk_mapping::legacy::legacy().numeric_item(s).map(|(n, _)| i64::from(n)),
             other => other.and_then(Tag::as_i64),
@@ -644,11 +793,17 @@ fn inventory(ui: &mut Ui, player: &mut Compound, state: &mut State) {
         if *after != now {
             put_stacks(player, after);
             *from = stacks(player);
+            // The map was moved, removed or has made way for an item: the screen starts again.
+            if default_map_slot(after) != default_map_slot(from) {
+                state.inventory = None;
+                ui.ctx().request_repaint();
+            }
         }
     }
     if !state.note.is_empty() {
         muted(ui, state.note.clone());
     }
+    muted(ui, t!("grf_view.the_game_gives_an_empty_map"));
     let loose = children(player).map_or(0, |l| l.iter().filter_map(Tag::as_compound).filter(|r| name_of(r) == "AddItem" && get(r, "slot").is_none()).count());
     if loose > 0 {
         muted(ui, t!("grf_view.more_given_without_a_slot_see_advanced", loose = loose));
@@ -749,7 +904,7 @@ const VALUES: [&str; 38] = [
 
 /// A code's name in words.
 fn code_name(code: &str) -> String {
-    let ps3 = [("A", t!("grf_view.cross")), ("B", t!("common.circle")), ("X", t!("grf_view.square")), ("Y", t!("grf_view.triangle")), ("LB", "L1"), ("RB", "R1"), ("LT", "L2"), ("RT", "R2"), ("LS", "L3"), ("RS", "R3"), ("BACK", t!("common.select")), ("START", t!("grf_view.start"))];
+    let ps3 = [("A", t!("grf_view.cross")), ("B", t!("grf_view.circle_button")), ("X", t!("grf_view.square")), ("Y", t!("grf_view.triangle")), ("LB", "L1"), ("RB", "R1"), ("LT", "L2"), ("RT", "R2"), ("LS", "L3"), ("RS", "R3"), ("BACK", "SELECT"), ("START", t!("grf_view.start"))];
     if let Some(button) = code.strip_prefix("CONTROLLER_VK_") {
         return ps3.iter().find(|p| p.0 == button).map_or(button, |p| p.1).to_string();
     }
@@ -1502,10 +1657,11 @@ fn about(key: &str) -> (&str, &'static str) {
         "spawnX" => (t!("grf_view.spawn_x"), t!("grf_view.east_west_position_in_blocks")),
         "spawnY" => (t!("grf_view.spawn_y"), t!("grf_view.height_in_blocks")),
         "spawnZ" => (t!("grf_view.spawn_z"), t!("grf_view.north_south_position_in_blocks")),
-        "yRot" => (t!("common.turn"), t!("grf_view.which_way_the_player_faces_0_south_90")),
+        "yRot" => (t!("grf_view.turn_angle"), t!("grf_view.which_way_the_player_faces_0_south_90")),
         "xRot" => (t!("grf_view.tilt"), t!("grf_view.looking_up_negative_or_down_positive")),
-        "health" => (t!("grf_view.health"), t!("grf_view.half_hearts_20_is_full")),
-        "food" => (t!("grf_view.food"), t!("grf_view.half_drumsticks_20_is_full")),
+        // (Swapped in the game: see `player_page`.)
+        "health" => (t!("grf_view.food"), t!("grf_view.half_drumsticks_20_is_full")),
+        "food" => (t!("grf_view.health"), t!("grf_view.half_hearts_20_is_full")),
         "seed" => (t!("grf_view.seed"), t!("grf_view.the_number_the_world_was_generated_from_2")),
         "flatworld" => (t!("grf_view.flat_world"), t!("grf_view.true_or_false")),
         "itemId" => (t!("common.item"), t!("grf_view.the_item")),
@@ -1742,5 +1898,49 @@ fn files(ui: &mut Ui, root: &mut Compound, state: &mut State) {
     }
     if !state.note.is_empty() {
         muted(ui, state.note.clone());
+    }
+}
+
+#[cfg(test)]
+mod default_map_tests {
+    use super::*;
+
+    #[test]
+    fn the_games_map_is_shown_but_not_written() {
+        let mut player = Compound::default();
+        let shown = stacks(&player);
+        assert_eq!(default_map_slot(&shown), Some(MAP_SLOT));
+        put_stacks(&mut player, &shown);
+        assert_eq!(children(&player).map_or(0, |l| l.iter().count()), 0);
+    }
+
+    #[test]
+    fn an_item_in_its_slot_replaces_it() {
+        let mut player = Compound::default();
+        let Tag::List(shown) = stacks(&player) else { panic!() };
+        // Picked in place: the mark stays on the stack, and the item is still written.
+        let mut stack = shown.iter().next().and_then(Tag::as_compound).cloned().unwrap();
+        stack.insert("id".into(), Tag::Short(264));
+        let mut list = List::new(TagType::Compound);
+        list.push(Tag::Compound(stack)).unwrap();
+        put_stacks(&mut player, &Tag::List(list));
+        let after = stacks(&player);
+        assert_eq!(default_map_slot(&after), None);
+        let Tag::List(after) = after else { panic!() };
+        assert_eq!(after.iter().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    #[test]
+    fn each_ring_is_found_at_its_knob() {
+        for (yaw, pitch) in [(0.0, 0.0), (90.0, -45.0), (-135.0, 60.0)] {
+            assert_eq!(ring_at(ring_point(0, yaw + 90.0, yaw).0, yaw).map(|(ring, _)| ring), Some(0));
+            assert_eq!(ring_at(ring_point(1, pitch - 90.0, yaw).0, yaw).map(|(ring, _)| ring), Some(1));
+        }
+        assert_eq!(ring_at(vec2(0.0, 0.0) + vec2(200.0, 200.0), 0.0), None);
     }
 }

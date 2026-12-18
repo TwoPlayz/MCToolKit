@@ -1,6 +1,6 @@
 //! Colors, fonts and base style: the dark theme, and a light one (see [`set_light`]).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{
@@ -257,9 +257,55 @@ pub fn radius(r: u8) -> CornerRadius {
     CornerRadius::same(r)
 }
 
-/// Lato (SIL Open Font License, see `assets/fonts/OFL.txt`), with egui's fonts as
-/// fallback for symbols.
 pub fn install(ctx: &egui::Context) {
+    set_fonts(ctx);
+    set_light(ctx, false);
+}
+
+/// The system's fonts for Japanese, Korean and Chinese, which Lato lacks: the language that
+/// reads it, the file, and the face within it.
+#[cfg(windows)]
+const CJK: [(&str, &str, u32); 4] = [
+    ("ja_JP", r"C:\Windows\Fonts\YuGothM.ttc", 0),
+    ("ko_KR", r"C:\Windows\Fonts\malgun.ttf", 0),
+    ("zh_CN", r"C:\Windows\Fonts\msyh.ttc", 0),
+    ("zh_TW", r"C:\Windows\Fonts\msjh.ttc", 0),
+];
+#[cfg(not(windows))]
+const CJK: [(&str, &str, u32); 4] = [
+    ("ja_JP", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+    ("ko_KR", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1),
+    ("zh_CN", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+    ("zh_TW", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 3),
+];
+
+/// A font file mapped into memory, so only the parts that get drawn are read; `None` when the
+/// system has no such file.
+fn system_font(index: usize) -> Option<&'static [u8]> {
+    static MAPPED: [OnceLock<Option<memmap2::Mmap>>; CJK.len()] = [const { OnceLock::new() }; CJK.len()];
+    MAPPED[index]
+        .get_or_init(|| {
+            let file = std::fs::File::open(CJK[index].1).ok()?;
+            // SAFETY: a system font is not rewritten while programs use it.
+            unsafe { memmap2::Mmap::map(&file) }.ok()
+        })
+        .as_deref()
+}
+
+/// Loads the fonts again when the app's language has changed: a character shared by Japanese and
+/// Chinese is drawn as the chosen language writes it.
+pub fn follow_language(ctx: &egui::Context) {
+    let loaded: Option<&'static str> = ctx.data(|d| d.get_temp(egui::Id::new("font-language")));
+    if loaded != Some(crate::i18n::code()) {
+        set_fonts(ctx);
+    }
+}
+
+/// Lato (SIL Open Font License, see `assets/fonts/OFL.txt`), with egui's fonts as
+/// fallback for symbols and the system's for CJK text.
+fn set_fonts(ctx: &egui::Context) {
+    let language = crate::i18n::code();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("font-language"), language));
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "lato".into(),
@@ -293,8 +339,23 @@ pub fn install(ctx: &egui::Context) {
     fonts
         .families
         .insert(FontFamily::Name("italic".into()), italic);
+    let mut order: Vec<usize> = (0..CJK.len()).collect();
+    order.sort_by_key(|&i| CJK[i].0 != language);
+    for i in order {
+        let Some(bytes) = system_font(i) else { continue };
+        let name = CJK[i].0.to_string();
+        let mut data = FontData::from_static(bytes);
+        data.index = CJK[i].2;
+        // Yu Gothic sits high in its line: down to where Lato's letters stand.
+        if cfg!(windows) && CJK[i].0 == "ja_JP" {
+            data.tweak.y_offset_factor = 0.3;
+        }
+        fonts.font_data.insert(name.clone(), Arc::new(data));
+        for family in fonts.families.values_mut() {
+            family.push(name.clone());
+        }
+    }
     ctx.set_fonts(fonts);
-    set_light(ctx, false);
 }
 
 /// Picks the theme: light or dark. The app's own drawing reads the colors above; egui's

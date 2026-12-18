@@ -7,6 +7,11 @@
 
 #[macro_use]
 mod i18n;
+mod renderer;
+mod presence;
+mod rich_text;
+mod text_edit;
+mod console_open;
 mod array_view;
 mod atlas;
 mod cleanup;
@@ -16,6 +21,7 @@ mod hex_editor;
 mod info;
 mod chunk_preview;
 mod cloud;
+mod cursor;
 mod converter;
 mod db_browser;
 mod ctx_menu;
@@ -47,6 +53,7 @@ mod keys;
 mod map_view;
 mod mapping_update;
 mod mcp;
+mod motion;
 mod nbt_view;
 mod pruner;
 mod ps3_save;
@@ -58,6 +65,7 @@ mod street_view;
 mod theme;
 mod toasts;
 mod update;
+mod update_ui;
 mod widgets;
 mod workspace;
 mod world;
@@ -107,20 +115,60 @@ struct App {
     toasts: toasts::Toasts,
     last_statuses: [String; 4],
     zoom: f32,
-    update_check: Option<jobs::Job<Option<update::Update>>>,
+    updates: update_ui::Updates,
     /// The screen shown while the app starts (see `splash`).
     splash: Option<splash::Splash>,
     /// Asking whether to save before closing; and the answer was to close (no asking again).
     confirm_quit: bool,
     quitting: bool,
+    /// Opening: the window's size as last seen and how many frames it has kept it (the window may
+    /// be resized as it comes up, say to open maximized), and the frames so far. Until it has
+    /// held still only the plain background is drawn, so that resize is not seen as a flash.
+    opening: Option<(Vec2, u32, u32)>,
     /// The AI server's way into this window (see `mcp::live`).
     ai: mcp::live::Live,
+    /// What Discord shows (see `presence`).
+    presence: presence::Presence,
+    presence_key: Option<(bool, Option<u8>, Option<(usize, bool, u8)>)>,
+    presence_lang: String,
     /// Developer builds: a picture of the window asked for (`MCTK_DEV_SHOT`).
     #[cfg(debug_assertions)]
     shot: Option<dev_shot::Shot>,
 }
 
 impl App {
+    /// What Discord is told: the kind of work and the edition, nothing about a world itself.
+    fn update_presence(&mut self) {
+        // (Every frame: only a change of what is shown builds any text.)
+        let key = (self.settings.discord_presence, self.page.map(|p| p as u8), self.editor.workspaces.get(self.editor.current).map(|ws| (self.editor.current, ws.show_explorer, ws.edition as u8)));
+        if self.presence_key.as_ref() == Some(&key) && self.presence_lang == self.settings.language {
+            return;
+        }
+        self.presence_key = Some(key);
+        self.presence_lang.clone_from(&self.settings.language);
+        let activity = self.settings.discord_presence.then(|| {
+            let (details, state) = match self.page {
+                Some(Page::Converter) => (t!("presence.converting"), String::new()),
+                Some(Page::Settings) => (t!("presence.settings"), String::new()),
+                _ => match self.editor.workspaces.get(self.editor.current) {
+                    Some(ws) => {
+                        let edition = match ws.edition {
+                            world_picker::UiEdition::Java => "Java Edition",
+                            world_picker::UiEdition::Bedrock => "Bedrock Edition",
+                            world_picker::UiEdition::Xbox360 => "Xbox 360",
+                            world_picker::UiEdition::Ps3 => "PlayStation 3",
+                            world_picker::UiEdition::WiiU => "Wii U",
+                        };
+                        (if ws.show_explorer { t!("presence.exploring") } else { t!("presence.editing") }, edition.to_string())
+                    }
+                    None => (t!("presence.browsing"), String::new()),
+                },
+            };
+            presence::Activity { details: details.to_string(), state }
+        });
+        self.presence.show(activity);
+    }
+
     fn new(cc: &eframe::CreationContext) -> Self {
         theme::install(&cc.egui_ctx);
         icons::install_textures(&cc.egui_ctx);
@@ -157,11 +205,13 @@ impl App {
             2 => Some(Page::Converter),
             _ => None,
         };
-        let update_check = (settings.check_updates && developing)
-            .then(|| jobs::Job::spawn(t!("common.update_check"), &cc.egui_ctx, update::check));
+        let mut updates = update_ui::Updates::default();
+        if settings.check_updates && developing {
+            updates.check(&cc.egui_ctx);
+        }
         let mut app = App {
             page,
-            update_check,
+            updates,
             splash,
             converter: converter::ConverterPage::new(&settings),
             settings,
@@ -172,9 +222,13 @@ impl App {
             last_statuses: Default::default(),
             toasts: Default::default(),
             zoom: 0.0,
+            opening: Some((Vec2::ZERO, 0, 0)),
             confirm_quit: false,
             quitting: false,
             ai: mcp::live::Live::new(settings::app_dir()),
+            presence: presence::Presence::start(),
+            presence_key: None,
+            presence_lang: String::new(),
             #[cfg(debug_assertions)]
             shot: dev_shot::Shot::from_env(),
         };
@@ -390,6 +444,20 @@ impl App {
                 }
             }
         }
+        // While there is a newer release, a banner left of the window's buttons opens the dialog.
+        if let Some(u) = self.updates.available() {
+            let text = t!("update.banner", version = u.version);
+            let galley = ui.painter().layout_no_wrap(text, theme::regular(13.0), Color32::WHITE);
+            let size = vec2(galley.size().x + 24.0, 24.0);
+            let r = Rect::from_min_size(pos2(x - 8.0 - size.x, rect.center().y - size.y / 2.0), size);
+            let resp = ui.interact(r, egui::Id::new("update-banner"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let fill = if resp.hovered() { theme::accent_hover() } else { theme::accent() };
+            ui.painter().rect_filled(r, theme::radius(12), fill);
+            ui.painter().galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
+            if resp.clicked() {
+                self.updates.ask();
+            }
+        }
         if drag.double_clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
         } else if drag.drag_started_by(egui::PointerButton::Primary) {
@@ -451,16 +519,20 @@ impl App {
             let r = Rect::from_min_size(pos2(rect.left(), top), vec2(SIDEBAR, 64.0));
             let resp = ui.interact(r, egui::Id::new(("side", label)), Sense::click());
             let selected = current == Some(page);
+            let hover = motion::hover(ui.ctx(), &resp);
+            let lit = motion::glide(ui.ctx(), resp.id.with("selected"), if selected { 1.0 } else { 0.0 });
             let p = ui.painter();
-            if selected {
-                p.rect_filled(r, 0.0, theme::deep());
+            if !selected {
+                p.rect_filled(r, 0.0, theme::card().gamma_multiply(hover));
+            }
+            if lit > 0.0 {
+                p.rect_filled(r, 0.0, theme::deep().gamma_multiply(lit));
+                // (The mark at the edge grows out from the middle.)
                 p.rect_filled(
-                    Rect::from_min_size(r.min, vec2(2.5, r.height())),
+                    Rect::from_center_size(pos2(r.left() + 1.25, r.center().y), vec2(2.5, r.height() * lit)),
                     0.0,
                     accent,
                 );
-            } else if resp.hovered() {
-                p.rect_filled(r, 0.0, theme::card());
             }
             let ic = if selected { accent } else { theme::text_muted() };
             icons::paint(
@@ -474,11 +546,14 @@ impl App {
             } else {
                 theme::text_muted()
             };
-            let font = if selected {
+            let mut font = if selected {
                 theme::bold(10.5)
             } else {
                 theme::regular(10.5)
             };
+            // (A longer name, in some languages, is drawn smaller to stay in the bar.)
+            let wide = p.layout_no_wrap(label.to_string(), font.clone(), tc).size().x;
+            font.size *= ((SIDEBAR - 4.0) / wide).min(1.0);
             p.text(
                 r.center() + vec2(0.0, 18.0),
                 Align2::CENTER_CENTER,
@@ -580,32 +655,21 @@ impl App {
             let resp = ui
                 .interact(r, egui::Id::new(("home", label)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
+            let hover = motion::hover(ui.ctx(), &resp);
+            let face = motion::pressed(ui.ctx(), &resp, r);
             let p = ui.painter();
-            p.rect_filled(
-                r,
-                theme::radius(6),
-                if resp.hovered() {
-                    theme::button_hover()
-                } else {
-                    theme::card()
-                },
-            );
+            p.rect_filled(face, theme::radius(6), motion::mix(theme::card(), theme::button_hover(), hover));
             p.rect_stroke(
-                r,
+                face,
                 theme::radius(6),
-                Stroke::new(
-                    1.0_f32,
-                    if resp.hovered() {
-                        theme::chip()
-                    } else {
-                        theme::border()
-                    },
-                ),
+                Stroke::new(1.0_f32, motion::mix(theme::border(), theme::chip(), hover)),
                 egui::StrokeKind::Inside,
             );
+            // (The picture lifts a little under the pointer; not with Reduce Motion.)
+            let lift = if motion::reduced() { 0.0 } else { 3.0 * hover };
             icons::paint(
                 p,
-                Rect::from_center_size(r.center() - vec2(0.0, 18.0), Vec2::splat(80.0)),
+                Rect::from_center_size(r.center() - vec2(0.0, 18.0 + lift), Vec2::splat(80.0)),
                 icon,
                 accent,
             );
@@ -670,6 +734,7 @@ impl App {
                 self.confirm_quit = false;
                 match failed {
                     Some(e) => {
+                        self.updates.restart = false;
                         self.log.push(e.clone());
                         self.toasts.push(ctx, e);
                     }
@@ -681,7 +746,10 @@ impl App {
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
-            Some(_) => self.confirm_quit = false,
+            Some(_) => {
+                self.confirm_quit = false;
+                self.updates.restart = false;
+            }
             None => {}
         }
     }
@@ -718,6 +786,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        theme::follow_language(ctx);
         #[cfg(debug_assertions)]
         let _timer = gpu_world::UpdateTimer::start();
         #[cfg(debug_assertions)]
@@ -761,6 +830,8 @@ impl eframe::App for App {
         };
         theme::set_accent(accent);
         ctx.style_mut(|s| s.visuals.selection.bg_fill = theme::accent());
+        motion::apply(ctx, self.settings.reduce_motion);
+        self.update_presence();
         toasts::set_only_warnings(self.settings.hide_messages);
         // The theme the settings ask for (System: as Windows is set, followed while running).
         let light = match self.settings.theme {
@@ -793,15 +864,42 @@ impl eframe::App for App {
         if minimized {
             return;
         }
+        // Opening: nothing but the background until the window has stopped changing size (it
+        // may be placed, or maximized, after its first frame), or at most a moment.
+        if let Some((seen, still, frames)) = self.opening {
+            let size = ctx.input(|i| i.screen_rect().size());
+            let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            // Opened where it was maximized: now it is up, it becomes so (nothing seen to change).
+            let want_max = self.settings.remember_position && self.settings.window_maximized && std::env::var_os("MCTK_DEV_SIZE").is_none();
+            if want_max && !maximized && frames == 2 {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+            let still = if size == seen { still + 1 } else { 0 };
+            if (still >= 3 && (maximized || !want_max || frames < 2)) || frames >= 45 {
+                self.opening = None;
+            } else {
+                self.opening = Some((size, still, frames + 1));
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg())).show(ctx, |_| {});
+                ctx.request_repaint();
+                return;
+            }
+        }
         if self.settings.remember_position {
+            // Closed maximized, it opens maximized (over the size it goes back to).
+            let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            if self.settings.window_maximized != maximized {
+                self.settings.window_maximized = maximized;
+            }
             if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
                 let w = [r.left(), r.top(), r.width(), r.height()];
                 let sane = r.left() > -10_000.0 && r.top() > -10_000.0 && r.width() >= 200.0 && r.height() >= 150.0;
-                if sane
-                    && self.settings.window != Some(w)
-                    && !ctx.input(|i| i.viewport().maximized.unwrap_or(false))
-                {
+                let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                if sane && self.settings.window != Some(w) && !max {
                     self.settings.window = Some(w);
+                }
+                // (Where it was maximized: the next start opens there before being maximized.)
+                if sane && max && self.settings.window_full != Some(w) {
+                    self.settings.window_full = Some(w);
                 }
             }
             if ctx.input(|i| i.viewport().close_requested()) {
@@ -812,19 +910,14 @@ impl eframe::App for App {
         if let Some(sp) = self.splash.as_mut() {
             match sp.step(ctx) {
                 splash::Outcome::Waiting => {}
-                splash::Outcome::Relaunch => {
-                    update::relaunch();
-                    std::process::exit(0);
-                }
-                splash::Outcome::Ready(found, notes) => {
+                splash::Outcome::Ready(found, checking, notes) => {
                     use_mappings(&self.settings);
                     self.log.extend(notes);
-                    // One that could not be installed here (not Windows, a folder that cannot be
-                    // written to): said, with where to get it.
                     if let Some(u) = found {
-                        let text = t!("main.mctoolkit_is_available_but_could_not_be", version = u.version, url = u.url);
-                        self.log.push(text.clone());
-                        self.toasts.push(ctx, text);
+                        self.updates.found(u);
+                    }
+                    if let Some(check) = checking {
+                        self.updates.wait_for(check);
                     }
                     self.splash = None;
                     // The rest of the game files, fetched ahead of use in the background.
@@ -832,15 +925,8 @@ impl eframe::App for App {
                 }
             }
         }
-        if let Some(r) = self.update_check.as_ref().and_then(jobs::Job::take) {
-            self.update_check = None;
-            match r {
-                Ok(Some(u)) => {
-                    self.log.push(t!("main.mctoolkit_is_available", version = u.version, url = u.url));
-                }
-                Ok(None) => self.log.push(t!("common.mctoolkit_is_up_to_date").into()),
-                Err(e) => self.log.push(t!("common.update_check_failed", e = e)),
-            }
+        if let Some(line) = self.updates.poll() {
+            self.log.push(line);
         }
         // A finished conversion, prune or save blinks the taskbar button when the window is
         // in the background; Windows stops it once the window is focused again.
@@ -852,8 +938,14 @@ impl eframe::App for App {
         Self::resize_edges(ctx);
         self.quit_dialog(ctx);
         // (Cancelled or failed: the app stays open.)
-        if self.editor.quit_answer.take() == Some(true) {
-            self.quit_after_saving(ctx);
+        match self.editor.quit_answer.take() {
+            Some(true) => self.quit_after_saving(ctx),
+            Some(false) => self.updates.restart = false,
+            None => {}
+        }
+        // The new build is downloaded: close as usual (so unsaved worlds are asked about first).
+        if self.splash.is_none() && !self.confirm_quit && self.updates.show(ctx, self.converter.converting()) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         {
             lap!("log+toasts");
@@ -876,9 +968,12 @@ impl eframe::App for App {
                     sp.draw(ui, body);
                     return;
                 }
+                // Each page fades and rises into place as it is come to (from the splash screen too).
+                let arriving = motion::enter(ui.ctx(), egui::Id::new("page-enter"), self.page.map(|p| p as u8));
                 let Some(page) = self.page else {
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body.translate(motion::rise(arriving))));
                     self.home(&mut child);
+                    motion::veil(ui.painter(), body, arriving);
                     return;
                 };
                 let mut side = ui.new_child(egui::UiBuilder::new().max_rect(body));
@@ -920,7 +1015,7 @@ impl eframe::App for App {
                     body = rest;
                 }
                 // (Each child needs its own id, or their scroll areas share one state.)
-                let mut child = ui.new_child(egui::UiBuilder::new().id_salt("page").max_rect(body));
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt("page").max_rect(body.translate(motion::rise(arriving))));
                 child.set_clip_rect(body);
                 match page {
                     Page::Editor => {
@@ -939,9 +1034,10 @@ impl eframe::App for App {
                         }
                     }
                     Page::Settings => {
-                        settings::page(&mut child, &mut self.settings);
+                        settings::page(&mut child, &mut self.settings, &mut self.updates);
                     }
                 }
+                motion::veil(ui.painter(), body, arriving);
             });
         if let Some((picker, purpose)) = &mut self.picker {
             match picker.show(ctx, &mut self.settings) {
@@ -980,6 +1076,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.settings.save();
+        if self.updates.restart {
+            update::relaunch();
+        }
     }
 }
 
@@ -1114,9 +1213,19 @@ fn window() -> eframe::Result<()> {
         .with_min_inner_size([MIN_WIDTH, MIN_HEIGHT]);
     // (A place saved while minimized, far off screen, is not used.)
     if let (true, Some([x, y, w, h])) = (settings.remember_position, settings.window.filter(|w| w[0] > -10_000.0 && w[1] > -10_000.0)) {
-        viewport = viewport
-            .with_position([x, y])
-            .with_inner_size([w.max(MIN_WIDTH), h.max(MIN_HEIGHT)]);
+        viewport = viewport.with_position([x, y]).with_inner_size([w.max(MIN_WIDTH), h.max(MIN_HEIGHT)]);
+    }
+    // Opening maximized: Windows shows a window the moment it is made maximized, even one made
+    // hidden, so it flashed at the wrong size first. The window is made hidden where its maximized
+    // self was (no flash), and maximized once it is up (see `App::opening`), when nothing changes.
+    let dev_size = std::env::var_os("MCTK_DEV_SIZE").is_some();
+    if dev_size {
+        // (A picture run opens the size it asks for, below.)
+    } else if let (true, true, Some([x, y, w, h])) = (settings.remember_position, settings.window_maximized, settings.window_full.filter(|r| r[0] > -10_000.0 && r[1] > -10_000.0 && r[2] >= 200.0 && r[3] >= 150.0)) {
+        viewport = viewport.with_position([x, y]).with_inner_size([w, h]);
+    } else if settings.remember_position && settings.window_maximized {
+        // (The first time, with no such place saved yet.)
+        viewport = viewport.with_maximized(true);
     }
     // For development: MCTK_DEV_SIZE=w,h opens the window that size (for screenshots).
     if let Some((w, h)) = std::env::var("MCTK_DEV_SIZE").ok().and_then(|s| s.split_once(',').and_then(|(w, h)| Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?)))) {
@@ -1128,33 +1237,40 @@ fn window() -> eframe::Result<()> {
     if let Some((x, y)) = std::env::var("MCTK_DEV_POS").ok().and_then(|s| s.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)))) {
         viewport = viewport.with_position([x, y]).with_active(false);
     }
-    // Drawn with wgpu (Vulkan or Direct3D 12) so the world viewer's 3D runs on the GPU, with a
-    // depth buffer for it; OpenGL if wgpu cannot start (MCTK_RENDERER=gl forces it).
-    let gl_only = std::env::var("MCTK_RENDERER").is_ok_and(|r| r == "gl");
-    if !gl_only {
-        let options = eframe::NativeOptions {
-            viewport: viewport.clone(),
-            renderer: eframe::Renderer::Wgpu,
-            depth_buffer: 24,
-            wgpu_options: gpu_world::wgpu_options(),
-            ..Default::default()
-        };
-        match eframe::run_native("mctoolkit", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
-            Ok(()) => return Ok(()),
-            Err(e) => eprintln!("wgpu could not start ({e}); drawing with OpenGL"),
+    // Drawn with wgpu so the world viewer's 3D runs on the GPU, with a depth buffer for it. The API is chosen
+    // by --renderer, MCTK_RENDERER or the Graphics setting (see `renderer`); each one that cannot start is
+    // followed by the next, ending with OpenGL (drawn without wgpu), which old cards and Mesa can do.
+    let choice = renderer::wanted(&settings.renderer);
+    let mut last_error = None;
+    for attempt in renderer::attempts(choice, gpu_world::real_dx12) {
+        match attempt {
+            renderer::Attempt::Wgpu(backends) => {
+                let options = eframe::NativeOptions {
+                    viewport: viewport.clone(),
+                    renderer: eframe::Renderer::Wgpu,
+                    depth_buffer: 24,
+                    wgpu_options: gpu_world::wgpu_options(backends),
+                    ..Default::default()
+                };
+                match eframe::run_native("mctoolkit", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        eprintln!("wgpu ({backends:?}) could not start ({e})");
+                        last_error = Some(e);
+                    }
+                }
+            }
+            renderer::Attempt::OpenGl => {
+                let options = eframe::NativeOptions {
+                    viewport: viewport.clone(),
+                    ..Default::default()
+                };
+                return eframe::run_native("mctoolkit", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+            }
         }
     }
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "mctoolkit",
-        options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
-    )
+    Err(last_error.expect("OpenGl is always the last attempt"))
 }
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;

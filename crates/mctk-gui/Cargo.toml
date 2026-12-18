@@ -39,8 +39,14 @@ raw-window-handle = "0.6"
 # The system clipboard, for tags as SNBT text (the version the window library already uses).
 sha1 = "0.10"
 arboard = { version = "3", default-features = false }
+# Maps the system's Japanese, Korean and Chinese fonts instead of reading them whole.
+memmap2 = "0.9"
 ureq = "2.12"
 resvg = { version = "0.50.0", default-features = false }
+
+# wgpu's Metal backend is a feature that is off by default (and eframe leaves it off).
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "24", default-features = false, features = ["dx12", "wgsl", "metal"] }
 
 # The viewer's worker threads run below the drawing's (Windows).
 [target.'cfg(windows)'.dependencies]

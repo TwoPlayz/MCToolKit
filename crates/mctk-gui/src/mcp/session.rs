@@ -159,7 +159,7 @@ impl Session {
     /// Runs one tool.
     pub fn call(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         let out = if tools::WORLD_TOOLS.contains(&name) { self.world_tool(name, args) } else { self.app_tool(name, args) };
-        let open: Vec<PathBuf> = self.worlds.iter().filter_map(|w| matches!(w.1, Held::Local(_)).then(|| w.1.path().to_path_buf())).collect();
+        let open: Vec<PathBuf> = self.worlds.iter().filter(|&w| matches!(w.1, Held::Local(_))).map(|w| w.1.path().to_path_buf()).collect();
         self.presence.set(false, None, &open);
         out
     }
@@ -400,7 +400,7 @@ impl Session {
         json!({
             "java_worlds": s.java_worlds, "bedrock_worlds": s.bedrock_worlds, "xbox_worlds": s.xbox_worlds,
             "ps3_worlds": s.ps3_worlds, "wiiu_worlds": s.wiiu_worlds, "working_dir": s.working_dir,
-            "language": s.language, "theme": s.theme, "show_log": s.show_log, "check_updates": s.check_updates,
+            "language": s.language, "theme": s.theme, "reduce_motion": s.reduce_motion, "discord_presence": s.discord_presence, "renderer": s.renderer, "show_log": s.show_log, "check_updates": s.check_updates,
             "key_bindings": crate::keys::list(&s.keys).into_iter().map(|(command, key, group)| json!({"command": command, "key": key, "group": group})).collect::<Vec<_>>(),
         })
     }
@@ -583,13 +583,16 @@ pub fn change_setting(s: &mut Settings, args: &Value) -> Result<(), String> {
         "working_dir" => s.working_dir = string()?,
         "language" => s.language = string()?,
         "theme" => s.theme = value.as_u64().filter(|&v| v <= 2).ok_or("theme takes 0, 1 or 2")? as usize,
+        "reduce_motion" => s.reduce_motion = flag()?,
+        "discord_presence" => s.discord_presence = flag()?,
+        "renderer" => s.renderer = crate::renderer::parse(&string()?).ok_or("renderer takes auto, vulkan, dx12 or gl")?.to_string(),
         "show_log" => s.show_log = flag()?,
         "check_updates" => s.check_updates = flag()?,
         "key_binding" => {
             let command = value["command"].as_str().ok_or("`value` is {\"command\": \"tool_fill\", \"key\": \"G\"} (see get_settings)")?;
             crate::keys::rebind(&mut s.keys, command, value["key"].as_str())?;
         }
-        _ => return Err(format!("'{name}' cannot be changed by an AI (java_worlds, bedrock_worlds, xbox_worlds, ps3_worlds, wiiu_worlds, working_dir, language, theme, show_log, check_updates, key_binding)")),
+        _ => return Err(format!("'{name}' cannot be changed by an AI (java_worlds, bedrock_worlds, xbox_worlds, ps3_worlds, wiiu_worlds, working_dir, language, theme, reduce_motion, discord_presence, renderer, show_log, check_updates, key_binding)")),
     }
     Ok(())
 }

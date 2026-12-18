@@ -450,34 +450,26 @@ fn snapshot_map_stages() {
     assert_eq!(h.view.street_state().0, 0.0, "one press of Top-down should get back from lens zoom and nearness");
     assert!(frames < 90, "and within about a second and a half");
 
-    // The free camera, as a 3D editor's: turned on from Top-down it eases into 3D as near as the
-    // usual camera comes (up off the ground, the lens left alone); turned off it eases back to
-    // Top-down.
+    // The free camera starts with exactly the view there was: from Top-down, straight down over
+    // the same spot.
     let map_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(W, H));
+    let center0 = h.view.center;
     h.view.set_free_camera(true, map_rect);
-    h.settle(90, vec![hover(mid)]);
-    let (tilt, _) = h.view.street_state();
-    let near = h.view.camera_dist().unwrap_or(99.0);
-    let fov = h.view.camera_fov().unwrap_or(0.0);
-    let up = h.view.camera_eye().zip(h.view.camera_target()).map_or(0.0, |(e, t)| e[1] - t[1]);
-    println!("free camera on: tilt {tilt:.2}, {near:.1} blocks off, eye {up:.1} up, fov {fov:.3}");
-    assert!(tilt >= 0.999, "turning the free camera on should go into the 3D view");
-    assert!((6.0..10.0).contains(&near), "as near as the usual camera comes");
-    assert!(up > 3.0, "with the eye up off the ground");
-    assert!((fov - FOV).abs() < 1e-3, "without zooming the lens");
-    // The wheel zooms its lens (the camera stays where it is).
-    let (eye0, state0) = (h.view.camera_eye().unwrap_or([0.0; 3]), h.view.street_state());
+    h.settle(30, vec![hover(mid)]);
+    assert!(h.view.street_state().0 > 0.0, "turning the free camera on should go into the 3D view");
+    assert!((h.view.center - center0).length() < 0.1, "over the same spot");
+    assert!(h.view.camera_pitch().unwrap_or(0.0) > 1.5, "looking straight down still");
+    // The wheel sets its speed, and moves nothing.
+    let (eye0, speed0) = (h.view.camera_eye().unwrap_or([0.0; 3]), h.view.fly_speed);
     for _ in 0..5 {
         h.frame(vec![hover(mid), scroll(80.0)]);
     }
-    h.settle(40, vec![hover(mid)]);
+    h.settle(20, vec![hover(mid)]);
     let eye1 = h.view.camera_eye().unwrap_or([0.0; 3]);
     let moved = ((0..3).map(|k| (eye1[k] - eye0[k]).powi(2)).sum::<f32>()).sqrt();
-    let fov1 = h.view.camera_fov().unwrap_or(FOV);
-    println!("free camera wheel: moved {moved:.2} blocks, fov {:.3} -> {fov1:.3}, state {:?} -> {:?}", FOV, state0, h.view.street_state());
-    assert!(fov1 < FOV * 0.8, "the wheel should zoom the free camera's lens");
-    assert!(moved < 0.1, "without moving it");
-    assert_eq!(state0, h.view.street_state(), "or tilting it");
+    println!("free camera wheel: moved {moved:.2} blocks, speed {speed0:.2} -> {:.2}", h.view.fly_speed);
+    assert!(moved < 0.1, "the wheel should not move the free camera");
+    assert!(h.view.fly_speed > speed0 * 1.5, "but make it fly faster");
     h.view.set_free_camera(false, map_rect);
     let mut frames = 0;
     while h.view.street_state().0 > 0.0 && frames < 200 {
@@ -488,7 +480,7 @@ fn snapshot_map_stages() {
     assert_eq!(h.view.street_state().0, 0.0, "turning the free camera off should go back to Top-down");
     assert!(!h.view.noclip);
 
-    // The free camera right up to the blocks, its lens zoomed by the wheel.
+    // The free camera right up to the blocks.
     h.view.dev_preset("x=8.5;z=8.5;zoom=16;tilt=1;yaw=2.6;pitch=-0.2;dolly=0.1;noclip=1");
     h.settle(5, vec![hover(mid)]);
     for _ in 0..10 {
@@ -655,6 +647,111 @@ fn snapshot_map_stages() {
     println!("tilt after scrolling out: {tilt:.2}");
     assert_eq!(tilt, 0.0, "scrolling out should come back to the flat map");
     h.shot(&out, "13_scrolled_out");
+
+    // At the closest Top-down view one notch of the wheel does not tilt into 3D; a few more do.
+    h.view.dev_preset(&format!("x={x};z={z};zoom=16;tilt=0;yaw=0;pitch=0;dolly=1"));
+    h.settle(10, vec![hover(mid), scroll(-60.0)]);
+    h.settle(30, vec![hover(mid), scroll(60.0)]);
+    for _ in 0..3 {
+        h.settle(20, vec![hover(mid), scroll(40.0)]);
+    }
+    assert_eq!(h.view.street_state().0, 0.0, "a few notches at Top-down should not tilt into 3D");
+    for _ in 0..6 {
+        h.settle(20, vec![hover(mid), scroll(40.0)]);
+    }
+    assert!(h.view.street_state().0 > 0.0, "scrolling on should tilt into 3D");
+
+    // The usual camera in 3D: right-drag and Alt+drag turn about the point looked at,
+    // middle-drag moves, WASD switches to the free camera.
+    let dist3 = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
+    let at_start = format!("x={x};z={z};zoom=16;tilt=1;yaw=0.5;pitch=0;dolly=0.6;noclip=0");
+    let cams = |h: &Harness| (h.view.camera_eye().expect("3D"), h.view.camera_target().expect("3D"));
+    let drag = |h: &mut Harness, button: egui::PointerButton, mods: egui::Modifiers| {
+        h.mods = mods;
+        h.frame(vec![hover(mid), Event::PointerButton { pos: mid, button, pressed: true, modifiers: mods }]);
+        for k in 1..=15 {
+            h.frame(vec![hover(mid + vec2(k as f32 * 10.0, 0.0))]);
+        }
+        h.frame(vec![Event::PointerButton { pos: mid + vec2(150.0, 0.0), button, pressed: false, modifiers: mods }]);
+        h.mods = egui::Modifiers::NONE;
+        h.settle(5, vec![hover(mid)]);
+    };
+    h.view.dev_preset(&at_start);
+    h.settle(30, vec![hover(mid)]);
+    let (eye0, at0) = cams(&h);
+    drag(&mut h, egui::PointerButton::Secondary, egui::Modifiers::NONE);
+    let (eye1, at1) = cams(&h);
+    assert!(dist3(at0, at1) < 0.5 && dist3(eye0, eye1) > 3.0, "right-drag should turn about the point looked at");
+    drag(&mut h, egui::PointerButton::Primary, egui::Modifiers::ALT);
+    let (eye2, at2) = cams(&h);
+    assert!(dist3(at1, at2) < 0.5 && dist3(eye1, eye2) > 3.0, "Alt+drag should orbit the point looked at");
+    drag(&mut h, egui::PointerButton::Middle, egui::Modifiers::NONE);
+    let (eye3, at3) = cams(&h);
+    assert!(dist3(at2, at3) > 1.0 && dist3(eye2, eye3) > 1.0, "middle-drag should move the view");
+    let yaw = h.view.yaw();
+    h.frame(vec![key(egui::Key::W, true)]);
+    h.settle(30, vec![]);
+    h.frame(vec![key(egui::Key::W, false)]);
+    assert!(dist3(eye3, cams(&h).0) > 3.0 && h.view.yaw() == yaw, "W should fly");
+    assert!(h.view.noclip && h.view.task == crate::map_view::Task::FreeCam, "W should switch to the free camera");
+    h.view.set_task(crate::map_view::Task::Edit);
+    h.settle(5, vec![hover(mid)]);
+    assert!(!h.view.noclip && dist3(eye3, cams(&h).0) < 0.5, "and Fixed Cam should bring back the view that was left");
+
+    // Space and Ctrl do nothing to it, with the right button or without.
+    let at_rest = |h: &mut Harness| {
+        h.settle(60, vec![hover(mid)]);
+        (h.view.center, h.view.camera_target().expect("3D")[1])
+    };
+    let (c0, y0) = at_rest(&mut h);
+    let held = |pressed: bool| Event::PointerButton { pos: mid, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame(vec![held(true), key(egui::Key::Space, true)]);
+    h.settle(20, vec![]);
+    h.frame(vec![held(false), key(egui::Key::Space, false)]);
+    let (c1, y1) = at_rest(&mut h);
+    assert!((c1 - c0).length() < 0.1 && (y1 - y0).abs() < 0.1, "Space should not fly the usual camera");
+
+    // Turning the free camera on keeps exactly the view there was.
+    let (eye_a, at_a) = cams(&h);
+    h.view.set_free_camera(true, map_rect);
+    h.settle(30, vec![hover(mid)]);
+    let (eye_b, at_b) = cams(&h);
+    assert!(dist3(eye_a, eye_b) < 0.5 && dist3(at_a, at_b) < 0.5, "the free camera should start where the usual one was ({eye_a:?} -> {eye_b:?})");
+    h.view.noclip = false;
+
+    // F frames what is selected.
+    let (bx, bz) = (x.floor() as i32 + 30, z.floor() as i32 + 30);
+    h.view.sel_box = Some(([bx, 70, bz], [bx + 3, 73, bz + 3]));
+    h.frame(vec![hover(mid), key(egui::Key::F, true)]);
+    h.settle(5, vec![hover(mid), key(egui::Key::F, false)]);
+    let target = cams(&h).1;
+    assert!((vec2(target[0], target[2]) - vec2(bx as f32 + 2.0, bz as f32 + 2.0)).length() < 0.5, "F should look at the selection (at {target:?})");
+    h.shot(&out, "32_focused");
+    h.view.sel_box = None;
+
+    // The Prune tab: zoomed all the way in it shows the blocks straight down and all but
+    // orthographic, and nothing turns or tilts it.
+    h.view.set_task(crate::map_view::Task::Prune);
+    h.view.can_rotate = false;
+    h.view.dev_preset(&format!("x={x};z={z};zoom=8;tilt=0;yaw=0;pitch=0;dolly=1"));
+    h.settle(30, vec![hover(mid)]);
+    for _ in 0..30 {
+        h.frame(vec![hover(mid), scroll(60.0)]);
+    }
+    h.settle(30, vec![hover(mid)]);
+    drag(&mut h, egui::PointerButton::Secondary, egui::Modifiers::NONE);
+    drag(&mut h, egui::PointerButton::Primary, egui::Modifiers::ALT);
+    assert_eq!(h.view.street_state().0, 0.0, "the Prune view should never tilt");
+    assert_eq!(h.view.zoom, 16.0, "and zoom in as far as Top-down goes");
+    assert!((h.view.camera_pitch().unwrap_or(0.0) - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "looking straight down");
+    assert!(h.view.camera_fov().unwrap_or(FOV) < 0.02, "with a lens narrow enough to be orthographic");
+    // A column's top and foot are drawn in (nearly) the same place.
+    let off = h.view.center + vec2(30.0, 20.0);
+    let (top, foot) = (h.view.project([off.x, 120.0, off.y]), h.view.project([off.x, 40.0, off.y]));
+    let lean = top.zip(foot).map(|(a, b)| a.distance(b)).expect("both on screen");
+    assert!(lean < 12.0, "heights should hardly shift anything (by {lean:.1} points)");
+    h.settle(30, vec![hover(pos2(W - 200.0, H - 160.0))]);
+    h.shot(&out, "33_prune_close");
 }
 
 /// A sheet of item icons as the NBT editor draws them (blocks from their models, chests, heads

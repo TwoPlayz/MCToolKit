@@ -400,6 +400,9 @@ fn date(ms: i64) -> String {
     let (y, m, d) = civil(secs.div_euclid(86_400));
     let t = secs.rem_euclid(86_400);
     let (h, min) = (t / 3600, t % 3600 / 60);
+    if let Some(written) = crate::i18n::date_time(y, i64::from(m), i64::from(d), h, min) {
+        return written;
+    }
     let (h12, ampm) = match h {
         0 => (12, t!("common.am")),
         1..=11 => (h, t!("common.am")),
@@ -416,7 +419,7 @@ fn date(ms: i64) -> String {
 fn duration(ticks: i64) -> String {
     let s = ticks / 20;
     match s {
-        0..=59 => t!("nbt_view.seconds", s = s),
+        0..=59 => tn!("nbt_view.seconds", s, s = s),
         60..=3599 => t!("nbt_view.minutes", value = s / 60),
         3600..=86_399 => t!("nbt_view.hours", value = format!("{:.1}", s as f64 / 3600.0)),
         _ => t!("nbt_view.days", value = format!("{:.1}", s as f64 / 86_400.0)),
@@ -462,6 +465,10 @@ enum Action {
     OpenInventory(TagPath),
     /// Open the map file (`map_2`) of a map item in the map editor.
     OpenMap(String),
+    /// Show this place (of a player, mob, item or block entity) in the World Explorer.
+    Locate([f64; 3]),
+    /// Open the sign or book at this path in its text screen.
+    OpenText(TagPath),
     /// Give an item, mob or container this custom name (empty: none).
     SetName(TagPath, String),
     /// Make an item never wear out (true), or wear out again.
@@ -1133,6 +1140,8 @@ pub struct NbtTree {
     inventory_partner: Option<TagPath>,
     /// The villager (its path) whose trades screen is open.
     trades: Option<TagPath>,
+    /// The sign or book being edited (the path of its block entity or item stack) and the draft.
+    text_edit: Option<(TagPath, crate::text_edit::State)>,
     /// The items are a console game's, named by number (the game rules editor's inventory).
     numbered_items: bool,
     /// The game rules editor, while it is open (see `grf_view`).
@@ -1143,6 +1152,8 @@ pub struct NbtTree {
     decoded: RefCell<Option<(u64, Option<Arc<mctk_java::Chunk>>)>>,
     /// Set by "Open Map Editor" on a map item: the name of its `map_N` file; the page opens it.
     pub open_map_request: Option<String>,
+    /// Set by "Locate in Explorer": the dimension of this document (if it says) and the place.
+    pub locate_request: Option<(Option<String>, [f64; 3])>,
     /// Describes the edit about to be pushed on the undo stack.
     edit_note: String,
     /// The tag whose value edit has already been announced, so typing in it says so once.
@@ -1250,6 +1261,10 @@ struct RowCtx<'a> {
 struct Extras {
     /// The list "Edit Inventory" opens.
     inventory: Option<TagPath>,
+    /// Where it is (an entity's `Pos`, a block entity's x, y, z): "Locate in Explorer".
+    locate: Option<[f64; 3]>,
+    /// A sign (false) or a book (true), whose text has a screen of its own.
+    text: Option<bool>,
     /// The `map_N` file of a map item.
     map: Option<String>,
     /// Something that can be given a custom name (an item; or a mob, or a container such as a
@@ -1368,10 +1383,12 @@ impl NbtTree {
             inventory_partner: None,
             chests: (None, HashMap::new()),
             trades: None,
+            text_edit: None,
             grf: None,
             numbered_items: false,
             decoded: RefCell::new(None),
             open_map_request: None,
+            locate_request: None,
             edit_note: String::new(),
             announced: None,
         }
@@ -2106,7 +2123,9 @@ impl NbtTree {
         };
         // Otherwise a block entity, entity or block state: its picture and name.
         let thing = match &*tag {
-            Tag::Compound(c) if item.is_none() => thing_of(c),
+            // (Not where the notes already picture it: a Bedrock player has an `identifier` too, and
+            // showed the player twice, a head and then the notes' own person.)
+            Tag::Compound(c) if item.is_none() && cx.styles.get(&path).is_none_or(|s| s.icon.is_none()) => thing_of(c),
             _ => None,
         };
         // Where an extension's icon and label (or our own hint) go.
@@ -2380,6 +2399,20 @@ impl NbtTree {
                                 }
                             }
                             let block_entity = c.contains_key("x") && c.contains_key("y") && c.contains_key("z");
+                            let pos: Vec<f64> = c.get("Pos").and_then(Tag::as_list).map(|l| l.iter().filter_map(Tag::as_f64).collect()).unwrap_or_default();
+                            if crate::rich_text::is_sign(c) {
+                                e.text = Some(false);
+                            } else if crate::rich_text::is_book(c) {
+                                e.text = Some(true);
+                            }
+                            if pos.len() == 3 {
+                                e.locate = Some([pos[0], pos[1], pos[2]]);
+                            } else if block_entity {
+                                let n = |k: &str| c.get(k).and_then(Tag::as_f64);
+                                if let (Some(x), Some(y), Some(z)) = (n("x"), n("y"), n("z")) {
+                                    e.locate = Some([x, y, z]);
+                                }
+                            }
                             if item.is_none() {
                                 e.mob = mob_menu(c, block_entity, cx.data_version);
                             }
@@ -2474,7 +2507,7 @@ impl NbtTree {
     ) {
         let root = path.is_empty();
         if root && crate::grf_view::is_grf(tag) {
-            if ctx_menu::item(ui, Icon::Level, t!("common.edit_grf"), "", true) {
+            if ctx_menu::item(ui, Icon::File, t!("common.edit_grf"), "", true) {
                 actions.push(Action::OpenGrf);
             }
             ctx_menu::separator(ui);
@@ -2515,6 +2548,18 @@ impl NbtTree {
             });
             if let Some(t) = picked {
                 actions.push(Action::Add(path.clone(), t));
+            }
+            ctx_menu::separator(ui);
+        }
+        if let Some(book) = extras.text {
+            if white_item(ui, Icon::File, if book { t!("text_edit.book_title") } else { t!("text_edit.sign_title") }) {
+                actions.push(Action::OpenText(path.clone()));
+            }
+            ctx_menu::separator(ui);
+        }
+        if let Some(at) = extras.locate {
+            if white_item(ui, Icon::ChunkGrid, t!("nbt_view.locate_in_explorer")) {
+                actions.push(Action::Locate(at));
             }
             ctx_menu::separator(ui);
         }
@@ -3427,6 +3472,30 @@ impl NbtTree {
                 self.open_map_request = Some(name);
                 return;
             }
+            Action::OpenText(path) => {
+                if let Some(c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound) {
+                    let state = if crate::rich_text::is_sign(c) {
+                        crate::text_edit::State::sign(c)
+                    } else if crate::rich_text::is_book(c) {
+                        Some(crate::text_edit::State::book(c))
+                    } else {
+                        None
+                    };
+                    self.text_edit = state.map(|s| (path, s));
+                }
+                return;
+            }
+            Action::Locate(at) => {
+                // A player's file says which dimension they are in; others are in the one shown.
+                let dim = match (self.root.tag.get("Dimension"), self.root.tag.get("DimensionId")) {
+                    (Some(Tag::String(s)), _) => Some(s.trim_start_matches("minecraft:").to_string()),
+                    (Some(t), _) => t.as_i64().map(|n| if n == -1 { "the_nether" } else if n == 1 { "the_end" } else { "overworld" }.to_string()),
+                    (None, Some(t)) => t.as_i64().map(|n| if n == 1 { "the_nether" } else if n == 2 { "the_end" } else { "overworld" }.to_string()),
+                    _ => None,
+                };
+                self.locate_request = Some((dim, at));
+                return;
+            }
             Action::EditMob(path, edit) => {
                 let Some(mut c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
                 let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
@@ -4321,6 +4390,27 @@ impl NbtTree {
         self.apply(Action::SetValues(vec![(pa, na), (pb, nb)], t!("nbt_view.moved_an_item").into()));
     }
 
+    /// Draws the sign or book screen, if one is open; applying it changes the tags as one undo step.
+    fn text_screen(&mut self, ui: &mut Ui) {
+        let Some((path, mut state)) = self.text_edit.take() else { return };
+        let Some(c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
+        let title = match state.draft {
+            crate::text_edit::Draft::Sign { .. } => t!("text_edit.sign_title"),
+            crate::text_edit::Draft::Book { .. } => t!("text_edit.book_title"),
+        };
+        match crate::text_edit::show(ui, &mut state, title) {
+            Some(crate::text_edit::Done::Apply) => {
+                let mut c = c;
+                let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
+                state.apply(&mut c, version);
+                self.frame_start = Some(self.snap());
+                self.apply(Action::SetValues(vec![(path, Tag::Compound(c))], title.to_string()));
+            }
+            Some(crate::text_edit::Done::Cancel) => {}
+            None => self.text_edit = Some((path, state)),
+        }
+    }
+
     /// Draws the trades screen, if one is open, and applies what the user does in it.
     fn trades_screen(&mut self, ui: &mut Ui) {
         let Some(path) = self.trades.clone() else { return };
@@ -4710,6 +4800,10 @@ impl NbtTree {
             self.trades_screen(ui);
             return;
         }
+        if self.text_edit.is_some() {
+            self.text_screen(ui);
+            return;
+        }
         if self.grf.is_some() {
             self.grf_screen(ui);
             return;
@@ -4724,7 +4818,7 @@ impl NbtTree {
             egui::Window::new(t!("nbt_view.rename_tag"))
                 .collapsible(false)
                 .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .anchor(Align2::CENTER_CENTER, crate::motion::window_offset(ui.ctx(), "tag-rename"))
                 .show(ui.ctx(), |ui| {
                     let field = Id::new("rename-field");
                     let mut edit = egui::TextEdit::singleline(&mut name).id(field).show(ui);

@@ -1465,21 +1465,26 @@ pub fn console_to_modern(
         level.dimensions = dimensions(text("generatorName"), text("generatorOptions"), &mut report.notes);
     }
 
-    let host = save.archive.entries.iter().find(|e| {
-        let name = e.name.rsplit('/').next().unwrap_or(&e.name);
-        name.ends_with(".dat") && (e.name.starts_with("players/") || name.starts_with("P_"))
-    });
-    let legacy_player = match (legacy.tag.get("Data").and_then(|d| d.get("Player")).and_then(Tag::as_compound), host) {
-        (Some(p), _) => Some(p.clone()),
-        (None, Some(e)) => {
-            let (_, raw) = mctk_nbt::decompress(&e.data)?;
-            mctk_nbt::from_bytes(&raw, mctk_nbt::Flavor::Java)?.tag.as_compound().cloned()
+    // Every player of the save: the one `level.dat` holds (the host of a single-player world) or else the first
+    // player file is the host, and the others follow. Console players have no UUID, and the file name needs one:
+    // the host's is fixed, the others count up in the order of the save.
+    let uuid_of = |n: i32| [0x6d63_746b_u32 as i32, 0x4c65_6761_u32 as i32, 0x6379_0001_u32 as i32, n];
+    let mut found: Vec<Compound> = Vec::new();
+    if let Some(p) = legacy.tag.get("Data").and_then(|d| d.get("Player")).and_then(Tag::as_compound) {
+        found.push(p.clone());
+    }
+    for (i, e) in save.archive.entries.iter().filter(|e| mctk_console::is_player_entry(&e.name)).enumerate() {
+        let read = mctk_nbt::decompress(&e.data).and_then(|(_, raw)| mctk_nbt::from_bytes(&raw, mctk_nbt::Flavor::Java));
+        match read {
+            Ok(tag) => found.extend(tag.tag.as_compound().cloned()),
+            // The first file is the host when `level.dat` holds none: that one has to read.
+            Err(e2) if i == 0 && found.is_empty() => return Err(e2.into()),
+            Err(_) => report.notes.add(format!("left out the player file {}: it could not be read", e.name)),
         }
-        _ => None,
-    };
-    if let Some(mut p) = legacy_player {
-        // Console players have no UUID; the file name needs one.
-        let uuid = [0x6d63_746b_u32 as i32, 0x4c65_6761_u32 as i32, 0x6379_0001_u32 as i32, 1];
+    }
+    let mut files = Vec::new();
+    for (n, mut p) in found.into_iter().enumerate() {
+        let uuid = uuid_of(n as i32 + 1);
         if let Some(Tag::List(pos)) = p.get("Pos").cloned() {
             let mut v: Vec<f64> = pos.iter().filter_map(Tag::as_f64).collect();
             if v.len() == 3 {
@@ -1489,15 +1494,13 @@ pub fn console_to_modern(
             }
         }
         let converted = player(&p, uuid, &mut report.notes);
-        let file = crate::java_player::PlayerFile {
-            uuid: crate::java_player::uuid_text(uuid),
-            nbt: converted,
-            advancements: None,
-            stats: None,
-        };
-        crate::java_player::write_players(dst, &[file], true, crate::java_entities::Form::Modern, reg, Some(&uuid), &mut report.notes)?;
-        level.singleplayer_uuid = Some(uuid);
-        report.players = 1;
+        files.push(crate::java_player::PlayerFile { uuid: crate::java_player::uuid_text(uuid), nbt: converted, advancements: None, stats: None });
+    }
+    if !files.is_empty() {
+        let host = uuid_of(1);
+        crate::java_player::write_players(dst, &files, true, crate::java_entities::Form::Modern, reg, Some(&host), &mut report.notes)?;
+        level.singleplayer_uuid = Some(host);
+        report.players = files.len() as u64;
     }
     level.write_modern(dst, dv, &reg.version)?;
 

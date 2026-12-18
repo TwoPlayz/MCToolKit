@@ -46,15 +46,19 @@ pub struct EditorPage {
 
 /// A row of buttons in the middle of the dialog; the index of the one clicked.
 fn centered_buttons(ui: &mut Ui, buttons: &[(Option<Icon>, &str)]) -> Option<usize> {
-    const WIDTH: f32 = 116.0;
     const GAP: f32 = 8.0;
-    let total = buttons.len() as f32 * WIDTH + buttons.len().saturating_sub(1) as f32 * GAP;
+    // All one width, wider when a label (in some languages) needs it.
+    let width = buttons.iter().fold(116.0_f32, |w, (icon, label)| {
+        let text = ui.painter().layout_no_wrap(label.to_string(), theme::regular(14.0 * theme::ui_scale()), theme::text()).size().x;
+        w.max(text + if icon.is_some() { 50.0 } else { 24.0 })
+    });
+    let total = buttons.len() as f32 * width + buttons.len().saturating_sub(1) as f32 * GAP;
     let mut picked = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
         for (i, (icon, label)) in buttons.iter().enumerate() {
-            if widgets::button(ui, *icon, label, WIDTH, true).clicked() {
+            if widgets::button(ui, *icon, label, width, true).clicked() {
                 picked = Some(i);
             }
         }
@@ -74,7 +78,7 @@ pub(crate) fn dialog(
     enter_first: bool,
 ) -> Option<Option<usize>> {
     let mut picked = None;
-    let shown = egui::Modal::new(egui::Id::new(id)).show(ctx, |ui| {
+    let shown = crate::motion::modal(ctx, egui::Id::new(id)).show(ctx, |ui| {
         ui.set_width(340.0);
         ui.vertical_centered(|ui| {
             ui.label(egui::RichText::new(title).size(18.0).color(theme::strong()));
@@ -366,12 +370,15 @@ impl EditorPage {
             _ => theme::BLUE,
         };
         let mut done = false;
-        let shown = egui::Modal::new(egui::Id::new("editor-notice")).show(ctx, |ui| {
+        let pop = crate::motion::enter(ctx, egui::Id::new("notice-pop"), (&title, &body));
+        let shown = crate::motion::modal(ctx, egui::Id::new("editor-notice")).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 24.0, color.gamma_multiply(0.18));
-                icons::paint(ui.painter(), r.shrink(12.0), icon, color);
+                // (The mark grows into place: what was done, seen to be done.)
+                let size = 0.5 + 0.5 * pop;
+                ui.painter().circle_filled(r.center(), 24.0 * size, color.gamma_multiply(0.18));
+                icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(24.0 * size)), icon, color);
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(&title).size(18.0).color(theme::strong()));
                 ui.add_space(2.0);
@@ -519,6 +526,9 @@ impl EditorPage {
             }
             return request;
         }
+        // Another world or another view of it arrives as a page does. (Tabs fade, in `tabs`.)
+        let shown = self.workspaces.get(self.current).map(|ws| (self.current, ws.show_explorer));
+        let arriving = crate::motion::changed(ui.ctx(), egui::Id::new("editor-enter"), shown);
         self.left_panel(ui, settings);
         let full = ui.max_rect();
         // (Never inside out, in a window narrower than the panel.)
@@ -527,7 +537,8 @@ impl EditorPage {
         let Some(ws) = self.workspaces.get_mut(self.current) else {
             return request;
         };
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area.translate(crate::motion::rise(arriving))));
+        child.set_clip_rect(area.intersect(ui.clip_rect()));
         if ws.show_explorer {
             // The view's options are the app's: taken from the settings, and saved when changed.
             if ws.map.options_seen.as_ref() != Some(&settings.view) {
@@ -545,6 +556,7 @@ impl EditorPage {
         } else {
             tabs(&mut child, ws, full_precision, settings, &mut self.status);
         }
+        crate::motion::veil(ui.painter(), area, arriving);
         request
     }
 
@@ -606,7 +618,7 @@ impl EditorPage {
                     let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
                     let new = dialog.write_new(bytes, settings)?;
                     Ok(match new {
-                        Some(done) => format!("{saved}. {done}"),
+                        Some(done) => crate::i18n::two_sentences(&saved, &done),
                         None => t!("editor.no_new_save_folder_was_picked", saved = saved),
                     })
                 });
@@ -634,7 +646,7 @@ impl EditorPage {
                     }
                     Ok(match dialog.export(&ws.path, settings)? {
                         Some(done) if done.is_empty() => saved,
-                        Some(done) => format!("{saved}. {done}"),
+                        Some(done) => crate::i18n::two_sentences(&saved, &done),
                         None => t!("editor.no_place_for_the_copy_was_picked", saved = saved),
                     })
                 });
@@ -645,7 +657,7 @@ impl EditorPage {
     }
 
     /// The Save dialog of an Xbox 360 world: `savegame.dat`, or that put into a `.bin` as well.
-    fn xbox_save_ui(&mut self, ctx: &egui::Context, settings: &Settings, note: &str) {
+    fn xbox_save_ui(&mut self, ctx: &egui::Context, settings: &mut Settings, note: &str) {
         let Some(ws) = self.workspaces.get_mut(self.current) else {
             self.confirm_save = false;
             return;
@@ -657,7 +669,13 @@ impl EditorPage {
             crate::xbox_save::Answer::Cancel => {}
             crate::xbox_save::Answer::Save => {
                 let name = ws.name.clone();
-                let result = if dialog.bin {
+                let result = if dialog.xenia {
+                    let dialog: &crate::xbox_save::XboxDialog = dialog;
+                    ws.save().and_then(|_| ws.save_to_xenia(dialog)).inspect(|_| {
+                        settings.xenia_dir = dialog.xenia_folder().unwrap_or_default();
+                        settings.save();
+                    })
+                } else if dialog.bin {
                     // The package the world came from, else a new one where the user says.
                     let package = ws.package().or_else(|| {
                         settings.dialog(t!("common.save_the_bin_as")).set_file_name(format!("{name}.bin")).add_filter(t!("common.xbox_360_package"), &["bin"]).save_file()
@@ -1101,9 +1119,19 @@ impl EditorPage {
                                 // the profile service has been asked about it.
                                 let profile = heads::profile(&settings.working_dir().join("heads"), &label, ui.ctx());
                                 let img = profile.as_ref().and_then(|p| p.head.clone());
-                                let shown = profile.as_ref().map_or(label.as_str(), |p| p.name.as_str());
-                                let resp =
+                                // A console save's players are named after the account or file; the
+                                // UUID inside the file is what they are shown as (read once).
+                                let inside = match &src {
+                                    DocSource::ConsoleEntry(entry) => console_uuid(ui, ws, entry),
+                                    _ => None,
+                                };
+                                let shown = inside.as_deref().unwrap_or_else(|| profile.as_ref().map_or(label.as_str(), |p| p.name.as_str()));
+                                let mut resp =
                                     file_row_img(ui, 1, img.as_deref(), Icon::User, shown, None);
+                                // The file itself, which the row no longer names.
+                                if let DocSource::ConsoleEntry(entry) = &src {
+                                    resp = resp.on_hover_text(entry.rsplit('/').next().unwrap_or(entry));
+                                }
                                 match &src {
                                     DocSource::File(p) => file_ctx(ui, ws, &resp, p, false),
                                     other => entry_ctx(ui, ws, &resp, other),
@@ -1370,8 +1398,15 @@ fn console_rows(
                 }
             }
         } else {
-            let (img, icon) = kind_icon(ui, settings, name, name.starts_with("players/"));
-            let resp = file_row_img(ui, depth, img.as_deref(), icon, base, None);
+            let is_player = mctk_console::is_player_entry(name);
+            let (img, icon) = kind_icon(ui, settings, name, is_player);
+            // A player's file is listed by the UUID inside it (as in the player list); hovering
+            // shows the file.
+            let inside = if is_player { console_uuid(ui, ws, name) } else { None };
+            let mut resp = file_row_img(ui, depth, img.as_deref(), icon, inside.as_deref().unwrap_or(base), None);
+            if inside.is_some() {
+                resp = resp.on_hover_text(base);
+            }
             let source = DocSource::ConsoleEntry(name.clone());
             entry_ctx(ui, ws, &resp, &source);
             if resp.clicked() {
@@ -1380,6 +1415,17 @@ fn console_rows(
         }
     }
     out
+}
+
+/// The `UUID` inside a console save's player file, read once and kept.
+fn console_uuid(ui: &Ui, ws: &Workspace, entry: &str) -> Option<String> {
+    let id = egui::Id::new(("console-player-uuid", &ws.path, entry));
+    if let Some(found) = ui.ctx().data(|d| d.get_temp::<Option<String>>(id)) {
+        return found;
+    }
+    let found = ws.console_player_uuid(entry);
+    ui.ctx().data_mut(|d| d.insert_temp(id, found.clone()));
+    found
 }
 
 /// The icon of a file in ALL FILES: a map or a player gets the picture used in its own section.
@@ -1592,7 +1638,7 @@ fn file_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, path: &Path,
     }
     ctx_menu::context(ui, resp, |ui, cx| {
         if !is_dir && workspace::is_grf_name(&path.to_string_lossy()) {
-            if ctx_menu::item(ui, Icon::Level, t!("common.edit_grf"), "", true) {
+            if ctx_menu::item(ui, Icon::File, t!("common.edit_grf"), "", true) {
                 if let Err(e) = edit_grf(ws, DocSource::File(path.to_path_buf())) {
                     ws.file_note = e;
                 }
@@ -1619,6 +1665,7 @@ fn file_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, path: &Path,
             if ctx_menu::painted(ui, t!("common.edit_inventory"), "", true, ctx_menu::item_icon("chest")) {
                 open_player_inventory(ws, DocSource::File(path.to_path_buf()));
             }
+            player_locate_menu(ui, ws, &DocSource::File(path.to_path_buf()));
             player_effects_menu(ui, cx, ws, &DocSource::File(path.to_path_buf()));
         }
         if name.starts_with("map_") && name.ends_with(".dat") && ctx_menu::item(ui, Icon::File, t!("common.open_map_editor"), "", true) {
@@ -1654,6 +1701,28 @@ fn file_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, path: &Path,
 
 /// `Status Effects ▸` for a player's file or record: the effects on them now, read from it, and
 /// a change made opens it and is made there (so it can be undone and saved).
+/// "Locate in Explorer" for a player's file: the World Explorer at where they stand (in their dimension).
+fn player_locate_menu(ui: &mut Ui, ws: &mut Workspace, source: &DocSource) {
+    let Some(root) = ws.peek_root(source) else { return };
+    // (A world's `level.dat` keeps its player under Data.)
+    let p = if root.contains_key("Pos") { Some(&root) } else { root.get("Data").and_then(|d| d.get("Player")).and_then(mctk_nbt::Tag::as_compound) };
+    let Some(p) = p else { return };
+    let pos: Vec<f64> = p.get("Pos").and_then(mctk_nbt::Tag::as_list).map(|l| l.iter().filter_map(mctk_nbt::Tag::as_f64).collect()).unwrap_or_default();
+    if pos.len() != 3 {
+        return;
+    }
+    let dim = match (p.get("Dimension"), p.get("DimensionId")) {
+        (Some(mctk_nbt::Tag::String(s)), _) => Some(s.trim_start_matches("minecraft:").to_string()),
+        (Some(t), _) => t.as_i64().map(|n| if n == -1 { "the_nether" } else if n == 1 { "the_end" } else { "overworld" }.to_string()),
+        (None, Some(t)) => t.as_i64().map(|n| if n == 1 { "the_nether" } else if n == 2 { "the_end" } else { "overworld" }.to_string()),
+        _ => None,
+    };
+    if ctx_menu::item(ui, Icon::ChunkGrid, t!("nbt_view.locate_in_explorer"), "", true) {
+        ws.map.locate(dim.as_deref(), [pos[0], pos[1], pos[2]]);
+        ws.show_explorer = true;
+    }
+}
+
 fn player_effects_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, ws: &mut Workspace, source: &DocSource) {
     let Some(c) = ws.peek_root(source) else { return };
     let version = c.get("DataVersion").and_then(mctk_nbt::Tag::as_i64);
@@ -1749,7 +1818,7 @@ fn file_rename_dialog(ui: &Ui, ws: &mut Workspace) {
     egui::Window::new(t!("common.rename"))
         .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .anchor(Align2::CENTER_CENTER, crate::motion::window_offset(&ctx, "file-rename"))
         .show(&ctx, |ui| {
             let field = egui::Id::new("file-rename-field");
             let mut edit = egui::TextEdit::singleline(&mut name).id(field).show(ui);
@@ -1854,7 +1923,7 @@ fn entry_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, source: &Do
         _ => false,
     };
     let is_player = match source {
-        DocSource::ConsoleEntry(n) => n.starts_with("players/"),
+        DocSource::ConsoleEntry(n) => mctk_console::is_player_entry(n),
         DocSource::BedrockKey(k) => k.as_slice() == b"~local_player" || k.starts_with(b"player_"),
         _ => false,
     };
@@ -1867,6 +1936,7 @@ fn entry_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, source: &Do
             if ctx_menu::painted(ui, t!("common.edit_inventory"), "", true, ctx_menu::item_icon("chest")) {
                 open_player_inventory(ws, source.clone());
             }
+            player_locate_menu(ui, ws, source);
             player_effects_menu(ui, cx, ws, source);
             ctx_menu::separator(ui);
         }
@@ -1907,7 +1977,7 @@ fn grf_dialog() -> rfd::FileDialog {
 fn grf_menu(ui: &mut Ui, ws: &mut Workspace, name: &str) {
     let base = name.rsplit('/').next().unwrap_or(name);
     let mut done: Option<Result<(), String>> = None;
-    if ctx_menu::item(ui, Icon::Level, t!("common.edit_grf"), "", true) {
+    if ctx_menu::item(ui, Icon::File, t!("common.edit_grf"), "", true) {
         done = Some(edit_grf(ws, DocSource::ConsoleEntry(name.to_string())));
     }
     if ctx_menu::item(ui, Icon::File, t!("editor.export_grf"), "", true) {
@@ -2142,7 +2212,7 @@ fn tab_icon(ui: &Ui, settings: &Settings, d: &workspace::Doc) -> (Option<PathBuf
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             kind_icon(ui, settings, name, is_player_file(name))
         }
-        DocSource::ConsoleEntry(name) => kind_icon(ui, settings, name, name.starts_with("players/")),
+        DocSource::ConsoleEntry(name) => kind_icon(ui, settings, name, mctk_console::is_player_entry(name)),
         DocSource::BedrockKey(k) => {
             let name = String::from_utf8_lossy(k).to_string();
             if name.starts_with("map_") {
@@ -2165,6 +2235,16 @@ fn tab_title(d: &workspace::Doc) -> String {
         let file = p.file_name().and_then(|n| n.to_str());
         if let Some(label) = file.and_then(player_label) {
             return label;
+        }
+    }
+    // A console save's player file: the `UUID` inside it, not the account's file name.
+    if let DocSource::ConsoleEntry(name) = &d.source {
+        if mctk_console::is_player_entry(name) {
+            if let Some(mctk_nbt::Tag::String(s)) = d.tree.root.tag.get("UUID") {
+                if !s.is_empty() {
+                    return s.clone();
+                }
+            }
         }
     }
     d.title.clone()
@@ -2281,7 +2361,7 @@ fn tabs(
         }
     }
     ws.tab_scroll = ws.tab_scroll.clamp(0.0, max_scroll);
-    let off =ctx.animate_value_with_time(egui::Id::new("tab-scroll"), ws.tab_scroll, if held.is_some() { 0.0 } else { 0.12 });
+    let off =ctx.animate_value_with_time(egui::Id::new("tab-scroll"), ws.tab_scroll, if held.is_some() { 0.0 } else { crate::motion::secs(0.12) });
     let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(view).id_salt("tab-strip"));
     tui.set_clip_rect(view);
     // The dragged tab is drawn last, over the others.
@@ -2303,7 +2383,7 @@ fn tabs(
         let x = ctx.animate_value_with_time(
             egui::Id::new(("tab-x", d.uid)),
             target_x,
-            if is_held { 0.0 } else { 0.12 },
+            if is_held { 0.0 } else { crate::motion::secs(0.12) },
         );
         let r = Rect::from_min_size(pos2(x, strip.top() + 4.0), vec2(w, 36.0));
         // Keyed by the tab, not its position, so a drag keeps hold of it while tabs reorder.
@@ -2420,8 +2500,14 @@ fn tabs(
         }
     }
     let body = Rect::from_min_max(pos2(full.left(), strip.bottom()), full.max);
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+    // Each tab's tree has ids of its own, so it keeps its place while another is looked at.
+    let salt = ws.active.and_then(|i| ws.docs.get(i)).map(|d| d.uid);
+    // Another tab's tree fades in (not on a reorder: the tab is the same one). One clock per
+    // world, so going to another world is only the page's arrival, not this as well.
+    let arriving = crate::motion::changed(ui.ctx(), egui::Id::new(("tab-enter", &ws.path)), salt);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("doc", salt)));
     let mut map_request = None;
+    let mut locate = None;
     match ws.active.and_then(|i| ws.docs.get_mut(i)) {
         Some(d) => {
             d.tree.deletable = matches!(
@@ -2436,6 +2522,7 @@ fn tabs(
                 ws.pending_delete = vec![d.source.clone()];
             }
             map_request = d.tree.open_map_request.take();
+            locate = d.tree.locate_request.take();
         }
         None => {
             child.painter().text(
@@ -2446,6 +2533,12 @@ fn tabs(
                 theme::text_dim(),
             );
         }
+    }
+    crate::motion::veil(ui.painter(), body, arriving);
+    // "Locate in Explorer": the World Explorer opens at that place.
+    if let Some((dimension, at)) = locate {
+        ws.map.locate(dimension.as_deref(), at);
+        ws.show_explorer = true;
     }
     // A map item asked for its map: the file in this world named after it.
     if let Some(name) = map_request {

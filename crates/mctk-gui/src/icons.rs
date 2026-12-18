@@ -352,11 +352,11 @@ pub(crate) fn render_quads(quads: &[crate::entities::EQuad], px: usize) -> Optio
     render_icon_sized(&q, true, px)
 }
 
-/// Faces seen straight on at a fixed size (a block is about 5/8 of `px`), so a thing being
-/// turned keeps its size.
-pub(crate) fn render_fixed(quads: &[crate::entities::EQuad], px: usize) -> Option<egui::ColorImage> {
+/// Faces at a fixed size (a block is about 5/8 of `px`), so a thing being turned keeps its size,
+/// seen from `angle` (turned about the upright, then tipped), in degrees.
+pub(crate) fn render_fixed_from(quads: &[crate::entities::EQuad], px: usize, angle: (f32, f32)) -> Option<egui::ColorImage> {
     let q: Vec<IconQuad> = quads.iter().map(|q| (q.pos, q.uv, q.tex.clone(), q.tint)).collect();
-    render_view(&q, false, px, (0.0, 0.0))
+    render_view(&q, false, px, angle)
 }
 
 fn render_icon_sized(quads: &[IconQuad], fit: bool, icon: usize) -> Option<egui::ColorImage> {

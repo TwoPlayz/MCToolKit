@@ -349,6 +349,7 @@ impl Options {
             console_format: ConsoleFormat::Current,
             classic_world_size: true,
             java_account,
+            console_accounts: None,
         })
     }
 
@@ -394,10 +395,8 @@ fn convert(from: Edition, to: Edition, input: &Path, target: &Path, options: &Op
     let (java, bedrock) = (options.java_version()?, options.bedrock_version()?);
     // As in the app: the smart choices for what the target cannot hold, then the user's over them.
     let chosen = options.chosen()?;
-    let mut staged = None;
     let map = match route::replace_plan(from, to, input, java, bedrock, convert_options)? {
-        Some((mut plan, _, stage)) => {
-            staged = stage;
+        Some((mut plan, _)) => {
             plan.apply_map(&chosen);
             let map = plan.to_map();
             if options.list_replacements {
@@ -413,7 +412,7 @@ fn convert(from: Edition, to: Edition, input: &Path, target: &Path, options: &Op
             chosen
         }
     };
-    let summary = route::route(from, to, input, target, java, bedrock, &map, convert_options, accounts, staged.as_ref(), &Progress::default())?;
+    let summary = route::route(from, to, input, target, java, bedrock, &map, convert_options, accounts, &Progress::default())?;
     // The first line is the chunk count, then what changed or was left out.
     let mut lines = summary.lines();
     println!("{} chunks", lines.next().unwrap_or("0"));
@@ -537,7 +536,10 @@ fn to_console(from: Edition, a: ConsoleOutArgs) -> Result<()> {
     let _ = std::fs::remove_dir_all(&stage);
     // (The Wii U save is named after the folder it is written in.)
     let made = stage.join(&safe);
-    let result = convert(from, to, &a.input, &made, &a.options, &options, s.accounts.as_deref())
+    // The player file is named after the console account, which a save of the user's says: the folder given,
+    // else the save the identifiers come from, else one already in the output folder.
+    let accounts = s.accounts.as_deref().or(s.ids_from.as_deref()).unwrap_or(&a.output);
+    let result = convert(from, to, &a.input, &made, &a.options, &options, Some(accounts))
         .and_then(|wrote| if wrote { pack(to, &a, &made, &name, &safe) } else { Ok(()) });
     let _ = std::fs::remove_dir_all(&stage);
     result
@@ -576,10 +578,20 @@ fn pack(to: Edition, a: &ConsoleOutArgs, made: &Path, name: &str, safe: &str) ->
             if let Some(v) = s.user_id {
                 ids.user_id = v;
             }
-            let icon = read(&s.icon)?.or_else(|| from.and_then(|f| route::read_case_insensitive(f, "ICON0.png"))).unwrap_or_else(route::default_ps3_icon);
-            let thumb = read(&s.thumb)?.or_else(|| from.and_then(|f| route::read_case_insensitive(f, "THUMB"))).unwrap_or_else(|| route::default_png(64, 64));
+            // MCToolKit's logo unless --icon / --thumb say otherwise: --ids-from is for the account, not the images.
+            let icon = read(&s.icon)?.unwrap_or_else(route::default_ps3_icon);
+            // (The thumbnail is UMT's: the world's own picture at 64x64, else the logo.)
+            let thumb = read(&s.thumb)?.unwrap_or_else(|| route::world_thumbnail(&a.input));
             let save = route::Ps3Save { ids, unencrypted: s.unencrypted };
-            let folder = route::ps3_save_folder(std::fs::read(gamedata)?, icon, thumb, region, name, &save)?;
+            // Players are named after the accounts of the save the identifiers come from.
+            let mut gamedata = std::fs::read(gamedata)?;
+            if let Some(f) = from
+                && let Some((renamed, n)) = mctk_convert::rename_ps3_players(&gamedata, f)?
+            {
+                println!("{n} player file(s) named after the accounts of {}", f.display());
+                gamedata = renamed;
+            }
+            let folder = route::ps3_save_folder(gamedata, icon, thumb, region, name, &save)?;
             let dest = mctk_console::write_save_folder(output, &folder)?;
             println!("wrote {} ({})", dest.display(), if s.unencrypted { "unencrypted, for an emulator" } else { "signed" });
         }

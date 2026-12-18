@@ -2,6 +2,7 @@
 //!
 //! Implemented: Legacy Console (Xbox 360 / PS3) → Java Edition, and Java ↔ Bedrock.
 
+mod bedrock_native;
 mod bedrock_view;
 pub mod bedrock_layout;
 pub mod console_light;
@@ -25,7 +26,7 @@ mod java_entities;
 mod java_era;
 mod java_items;
 pub use java_items::Notes;
-pub use console_move::{Moved, console_to_console};
+pub use console_move::{Moved, console_to_console, rename_ps3_players};
 mod java_java;
 mod java_level;
 mod java_numeric;
@@ -74,7 +75,7 @@ pub fn console_biome_id(name: &str) -> Option<u8> {
     let t = legacy_tables::LegacyTables::get();
     t.console_biome(name).or_else(|| t.console_biome(&java_old::old_biome_name(name)))
 }
-pub use console_out::{ConsoleReport, classic_keeps, console_supports, current_item_text, java_to_console, legacy_registry, legacy_registry_in};
+pub use console_out::{ConsoleReport, classic_keeps, console_supports, current_item_text, java_to_console, bedrock_to_console, legacy_registry, legacy_registry_in};
 pub use legacy_up::{LegacyReport, console_to_modern};
 pub use java_java::{JavaReport, JavaTarget, ReplacedBlock, java_to_java};
 pub use java_level::{LevelData, RuleValue};

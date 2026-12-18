@@ -26,25 +26,22 @@ pub const RADIUS: i32 = 32;
 // Setting up wgpu
 // ---------------------------------------------------------------------------------------------
 
-/// The graphics APIs to look for cards through. On Windows a real card seen through Direct3D 12 is all that is
-/// asked of: looking through Vulkan as well loads that driver too (about 50 MB of memory for the one card). Without
-/// such a card (an old one, or a remote session) every API is looked through, as before.
-fn backends() -> wgpu::Backends {
-    let all = wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL;
-    if !cfg!(windows) || std::env::var_os("WGPU_BACKEND").is_some() {
-        return all;
+/// Whether Direct3D 12 shows a real graphics card (not only Windows' software WARP). On Windows a real card seen
+/// through Direct3D 12 is all that is asked of: looking through Vulkan as well loads that driver too (about 50 MB of
+/// memory for the one card).
+pub fn real_dx12() -> bool {
+    if !cfg!(windows) {
+        return false;
     }
     let probe = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, flags: wgpu::InstanceFlags::empty(), ..Default::default() });
-    let real = probe.enumerate_adapters(wgpu::Backends::DX12).iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
-    if real { wgpu::Backends::DX12 } else { all }
+    probe.enumerate_adapters(wgpu::Backends::DX12).iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
 }
-
 /// eframe's wgpu settings: any adapter will do, a real GPU before the software one (Windows'
 /// WARP), which the default choice would pass over.
-pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
+pub fn wgpu_options(backends: wgpu::Backends) -> egui_wgpu::WgpuConfiguration {
     let mut options = egui_wgpu::WgpuConfiguration::default();
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
-        setup.instance_descriptor.backends = backends();
+        setup.instance_descriptor.backends = backends;
         // A developer build would switch the graphics driver's debug layer on (every call checked, a good
         // part slower than a release build, which is not what is being tested). MCTK_GPU_DEBUG=1 brings it back.
         #[cfg(debug_assertions)]
@@ -124,7 +121,7 @@ pub fn world_time(path: &std::path::Path, edition: Edition) -> Option<i64> {
             let level = mctk_bedrock::LevelDat::parse(&bytes).ok()?;
             day(level.root.tag.get("Time")?)
         }
-        Edition::Console => console_time(&mctk_console::ConsoleSave::open(path).ok()?),
+        Edition::Console => crate::console_open::open(path).ok()?.time,
     }
 }
 
@@ -307,10 +304,89 @@ enum Source {
         /// The entities' own region files (1.17 and later keep them apart from the blocks).
         ent_dir: PathBuf,
         ent_regions: Mutex<HashMap<(i32, i32), Option<Arc<mctk_anvil::Region>>>>,
+        /// The players that were in this dimension, as entities.
+        players: Vec<Arc<mctk_nbt::Tag>>,
     },
-    Bedrock { world: mctk_bedrock::BedrockWorld, dim: mctk_bedrock::Dimension },
+    Bedrock { world: mctk_bedrock::BedrockWorld, dim: mctk_bedrock::Dimension, players: Vec<Arc<mctk_nbt::Tag>> },
     /// `dim` is the console dimension number (0, -1 the Nether, 1 the End).
-    Console { regions: Mutex<HashMap<(i32, i32), Option<Arc<mctk_console::ConsoleRegion>>>>, dim: i32 },
+    Console { save: Arc<crate::console_open::Opened>, dim: i32, players: Vec<Arc<mctk_nbt::Tag>> },
+}
+
+/// A player saved with the world as an entity standing where they were, if they were in
+/// `dimension` (`Dimension` as a name, or a number: the game's own).
+/// It carries all the player's own data (inventory, health...) and `MctkPlayer`, which names the
+/// file or record it came from, so what is changed in it can be written back there.
+fn player_entity(root: &mctk_nbt::Tag, from: &str, dimension: &str, bedrock: bool) -> Option<Arc<mctk_nbt::Tag>> {
+    use mctk_nbt::{Compound, List, Tag, TagType};
+    let want = dimension.trim_start_matches("minecraft:");
+    let here = match root.get(if bedrock { "DimensionId" } else { "Dimension" }) {
+        Some(Tag::String(s)) => s.trim_start_matches("minecraft:") == want,
+        Some(t) => {
+            let n = t.as_i64()?;
+            let name = match (bedrock, n) {
+                (true, 1) | (false, -1) => "the_nether",
+                (true, 2) | (false, 1) => "the_end",
+                _ => "overworld",
+            };
+            name == want
+        }
+        None => want == "overworld",
+    };
+    if !here {
+        return None;
+    }
+    let pos: Vec<f64> = root.get("Pos")?.as_list()?.iter().filter_map(Tag::as_f64).collect();
+    if pos.len() < 3 {
+        return None;
+    }
+    let rot: Vec<f32> = root.get("Rotation").and_then(Tag::as_list).map(|l| l.iter().filter_map(|v| v.as_f64().map(|f| f as f32)).collect()).unwrap_or_default();
+    let mut c: Compound = root.as_compound().cloned().unwrap_or_else(Compound::new);
+    c.insert("id".into(), Tag::String("minecraft:player".into()));
+    c.insert("Pos".into(), Tag::List(List::from_tags(TagType::Double, pos[..3].iter().map(|v| Tag::Double(*v)).collect()).ok()?));
+    c.insert("Rotation".into(), Tag::List(List::from_tags(TagType::Float, vec![Tag::Float(rot.first().copied().unwrap_or(0.0)), Tag::Float(rot.get(1).copied().unwrap_or(0.0))]).ok()?));
+    c.insert("MctkPlayer".into(), Tag::String(from.into()));
+    // The card names the player (for display only: the player's file is not changed by this).
+    if let Some(name) = player_name(root, from) {
+        c.insert("CustomName".into(), Tag::String(name));
+    }
+    Some(Arc::new(Tag::Compound(c)))
+}
+
+/// A player's name: what the lookup cache knows for their UUID (from the file's name or the
+/// `UUID` inside), or, on a console, the name the save keeps as `UUID`.
+fn player_name(root: &mctk_nbt::Tag, from: &str) -> Option<String> {
+    use mctk_nbt::Tag;
+    if let Some(Tag::String(s)) = root.get("UUID") {
+        if !s.is_empty() && crate::heads::normalise(s).is_none() {
+            return Some(s.clone());
+        }
+    }
+    let stem = std::path::Path::new(from).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let inner = match root.get("UUID") {
+        Some(Tag::IntArray(v)) if v.len() == 4 => Some(v.iter().map(|n| format!("{:08x}", *n as u32)).collect::<String>()),
+        Some(Tag::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    [Some(stem.to_string()), inner]
+        .into_iter()
+        .flatten()
+        .find_map(|id| crate::heads::cached_name(&id))
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+}
+
+/// The players among `roots` (each with where it came from) that were in `dimension`, one for
+/// each place (a one-player world has its player twice: in `level.dat` and in `playerdata`).
+fn players_in(roots: Vec<(String, mctk_nbt::Tag)>, dimension: &str, bedrock: bool) -> Vec<Arc<mctk_nbt::Tag>> {
+    let mut out: Vec<Arc<mctk_nbt::Tag>> = Vec::new();
+    for (from, r) in &roots {
+        if let Some(p) = player_entity(r, from, dimension, bedrock) {
+            if !out.iter().any(|o| entity_pos(o) == entity_pos(&p)) {
+                out.push(p);
+            }
+        }
+    }
+    out
 }
 
 fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Result<Source, String> {
@@ -318,7 +394,23 @@ fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Res
         Edition::Java => {
             let w = mctk_java::JavaWorld::open(path).map_err(|e| e.to_string())?;
             let dim = w.dimension(dimension).ok_or(t!("common.no_such_dimension"))?;
-            Ok(Source::Java { dir: dim.region_dir(), regions: Mutex::new(HashMap::new()), ent_dir: dim.entities_dir(), ent_regions: Mutex::new(HashMap::new()) })
+            // The players: each file in the world's player folders, and the one in `level.dat`.
+            let mut roots: Vec<(String, mctk_nbt::Tag)> = Vec::new();
+            for (_, src) in crate::workspace::java_players(path) {
+                if let crate::workspace::DocSource::File(p) = src {
+                    if let Ok((_, root)) = std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| crate::nbt_view::load(&b)) {
+                        roots.push((p.display().to_string(), root.tag));
+                    }
+                }
+            }
+            let level = path.join("level.dat");
+            if let Ok((_, root)) = std::fs::read(&level).map_err(|e| e.to_string()).and_then(|b| crate::nbt_view::load(&b)) {
+                if let Some(p) = root.tag.get("Data").and_then(|d| d.get("Player")) {
+                    roots.push((level.display().to_string(), p.clone()));
+                }
+            }
+            let players = players_in(roots, dimension, false);
+            Ok(Source::Java { dir: dim.region_dir(), regions: Mutex::new(HashMap::new()), ent_dir: dim.entities_dir(), ent_regions: Mutex::new(HashMap::new()), players })
         }
         Edition::Bedrock => {
             let world = mctk_bedrock::BedrockWorld::open(path).map_err(|e| e.to_string())?;
@@ -327,30 +419,26 @@ fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Res
                 "minecraft:the_end" => mctk_bedrock::Dimension::End,
                 _ => mctk_bedrock::Dimension::Overworld,
             };
-            Ok(Source::Bedrock { world, dim })
+            let roots: Vec<(String, mctk_nbt::Tag)> = world
+                .db
+                .entries
+                .iter()
+                .filter(|(k, _)| crate::workspace::is_bedrock_player_key(k))
+                .map(|(k, v)| (String::from_utf8_lossy(k).to_string(), crate::db_browser::read_record(v).0.tag))
+                .collect();
+            let players = players_in(roots, dimension, true);
+            Ok(Source::Bedrock { world, dim, players })
         }
         Edition::Console => {
-            let mut save = mctk_console::ConsoleSave::open(path).map_err(|e| e.to_string())?;
-            let want = match dimension {
+            let dim = match dimension {
                 "minecraft:the_nether" => -1,
                 "minecraft:the_end" => 1,
                 _ => 0,
             };
-            let found: Vec<(i32, i32, String)> = save
-                .archive
-                .regions()
-                .into_iter()
-                .filter(|(d, _, _, e)| *d == want && !e.data.is_empty())
-                .map(|(_, rx, rz, e)| (rx, rz, e.name.clone()))
-                .collect();
-            // The data is moved out of the parsed save (which is dropped after) rather than copied.
-            let mut regions = HashMap::new();
-            for (rx, rz, name) in found {
-                if let Some(e) = save.archive.entries.iter_mut().find(|e| e.name == name) {
-                    regions.insert((rx, rz), mctk_console::ConsoleRegion::parse(std::mem::take(&mut e.data)).ok().map(Arc::new));
-                }
-            }
-            Ok(Source::Console { regions: Mutex::new(regions), dim: want })
+            let save = crate::console_open::open(path)?;
+            let roots = save.players.iter().map(|(name, p)| (name.clone(), p.tag.clone())).collect();
+            let players = players_in(roots, dimension, false);
+            Ok(Source::Console { save, dim, players })
         }
     }
 }
@@ -1028,11 +1116,49 @@ pub(crate) fn is_barrier(id: u16) -> bool {
     })
 }
 
+/// Players turned in the World Explorer and not saved yet (by `MctkPlayer`): the way each
+/// faces now, which the map shows instead of what their file says.
+static PLAYER_TURNS: Mutex<Option<HashMap<String, f32>>> = Mutex::new(None);
+
+/// Records that the player from `from` now faces `yaw` (degrees).
+pub fn set_player_turn(from: &str, yaw: f32) {
+    if let Ok(mut m) = PLAYER_TURNS.lock() {
+        m.get_or_insert_with(HashMap::new).insert(from.to_string(), yaw);
+    }
+}
+
+/// The player, turned as the Explorer last turned them.
+fn turned(p: &Arc<mctk_nbt::Tag>) -> Arc<mctk_nbt::Tag> {
+    use mctk_nbt::{List, Tag, TagType};
+    let Some(yaw) = p.get("MctkPlayer").and_then(Tag::as_str).and_then(|f| PLAYER_TURNS.lock().ok()?.as_ref()?.get(f).copied()) else { return p.clone() };
+    let Some(mut c) = p.as_compound().cloned() else { return p.clone() };
+    let pitch = c.get("Rotation").and_then(Tag::as_list).and_then(|l| l.get(1)).and_then(Tag::as_f64).unwrap_or(0.0) as f32;
+    if let Ok(l) = List::from_tags(TagType::Float, vec![Tag::Float(yaw), Tag::Float(pitch)]) {
+        c.insert("Rotation".into(), Tag::List(l));
+    }
+    Arc::new(Tag::Compound(c))
+}
+
+/// A chunk's blocks and entities, with the players that stood in it.
 fn load_raw(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits: &crate::edit::EditLayer, dim: &str) -> Option<Blocks> {
+    let mut b = load_chunk(source, cx, cz, slicer, edits, dim)?;
+    let (Source::Java { players, .. } | Source::Bedrock { players, .. } | Source::Console { players, .. }) = source;
+    for p in players {
+        if let Some(at) = entity_pos(p) {
+            let keep = slicer.is_none_or(|(lo, hi)| (at[1].floor() as i32) >= lo && (at[1].floor() as i32) <= hi);
+            if keep && (at[0] / 16.0).floor() as i32 == cx && (at[2] / 16.0).floor() as i32 == cz {
+                b.entities.push(turned(p));
+            }
+        }
+    }
+    Some(b)
+}
+
+fn load_chunk(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits: &crate::edit::EditLayer, dim: &str) -> Option<Blocks> {
     let keep = |y: i32| slicer.is_none_or(|(lo, hi)| y >= lo && y <= hi);
     let id = (dim.to_string(), cx, cz);
     match source {
-        Source::Java { dir, regions, ent_dir, ent_regions } => {
+        Source::Java { dir, regions, ent_dir, ent_regions, .. } => {
             let (rx, rz) = (cx.div_euclid(32), cz.div_euclid(32));
             let edited = edits.java.get(&id);
             let root = match edited {
@@ -1074,7 +1200,7 @@ fn load_raw(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits
             }
             java_blocks(root, extras, entities, &keep)
         }
-        Source::Bedrock { world, dim } => {
+        Source::Bedrock { world, dim, .. } => {
             let get = |k: &[u8]| -> Option<&[u8]> {
                 match edits.bedrock.get(k) {
                     Some(v) => v.as_deref(),
@@ -1083,15 +1209,12 @@ fn load_raw(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits
             };
             bedrock_blocks(&get, *dim, cx, cz, &keep)
         }
-        Source::Console { regions, dim } => {
+        Source::Console { save, dim, .. } => {
             let root = match edits.console.get(&id) {
                 Some(r) => r.clone()?,
                 None => {
                     let (rx, rz) = (cx.div_euclid(32), cz.div_euclid(32));
-                    let region = {
-                        let r = regions.lock().ok()?;
-                        r.get(&(rx, rz))?.clone()?
-                    };
+                    let region = save.regions.get(&(*dim, rx, rz))?;
                     let raw = region.raw_chunk(cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize).ok()??;
                     raw.nbt().ok()?
                 }
@@ -1482,17 +1605,14 @@ fn light_grid(me: &Blocks, near: &[Option<Arc<Blocks>>; 4], info: &dyn Fn(u16) -
 /// (x, z) relit, as it is now.
 pub fn console_relight(save: &std::path::Path, dim: &str, edits: &crate::edit::EditLayer, chunks: &[(i32, i32)]) -> Vec<((i32, i32), mctk_nbt::NamedTag)> {
     let Ok(source) = open_source(save, Edition::Console, dim) else { return Vec::new() };
-    let Source::Console { regions, .. } = &source else { return Vec::new() };
+    let Source::Console { save: world, dim: number, .. } = &source else { return Vec::new() };
     // The chunk as it is now: edited, or as saved.
     let root_of = |cx: i32, cz: i32| -> Option<mctk_nbt::NamedTag> {
         if let Some(r) = edits.console.get(&(dim.to_string(), cx, cz)) {
             return r.clone();
         }
         let (rx, rz) = (cx.div_euclid(32), cz.div_euclid(32));
-        let region = {
-            let r = regions.lock().ok()?;
-            r.get(&(rx, rz))?.clone()?
-        };
+        let region = world.regions.get(&(*number, rx, rz))?;
         region.raw_chunk(cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize).ok()??.nbt().ok()
     };
     let mut todo: Vec<(i32, i32)> = Vec::new();
@@ -1814,6 +1934,21 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
             };
             let (sky, lamp) = grid.at(lx, y, lz);
             let own = [sky * 17, lamp.max(inf.glow) * 17, 255];
+            // The words on a sign (the board comes from its model below).
+            if let Some(extra) = me.extras.get(&(lx as u8, y, lz as u8)) {
+                if extra.as_compound().is_some_and(crate::rich_text::is_sign) {
+                    let name = world::block_name(id).unwrap_or_default();
+                    let base = name.split(['#', '@']).next().unwrap_or(&name);
+                    let props = world::block_props(id);
+                    for q in crate::entities::sign_text(base, props.as_deref().unwrap_or(""), extra) {
+                        let Some((s, _)) = m.file_slot(&q.tex) else { continue };
+                        let uvs = q.uv.map(|[u, v]| egui::pos2(s.uv.min.x + u * s.uv.width(), s.uv.min.y + v * s.uv.height()));
+                        let p = q.pos.map(|c| [wx + c[0], wy + c[1], wz + c[2]]);
+                        // (Letters have clear pixels round them: blended, not cut out.)
+                        m.quad_uvs(p, uvs, q.tint, 1.0, true, [own; 4]);
+                    }
+                }
+            }
             // Drawn in code as the game does (chests, banners, heads...), lit by its own cell.
             if inf.entity {
                 let name = world::block_name(id).unwrap_or_default();
@@ -2476,6 +2611,8 @@ pub struct World {
     loading: HashSet<Key>,
     /// Some chunk in range is not drawn yet (see [`World::unfinished`]).
     unfinished: bool,
+    /// How many chunks in range are still to be read or meshed.
+    todo: usize,
     /// Chunks waiting to be meshed (until their neighbors are read).
     pending: HashSet<Key>,
     gens: HashMap<Key, u32>,
@@ -2585,6 +2722,7 @@ impl World {
             absent: HashSet::new(),
             loading: HashSet::new(),
             unfinished: true,
+            todo: 0,
             pending: HashSet::new(),
             gens: HashMap::new(),
             busy: 0,
@@ -2706,6 +2844,19 @@ impl World {
         self.unfinished
     }
 
+    /// How many chunks in range are still to be read or drawn (a few on a small move, hundreds
+    /// when a whole view is coming in).
+    pub fn todo(&self) -> usize {
+        self.todo
+    }
+
+    /// The chunks whose blocks are meshed and on the GPU already (not waiting to be sent).
+    pub fn on_gpu(&self) -> std::collections::HashSet<Key> {
+        let Ok(up) = self.uploads.lock() else { return Default::default() };
+        let waiting: std::collections::HashSet<Key> = up.add.iter().map(|a| a.0).collect();
+        self.shown.keys().copied().filter(|k| !waiting.contains(k)).collect()
+    }
+
     /// Takes in what the workers finished and asks for the chunks within `radius` of `at` (in
     /// blocks) not read yet, nearest first; drops those well out of range. Asks egui to draw
     /// again while there is work going on.
@@ -2807,6 +2958,7 @@ impl World {
             }
         }
         wanted.sort_unstable();
+        self.todo = wanted.len() + self.loading.len() + self.pending.len() + self.loaded.keys().filter(|k| !self.shown.contains_key(k)).count();
         self.unfinished = !wanted.is_empty()
             || !self.loading.is_empty()
             || !self.pending.is_empty()
@@ -2882,7 +3034,12 @@ impl World {
         // for the tiles whose chunks are all in.
         let mut room = (self.workers * 2).saturating_sub(self.busy + self.loading.len());
         let mut meshes = 0;
+        // Once a tile that has nothing drawn yet has to wait, none further out that has nothing
+        // drawn is shown before it: the coarse far tiles read quickest, and shown first they
+        // left a gap in the land between them and the blocks.
+        let mut gap = false;
         for (_, key, cell) in tiles {
+            let had = self.lods.contains_key(&key);
             let mut ready = true;
             let mut chunks = Vec::with_capacity((LOD_TILE * LOD_TILE) as usize);
             for z in 0..LOD_TILE {
@@ -2901,7 +3058,10 @@ impl World {
                     }
                 }
             }
-            if ready && meshes < 4 {
+            if !(ready && meshes < 4) && !had {
+                gap = true;
+            }
+            if ready && meshes < 4 && (had || !gap) {
                 self.lods.insert(key, cell);
                 if chunks.iter().all(Option::is_none) {
                     if let Ok(mut up) = self.uploads.lock() {
@@ -3316,7 +3476,19 @@ impl World {
     pub fn paint(&self, cam: &Camera, time: f64, full_bright: bool, daylight: f32) -> egui::PaintCallback {
         egui_wgpu::Callback::new_paint_callback(
             cam.rect,
-            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: self.near_center, lines: self.lines.clone(), full_bright, daylight },
+            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: self.near_center, lines: self.lines.clone(), full_bright, daylight, only: None },
+        )
+    }
+}
+
+impl World {
+    /// The Prune tab's blocks: only the chunks in `only`, evenly lit as the map is, with no
+    /// low-detail land or lines. (With none it draws nothing, and still takes on new chunks.)
+    pub fn paint_only(&self, cam: &Camera, time: f64, only: std::collections::HashSet<Key>) -> egui::PaintCallback {
+        egui_wgpu::Callback::new_paint_callback(
+            cam.rect,
+            // (A reach past everything leaves the low-detail land out.)
+            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: (0.0, 0.0, 1.0e7), lines: Default::default(), full_bright: true, daylight: 1.0, only: Some(only) },
         )
     }
 }
@@ -3919,6 +4091,8 @@ struct Paint {
     lines: Arc<Mutex<Vec<([f32; 3], [f32; 3], egui::Color32)>>>,
     full_bright: bool,
     daylight: f32,
+    /// Draw only these chunks (all there are with `None`).
+    only: Option<std::collections::HashSet<Key>>,
 }
 
 /// Whether a box is at least partly inside the view (tested against the six sides of the view
@@ -3968,7 +4142,7 @@ impl egui_wgpu::CallbackTrait for Paint {
                 res.lods.clear();
                 up.clear = false;
             }
-            let gone: Vec<Key> = up.remove.drain(..).collect();
+            let gone: Vec<Key> = std::mem::take(&mut up.remove);
             for k in gone {
                 res.chunks.remove(&k);
                 // (One still waiting to be sent must not come back.)
@@ -4062,6 +4236,7 @@ impl egui_wgpu::CallbackTrait for Paint {
             let mut seen: Vec<(f32, &Placed)> = res
                 .chunks
                 .iter()
+                .filter(|(k, _)| self.only.as_ref().is_none_or(|o| o.contains(*k)))
                 .filter(|((cx, cz), g)| in_view(&self.view_proj, [(*cx * 16) as f32, g.lo, (*cz * 16) as f32], [(*cx * 16 + 16) as f32, g.hi, (*cz * 16 + 16) as f32]))
                 .map(|((cx, cz), g)| ((*cx as f32 - self.near.0).powi(2) + (*cz as f32 - self.near.1).powi(2), g))
                 .collect();

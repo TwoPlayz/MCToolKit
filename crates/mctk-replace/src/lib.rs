@@ -87,12 +87,7 @@ impl Scan {
                     workers.into_iter().map(|w| w.join().expect("a scanning thread")).collect::<Vec<_>>()
                 });
                 for part in parts {
-                    let part = part?;
-                    scan.chunks += part.chunks;
-                    scan.legacy_chunks_skipped += part.legacy_chunks_skipped;
-                    for (state, n) in part.blocks {
-                        *scan.blocks.entry(state).or_insert(0) += n;
-                    }
+                    scan.merge(part?);
                 }
             }
         }
@@ -102,7 +97,12 @@ impl Scan {
     /// Adds one chunk of a Java region file.
     fn add_chunk(&mut self, region: &mctk_anvil::Region, lx: usize, lz: usize) -> Result<(), Error> {
         let Some(nbt) = region.read_chunk(lx, lz)? else { return Ok(()) };
-        let chunk = mctk_java::Chunk::from_nbt_read_only(nbt)?;
+        self.add(&mctk_java::Chunk::from_nbt_read_only(nbt)?);
+        Ok(())
+    }
+
+    /// Adds a chunk's blocks.
+    pub fn add(&mut self, chunk: &mctk_java::Chunk) {
         self.chunks += 1;
         for section in &chunk.sections {
             match &section.blocks {
@@ -126,7 +126,15 @@ impl Scan {
                 None => {}
             }
         }
-        Ok(())
+    }
+
+    /// Adds what another scan found.
+    pub fn merge(&mut self, part: Scan) {
+        self.chunks += part.chunks;
+        self.legacy_chunks_skipped += part.legacy_chunks_skipped;
+        for (state, n) in part.blocks {
+            *self.blocks.entry(state).or_insert(0) += n;
+        }
     }
 
     /// Scans every subchunk of a Bedrock world (folder or `.mcworld`). Block states keep Bedrock's

@@ -22,6 +22,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 # The thumbnails console saves carry.
 image = { version = "0.25", default-features = false, features = ["png"] }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 
 [dev-dependencies]
 mctk-mapping.workspace = true

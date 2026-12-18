@@ -1956,6 +1956,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+
+[[package]]
 name = "lzxd"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1972,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-anvil"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "flate2",
  "mctk-nbt",
@@ -1981,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-bedrock"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "mctk-leveldb",
  "mctk-nbt",
@@ -1991,7 +1997,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-cli"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "clap",
  "flate2",
@@ -2010,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-console"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "flate2",
  "lzxd",
@@ -2020,11 +2026,12 @@ dependencies = [
 
 [[package]]
 name = "mctk-convert"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "flate2",
  "image",
  "indexmap",
+ "lz4_flex",
  "mctk-anvil",
  "mctk-bedrock",
  "mctk-console",
@@ -2040,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-gen"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "flate2",
  "indexmap",
@@ -2053,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-gui"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -2074,6 +2081,7 @@ dependencies = [
  "mctk-registry",
  "mctk-replace",
  "mctk-world",
+ "memmap2",
  "raw-window-handle",
  "resvg",
  "rfd",
@@ -2088,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-java"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "indexmap",
  "mctk-anvil",
@@ -2098,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-leveldb"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "flate2",
  "thiserror 1.0.69",
@@ -2106,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-mapping"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "flate2",
  "mctk-java",
@@ -2116,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-nbt"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "flate2",
  "indexmap",
@@ -2125,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-prune"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "mctk-anvil",
  "mctk-bedrock",
@@ -2137,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-registry"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "indexmap",
  "serde_json",
@@ -2147,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-replace"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "indexmap",
  "mctk-anvil",
@@ -2160,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-world"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "mctk-anvil",
  "mctk-bedrock",

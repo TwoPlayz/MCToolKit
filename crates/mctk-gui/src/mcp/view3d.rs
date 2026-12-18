@@ -274,7 +274,7 @@ pub fn view_3d(ws: &Workspace, args: &Value) -> Result<Value, String> {
             args["distance"].as_f64().unwrap_or(30.0).clamp(1.0, 160.0),
         ),
     };
-    let radius = args["radius"].as_i64().map_or((distance * 1.2) as i64 + 16, |r| r).clamp(8, 96) as i32;
+    let radius = args["radius"].as_i64().unwrap_or((distance * 1.2) as i64 + 16).clamp(8, 96) as i32;
     let cut = args["cut_above_y"].as_i64().map_or(i32::MAX, |y| y as i32);
     let width = args["width"].as_u64().unwrap_or(640).clamp(64, 1280) as usize;
     let height = args["height"].as_u64().unwrap_or(400).clamp(64, 800) as usize;

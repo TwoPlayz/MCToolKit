@@ -28,11 +28,12 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 | **Saving for Bedrock** | |
 | ![The Bedrock save window: world folder, .mcworld file or both](docs/screenshots/bedrock-save.png) | |
 
-> **Early and untested.** World conversion has been checked against sample worlds on disk, but
-> converted worlds have **not** been opened in Minecraft yet. Keep a backup of your world and
+> **Early release.** Converted Java and Bedrock worlds were opened in Minecraft on a PC, and converted
+> console saves were loaded in the RPCS3, Cemu and Xenia emulators. **No real Xbox 360 or Wii U console
+> has been tried**: those saves were checked in emulators and by reading them back, so treat them as
+> untested on a device. The Linux and macOS builds have had little use. Keep a backup of your world and
 > expect missing or broken parts. Found a problem? Join the community on Discord:
 > <https://discord.gg/wC6zC93fTS>
-
 ## What it does
 
 | Tool | What you can do |
@@ -40,23 +41,45 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 | **Converter** | Java 1.8 – 26.3 (every release, as source and target) ↔ Bedrock (writes 1.17.41 to 1.26.60), and Legacy Console (Xbox 360, PS3; Wii U untested) ↔ Java, with a replace step for blocks the target cannot hold. Also reads older Java worlds (before 1.13, with numeric block ids) and older Bedrock worlds (from 1.2.13) when converting. |
 | **World Explorer** | A 3D view and flat map of a world (Java, Bedrock and Console) with real blocks, lighting, mobs, particles and a time of day, and the tools to change it, below. |
 | **Prune** | A tab of the World Explorer: remove chunks (or keep only some) by Box, Circle, Polygon, Split or Time shapes drawn on the map, with a backup. |
-| **NBT Editor** | Open worlds, players, maps and single NBT files; typed tree with undo; a hex editor for byte, int and long arrays; find by name or value (Ctrl+F, then Enter); tags copy and paste as SNBT text; search every record of a Bedrock database by text or hex. |
+| **NBT Editor** | Open worlds, players, maps and single NBT files; typed tree with undo; a hex editor for byte, int and long arrays; find by name or value (Ctrl+F, then Enter); tags copy and paste as SNBT text; search every record of a Bedrock database by text or hex; **Edit Sign** and **Edit Book** screens (right-click a sign or a book and quill / signed book) with a line or page at a time, the game's limits, and buttons for colors and styles (bold, italic, underline, strikethrough and the scrambled text that animates in the game) so no codes need typing. |
 | **GRF Editor** | Read, edit and create console game rules files (`.grf`): their rules, boxes, schematics and files, and add one to a console world. |
 | **AI (MCP)** | Let an AI app (Claude, ChatGPT etc.) use all of this: [Using it with an AI](#using-it-with-an-ai-mcp). |
+
+**Discord Rich Presence** (Settings, on by default, needs the Discord app running) shows on your Discord profile what you are doing, for example *Exploring a world* and the edition, and how long MCToolKit has been open. It never shows a world's name, a path or a player, and turning it off clears it.
 
 The app's shortcuts are listed by pressing `?` and can be changed in Settings, Keyboard Shortcuts.
 
 ### World Explorer
 
-The **Edit** tab changes the world, the **Prune** tab removes chunks. Orbit a point with **Fixed
-Cam** or fly with **Free Cam**, and drop back to the flat map with **Top-down**. The tools are down
+The **Edit** tab changes the world, the **Prune** tab removes chunks. **Fixed Cam** follows the
+land and **Free Cam** goes anywhere; drop back to the flat map with **Top-down**. The tools are down
 the left of the view and the chosen tool's settings on the right. Every change can be undone
 (Ctrl+Z, or right-click Undo for the list of steps) and is written back, with a backup, when you
 save.
 
+Both cameras are controlled like a 3D editor's scene view:
+
+| In 3D | Does |
+| --- | --- |
+| Right-drag | Look around |
+| W A S D | Fly the way you look, switching to Free Cam if needed (Shift: faster; Space up, Ctrl down) |
+| Alt+drag | Orbit the point looked at (with the Brush, Alt+drag paints instead) |
+| Middle-drag, or drag with the Select tool | Move the view |
+| Scroll | Zoom (Free Cam: change the flying speed) |
+| F | Focus on the selection |
+
+Scrolling past the Top-down view takes a few notches, so it does not tilt into 3D by accident. In
+the **Prune** tab the closest zoom shows the blocks from straight above, without perspective, and
+the camera never turns.
+
 - **Select and edit.** Click a block, a mob or a box of blocks. The right-click menu moves it,
   turns it (or drag the turn handle), sets block states (a stair's shape, a door's hinge...),
   changes it to another block or mob, and deletes it.
+- **Players and signs.** Every saved player stands where they were left (Java, Bedrock and console
+  worlds), with their name and inventory on hover; right-click a player to edit their file, or drag
+  the turn handle to face them another way. Signs show their text on both faces. In the NBT
+  Editor, right-click a player or mob, a dropped item or a block entity, or a player in the
+  Files list, to **Locate in Explorer**.
 - **Brush, fill, replace, copy and paste.** Spheres, cubes and whole chunks, with a mixed palette
   of blocks; paint anywhere, only where there is something, or only on the terrain below; paste
   and move boxes with a hologram, turn and mirror them.
@@ -144,6 +167,35 @@ appear in the converter's version lists. If a change to a table's layout needs n
 number in `crates/mctk-registry/data/format.txt`; older apps then wait for a release. The
 command-line tool uses the built-in tables only.
 
+## Downloads
+
+Every [release](https://github.com/TwoPlayz/MCToolKit/releases/latest) has the app (`MCToolKit`) and the
+command-line tool (`mctk`) for:
+
+| File | For |
+| --- | --- |
+| `MCToolKit-v<version>-windows-x64.zip` | Windows 10 and 11, 64-bit (most PCs). The in-app *Update Now* installs this one. |
+| `MCToolKit-v<version>-win32-x86.zip` | Windows, 32-bit: older PCs that cannot run the 64-bit build. Needs more care with big worlds (a 32-bit program can use about 2–4 GB of memory). |
+| `MCToolKit-v<version>-linux-x64.tar.gz` | Linux, 64-bit (built on Ubuntu 22.04; needs GTK 3 and a recent glibc). |
+| `MCToolKit-v<version>-macos-arm64.tar.gz` | macOS on Apple silicon. |
+| `MCToolKit-v<version>-macos-x64.tar.gz` | macOS on Intel. |
+
+The Linux and macOS builds are not signed or notarized. On macOS, if the system says the program cannot be
+opened, remove the quarantine mark once with `xattr -dr com.apple.quarantine MCToolKit mctk`, or allow it in
+*System Settings → Privacy & Security*. On Linux, unpack with `tar -xzf` and run `./MCToolKit`.
+Updates on Linux and macOS are manual: the app opens the release page.
+
+### Graphics
+
+The window is drawn with the GPU through wgpu. By default (*Settings → Graphics → Automatic*) the app uses
+Vulkan on Windows (then Direct3D 12), Metal on macOS and Vulkan on Linux, and tries the next one (finally
+OpenGL) when one cannot start. If the window does not open, flickers, or you have an old graphics card (or a PC from before
+about 2012) choose another one: *Settings → Graphics*, the `--renderer vulkan|dx12|gl` switch, or the
+`MCTK_RENDERER` environment variable (the switch wins over the variable, the variable over the setting).
+OpenGL is the most widely supported choice; on a PC whose driver lacks it, Windows can use
+[Mesa](https://github.com/pal1000/mesa-dist-win) (put its `opengl32.dll` beside `MCToolKit.exe`). With OpenGL the
+3D map view uses the app's own, slower drawing.
+
 ## Building from source
 
 ### 1. Prerequisites
@@ -158,8 +210,8 @@ command-line tool uses the built-in tables only.
   - macOS: Xcode command line tools (`xcode-select --install`).
 - **Git**, to clone the repository.
 
-MCToolKit is developed and tested on Windows. Linux and macOS should build from the same
-sources, but they have not been tried yet; reports and fixes are welcome.
+MCToolKit is developed and tested on Windows. The Linux and macOS builds are made by the release workflow
+from the same sources and have had little use; reports and fixes are welcome.
 
 ### 2. Get the source and build
 
@@ -263,13 +315,13 @@ open (not minimized) while the AI works.
 | Look | `world_info`, `get_block`, `get_region`, `get_surface`, `map_image` (a top-down picture), `view_3d` (a 3D picture from any angle), `show_3d` (point the app's 3D view), `find`, `get_entities`, `get_block_entities` |
 | Build | `build` (blocks, boxes, walls, outlines, spheres, cylinders, lines, layer-by-layer plans, up to 500,000 blocks a call), `replace_blocks`, `set_block_properties`, `set_biome`, `delete_chunks` |
 | Move around | `copy`, `cut`, `paste`, `move_box`, `turn_box` (with rotating and mirroring), `create_chunks` (new chunks to build in), `import_schematic`, `export_schematic` |
-| Entities and containers | `spawn_entity`, `update_entity`, `delete_entities`, `set_block_entity` (chest items, signs...) |
+| Entities and containers | `spawn_entity`, `update_entity`, `delete_entities`, `set_block_entity` (chest items, spawners...), `set_sign_text` (a sign's lines with `&c` colour and `&l` style codes) |
 | Mobs and special blocks | `get_mob`, `edit_mob` (equipment, effects, villager jobs and trades, armor stand poses, item frames), `ride`, `potion_cloud`, `edit_block` (spawners, locks, beacons, gateways, Bedrock item frames) |
 | NBT | `nbt_documents`, `nbt_get`, `nbt_set`, `nbt_remove`, `nbt_revert` (level.dat, game rules, players and inventories, chunks, database records) |
 | Hex editor | `hex_read`, `hex_write` (byte, int and long arrays) |
 | Names | `list_blocks`, `block_info`, `list_items`, `list_entities`, `list_biomes` |
 | Whole worlds and files | `run_command`: the converter, the pruner, NBT and `.grf` files and console saves, as the `mctk` command line has them |
-| App | `get_settings`, `set_setting` (world folders, working folder, language, theme, log, update check, key bindings), `check_for_updates`, `install_update`, `update_mappings`, `resource_pack` |
+| App | `get_settings`, `set_setting` (world folders, working folder, language, theme, reduce motion, Discord Rich Presence, log, update check, key bindings), `check_for_updates`, `install_update`, `update_mappings`, `resource_pack` |
 
 ### Safety
 
@@ -302,7 +354,9 @@ open (not minimized) while the AI works.
 ## Languages
 
 The app's text is in `crates/mctk-gui/lang`, one JSON file per language. It ships with US English
-(`en_US.json`). By default the app follows the system's language (the Windows display language,
+(`en_US.json`, the source), British English, Spanish (Spain and Mexico), French, German, Italian, Brazilian
+Portuguese, Dutch, Polish, Russian, Japanese, Korean and Chinese (Simplified and Traditional).
+Japanese, Korean and Chinese are drawn with the system's own fonts. By default the app follows the system's language (the Windows display language,
 or `LANGUAGE`/`LC_ALL`/`LANG` elsewhere) and uses US English when there is no file for it; Settings,
 Language picks one instead. To add a language:
 
@@ -338,10 +392,11 @@ The command line, and messages and report lines from the conversion libraries, a
 ## Updates
 
 A start-up screen checks GitHub for a newer release and the game assets for the newest
-Minecraft. On Windows a newer release is downloaded, put in place of the running program and
-started (the old file is removed on the next start); elsewhere, or if the program's folder is
-not writable, a message says where to download it. Turn it off in Settings →
-General → *Check for Updates on Startup*.
+Minecraft. When there is a newer release, a dialog offers *Update Now* or *Later*, and a banner
+in the title bar opens it again. *Later* asks again at the next start. On Windows *Update Now*
+downloads the release, puts it in place of the running program and restarts; elsewhere it opens
+the download page. Settings → General has a *Check for Updates* button, and
+*Check for Updates on Startup* turns the start-up check off.
 
 ## Credits and data sources
 

@@ -58,8 +58,6 @@ enum Footprint {
 struct Scanned {
     plan: Plan,
     registry: Registry,
-    /// The Java world the scan made of a Bedrock source, for the conversion to use again.
-    staged: Option<Arc<route::Staged>>,
 }
 
 /// Whether the banner under the stepper (the "early and untested" notice, or another message to
@@ -296,6 +294,11 @@ impl ConverterPage {
         self.source_stamp = Some((path, now));
     }
 
+    /// Whether a conversion is running.
+    pub fn converting(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// Lets go of the world: back to choosing one. Not while it is being converted.
     pub fn reset(&mut self) -> bool {
         if self.job.is_some() {
@@ -412,6 +415,7 @@ impl ConverterPage {
             console_format: mctk_convert::ConsoleFormat::Current,
             classic_world_size: true,
             java_account: mctk_convert::parse_uuid(&self.java_uuid),
+            console_accounts: None,
         }
     }
 
@@ -449,7 +453,6 @@ impl ConverterPage {
         let target = out.clone();
         let java_version = self.java_version_name();
         let replacements =self.scanned.as_ref().map(|s| s.plan.to_map()).unwrap_or_default();
-        let staged = self.scanned.as_ref().and_then(|s| s.staged.clone());
         // The user's saves of the console converted to, for the account a player file is named after.
         let accounts = match out_ed {
             UiEdition::Xbox360 => &settings.xbox_worlds,
@@ -457,9 +460,12 @@ impl ConverterPage {
             UiEdition::WiiU => &settings.wiiu_worlds,
             _ => "",
         };
-        let accounts = Some(PathBuf::from(accounts)).filter(|p| p.is_dir());
+        let mut accounts = Some(PathBuf::from(accounts)).filter(|p| p.is_dir());
+        if out_ed == UiEdition::Xbox360 && accounts.is_none() {
+            accounts = crate::xbox_save::xenia_accounts(&settings.xenia_dir);
+        }
         self.job = Some(Job::spawn_notifying(t!("converter.converting"), ctx, move || {
-            route_job(ed, out_ed, &src, &target, java_version, &replacements, &options, accounts.as_deref(), staged.as_deref(), &p)
+            route_job(ed, out_ed, &src, &target, java_version, &replacements, &options, accounts.as_deref(), &p)
         }));
         self.converted_for = Some(self.choice_key());
         self.progress = Some(progress);
@@ -638,6 +644,8 @@ impl ConverterPage {
         self.card_w = (on_screen / scale).min(inner.width() - 8.0).max(680.0);
         self.room_h = inner.height();
         let mut measured: Option<(usize, f32)> = None;
+        // Each step fades and rises into place (the page is a layer of its own).
+        let arriving = crate::motion::enter(&ctx, egui::Id::new("converter-enter"), self.step);
         egui::Area::new(egui::Id::new("converter-step"))
             .order(egui::Order::Middle)
             .fixed_pos(egui::Pos2::ZERO)
@@ -645,8 +653,9 @@ impl ConverterPage {
             .movable(false)
             .show(&ctx, |ui| {
                 ui.set_clip_rect(inner);
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner.translate(crate::motion::rise(arriving))));
                 child.set_clip_rect(inner);
+                child.multiply_opacity(arriving);
                 // A step taller than the window scrolls; its bar is always in view then, so a card
                 // that runs past the bottom is seen to continue.
                 egui::ScrollArea::vertical()
@@ -768,7 +777,7 @@ impl ConverterPage {
         let version = self.java_version_name();
         self.scan_job = Some(Job::spawn(t!("converter.scanning"), ctx, move || {
             let found = route::replace_plan(kind(from), kind(to), &src, version, Self::bedrock_version(), &options)?;
-            found.map(|(plan, registry, staged)| Scanned { plan, registry, staged: staged.map(Arc::new) }).ok_or_else(|| t!("converter.nothing_to_replace_in_a_console_save").into())
+            found.map(|(plan, registry)| Scanned { plan, registry }).ok_or_else(|| t!("converter.nothing_to_replace_in_a_console_save").into())
         }));
     }
 
@@ -804,7 +813,8 @@ impl ConverterPage {
                     }
                     (None, None) => {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            let (mark, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                            crate::motion::spinner(ui, mark, theme::text_muted());
                             ui.label(
                                 RichText::new(t!("converter.scanning_the_world_for_blocks_cannot_hold", version = version))
                                     .color(theme::text_muted()),
@@ -978,7 +988,7 @@ impl ConverterPage {
             return;
         }
         let (mut close, mut apply) = (false, false);
-        let modal = egui::Modal::new(egui::Id::new("replace-dialog")).frame(
+        let modal = crate::motion::modal(ctx, egui::Id::new("replace-dialog")).frame(
             egui::Frame::new()
                 .fill(theme::card())
                 .stroke(egui::Stroke::new(1.0_f32, theme::border()))
@@ -1536,9 +1546,11 @@ impl ConverterPage {
                             ui.add_space(20.0);
                             if widgets::primary(ui, t!("converter.save_world"), vec2(200.0, 50.0), true).clicked()
                             {
-                                let name = self.input.as_ref().map_or(t!("converter.my_converted_world").into(), |i| world_name(&i.0));
+                                // The name the world gives itself, else the folder it is in.
+                                let name = self.input.as_ref().map_or(t!("converter.my_converted_world").into(), |i| route::world_title(&i.0).unwrap_or_else(|| world_name(&i.0)));
                                 if self.output == Some(UiEdition::Ps3) {
-                                    self.ps3_dialog = Some(crate::ps3_save::Ps3Dialog::new(name));
+                                    let dialog = crate::ps3_save::Ps3Dialog::new(name);
+                                    self.ps3_dialog = Some(match self.input.as_ref() { Some(i) => dialog.with_world(i.0.clone()), None => dialog });
                                 } else if self.output == Some(UiEdition::Xbox360) {
                                     let package = self.input.as_ref().and_then(|i| mctk_console::package_of(&i.0));
                                     self.xbox_dialog = Some(crate::xbox_save::XboxDialog::new(name, package.as_deref(), &settings.xbox_worlds));
@@ -1793,6 +1805,21 @@ impl ConverterPage {
         match d.show(ctx, settings, None) {
             crate::xbox_save::Answer::Open => self.xbox_dialog = Some(d),
             crate::xbox_save::Answer::Cancel => {}
+            crate::xbox_save::Answer::Save if d.xenia => {
+                let Some(out) = self.out_dir.clone() else { return };
+                let picture = self.input.as_ref().map(|i| world_thumbnail(&i.0));
+                let result = std::fs::read(out.join("savegame.dat")).map_err(|e| e.to_string()).and_then(|bytes| d.save_to_xenia(&bytes, picture.as_deref()));
+                crate::jobs::finished();
+                self.status = match result {
+                    Ok(done) => {
+                        self.saved = true;
+                        settings.xenia_dir = d.xenia_folder().unwrap_or_default();
+                        settings.save();
+                        done
+                    }
+                    Err(e) => t!("converter.save_failed", e = e),
+                };
+            }
             crate::xbox_save::Answer::Save if !d.bin => self.save(settings),
             crate::xbox_save::Answer::Save => {
                 if !self.save_bin(&d, settings) {
@@ -1806,7 +1833,7 @@ impl ConverterPage {
     /// file to save as was picked).
     fn save_bin(&mut self, d: &crate::xbox_save::XboxDialog, settings: &Settings) -> bool {
         let Some(out) = self.out_dir.clone() else { return false };
-        let name = self.input.as_ref().map_or(t!("converter.converted_world").into(), |i| world_name(&i.0));
+        let name = self.input.as_ref().map_or(t!("converter.converted_world").into(), |i| route::world_title(&i.0).unwrap_or_else(|| world_name(&i.0)));
         let mut dialog = rfd::FileDialog::new().set_title(t!("common.save_the_bin_as")).set_file_name(t!("converter.bin", name = name)).add_filter(t!("common.xbox_360_package"), &["bin"]);
         if std::path::Path::new(&settings.xbox_worlds).is_dir() {
             dialog = dialog.set_directory(&settings.xbox_worlds);
@@ -1913,10 +1940,9 @@ fn route_job(
     replacements: &ReplacementMap,
     options: &ConvertOptions,
     accounts: Option<&std::path::Path>,
-    staged: Option<&route::Staged>,
     p: &Progress,
 ) -> Result<String, String> {
-    route::route(kind(ed), kind(out_ed), src, target, java_version, ConverterPage::bedrock_version(), replacements, options, accounts, staged, p)
+    route::route(kind(ed), kind(out_ed), src, target, java_version, ConverterPage::bedrock_version(), replacements, options, accounts, p)
 }
 /// The choice dialog of the REPLACE step (see `ConverterPage::replace_dialog_ui`).
 struct ReplaceDialog {
@@ -2058,7 +2084,6 @@ mod tests {
                 &ReplacementMap::default(),
                 &ConvertOptions::default(),
                 None,
-                None,
                 &Progress::default(),
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2185,7 +2210,6 @@ mod tests {
                 "26.3",
                 &page.scanned.as_ref().unwrap().plan.to_map(),
                 &ConvertOptions::default(),
-                None,
                 None,
                 &Progress::default(),
             )

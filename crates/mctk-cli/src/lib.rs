@@ -21,7 +21,7 @@ enum Command {
     /// Read and edit NBT: files, chunks, console save entries, Bedrock records and game rules (.grf)
     Nbt {
         #[command(subcommand)]
-        action: edit::NbtAction,
+        action: Box<edit::NbtAction>,
     },
     /// Inspect Java Edition region files (r.x.z.mca)
     Region {
@@ -49,7 +49,7 @@ enum Command {
     /// Convert a world between editions into a new folder
     Convert {
         #[command(subcommand)]
-        action: convert::ConvertAction,
+        action: Box<convert::ConvertAction>,
     },
 }
 
@@ -313,7 +313,7 @@ pub fn main_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
-        Command::Nbt { action } => edit::run(action)?,
+        Command::Nbt { action } => edit::run(*action)?,
         Command::Region {
             action: RegionAction::List { file },
         } => {
@@ -593,7 +593,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 return Err(format!("{failures} save(s) failed verification").into());
             }
         }
-        Command::Convert { action } => convert::run(action)?,
+        Command::Convert { action } => convert::run(*action)?,
         Command::Prune(args) => {
             let sel = selection(&args)?;
             let report = match args.edition {

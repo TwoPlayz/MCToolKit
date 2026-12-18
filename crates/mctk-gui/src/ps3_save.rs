@@ -36,6 +36,8 @@ pub struct Ps3Dialog {
     error: Option<String>,
     /// The save folder of an edited world, with the name and region it had.
     folder: Option<(PathBuf, String, usize)>,
+    /// The world being converted, whose own picture is the save's thumbnail.
+    world: Option<PathBuf>,
 }
 
 impl Ps3Dialog {
@@ -52,7 +54,14 @@ impl Ps3Dialog {
             gamedata_only: false,
             error: None,
             folder: None,
+            world: None,
         }
+    }
+
+    /// The world the save is made from.
+    pub fn with_world(mut self, world: PathBuf) -> Self {
+        self.world = Some(world);
+        self
     }
 
     fn ids(&self) -> mctk_console::Ps3Ids {
@@ -75,7 +84,7 @@ impl Ps3Dialog {
         let d = self;
         let (mut close, mut save) = (false, false);
         // The frame, title bar and close cross of the open-a-world dialogs.
-        let modal = egui::Modal::new(egui::Id::new("ps3-save-dialog")).frame(
+        let modal = crate::motion::modal(ctx, egui::Id::new("ps3-save-dialog")).frame(
             egui::Frame::new()
                 .fill(theme::card())
                 .stroke(egui::Stroke::new(1.0_f32, theme::border()))
@@ -231,10 +240,19 @@ impl Ps3Dialog {
         // PARAM.SFO, METADATA and PARAM.PFD are generated and signed here, so no save of the game is needed to
         // copy them from.
         let region = Ps3Region::ALL[self.region.min(Ps3Region::ALL.len() - 1)];
-        // The menu icon (320x176) and the world thumbnail (64x64) are two images; take both from the save
-        // imported, else the default logo image at each size.
-        let icon = self.metadata.as_ref().and_then(|m| read_case_insensitive(m, "ICON0.png")).unwrap_or_else(default_ps3_icon);
-        let thumb = self.metadata.as_ref().and_then(|m| read_case_insensitive(m, "THUMB")).unwrap_or_else(|| default_png(64, 64));
+        // The menu icon (320x176) and the world thumbnail (64x64) are two images: MCToolKit's logo at each size.
+        // Importing a save is for its account, region and console; it does not replace them with the images of the
+        // save imported.
+        // (A world that already has a save folder, being saved again as a new one, keeps its own images.)
+        let own = |name: &str| self.folder.as_ref().and(self.metadata.as_ref()).and_then(|m| read_case_insensitive(m, name));
+        let icon = own("ICON0.png").unwrap_or_else(default_ps3_icon);
+        // The thumbnail is UMT's: the world's own picture scaled to 64x64, else the logo.
+        let thumb = own("THUMB").or_else(|| self.world.as_deref().map(mctk_convert::route::world_thumbnail)).unwrap_or_else(|| default_png(64, 64));
+        // The players take the names of the imported save's accounts: the game reads only its own console's.
+        let gamedata = match self.metadata.as_deref().map(|m| mctk_convert::rename_ps3_players(&gamedata, m)) {
+            Some(Ok(Some((renamed, _)))) => renamed,
+            _ => gamedata,
+        };
         let save = mctk_convert::route::Ps3Save { ids: self.ids(), unencrypted: self.unencrypted };
         let folder = mctk_convert::route::ps3_save_folder(gamedata, icon, thumb, region, self.name(), &save);
         let dest = folder.and_then(|f| mctk_console::write_save_folder(&parent, &f)).map_err(|e| e.to_string())?;

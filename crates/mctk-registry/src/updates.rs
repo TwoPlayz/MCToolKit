@@ -104,7 +104,7 @@ mod tests {
         let id = |path: &str| BUILT.iter().find(|b| b.0 == path).map(|b| b.1.len());
         assert_eq!(id(FORMAT_PATH), Some(40));
         assert_eq!(id("crates/mctk-mapping/data/mappings.nbt.gz"), Some(40));
-        assert!(BUILT_AT > 1_700_000_000);
+        const _: () = assert!(BUILT_AT > 1_700_000_000);
         // Nothing is downloaded in a test run.
         assert_eq!(text("crates/mctk-registry/data/format.txt", FORMAT), FORMAT);
         assert!(added("crates/mctk-registry/data/java").is_empty());
