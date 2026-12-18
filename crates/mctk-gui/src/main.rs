@@ -71,6 +71,8 @@ mod workspace;
 mod world;
 mod xbox_save;
 mod world_picker;
+mod wiiu_ftp;
+mod wiiu_save;
 
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Rect, ResizeDirection, Sense, Stroke, Vec2, ViewportCommand,
@@ -277,7 +279,7 @@ impl App {
                 app.page = Some(Page::Converter);
             }
         }
-        // Developer builds, for screenshots. MCTK_DEV_SAVE=<java world>;xbox|ps3|bedrock: the
+        // Developer builds, for screenshots. MCTK_DEV_SAVE=<java world>;xbox|ps3|wiiu|bedrock: the
         // converter's save dialog for that edition. MCTK_DEV_GRF=<console save>;xbox|ps3: that
         // world's game rules in the GRF editor.
         #[cfg(debug_assertions)]
@@ -288,10 +290,23 @@ impl App {
                 let edition = match edition {
                     "xbox" => world_picker::UiEdition::Xbox360,
                     "ps3" => world_picker::UiEdition::Ps3,
+                    "wiiu" => world_picker::UiEdition::WiiU,
                     _ => world_picker::UiEdition::Bedrock,
                 };
                 Some((std::path::PathBuf::from(path), edition))
             };
+            // MCTK_DEV_PICKER=wiiu|ps3|xbox: that edition's Open a World window, in the Editor.
+            if let Ok(which) = std::env::var("MCTK_DEV_PICKER") {
+                let edition = match which.as_str() {
+                    "xbox" => world_picker::UiEdition::Xbox360,
+                    "ps3" => world_picker::UiEdition::Ps3,
+                    "wiiu" => world_picker::UiEdition::WiiU,
+                    "bedrock" => world_picker::UiEdition::Bedrock,
+                    _ => world_picker::UiEdition::Java,
+                };
+                app.page = Some(Page::Editor);
+                app.open_picker(&cc.egui_ctx, edition, Purpose::Editor);
+            }
             if let Some((path, edition)) = spec("MCTK_DEV_SAVE") {
                 app.converter.dev_save(path, edition, &app.settings);
                 app.page = Some(Page::Converter);

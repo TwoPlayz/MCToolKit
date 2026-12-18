@@ -38,7 +38,7 @@ pub use ps3::{
     build_param_pfd, build_param_sfo, build_save_folder, decrypt_metadata, encrypt_metadata, metadata_plaintext,
     metadata_plaintext_v, read_pfd_random, resign_save_folder, save_directory_name, utc_timestamp, verify_param_pfd,
     verify_save_folder, write_save_folder, build_save_folder_unencrypted, unprotect_save_folder, Ps3Ids, apply_ids,
-    patch_sfo_ids, patch_sfo_title, read_sfo_ids, read_sfo_title,
+    patch_sfo_detail, patch_sfo_ids, patch_sfo_title, DETAIL as PS3_DETAIL, read_sfo_ids, read_sfo_title,
 };
 pub use region::{ChunkCodec, ConsoleRegion, ConsoleRegionBuilder, RawConsoleChunk};
 pub use rle::{rle_decode, rle_encode};

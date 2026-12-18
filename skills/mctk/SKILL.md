@@ -90,7 +90,7 @@ Give `pos` exactly as `get_entities` returns it.
 - `run_command` runs MCToolKit's command line: convert between editions, prune chunks, game rule files, console
   saves. Run it with `--help` first for the options. Outputs must be new paths.
 - `list_backups` / `restore_backup` if something went wrong after saving.
-- `get_settings` / `set_setting` for the app's own options (world folders, language, theme, Reduce Motion, Discord Rich Presence `discord_presence` (the app shows the kind of work and edition on the user's Discord profile, never a world name; ask before turning it on for them), graphics
+- `get_settings` / `set_setting` for the app's own options (world folders, the Wii U address `wiiu_ip`, language, theme, Reduce Motion, Discord Rich Presence `discord_presence` (the app shows the kind of work and edition on the user's Discord profile, never a world name; ask before turning it on for them), graphics
   API `renderer`: auto, vulkan, dx12 or gl, used from the next start, key bindings). Change one only when the user asked. `check_for_updates` is safe; `install_update` replaces the program
   and takes effect when MCToolKit is next started, so ask first.
 
@@ -116,5 +116,16 @@ player's own document (`Pos`, `Rotation`, `Dimension`, `Inventory`).
   and user id are copied (otherwise the emulator's `P_ffffffffffff_00000001_.dat`). `--unencrypted` is for RPCS3.
 - A PS3 save is signed here, but one hash in `PARAM.SFO` is bound to the console. If the PS3 reports corrupted data,
   the user re-signs the folder on the console (Apollo), or nothing in the world is at fault.
-- The save's thumbnail is the world's own `icon.png` at 64x64 and the menu icon is MCToolKit's logo; `--icon` and
+- A converted world keeps the name the source gives it (a Wii U save's `.ext`, an Xbox 360 package's title, a PS3 save's
+  title, a Java `LevelName`), not the file name. Its picture is MCToolKit's logo in every edition (Java `icon.png`, Bedrock `world_icon.jpeg`, Wii U `.ext`,
+  Xbox 360 package, PS3 `ICON0.PNG` and `THUMB`), whatever picture the source had, so the user can tell the tool was used. Saving edits
+  in the editor puts the logo on the world too. Only a Java or Bedrock world moved to another version of the same edition keeps its own picture.
+- A Wii U save is `<id>` plus `<id>.ext` in the game's save folder (`user/80000001/` for the first player,
+  `user/common/` for shared ones, per game region: USA `101d9d00`, Europe `101d7500`, Japan `101dbe00`). The region is
+  only which install keeps it: nothing inside the world differs. The app's Wii U picker and Save dialog can list,
+  open and send worlds over FTP to a console running FTP homebrew (it adds a new save, never replaces one); that is
+  in the app only, not a tool. A tutorial `.mcs` file in the game's data is the world before the game adds its
+  `requiredGameRules.grf` from the `Tutorial.pck` beside it, and the app does not open `.mcs` yet.
+- The save's thumbnail is MCToolKit's logo at 64x64 for a Java or Bedrock world (a console save is the logo too) and the menu icon is MCToolKit's logo; `--icon` and
   `--thumb` override them. `--ids-from` never changes the pictures.
+- A PS3 save's Details (the Information screen) read "Made with MCToolKit" and the site link, on a new save and on an edited one.

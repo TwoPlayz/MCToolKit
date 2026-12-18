@@ -128,6 +128,9 @@ pub struct ConverterPage {
     ps3_dialog: Option<crate::ps3_save::Ps3Dialog>,
     xbox_dialog: Option<crate::xbox_save::XboxDialog>,
     bedrock_dialog: Option<crate::bedrock_save::BedrockDialog>,
+    wiiu_dialog: Option<crate::wiiu_save::WiiUDialog>,
+    /// A world being sent to a Wii U.
+    wiiu_send: Option<Job<String>>,
     /// The dialog for choosing what a block becomes, while it is open.
     replace_dialog: Option<ReplaceDialog>,
     /// How far the REPLACE list is scrolled (kept here, so the wheel works in the scaled page).
@@ -197,6 +200,8 @@ impl ConverterPage {
             ps3_dialog: None,
             xbox_dialog: None,
             bedrock_dialog: None,
+            wiiu_dialog: None,
+            wiiu_send: None,
             replace_dialog: None,
             replace_scroll: 0.0,
             notes_scroll: 0.0,
@@ -254,6 +259,7 @@ impl ConverterPage {
         self.converted_for = Some(self.choice_key());
         match edition {
             UiEdition::Ps3 => self.ps3_dialog = Some(crate::ps3_save::Ps3Dialog::new(name)),
+            UiEdition::WiiU => self.wiiu_dialog = Some(crate::wiiu_save::WiiUDialog::new(name, settings.wiiu_ip.clone())),
             UiEdition::Xbox360 => {
                 let mut dialog = crate::xbox_save::XboxDialog::new(name, None, &settings.xbox_worlds);
                 // (The package, with what it asks for.)
@@ -424,7 +430,7 @@ impl ConverterPage {
             return;
         };
         let Some(out_ed) = self.output else { return };
-        let name = world_name(&src);
+        let name = route::display_name(&src);
         // The last conversion (not saved, or it would have been looked at by now) is replaced.
         if let Some(old) = self.out_dir.take() {
             let _ = std::fs::remove_dir_all(old);
@@ -693,6 +699,7 @@ impl ConverterPage {
         self.ps3_dialog_ui(&ctx, settings);
         self.xbox_dialog_ui(&ctx, settings);
         self.bedrock_dialog_ui(&ctx, settings);
+        self.wiiu_dialog_ui(&ctx, settings);
         self.replace_dialog_ui(&ctx);
         if let Some((step, height)) = measured {
             self.real_height[step.min(5)] = height;
@@ -1554,6 +1561,8 @@ impl ConverterPage {
                                 } else if self.output == Some(UiEdition::Xbox360) {
                                     let package = self.input.as_ref().and_then(|i| mctk_console::package_of(&i.0));
                                     self.xbox_dialog = Some(crate::xbox_save::XboxDialog::new(name, package.as_deref(), &settings.xbox_worlds));
+                                } else if self.output == Some(UiEdition::WiiU) {
+                                    self.wiiu_dialog = Some(crate::wiiu_save::WiiUDialog::new(name, settings.wiiu_ip.clone()));
                                 } else if self.output == Some(UiEdition::Bedrock) {
                                     // (The converted world has a name of its own; the input's is the fallback.)
                                     let own = self.out_dir.as_ref().and_then(|o| std::fs::read_to_string(o.join("levelname.txt")).ok());
@@ -1859,6 +1868,67 @@ impl ConverterPage {
         true
     }
 
+    fn wiiu_dialog_ui(&mut self, ctx: &egui::Context, settings: &mut Settings) {
+        if let Some(r) = self.wiiu_send.as_ref().and_then(Job::take) {
+            self.wiiu_send = None;
+            match r {
+                Ok(at) => {
+                    self.saved = true;
+                    self.status = t!("wiiu_save.sent", value = at);
+                }
+                Err(e) => self.status = e,
+            }
+            crate::jobs::finished();
+        }
+        let Some(mut d) = self.wiiu_dialog.take() else { return };
+        match d.show(ctx) {
+            crate::wiiu_save::Answer::Open => self.wiiu_dialog = Some(d),
+            crate::wiiu_save::Answer::Cancel => {}
+            crate::wiiu_save::Answer::Save => {
+                let Some(out) = self.out_dir.clone() else { return };
+                // The converted save is the one `.wii` file in the output folder.
+                let wii = std::fs::read_dir(&out).ok().and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wii"))));
+                let Some(wii) = wii else {
+                    self.status = t!("converter.save_failed", e = "no Wii U save was written");
+                    return;
+                };
+                let picture = mctk_console::read_wiiu_ext(&wii).map(|x| x.thumbnail).or_else(|| self.input.as_ref().map(|i| world_thumbnail(&i.0))).unwrap_or_default();
+                if d.to_console() {
+                    let ip = d.ip.trim().to_string();
+                    if ip.is_empty() {
+                        self.status = t!("wiiu_ftp.enter_the_wii_u_address").into();
+                        self.wiiu_dialog = Some(d);
+                        return;
+                    }
+                    let Some(target) = d.target().cloned() else {
+                        self.status = t!("wiiu_save.find_first").into();
+                        self.wiiu_dialog = Some(d);
+                        return;
+                    };
+                    settings.wiiu_ip = ip.clone();
+                    settings.save();
+                    let ext = mctk_console::build_wiiu_ext(d.name(), &picture);
+                    self.status = t!("wiiu_save.sending").into();
+                    self.wiiu_send = Some(Job::spawn("wii u send", ctx, move || crate::wiiu_ftp::upload(&ip, &wii, &ext, &target)));
+                    return;
+                }
+                match d.export(&wii, &picture, settings) {
+                    Ok(Some(done)) => {
+                        self.saved = true;
+                        self.status = done;
+                        crate::jobs::finished();
+                    }
+                    // No place picked: the dialog stays.
+                    Ok(None) => self.wiiu_dialog = Some(d),
+                    Err(e) => {
+                        self.status = t!("converter.save_failed", e = e);
+                        self.wiiu_dialog = Some(d);
+                    }
+                }
+            }
+        }
+    }
+
     fn bedrock_dialog_ui(&mut self, ctx: &egui::Context, settings: &mut Settings) {
         let Some(mut d) = self.bedrock_dialog.take() else { return };
         match d.show(ctx, None) {
@@ -1900,7 +1970,7 @@ impl ConverterPage {
         let name = self
             .input
             .as_ref()
-            .map_or(t!("converter.converted_world").into(), |i| world_name(&i.0));
+            .map_or(t!("converter.converted_world").into(), |i| route::display_name(&i.0));
         let mut dest = dest_parent.join(&name);
         let mut n = 2;
         while dest.exists() {

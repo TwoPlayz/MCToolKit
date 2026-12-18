@@ -446,7 +446,7 @@ fn to_bedrock(from: Edition, a: BedrockOutArgs) -> Result<()> {
     if !convert(from, Edition::Bedrock, &input, &output, &asked, &options, None)? {
         return Ok(());
     }
-    set_world_name(&output, a.name.as_deref().unwrap_or(&route::world_name(&input)))?;
+    set_world_name(&output, a.name.as_deref().unwrap_or(&route::display_name(&input)))?;
     println!("wrote {}", output.display());
     if a.mcworld {
         zip_dir(&output, &file)?;
@@ -524,7 +524,7 @@ fn to_console(from: Edition, a: ConsoleOutArgs) -> Result<()> {
         other => return Err(format!("unknown format '{other}' (current or legacy)").into()),
     };
     options.classic_world_size = !s.fit_size;
-    let name = s.name.clone().unwrap_or_else(|| route::world_name(&a.input));
+    let name = s.name.clone().unwrap_or_else(|| route::display_name(&a.input));
     // A file name of the world's name, without what a file name cannot hold.
     let safe: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
     let safe = safe.trim().trim_end_matches('.').to_string();
@@ -580,7 +580,7 @@ fn pack(to: Edition, a: &ConsoleOutArgs, made: &Path, name: &str, safe: &str) ->
             }
             // MCToolKit's logo unless --icon / --thumb say otherwise: --ids-from is for the account, not the images.
             let icon = read(&s.icon)?.unwrap_or_else(route::default_ps3_icon);
-            // (The thumbnail is UMT's: the world's own picture at 64x64, else the logo.)
+            // (The thumbnail is the logo for a Java or Bedrock world, a console save's own picture otherwise.)
             let thumb = read(&s.thumb)?.unwrap_or_else(|| route::world_thumbnail(&a.input));
             let save = route::Ps3Save { ids, unencrypted: s.unencrypted };
             // Players are named after the accounts of the save the identifiers come from.
