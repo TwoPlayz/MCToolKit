@@ -37,6 +37,8 @@ pub struct Settings {
     pub java_worlds: String,
     pub bedrock_worlds: String,
     pub wiiu_worlds: String,
+    /// The address of a Wii U running an FTP server, whose worlds the Wii U picker lists.
+    pub wiiu_ip: String,
     pub xbox_worlds: String,
     /// The folder of the Xenia emulator last saved into.
     pub xenia_dir: String,
@@ -119,6 +121,7 @@ impl Default for Settings {
             java_worlds: java,
             bedrock_worlds: default_bedrock_worlds(),
             wiiu_worlds: String::new(),
+            wiiu_ip: String::new(),
             xbox_worlds: String::new(),
             xenia_dir: String::new(),
             ps3_worlds: String::new(),
@@ -186,6 +189,7 @@ impl Settings {
         s.java_worlds = st("java_worlds", &s.java_worlds);
         s.bedrock_worlds = st("bedrock_worlds", &s.bedrock_worlds);
         s.wiiu_worlds = st("wiiu_worlds", &s.wiiu_worlds);
+        s.wiiu_ip = st("wiiu_ip", &s.wiiu_ip);
         s.xbox_worlds = st("xbox_worlds", &s.xbox_worlds);
         s.xenia_dir = st("xenia_dir", &s.xenia_dir);
         s.ps3_worlds = st("ps3_worlds", &s.ps3_worlds);
@@ -230,6 +234,7 @@ impl Settings {
             "java_worlds": self.java_worlds,
             "bedrock_worlds": self.bedrock_worlds,
             "wiiu_worlds": self.wiiu_worlds,
+            "wiiu_ip": self.wiiu_ip,
             "xbox_worlds": self.xbox_worlds,
             "xenia_dir": self.xenia_dir,
             "ps3_worlds": self.ps3_worlds,

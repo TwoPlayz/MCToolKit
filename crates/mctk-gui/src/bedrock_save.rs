@@ -25,14 +25,14 @@ pub struct BedrockDialog {
 }
 
 /// A world's name as a file or folder name.
-fn file_name(name: &str) -> String {
+pub fn file_name(name: &str) -> String {
     let safe: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
     let safe = safe.trim().trim_end_matches('.').trim();
     if safe.is_empty() { t!("common.my_world").into() } else { safe.into() }
 }
 
 /// `name` in `parent` (with `ext`), numbered when that is taken.
-fn unused(parent: &Path, name: &str, ext: &str) -> PathBuf {
+pub fn unused(parent: &Path, name: &str, ext: &str) -> PathBuf {
     let mut path = parent.join(format!("{name}{ext}"));
     let mut n = 2;
     while path.exists() {

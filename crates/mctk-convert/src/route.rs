@@ -51,14 +51,46 @@ pub fn default_ps3_icon() -> Vec<u8> {
 /// A world's thumbnail, 64x64 RGB: the world's own `icon.png` scaled down (as the original converter
 /// does), else the default image.
 pub fn world_thumbnail(world: &Path) -> Vec<u8> {
+    std::fs::read(world.join("icon.png")).ok().and_then(|b| scale_icon(&b)).unwrap_or_else(|| default_png(64, 64))
+}
+
+/// A picture as a 64x64 RGB PNG (what Java and the Wii U companion want).
+fn scale_icon(picture: &[u8]) -> Option<Vec<u8>> {
     use image::{DynamicImage, ImageFormat};
-    let scaled = std::fs::read(world.join("icon.png")).ok().and_then(|b| image::load_from_memory(&b).ok()).and_then(|img| {
-        let small = image::imageops::resize(&img.to_rgba8(), 64, 64, image::imageops::FilterType::Lanczos3);
-        let mut out = std::io::Cursor::new(Vec::new());
-        DynamicImage::ImageRgba8(small).to_rgb8().write_to(&mut out, ImageFormat::Png).ok()?;
-        Some(out.into_inner())
-    });
-    scaled.unwrap_or_else(|| default_png(64, 64))
+    let img = image::load_from_memory(picture).ok()?;
+    let small = image::imageops::resize(&img.to_rgba8(), 64, 64, image::imageops::FilterType::Lanczos3);
+    let mut out = std::io::Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(small).to_rgb8().write_to(&mut out, ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+/// The picture a console save shows for itself, which is not inside the save: a Wii U save's `.ext`, an Xbox 360
+/// package's picture (or the `icon.png` left beside a `savegame.dat` taken out of one), a PlayStation 3 folder's
+/// `ICON0.PNG`.
+pub fn console_picture(save: &Path) -> Option<Vec<u8>> {
+    if let Some(ext) = mctk_console::read_wiiu_ext(save).filter(|e| !e.thumbnail.is_empty()) {
+        return Some(ext.thumbnail);
+    }
+    let head = |p: &Path| -> Option<Vec<u8>> {
+        let mut b = vec![0u8; mctk_console::PACKAGE_HEADER];
+        let n = std::io::Read::read(&mut std::fs::File::open(p).ok()?, &mut b).ok()?;
+        b.truncate(n);
+        mctk_console::is_package(&b).then_some(b)
+    };
+    let package = head(save).or_else(|| mctk_console::package_of(save).and_then(|p| head(&p)));
+    if let Some(png) = package.as_deref().and_then(mctk_console::package_picture) {
+        return Some(png.to_vec());
+    }
+    let folder = if save.is_file() { save.parent()? } else { save };
+    std::fs::read(folder.join("icon.png")).ok().or_else(|| read_case_insensitive(folder, "ICON0.PNG"))
+}
+
+/// Gives a Java world its `icon.png` if it has none: `picture` scaled down, else the app's logo.
+fn put_icon(world: &Path, picture: Option<&[u8]>) {
+    let file = world.join("icon.png");
+    if world.is_dir() && !file.exists() {
+        let _ = std::fs::write(file, picture.and_then(scale_icon).unwrap_or_else(|| default_png(64, 64)));
+    }
 }
 
 /// The name a world gives itself: the `LevelName` of a Java world, the `levelname.txt` of a Bedrock one, the
@@ -73,6 +105,22 @@ pub fn world_title(world: &Path) -> Option<String> {
     }
     if let Some(name) = std::fs::read_to_string(world.join("levelname.txt")).ok().and_then(clean) {
         return Some(name);
+    }
+    if world.is_file() {
+        // A console save keeps its name outside the save: in the Wii U companion, or the Xbox 360 package.
+        if let Some(name) = mctk_console::read_wiiu_ext(world).and_then(|e| clean(e.name)) {
+            return Some(name);
+        }
+        let head = |p: &Path| -> Option<Vec<u8>> {
+            let mut b = vec![0u8; 0x500];
+            let n = std::io::Read::read(&mut std::fs::File::open(p).ok()?, &mut b).ok()?;
+            b.truncate(n);
+            mctk_console::is_package(&b).then_some(b)
+        };
+        let package = head(world).or_else(|| mctk_console::package_of(world).and_then(|p| head(&p)));
+        if let Some(name) = package.and_then(|b| mctk_console::package_name(&b)).and_then(clean) {
+            return Some(name);
+        }
     }
     let folder = if world.is_file() { world.parent()? } else { world };
     mctk_console::read_sfo_title(&read_case_insensitive(folder, "PARAM.SFO")?).and_then(clean)
@@ -121,6 +169,17 @@ pub fn world_name(path: &Path) -> String {
         .map(|n| n.to_string_lossy().to_string())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "Converted World".into())
+}
+
+/// What the world is called to people: the name it gives itself, else [`world_name`].
+pub fn display_name(path: &Path) -> String {
+    world_title(path).unwrap_or_else(|| world_name(path))
+}
+
+/// The name in a console companion for the world made from `src` into `target`: the source's own name, else the
+/// name of the folder it is made in.
+fn out_name(src: &Path, target: &Path) -> String {
+    world_title(src).unwrap_or_else(|| target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into()))
 }
 
 /// Converts `src` to `out_ed`, going through a temporary Java world (in the newest version, next to
@@ -176,6 +235,7 @@ pub fn route(
                 _ => {
                     let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
                     crate::console_to_modern(&save, &stage, &reg, options, p).map_err(|e| e.to_string())?;
+                    put_icon(&stage, console_picture(src).as_deref());
                     pass.clone()
                 }
             };
@@ -198,7 +258,7 @@ pub fn route(
             if out_ed == Edition::WiiU {
                 // The Wii U companion: the world's name and a 64x64 thumbnail (its own icon, if it has one),
                 // beside the save (`<name>.wii` gets `<name>.ext`).
-                let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into());
+                let name = out_name(src, target);
                 mctk_console::write_wiiu_ext(&file, &name, &world_thumbnail(&stage)).map_err(|e| e.to_string())?;
             }
             return Ok(report);
@@ -224,6 +284,7 @@ pub fn route(
                 // A console world to the newest Java is the first leg alone.
                 let first = if out_ed == Edition::Java && java_version == newest { target } else { &stage };
                 let r = crate::console_to_modern(&save, first, &reg, options, p).map_err(|e| e.to_string())?;
+                put_icon(first, console_picture(src).as_deref());
                 let mut text = r.chunks.to_string();
                 if r.players > 0 {
                     text += &format!("\n{} player(s) carried over", r.players);
@@ -245,6 +306,10 @@ pub fn route(
             _ => Err("this conversion is not available".into()),
         }
     })();
+    // A Java world always has a picture: its own, else the app's.
+    if result.is_ok() && out_ed == Edition::Java {
+        put_icon(target, None);
+    }
     let _ = std::fs::remove_dir_all(&stage);
     result
 }
@@ -261,7 +326,7 @@ fn copy_console_save(src: &Path, target: &Path, edition: Edition, p: &Progress) 
     let chunks: usize = save.archive.regions().iter().filter_map(|r| mctk_console::ConsoleRegion::parse(r.3.data.clone()).ok()).map(|r| r.chunks().count()).sum();
     p.chunks_total.fetch_add(chunks, Ordering::Relaxed);
     std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
-    let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into());
+    let name = out_name(src, target);
     let file = console_file(target, edition);
     // (Opened from a `.bin` or a save folder, the source is the save file inside.)
     std::fs::copy(&save.source, &file).map_err(|e| e.to_string())?;
@@ -298,8 +363,9 @@ fn move_console_save(src: &Path, target: &Path, edition: Edition, accounts: Opti
     let file = console_file(target, edition);
     let moved = crate::console_to_console(&save, &file, platform, accounts, p).map_err(|e| e.to_string())?;
     if edition == Edition::WiiU {
-        let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "World".into());
-        mctk_console::write_wiiu_ext(&file, &name, &default_png(64, 64)).map_err(|e| e.to_string())?;
+        let name = out_name(src, target);
+        let picture = console_picture(src).and_then(|b| scale_icon(&b)).unwrap_or_else(|| default_png(64, 64));
+        mctk_console::write_wiiu_ext(&file, &name, &picture).map_err(|e| e.to_string())?;
     }
     let mut text = moved.chunks.to_string();
     if moved.players > 0 {

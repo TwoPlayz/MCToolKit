@@ -47,6 +47,10 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 
 **Discord Rich Presence** (Settings, on by default, needs the Discord app running) shows on your Discord profile what you are doing, for example *Exploring a world* and the edition, and how long MCToolKit has been open. It never shows a world's name, a path or a player, and turning it off clears it.
 
+**Wii U over Wi-Fi.** With FTP homebrew (FTPiiU) running on the console, the Wii U world picker takes its address, lists every world on it (filter by player and by the game's region), and opens one by copying it off. The converter's Save dialog has Send to Wii U: pick the player and region, and the world is added as a new save (nothing on the console is replaced). Untested on real hardware.
+
+**Names and pictures.** A converted world keeps the name the source gives it and its own picture; a Java world with none gets the MCToolKit logo.
+
 The app's shortcuts are listed by pressing `?` and can be changed in Settings, Keyboard Shortcuts.
 
 ### World Explorer

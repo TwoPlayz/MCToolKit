@@ -43,6 +43,7 @@ arboard = { version = "3", default-features = false }
 memmap2 = "0.9"
 ureq = "2.12"
 resvg = { version = "0.50.0", default-features = false }
+suppaftp = "6"
 
 # wgpu's Metal backend is a feature that is off by default (and eframe leaves it off).
 [target.'cfg(target_os = "macos")'.dependencies]

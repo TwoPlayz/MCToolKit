@@ -68,6 +68,7 @@ impl UiEdition {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     name: String,
     path: PathBuf,
@@ -96,6 +97,15 @@ pub struct WorldPicker {
     error: Option<String>,
     /// The file window being shown, and what was chosen in it once it closes.
     browsing: Option<Job<Option<PathBuf>>>,
+    /// Wii U: the address typed, whether it was taken from Settings yet, the worlds on the console, the
+    /// listing being fetched, and the world being copied off it.
+    ip: String,
+    ip_loaded: bool,
+    remote: Vec<crate::wiiu_ftp::RemoteSave>,
+    listing: Option<Job<Vec<crate::wiiu_ftp::RemoteSave>>>,
+    fetching: Option<Job<PathBuf>>,
+    /// Which place on the console is listed: 0 for all of them, else one of `places`.
+    place: usize,
 }
 
 /// What a Browse button asks the file window for.
@@ -543,7 +553,52 @@ impl WorldPicker {
             selected: None,
             browsed: None,
             error: None,
+            ip: String::new(),
+            ip_loaded: false,
+            remote: Vec::new(),
+            listing: None,
+            fetching: None,
+            place: 0,
         }
+    }
+
+    /// The places on the console that have worlds (a region's game and a player), as shown in the list.
+    fn places(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.remote.iter().map(|r| format!("{} \u{b7} {}", r.region, crate::wiiu_ftp::user_label(&r.user))).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// Looks at the Wii U at the address typed.
+    fn connect(&mut self, ctx: &egui::Context) {
+        let ip = self.ip.trim().to_string();
+        self.error = None;
+        self.listing = Some(Job::spawn("wii u list", ctx, move || crate::wiiu_ftp::list(&ip)));
+    }
+
+    /// A world on the console as a row; its path is not a file, but names it (`wiiu://user/id`).
+    fn remote_entry(rs: &crate::wiiu_ftp::RemoteSave) -> Entry {
+        Entry {
+            name: rs.name.clone(),
+            path: PathBuf::from(format!("wiiu://{}/{}", rs.user, rs.id)),
+            last_played: crate::wiiu_ftp::id_time(&rs.id),
+            icon: picture_file(&rs.thumbnail, "png"),
+            folder: String::new(),
+            detail: format!("{:.1} MB \u{b7} {} \u{b7} {}", rs.size as f64 / 1_000_000.0, rs.region, crate::wiiu_ftp::user_label(&rs.user)),
+            tag: "WII U",
+        }
+    }
+
+    /// Starts copying the console's world named by `path`, to open when done. False when `path` is not one.
+    fn fetch(&mut self, ctx: &egui::Context, path: &Path) -> bool {
+        let text = path.to_string_lossy();
+        let Some(save) = self.remote.iter().find(|r| text == format!("wiiu://{}/{}", r.user, r.id)).cloned() else { return false };
+        let ip = self.ip.trim().to_string();
+        let into = std::env::temp_dir().join("mctk-wiiu").join(&save.id);
+        self.error = None;
+        self.fetching = Some(Job::spawn("wii u copy", ctx, move || crate::wiiu_ftp::download(&ip, &save, &into)));
+        true
     }
 
     fn folder(&self, settings: &Settings) -> Option<PathBuf> {
@@ -578,6 +633,14 @@ impl WorldPicker {
             self.entries
                 .extend(paths.iter().filter_map(|p| describe(p, self.edition)));
         }
+        let places = self.places();
+        let want = self.place.checked_sub(1).and_then(|i| places.get(i)).cloned();
+        self.entries.extend(
+            self.remote
+                .iter()
+                .filter(|r| want.as_ref().is_none_or(|w| *w == format!("{} \u{b7} {}", r.region, crate::wiiu_ftp::user_label(&r.user))))
+                .map(Self::remote_entry),
+        );
         self.sort();
     }
 
@@ -713,6 +776,34 @@ impl WorldPicker {
     /// Draws the dialog; returns what the user did this frame.
     pub fn show(&mut self, ctx: &egui::Context, settings: &mut Settings) -> Picked {
         let mut result = Picked::Nothing;
+        let mut want: Option<PathBuf> = None;
+        let mut copied: Option<PathBuf> = None;
+        if self.edition == UiEdition::WiiU {
+            if !self.ip_loaded {
+                self.ip_loaded = true;
+                self.ip = settings.wiiu_ip.clone();
+                if !self.ip.trim().is_empty() {
+                    self.connect(ctx);
+                }
+            }
+            if let Some(r) = self.listing.as_ref().and_then(Job::take) {
+                self.listing = None;
+                match r {
+                    Ok(saves) => {
+                        self.remote = saves;
+                        self.refresh(ctx, settings);
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            if let Some(r) = self.fetching.as_ref().and_then(Job::take) {
+                self.fetching = None;
+                match r {
+                    Ok(path) => copied = Some(path),
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
         let size = vec2(520.0, 650.0f32.min(ctx.screen_rect().height() - 40.0));
         let modal = crate::motion::modal(ctx, egui::Id::new("world-picker")).frame(
             egui::Frame::new()
@@ -786,8 +877,35 @@ impl WorldPicker {
                     self.refresh(ctx, settings);
                 }
             });
+            if self.edition == UiEdition::WiiU {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(30.0);
+                    ui.label(egui::RichText::new(t!("wiiu_ftp.address")).color(theme::text()));
+                    let field = ui.add(egui::TextEdit::singleline(&mut self.ip).desired_width(112.0).hint_text("192.168.1.50"));
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let idle = self.listing.is_none();
+                    if (widgets::button(ui, Some(Icon::Refresh), t!("wiiu_ftp.connect"), 0.0, idle).clicked() || (enter && idle)) && !self.ip.trim().is_empty() {
+                        settings.wiiu_ip = self.ip.trim().to_string();
+                        settings.save();
+                        self.connect(ctx);
+                    }
+                    if !idle {
+                        ui.label(egui::RichText::new(t!("wiiu_ftp.looking")).color(theme::text_dim()));
+                    } else if !self.remote.is_empty() {
+                        // Which player's (and which region's game) worlds are listed.
+                        let places = self.places();
+                        let mut labels: Vec<&str> = vec![t!("wiiu_ftp.all_players")];
+                        labels.extend(places.iter().map(String::as_str));
+                        if let Some(i) = widgets::choice_wide(ui, "wiiu-place", self.place.min(labels.len() - 1), &labels, 170.0) {
+                            self.place = i;
+                            self.refresh(ctx, settings);
+                        }
+                    }
+                });
+            }
             ui.add_space(6.0);
-            let list_h = size.y - 38.0 - 44.0 - 108.0 - 86.0;
+            let list_h = size.y - 38.0 - 44.0 - 108.0 - 86.0 - if self.edition == UiEdition::WiiU { 34.0 } else { 0.0 };
             egui::Frame::new()
                 .fill(theme::bg())
                 .stroke(Stroke::new(1.0_f32, theme::border()))
@@ -826,7 +944,7 @@ impl WorldPicker {
                                     self.browsed = None;
                                 }
                                 if resp.double_clicked() {
-                                    result = Picked::Open(self.entries[i].path.clone());
+                                    want = Some(self.entries[i].path.clone());
                                 }
                             }
                         });
@@ -892,6 +1010,10 @@ impl WorldPicker {
                     self.browsing = None;
                     self.browsed_to(picked.ok().flatten(), settings);
                 }
+                if self.fetching.is_some() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(t!("wiiu_ftp.copying")).color(theme::text_dim()));
+                }
                 if let Some(e) = &self.error {
                     ui.add_space(4.0);
                     ui.colored_label(theme::RED, e);
@@ -924,7 +1046,7 @@ impl WorldPicker {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
             if widgets::primary(&mut child, t!("world_picker.open_world"), br.size(), chosen.is_some()).clicked() {
                 if let Some(e) = chosen {
-                    result = Picked::Open(e.path.clone());
+                    want = Some(e.path.clone());
                 }
             }
             ui.painter().rect_stroke(
@@ -934,6 +1056,14 @@ impl WorldPicker {
                 StrokeKind::Inside,
             );
         });
+        if let Some(path) = want
+            && !self.fetch(ctx, &path)
+        {
+            result = Picked::Open(path);
+        }
+        if let Some(path) = copied {
+            result = Picked::Open(path);
+        }
         if response.should_close() && matches!(result, Picked::Nothing) {
             result = Picked::Cancelled;
         }

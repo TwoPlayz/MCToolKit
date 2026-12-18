@@ -399,7 +399,7 @@ impl Session {
         let s = &self.settings;
         json!({
             "java_worlds": s.java_worlds, "bedrock_worlds": s.bedrock_worlds, "xbox_worlds": s.xbox_worlds,
-            "ps3_worlds": s.ps3_worlds, "wiiu_worlds": s.wiiu_worlds, "working_dir": s.working_dir,
+            "ps3_worlds": s.ps3_worlds, "wiiu_worlds": s.wiiu_worlds, "wiiu_ip": s.wiiu_ip, "working_dir": s.working_dir,
             "language": s.language, "theme": s.theme, "reduce_motion": s.reduce_motion, "discord_presence": s.discord_presence, "renderer": s.renderer, "show_log": s.show_log, "check_updates": s.check_updates,
             "key_bindings": crate::keys::list(&s.keys).into_iter().map(|(command, key, group)| json!({"command": command, "key": key, "group": group})).collect::<Vec<_>>(),
         })
@@ -580,6 +580,7 @@ pub fn change_setting(s: &mut Settings, args: &Value) -> Result<(), String> {
         "xbox_worlds" => s.xbox_worlds = string()?,
         "ps3_worlds" => s.ps3_worlds = string()?,
         "wiiu_worlds" => s.wiiu_worlds = string()?,
+        "wiiu_ip" => s.wiiu_ip = string()?,
         "working_dir" => s.working_dir = string()?,
         "language" => s.language = string()?,
         "theme" => s.theme = value.as_u64().filter(|&v| v <= 2).ok_or("theme takes 0, 1 or 2")? as usize,
@@ -592,7 +593,7 @@ pub fn change_setting(s: &mut Settings, args: &Value) -> Result<(), String> {
             let command = value["command"].as_str().ok_or("`value` is {\"command\": \"tool_fill\", \"key\": \"G\"} (see get_settings)")?;
             crate::keys::rebind(&mut s.keys, command, value["key"].as_str())?;
         }
-        _ => return Err(format!("'{name}' cannot be changed by an AI (java_worlds, bedrock_worlds, xbox_worlds, ps3_worlds, wiiu_worlds, working_dir, language, theme, reduce_motion, discord_presence, renderer, show_log, check_updates, key_binding)")),
+        _ => return Err(format!("'{name}' cannot be changed by an AI (java_worlds, bedrock_worlds, xbox_worlds, ps3_worlds, wiiu_worlds, wiiu_ip, working_dir, language, theme, reduce_motion, discord_presence, renderer, show_log, check_updates, key_binding)")),
     }
     Ok(())
 }

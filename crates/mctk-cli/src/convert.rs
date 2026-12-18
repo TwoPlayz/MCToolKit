@@ -446,7 +446,7 @@ fn to_bedrock(from: Edition, a: BedrockOutArgs) -> Result<()> {
     if !convert(from, Edition::Bedrock, &input, &output, &asked, &options, None)? {
         return Ok(());
     }
-    set_world_name(&output, a.name.as_deref().unwrap_or(&route::world_name(&input)))?;
+    set_world_name(&output, a.name.as_deref().unwrap_or(&route::display_name(&input)))?;
     println!("wrote {}", output.display());
     if a.mcworld {
         zip_dir(&output, &file)?;
@@ -524,7 +524,7 @@ fn to_console(from: Edition, a: ConsoleOutArgs) -> Result<()> {
         other => return Err(format!("unknown format '{other}' (current or legacy)").into()),
     };
     options.classic_world_size = !s.fit_size;
-    let name = s.name.clone().unwrap_or_else(|| route::world_name(&a.input));
+    let name = s.name.clone().unwrap_or_else(|| route::display_name(&a.input));
     // A file name of the world's name, without what a file name cannot hold.
     let safe: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
     let safe = safe.trim().trim_end_matches('.').to_string();
