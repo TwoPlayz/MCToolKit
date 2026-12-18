@@ -48,64 +48,57 @@ pub fn default_ps3_icon() -> Vec<u8> {
     default_png(320, 176)
 }
 
-/// The picture a world made from `world` carries in a console save (its thumbnail), 64x64 RGB. A Java or Bedrock
-/// world gets MCToolKit's logo, not its own `icon.png`, so a converted world is told apart in the game's menu. A
-/// console save passes on the picture it already had.
-pub fn world_thumbnail(world: &Path) -> Vec<u8> {
-    let modern = world.join("level.dat").is_file() || world.join("levelname.txt").is_file();
-    if modern {
-        return default_png(64, 64);
-    }
-    console_picture(world).and_then(|b| scale_icon(&b)).unwrap_or_else(|| default_png(64, 64))
+/// The picture a converted world carries in a console save (its thumbnail), 64x64 RGB: MCToolKit's logo, whatever
+/// the source's own picture was, so a converted world is told apart in the game's menu.
+pub fn world_thumbnail(_world: &Path) -> Vec<u8> {
+    default_png(64, 64)
 }
 
-/// A picture as a 64x64 RGB PNG (what Java and the Wii U companion want).
-fn scale_icon(picture: &[u8]) -> Option<Vec<u8>> {
-    use image::{DynamicImage, ImageFormat};
-    let img = image::load_from_memory(picture).ok()?;
-    let small = image::imageops::resize(&img.to_rgba8(), 64, 64, image::imageops::FilterType::Lanczos3);
-    let mut out = std::io::Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(small).to_rgb8().write_to(&mut out, ImageFormat::Png).ok()?;
-    Some(out.into_inner())
-}
-
-/// The picture a console save shows for itself, which is not inside the save: a Wii U save's `.ext`, an Xbox 360
-/// package's picture (or the `icon.png` left beside a `savegame.dat` taken out of one), a PlayStation 3 folder's
-/// `ICON0.PNG`.
-pub fn console_picture(save: &Path) -> Option<Vec<u8>> {
-    if let Some(ext) = mctk_console::read_wiiu_ext(save).filter(|e| !e.thumbnail.is_empty()) {
-        return Some(ext.thumbnail);
-    }
-    let head = |p: &Path| -> Option<Vec<u8>> {
-        let mut b = vec![0u8; mctk_console::PACKAGE_HEADER];
-        let n = std::io::Read::read(&mut std::fs::File::open(p).ok()?, &mut b).ok()?;
-        b.truncate(n);
-        mctk_console::is_package(&b).then_some(b)
-    };
-    let package = head(save).or_else(|| mctk_console::package_of(save).and_then(|p| head(&p)));
-    if let Some(png) = package.as_deref().and_then(mctk_console::package_picture) {
-        return Some(png.to_vec());
-    }
-    // (Beside a save file only when it is one by its name, not any file in a folder of other things.)
-    let named = save.file_name().is_some_and(|n| n.eq_ignore_ascii_case("GAMEDATA") || n.eq_ignore_ascii_case("savegame.dat"));
-    let folder = if !save.is_file() {
-        save
-    } else if named {
-        save.parent()?
-    } else {
-        return None;
-    };
-    std::fs::read(folder.join("icon.png")).ok().or_else(|| read_case_insensitive(folder, "ICON0.PNG"))
-}
-
-/// Gives a Java world its `icon.png` if it has none: `picture` scaled down, else the app's logo.
-fn put_icon(world: &Path, picture: Option<&[u8]>) {
+/// Gives a Java world MCToolKit's logo as its `icon.png`: always when the world changed edition, else only when
+/// it has none.
+fn put_icon(world: &Path, replace: bool) {
     let file = world.join("icon.png");
-    if world.is_dir() && !file.exists() {
-        let _ = std::fs::write(file, picture.and_then(scale_icon).unwrap_or_else(|| default_png(64, 64)));
+    if world.is_dir() && (replace || !file.exists()) {
+        let _ = std::fs::write(file, default_png(64, 64));
     }
 }
 
+/// MCToolKit's logo as the picture of a Java (`icon.png`) or Bedrock (`world_icon.jpeg`) world, replacing the one it has:
+/// what saving an edited world does, so that the world is known to have been through MCToolKit.
+pub fn put_logo(world: &Path, bedrock: bool) {
+    if bedrock {
+        put_bedrock_icon(world, true);
+    } else {
+        put_icon(world, true);
+    }
+}
+
+/// The same for a PlayStation 3 save folder: its menu icon (`ICON0.PNG`) and thumbnail (`THUMB`) are written again as
+/// the logo. The caller signs the folder afterwards, which records them.
+pub fn put_ps3_logos(folder: &Path) -> Result<(), String> {
+    let find = |name: &str| std::fs::read_dir(folder).ok().and_then(|d| d.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name)).map(|e| e.path()));
+    for (name, png) in [("ICON0.PNG", default_ps3_icon()), ("THUMB", default_png(64, 64))] {
+        if let Some(file) = find(name) {
+            std::fs::write(file, png).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// The same for a Bedrock world: `world_icon.jpeg`, in the 16:9 the game shows.
+fn put_bedrock_icon(world: &Path, replace: bool) {
+    use image::{DynamicImage, ImageFormat};
+    let file = world.join("world_icon.jpeg");
+    if !world.is_dir() || (!replace && file.exists()) {
+        return;
+    }
+    if let Ok(png) = image::load_from_memory(&default_png(640, 360)) {
+        let mut out = std::io::Cursor::new(Vec::new());
+        if DynamicImage::ImageRgb8(png.to_rgb8()).write_to(&mut out, ImageFormat::Jpeg).is_ok() {
+            let _ = std::fs::write(file, out.into_inner());
+        }
+    }
+}
 /// The name a world gives itself: the `LevelName` of a Java world, the `levelname.txt` of a Bedrock one, the
 /// sub-title of a PS3 save folder. `None` when it has none (the caller falls back to [`world_name`]).
 pub fn world_title(world: &Path) -> Option<String> {
@@ -248,7 +241,6 @@ pub fn route(
                 _ => {
                     let save = mctk_console::ConsoleSave::open(src).map_err(|e| e.to_string())?;
                     crate::console_to_modern(&save, &stage, &reg, options, p).map_err(|e| e.to_string())?;
-                    put_icon(&stage, console_picture(src).as_deref());
                     pass.clone()
                 }
             };
@@ -297,7 +289,6 @@ pub fn route(
                 // A console world to the newest Java is the first leg alone.
                 let first = if out_ed == Edition::Java && java_version == newest { target } else { &stage };
                 let r = crate::console_to_modern(&save, first, &reg, options, p).map_err(|e| e.to_string())?;
-                put_icon(first, console_picture(src).as_deref());
                 let mut text = r.chunks.to_string();
                 if r.players > 0 {
                     text += &format!("\n{} player(s) carried over", r.players);
@@ -319,9 +310,27 @@ pub fn route(
             _ => Err("this conversion is not available".into()),
         }
     })();
-    // A Java world always has a picture: its own, else the app's.
-    if result.is_ok() && out_ed == Edition::Java {
-        put_icon(target, None);
+    // A converted Java or Bedrock world shows MCToolKit's logo; one only moved to another version of the same edition
+    // keeps its own picture.
+    if result.is_ok() {
+        // (The converters write the world's data, not its picture: a same-edition world brings its own along.)
+        let keep = |name: &str| {
+            let (from, to) = (src.join(name), target.join(name));
+            if ed == out_ed && from.is_file() && !to.exists() {
+                let _ = std::fs::copy(from, to);
+            }
+        };
+        match out_ed {
+            Edition::Java => {
+                keep("icon.png");
+                put_icon(target, ed != Edition::Java);
+            }
+            Edition::Bedrock => {
+                keep("world_icon.jpeg");
+                put_bedrock_icon(target, ed != Edition::Bedrock);
+            }
+            _ => {}
+        }
     }
     let _ = std::fs::remove_dir_all(&stage);
     result
@@ -377,8 +386,7 @@ fn move_console_save(src: &Path, target: &Path, edition: Edition, accounts: Opti
     let moved = crate::console_to_console(&save, &file, platform, accounts, p).map_err(|e| e.to_string())?;
     if edition == Edition::WiiU {
         let name = out_name(src, target);
-        let picture = console_picture(src).and_then(|b| scale_icon(&b)).unwrap_or_else(|| default_png(64, 64));
-        mctk_console::write_wiiu_ext(&file, &name, &picture).map_err(|e| e.to_string())?;
+        mctk_console::write_wiiu_ext(&file, &name, &world_thumbnail(src)).map_err(|e| e.to_string())?;
     }
     let mut text = moved.chunks.to_string();
     if moved.players > 0 {
@@ -777,6 +785,12 @@ pub fn resign_after_change(gamedata: &Path) -> Result<(), String> {
     }
     let signed = folder.join("PARAM.PFD").is_file();
     back_up_signing(folder)?;
+    put_ps3_logos(folder)?;
+    if let Some(file) = ["PARAM.SFO", "param.sfo"].iter().map(|n| folder.join(n)).find(|f| f.is_file()) {
+        let mut sfo = std::fs::read(&file).map_err(|e| e.to_string())?;
+        mctk_console::patch_sfo_detail(&mut sfo, mctk_console::PS3_DETAIL).map_err(|e| e.to_string())?;
+        std::fs::write(file, sfo).map_err(|e| e.to_string())?;
+    }
     mctk_console::resign_save_folder(folder).map_err(|e| e.to_string())?;
     if !signed {
         mctk_console::unprotect_save_folder(folder).map_err(|e| e.to_string())?;

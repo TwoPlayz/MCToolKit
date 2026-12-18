@@ -243,11 +243,9 @@ impl Ps3Dialog {
         // The menu icon (320x176) and the world thumbnail (64x64) are two images: MCToolKit's logo at each size.
         // Importing a save is for its account, region and console; it does not replace them with the images of the
         // save imported.
-        // (A world that already has a save folder, being saved again as a new one, keeps its own images.)
-        let own = |name: &str| self.folder.as_ref().and(self.metadata.as_ref()).and_then(|m| read_case_insensitive(m, name));
-        let icon = own("ICON0.png").unwrap_or_else(default_ps3_icon);
-        // The thumbnail is UMT's: the world's own picture scaled to 64x64, else the logo.
-        let thumb = own("THUMB").or_else(|| self.world.as_deref().map(mctk_convert::route::world_thumbnail)).unwrap_or_else(|| default_png(64, 64));
+        // (An edited world saved again as a new folder gets them too: whatever picture it had, it is MCToolKit's now.)
+        let icon = default_ps3_icon();
+        let thumb = self.world.as_deref().map(mctk_convert::route::world_thumbnail).unwrap_or_else(|| default_png(64, 64));
         // The players take the names of the imported save's accounts: the game reads only its own console's.
         let gamedata = match self.metadata.as_deref().map(|m| mctk_convert::rename_ps3_players(&gamedata, m)) {
             Some(Ok(Some((renamed, _)))) => renamed,
@@ -274,10 +272,12 @@ impl Ps3Dialog {
         back_up(folder)?;
         let mut sfo = read_case_insensitive(folder, "PARAM.SFO").ok_or(t!("ps3_save.the_save_folder_has_no_param_sfo"))?;
         mctk_console::patch_sfo_ids(&mut sfo, &self.ids()).map_err(mctk)?;
+        mctk_console::patch_sfo_detail(&mut sfo, mctk_console::PS3_DETAIL).map_err(mctk)?;
         if self.name() != was {
             mctk_console::patch_sfo_title(&mut sfo, self.name()).map_err(mctk)?;
         }
         std::fs::write(folder.join("PARAM.SFO"), sfo).map_err(e)?;
+        mctk_convert::route::put_ps3_logos(folder)?;
         mctk_console::resign_save_folder(folder).map_err(mctk)?;
         if self.unencrypted {
             mctk_console::unprotect_save_folder(folder).map_err(mctk)?;

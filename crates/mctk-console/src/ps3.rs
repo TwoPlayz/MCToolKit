@@ -320,6 +320,21 @@ pub fn patch_sfo_title(sfo: &mut [u8], name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// What the console shows under Details for a save made or edited with MCToolKit: the tool and its site.
+pub const DETAIL: &str = "Made with MCToolKit\nhttps://twoplayz.github.io/MCToolKitSite/";
+
+/// Writes `DETAIL` (the text of a save's Information screen) into `PARAM.SFO`.
+pub fn patch_sfo_detail(sfo: &mut [u8], text: &str) -> Result<(), Error> {
+    let (at, max) = sfo_field_range(sfo, "DETAIL").ok_or_else(|| bad("PARAM.SFO has no DETAIL"))?;
+    if text.len() >= max {
+        return Err(bad("PS3 save detail longer than the save has room for"));
+    }
+    sfo[at..at + max].fill(0);
+    sfo[at..at + text.len()].copy_from_slice(text.as_bytes());
+    set_field_len(sfo, at, text.len() as u32 + 1);
+    Ok(())
+}
+
 /// Sets the used length in the index entry whose data starts at `at`.
 fn set_field_len(sfo: &mut [u8], at: usize, len: u32) {
     let word = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
@@ -772,7 +787,8 @@ pub fn build_save_folder(
         return Err(bad("PS3 save timestamp must be 12 digits (yyMMddHHmmss)"));
     }
     let directory_name = save_directory_name(region, timestamp);
-    let sfo = build_param_sfo(&directory_name, world_name)?;
+    let mut sfo = build_param_sfo(&directory_name, world_name)?;
+    patch_sfo_detail(&mut sfo, DETAIL)?;
     let metadata = build_metadata(&gamedata, &thumb_png, &random.entry_keys[1]);
     let pfd = build_param_pfd(&sfo, &metadata, random);
     Ok(Ps3SaveFolder {
@@ -887,6 +903,18 @@ mod tests {
         assert_eq!(sfo.len(), 2736);
         assert_eq!(&sfo[..4], b"\0PSF");
         assert!(build_param_sfo("x", &"a".repeat(128)).is_err());
+    }
+
+    #[test]
+    fn the_detail_names_the_tool_and_its_site() {
+        let mut sfo = build_param_sfo("NPUB31419--261121141221", "w").unwrap();
+        let before = sfo.len();
+        patch_sfo_detail(&mut sfo, DETAIL).unwrap();
+        assert_eq!(sfo.len(), before);
+        let (at, _) = sfo_field_range(&sfo, "DETAIL").unwrap();
+        assert!(sfo[at..].starts_with(DETAIL.as_bytes()));
+        assert!(DETAIL.contains("https://twoplayz.github.io/MCToolKitSite/"));
+        assert!(patch_sfo_detail(&mut sfo, &"x".repeat(1024)).is_err());
     }
 
     #[test]

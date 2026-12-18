@@ -49,7 +49,7 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 
 **Wii U over Wi-Fi.** With FTP homebrew (FTPiiU) running on the console, the Wii U world picker takes its address, lists every world on it (filter by player and by the game's region), and opens one by copying it off. The converter's Save dialog has Send to Wii U: pick the player and region, and the world is added as a new save (nothing on the console is replaced). Untested on real hardware.
 
-**Names and pictures.** A converted world keeps the name the source gives it and its own picture; a Java world with none gets the MCToolKit logo.
+**Names and pictures.** A converted world keeps the name the source gives it, and its picture is the MCToolKit logo in every edition, so you can tell it was made with the tool. Saving edits from the editor puts the logo on the world too; a Java or Bedrock world moved to another version of the same edition keeps its own picture.
 
 The app's shortcuts are listed by pressing `?` and can be changed in Settings, Keyboard Shortcuts.
 

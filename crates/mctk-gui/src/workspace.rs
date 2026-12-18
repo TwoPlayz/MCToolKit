@@ -2400,6 +2400,18 @@ impl Workspace {
                 crate::ps3_save::resign_after_change(&target)?;
             }
         }
+        // A saved world carries MCToolKit's logo as its picture: Java and Bedrock here, a Wii U save's companion, and the
+        // PlayStation 3 folder's images (signed again above).
+        if written > 0 || changed_world {
+            if self.console.is_none() && self.path.is_dir() {
+                mctk_convert::route::put_logo(&self.path, self.bedrock.is_some());
+            }
+            if let Some(s) = self.console.as_ref().filter(|s| s.platform == mctk_console::Platform::WiiU) {
+                if let Some(ext) = mctk_console::read_wiiu_ext(&s.source) {
+                    mctk_console::write_wiiu_ext(&s.source, &ext.name, &mctk_convert::route::default_png(64, 64)).map_err(|e| e.to_string())?;
+                }
+            }
+        }
         if self.copied && (written > 0 || self.world_changed) {
             self.sync_back()?;
         }
@@ -2504,7 +2516,7 @@ impl Workspace {
         let bytes = std::fs::read(&save.source).map_err(|e| e.to_string())?;
         // The keyvault is read first: a bad one must leave the package as it was.
         let keys = keyvault.map(|b| mctk_console::KeyVault::parse(b).map_err(|e| e.to_string())).transpose()?;
-        let picture = self.original.parent().and_then(|p| std::fs::read(p.join("icon.png")).ok());
+        let picture = Some(mctk_convert::route::default_png(64, 64));
         mctk_console::write_package(package, &bytes, details, picture.as_deref(), keys.as_ref()).map_err(|e| e.to_string())
     }
 
@@ -2512,7 +2524,7 @@ impl Workspace {
     pub fn save_to_xenia(&self, dialog: &crate::xbox_save::XboxDialog) -> Result<String, String> {
         let save = self.console.as_ref().ok_or(t!("workspace.save_not_loaded"))?;
         let bytes = std::fs::read(&save.source).map_err(|e| e.to_string())?;
-        let picture = self.original.parent().and_then(|p| std::fs::read(p.join("icon.png")).ok());
+        let picture = Some(mctk_convert::route::default_png(64, 64));
         dialog.save_to_xenia(&bytes, picture.as_deref())
     }
 
@@ -2526,10 +2538,7 @@ impl Workspace {
             std::fs::copy(dest, backup).map_err(e)?;
         }
         std::fs::copy(&save.source, dest).map_err(e)?;
-        let picture = dest.with_file_name("icon.png");
-        if let Some(own) = self.original.parent().map(|p| p.join("icon.png")).filter(|p| p.is_file() && !picture.exists()) {
-            std::fs::copy(own, picture).map_err(e)?;
-        }
+        std::fs::write(dest.with_file_name("icon.png"), mctk_convert::route::default_png(64, 64)).map_err(e)?;
         Ok(())
     }
 
