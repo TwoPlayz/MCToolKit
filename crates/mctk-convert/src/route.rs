@@ -48,10 +48,15 @@ pub fn default_ps3_icon() -> Vec<u8> {
     default_png(320, 176)
 }
 
-/// A world's thumbnail, 64x64 RGB: the world's own `icon.png` scaled down (as the original converter
-/// does), else the default image.
+/// The picture a world made from `world` carries in a console save (its thumbnail), 64x64 RGB. A Java or Bedrock
+/// world gets MCToolKit's logo, not its own `icon.png`, so a converted world is told apart in the game's menu. A
+/// console save passes on the picture it already had.
 pub fn world_thumbnail(world: &Path) -> Vec<u8> {
-    std::fs::read(world.join("icon.png")).ok().and_then(|b| scale_icon(&b)).unwrap_or_else(|| default_png(64, 64))
+    let modern = world.join("level.dat").is_file() || world.join("levelname.txt").is_file();
+    if modern {
+        return default_png(64, 64);
+    }
+    console_picture(world).and_then(|b| scale_icon(&b)).unwrap_or_else(|| default_png(64, 64))
 }
 
 /// A picture as a 64x64 RGB PNG (what Java and the Wii U companion want).
@@ -81,7 +86,15 @@ pub fn console_picture(save: &Path) -> Option<Vec<u8>> {
     if let Some(png) = package.as_deref().and_then(mctk_console::package_picture) {
         return Some(png.to_vec());
     }
-    let folder = if save.is_file() { save.parent()? } else { save };
+    // (Beside a save file only when it is one by its name, not any file in a folder of other things.)
+    let named = save.file_name().is_some_and(|n| n.eq_ignore_ascii_case("GAMEDATA") || n.eq_ignore_ascii_case("savegame.dat"));
+    let folder = if !save.is_file() {
+        save
+    } else if named {
+        save.parent()?
+    } else {
+        return None;
+    };
     std::fs::read(folder.join("icon.png")).ok().or_else(|| read_case_insensitive(folder, "ICON0.PNG"))
 }
 
@@ -256,10 +269,10 @@ pub fn route(
                 java_to_console_job(&stage, &file, platform, choices, &last, p)?
             };
             if out_ed == Edition::WiiU {
-                // The Wii U companion: the world's name and a 64x64 thumbnail (its own icon, if it has one),
+                // The Wii U companion: the world's name and a 64x64 thumbnail (MCToolKit's logo for a Java or Bedrock world),
                 // beside the save (`<name>.wii` gets `<name>.ext`).
                 let name = out_name(src, target);
-                mctk_console::write_wiiu_ext(&file, &name, &world_thumbnail(&stage)).map_err(|e| e.to_string())?;
+                mctk_console::write_wiiu_ext(&file, &name, &world_thumbnail(src)).map_err(|e| e.to_string())?;
             }
             return Ok(report);
         }

@@ -126,5 +126,5 @@ player's own document (`Pos`, `Rotation`, `Dimension`, `Inventory`).
   open and send worlds over FTP to a console running FTP homebrew (it adds a new save, never replaces one); that is
   in the app only, not a tool. A tutorial `.mcs` file in the game's data is the world before the game adds its
   `requiredGameRules.grf` from the `Tutorial.pck` beside it, and the app does not open `.mcs` yet.
-- The save's thumbnail is the world's own `icon.png` at 64x64 and the menu icon is MCToolKit's logo; `--icon` and
+- The save's thumbnail is MCToolKit's logo at 64x64 for a Java or Bedrock world (a console save passes on its own picture) and the menu icon is MCToolKit's logo; `--icon` and
   `--thumb` override them. `--ids-from` never changes the pictures.

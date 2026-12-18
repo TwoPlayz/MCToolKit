@@ -580,7 +580,7 @@ fn pack(to: Edition, a: &ConsoleOutArgs, made: &Path, name: &str, safe: &str) ->
             }
             // MCToolKit's logo unless --icon / --thumb say otherwise: --ids-from is for the account, not the images.
             let icon = read(&s.icon)?.unwrap_or_else(route::default_ps3_icon);
-            // (The thumbnail is UMT's: the world's own picture at 64x64, else the logo.)
+            // (The thumbnail is the logo for a Java or Bedrock world, a console save's own picture otherwise.)
             let thumb = read(&s.thumb)?.unwrap_or_else(|| route::world_thumbnail(&a.input));
             let save = route::Ps3Save { ids, unencrypted: s.unencrypted };
             // Players are named after the accounts of the save the identifiers come from.
