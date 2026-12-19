@@ -1,4 +1,4 @@
-﻿//! The World Explorer's frame around the map, laid out as an editor: the tabs on top, a rail of
+//! The World Explorer's frame around the map, laid out as an editor: the tabs on top, a rail of
 //! tools down the left, the settings of what is being done in a panel on the right (see
 //! [`context_row`]) and a status bar along the bottom. The Prune tab's shapes are in the same
 //! panel.
@@ -100,7 +100,7 @@ fn tools(ws: &Workspace) -> Vec<Vec<Tool>> {
             t(Act::Brush, Icon::Rename, t!("common.brush"), true, t!("explorer_ui.paint_a_ball_or_cube_of_the_block_by")),
             t(Act::Biome, Icon::Biome, t!("common.biome"), true, t!("explorer_ui.paint_a_biome_by_clicking_the_game_keeps")),
             t(Act::DeleteEntities, Icon::MobRemove, t!("common.delete_entities"), boxed, t!("explorer_ui.remove_the_mobs_items_minecarts_frames_in")),
-            t(Act::Cloud, Icon::Particles, t!("common.potion_cloud"), ws.edition == crate::world_picker::UiEdition::Java, t!("explorer_ui.place_a_lingering_potion_cloud_choose_its")),
+            t(Act::Cloud, Icon::Particles, t!("common.potion_cloud"), true, t!("explorer_ui.place_a_lingering_potion_cloud_choose_its")),
         ],
         vec![
             t(Act::Copy, Icon::Copy, t!("common.copy"), boxed, t!("explorer_ui.copy_the_selection_blocks_chest_contents")),
@@ -1140,11 +1140,14 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                     let java = ws.edition == crate::world_picker::UiEdition::Java;
                     // The rows the NBT tree's menu has for a mob (switches, equipment, drops, effects, a villager's job,
                     // trades...), under its name.
-                    if java && crate::naming::is_mob(&c) {
+                    // Every edition has it: the rows themselves follow the mob's own layout (see mob_edit).
+                    if crate::naming::is_mob(&c) {
                         let key = format!("{at:?}{rpath:?}");
-                        // (A mob saved without them is shown with the tags a whole one has, so its slots can be edited.)
+                        // (A Java mob saved without them is shown with the tags a whole one has, so its slots can be edited.)
                         let mut whole = c.clone();
-                        crate::edit::tools::mob_defaults(&mut whole, None);
+                        if java {
+                            crate::edit::tools::mob_defaults(&mut whole, None);
+                        }
                         if let Some((edits, trades)) = crate::nbt_view::mob_submenu(ui, cx, &whole, &key) {
                             for edit in edits {
                                 tool = Some(EditTool::Change { at, path: rpath.clone(), change: crate::workspace::EntityChange::Mob(edit) });

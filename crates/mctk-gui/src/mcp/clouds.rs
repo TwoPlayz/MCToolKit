@@ -163,11 +163,33 @@ fn write(ed: &mut Editor, at: [f64; 3], args: &Value, update: bool) -> Result<()
     let old = if update { Some(standing_at(ed, at).filter(is_cloud).ok_or("no potion cloud stands at that pos")?) } else { None };
     let mut cloud = old.as_ref().and_then(settings).unwrap_or_default();
     asked(&mut cloud, args)?;
+    if matches!(ed.base, Base::Java { .. }) {
+        let done = if update { tools::update_cloud(ed, at, &cloud) } else { tools::place_cloud(ed, &cloud, at) };
+        return if done { Ok(()) } else { Err("it could not be placed there".into()) };
+    }
+    finish(ed, &cloud, at, chunk, update, old)
+}
+
+/// Puts `cloud` into a Bedrock or console world at `at` (or, with `update`, in place of the one standing
+/// there), in the edition's own tags. The editor's potion cloud tool comes here too.
+pub(crate) fn put(ed: &mut Editor, cloud: &Cloud, at: [f64; 3], update: bool) -> Result<(), String> {
+    let chunk = [(at[0].floor() as i32).div_euclid(16), (at[2].floor() as i32).div_euclid(16)];
+    if ChunkEdit::load(ed, chunk[0], chunk[1]).is_none() {
+        return Err("that chunk has not been generated in this world".into());
+    }
+    let old = if update { Some(standing_at(ed, at).filter(is_cloud).ok_or("no potion cloud stands at that pos")?) } else { None };
+    // (Bedrock keeps no setting to hide the particles, so its clouds always show them.)
+    let mut cloud = cloud.clone();
+    if matches!(ed.base, Base::Bedrock { .. }) {
+        cloud.particles = true;
+    }
+    finish(ed, &cloud, at, chunk, update, old)
+}
+
+fn finish(ed: &mut Editor, cloud: &Cloud, at: [f64; 3], chunk: [i32; 2], update: bool, old: Option<Compound>) -> Result<(), String> {
+    let cloud = cloud.clone();
     let made = match ed.base {
-        Base::Java { .. } => {
-            let done = if update { tools::update_cloud(ed, at, &cloud) } else { tools::place_cloud(ed, &cloud, at) };
-            return if done { Ok(()) } else { Err("it could not be placed there".into()) };
-        }
+        Base::Java { .. } => return Err("a Java cloud is made by the editor".into()),
         Base::Bedrock { .. } => bedrock(&cloud, at, old.as_ref())?,
         Base::Console { .. } => console(&cloud, at, current_console(ed, chunk), old.as_ref()),
     };

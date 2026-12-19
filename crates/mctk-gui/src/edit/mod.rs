@@ -1,4 +1,4 @@
-﻿//! The World Explorer as a world editor: changes kept in memory (shown at once in the 3D view,
+//! The World Explorer as a world editor: changes kept in memory (shown at once in the 3D view,
 //! each tool use one step to undo) until the world is saved, in every edition's own form.
 
 pub mod blocks;
@@ -344,6 +344,61 @@ mod tests {
         let _ = std::fs::remove_file(&console);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+    /// A mob, a minecart and a potion cloud can be put into a world of any edition (run with
+    /// MCTK_ENTITY_WORLD set to a Java world holding mobs): each shows up where it was put, and
+    /// the world still opens with them after saving.
+    #[test]
+    fn mobs_and_clouds_are_placed_in_every_edition() {
+        let Ok(src) = std::env::var("MCTK_ENTITY_WORLD") else { return };
+        let src = std::path::PathBuf::from(src);
+        let tmp = std::env::temp_dir().join(format!("mctk-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let java = tmp.join("java");
+        let over = std::path::Path::new("dimensions/minecraft/overworld");
+        for d in ["region", "entities"] {
+            std::fs::create_dir_all(java.join(over).join(d)).unwrap();
+            std::fs::copy(src.join(over).join(d).join("r.-1.0.mca"), java.join(over).join(d).join("r.-1.0.mca")).unwrap();
+        }
+        std::fs::copy(src.join("level.dat"), java.join("level.dat")).unwrap();
+        let bedrock = tmp.join("bedrock");
+        mctk_convert::java_to_bedrock(&java, &bedrock).expect("to Bedrock");
+        let console = tmp.join("savegame.dat");
+        mctk_convert::java_to_console(&java, &console, mctk_console::Platform::Xbox360, &Default::default(), &Default::default(), &Default::default()).expect("to console");
+        for (label, path, ed) in [("Java", java.clone(), UiEdition::Java), ("Bedrock", bedrock, UiEdition::Bedrock), ("console", console, UiEdition::Xbox360)] {
+            let mut ws = Workspace::open(&path, ed, &crate::settings::Settings::default(), false, false).expect("opens");
+            let we = ed.world();
+            let mut chunk = None;
+            'scan: for cz in -2..34 {
+                for cx in -34..2 {
+                    if let Some(first) = crate::gpu_world::entity_facings(&ws.path, we, &ws.map.edits.read().unwrap(), cx, cz).first() {
+                        chunk = Some(((cx, cz), first.0));
+                        break 'scan;
+                    }
+                }
+            }
+            let ((cx, cz), near) = chunk.expect("a mob in the world");
+            let count = |ws: &Workspace| crate::gpu_world::entity_facings(&ws.path, we, &ws.map.edits.read().unwrap(), cx, cz).len();
+            let before = count(&ws);
+            let at = [near[0].floor() + 0.5, near[1], near[2].floor() + 0.5];
+            let said = ws.run_edit(EditTool::PlaceMob { at, id: "minecraft:pig".into() }).unwrap();
+            assert_eq!(count(&ws), before + 1, "{label}: the pig is there ({said})");
+            let said = ws.run_edit(EditTool::PlaceEntity { cell: [at[0].floor() as i32, near[1] as i32, at[2].floor() as i32], id: "minecraft:minecart".into(), facing: None }).unwrap();
+            // (The 3D view lists mobs, so the cart is looked for in the edit layer, as copying reads it.)
+            let (x, y, z) = (at[0].floor() as i32, near[1].floor() as i32, at[2].floor() as i32);
+            let held = states(&ws, ([x - 1, y - 1, z - 1], [x + 1, y + 2, z + 1]));
+            let cart = |c: &crate::edit::tools::Clipboard| c.entities.iter().any(|(_, e)| e.values().any(|v| v.as_str().is_some_and(|s| s.to_lowercase().contains("minecart"))));
+            assert!(cart(&held), "{label}: the minecart is there ({said})");
+            let cloud = crate::cloud::Cloud::default();
+            let said = ws.run_edit(EditTool::PlaceCloud { at, cloud: cloud.clone() }).unwrap();
+            assert_eq!(said, t!("workspace.placed_a_potion_cloud"), "{label}: the cloud");
+            ws.save().expect("saves");
+            let ws = Workspace::open(&path, ed, &crate::settings::Settings::default(), false, false).expect("opens again");
+            assert!(count(&ws) > before, "{label}: still there after saving ({} of {})", count(&ws), before + 1);
+            println!("{label}: pig, minecart and cloud placed; {} mobs in the chunk now", count(&ws));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// A Bedrock world with Optimize on Save: saving with nothing else changed writes its
     /// database again (and says how big it is now), the world opens again with the same blocks,
     /// and the setting is used up.

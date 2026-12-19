@@ -576,14 +576,7 @@ fn doubles(v: [f64; 3]) -> Tag {
 
 /// Whether a console save's records use text ids (the newer games).
 pub(super) fn current_console(ed: &Editor, at: [i32; 2]) -> bool {
-    let Some(root) = ed.console(at[0], at[1]) else { return true };
-    let level = root.tag.get("Level");
-    !["TileEntities", "Entities"]
-        .iter()
-        .filter_map(|k| level.and_then(|l| l.get(k)).and_then(Tag::as_list))
-        .flat_map(|l| l.iter())
-        .filter_map(|t| t.get("id").and_then(Tag::as_str))
-        .any(|id| !id.contains(':'))
+    tools::console_is_current(ed, at)
 }
 
 fn data_version(ed: &Editor, at: [i32; 2]) -> i64 {

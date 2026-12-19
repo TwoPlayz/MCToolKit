@@ -8,6 +8,7 @@ mod build;
 pub mod live;
 mod chunks;
 mod clouds;
+pub(crate) use clouds::put as put_cloud;
 mod mobs;
 mod riders;
 mod safety;
