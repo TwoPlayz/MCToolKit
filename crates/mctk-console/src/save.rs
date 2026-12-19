@@ -259,5 +259,11 @@ pub fn compress_xbox360(archive: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&header.reserved.to_be_bytes());
     out.extend_from_slice(&header.decompressed_len.to_be_bytes());
     out.extend_from_slice(&crate::xmem::terminated(stream));
+    // A genuine file is padded past the stream to a whole number of 512-byte sectors (both saves
+    // measured were: 284 and 88 bytes of it). The game reads only what the first word counts.
+    out.resize(out.len().next_multiple_of(XBOX360_SAVE_ALIGN), 0);
     out
 }
+
+/// What the length of an Xbox 360 `savegame.dat` is a multiple of.
+const XBOX360_SAVE_ALIGN: usize = 512;
