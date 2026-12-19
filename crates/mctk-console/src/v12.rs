@@ -28,8 +28,9 @@
 //! bits), so 128 bytes. A 128-byte table says per layer: `0x80` all zero, `0x81` all 15 (sky light only),
 //! else the index of the stored tile. Each half is `u32` tile count, table, tiles.
 //!
-//! Every rule here was checked against chunks written by a real converter: all four captured chunks decode and
-//! re-encode to the same bytes.
+//! The layout was read on all 3,024 chunks of each of three genuine saves. The writer does not reproduce
+//! the game's bytes: the game keeps a cell's palette as it grew while editing (wider than the blocks need, with
+//! entries nothing uses), which the saved blocks do not say, so the writer uses the narrowest palette.
 
 use mctk_nbt::{Compound, Flavor, List, NamedTag, Tag, TagType};
 
@@ -228,7 +229,8 @@ impl ChunkV12 {
         }
     }
 
-    /// Encodes the chunk the way the real converter does (byte for byte on the chunks checked).
+    /// Encodes the chunk with the narrowest palette for each cell (see the module notes: the game's own bytes
+    /// cannot be reproduced from the blocks).
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
         if self.blocks.len() != CELLS || self.liquid.len() != CELLS {
             return Err(bad("Version 12 chunk needs 65,536 block and liquid cells"));
