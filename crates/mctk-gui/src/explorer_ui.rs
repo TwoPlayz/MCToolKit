@@ -1057,7 +1057,7 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
     // Only Java worlds say what rides what in a form we can write.
     let can_ride = ws.edition == crate::world_picker::UiEdition::Java;
     // (The consoles name entities their own old way: changing one's kind is left to its tab.)
-    let can_retype = matches!(ws.edition, crate::world_picker::UiEdition::Java | crate::world_picker::UiEdition::Bedrock);
+    let can_retype = true;
     ctx_menu::context(ui, resp, |ui, cx| {
         ctx_menu::widen(ui, 220.0);
         let title = |ui: &mut Ui, t: String| {

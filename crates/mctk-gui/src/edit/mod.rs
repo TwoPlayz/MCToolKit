@@ -388,6 +388,11 @@ mod tests {
             let held = states(&ws, ([x - 1, y - 1, z - 1], [x + 1, y + 2, z + 1]));
             let cart = |c: &crate::edit::tools::Clipboard| c.entities.iter().any(|(_, e)| e.values().any(|v| v.as_str().is_some_and(|s| s.to_lowercase().contains("minecart"))));
             assert!(cart(&held), "{label}: the minecart is there ({said})");
+            // The pig becomes a creeper, by the name its edition gives one.
+            let said = ws.run_edit(EditTool::RetypeEntity(at, "minecraft:creeper".into())).unwrap();
+            let kinds = |c: &crate::edit::tools::Clipboard| -> String { c.entities.iter().flat_map(|(_, e)| e.values()).filter_map(|v| v.as_str()).map(|s| s.to_lowercase()).collect::<Vec<_>>().join(" ") };
+            let held = states(&ws, ([x - 1, y - 1, z - 1], [x + 1, y + 2, z + 1]));
+            assert!(kinds(&held).contains("creeper") && !kinds(&held).contains("pig"), "{label}: the pig is a creeper ({said}) in {}", kinds(&held));
             let cloud = crate::cloud::Cloud::default();
             let said = ws.run_edit(EditTool::PlaceCloud { at, cloud: cloud.clone() }).unwrap();
             assert_eq!(said, t!("workspace.placed_a_potion_cloud"), "{label}: the cloud");

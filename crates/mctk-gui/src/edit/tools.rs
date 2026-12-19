@@ -765,6 +765,10 @@ pub fn retype_entity(e: &mut Compound, java_id: &str) {
     let id = if java_id.contains(':') { java_id.to_string() } else { format!("minecraft:{java_id}") };
     if e.contains_key("identifier") {
         e.insert("identifier".into(), Tag::String(id));
+    } else if e.get("id").and_then(Tag::as_str).is_some_and(|old| !old.contains(':')) {
+        // The console games (and Java before 1.9) name a kind the old way (`PigZombie`).
+        let name = mctk_mapping::legacy::legacy().old_entity_name(&id).map_or_else(|| id.trim_start_matches("minecraft:").to_string(), str::to_string);
+        e.insert("id".into(), Tag::String(name));
     } else {
         e.insert("id".into(), Tag::String(id));
     }
