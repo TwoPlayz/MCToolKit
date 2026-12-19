@@ -47,6 +47,8 @@ const TILT_LENS: f32 = 0.3;
 const USUAL_NEAREST: f32 = 8.0;
 /// From this zoom in (pixels a block), where the flat map would stop showing the lie of the land,
 /// the map is drawn in 3D looking straight down (the "above view"), with cliffs and trees standing.
+/// The furthest the map zooms out (a world of any size fits: its overview is one pixel a few chunks).
+const MIN_ZOOM: f32 = 0.004;
 const ABOVE_FROM: f32 = 4.0;
 /// From this zoom in (looking down) the block under the pointer is outlined; further out the
 /// blocks are too small to be seen as blocks and only the chunk is.
@@ -222,6 +224,10 @@ pub struct MapView {
     ui_k: f32,
     job: Option<Job<MapImage>>,
     progress: Option<Arc<MapProgress>>,
+    /// The chunk the picture of a huge world was last drawn around (`None`: the middle).
+    window: Option<(i32, i32)>,
+    /// The coarse picture of the whole of a world wider than the one drawn block by block.
+    world_overview: Option<(Arc<world::Overview>, egui::TextureHandle)>,
     started: Option<Instant>,
     /// The parts of the picture (squares of `STREAM_TILE` pixels) filled in since the last
     /// upload.
@@ -729,6 +735,8 @@ impl MapView {
             ui_k: 1.0,
             job: None,
             progress: None,
+            window: None,
+            world_overview: None,
             started: None,
             stream_dirty: Default::default(),
             last_upload: None,
@@ -875,7 +883,7 @@ impl MapView {
             match (k.trim(), n) {
                 ("x", Some(n)) => self.center.x = n,
                 ("z", Some(n)) => self.center.y = n,
-                ("zoom", Some(n)) => self.zoom = n.clamp(0.03, TOP_MAX),
+                ("zoom", Some(n)) => self.zoom = n.clamp(MIN_ZOOM, TOP_MAX),
                 ("tilt", Some(n)) => self.tilt = n.clamp(0.0, 1.0),
                 ("yaw", Some(n)) => self.yaw = n,
                 ("pitch", Some(n)) => hand = Some(n),
@@ -910,6 +918,7 @@ impl MapView {
     pub(crate) fn show_at(&mut self, dimension: &str, preset: &str) {
         if self.dimension != dimension {
             self.dimension = dimension.to_string();
+            self.window = None;
             self.invalidate();
             self.error = None;
             self.selected.clear();
@@ -1599,6 +1608,7 @@ impl MapView {
     pub fn locate(&mut self, dimension: Option<&str>, at: [f64; 3]) {
         if let Some(d) = dimension.filter(|d| *d != self.dimension) {
             self.dimension = d.to_string();
+            self.window = None;
             self.invalidate();
             self.error = None;
             self.selected.clear();
@@ -1812,6 +1822,7 @@ impl MapView {
             p.cancel();
         }
         self.image = None;
+        self.world_overview = None;
         self.lods.clear();
         self.atlas_tiles.clear();
         self.palette = Default::default();
@@ -1837,6 +1848,18 @@ impl MapView {
             return;
         };
         let fresh = std::mem::take(&mut *p.fresh.lock().expect("map tiles"));
+        // Drawn around somewhere else: the old picture goes once the new one has something.
+        let stale = self.image.as_ref().is_some_and(|(i, _)| (i.min_x, i.min_z, i.width, i.height) != (min_x, min_z, width, height));
+        if stale && fresh.is_empty() {
+            return;
+        }
+        if stale {
+            self.image = None;
+            self.lods.clear();
+            self.atlas_tiles.clear();
+            self.street = Street::default();
+            self.stream_dirty.clear();
+        }
         if self.image.is_none() {
             let img = MapImage::blank(min_x, min_z, width, height);
             let color = egui::ColorImage::from_rgba_unmultiplied([width, height], &img.rgba);
@@ -1915,7 +1938,12 @@ impl MapView {
         if let Some(r) = self.job.as_ref().and_then(Job::take) {
             self.job = None;
             match r {
-                Ok(img) => {
+                Ok(mut img) => {
+                    if let Some(ov) = img.overview.take() {
+                        let color = egui::ColorImage::from_rgba_unmultiplied([ov.width, ov.height], &ov.rgba);
+                        let tex = ctx.load_texture("world-overview", color, egui::TextureOptions::NEAREST);
+                        self.world_overview = Some((ov, tex));
+                    }
                     let color = egui::ColorImage::from_rgba_unmultiplied(
                         [img.width, img.height],
                         &img.rgba,
@@ -1923,6 +1951,8 @@ impl MapView {
                     let tex = ctx.load_texture("world-map", color, egui::TextureOptions::NEAREST);
                     self.image = Some((img, tex));
                     self.lods.clear();
+                    self.atlas_tiles.clear();
+                    self.street = Street::default();
                     self.error = None;
                 }
                 Err(e) => {
@@ -1936,7 +1966,26 @@ impl MapView {
             self.stream(&ctx);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if self.image.is_none() && self.job.is_none() && self.error.is_none() {
+        // A world wider than the picture (`MAX_CHUNKS_ACROSS` chunks) is drawn again around the
+        // view once it has panned most of the way to the picture's edge.
+        let mut restart = false;
+        if self.fitted && self.job.is_none() && self.error.is_none() {
+            if let Some((img, _)) = &self.image {
+                let across = world::MAX_CHUNKS_ACROSS as usize * 16;
+                let (cx, cz) = ((self.center.x / 16.0).floor() as i32, (self.center.y / 16.0).floor() as i32);
+                let base = self.window.unwrap_or((img.min_x + img.width as i32 / 32, img.min_z + img.height as i32 / 32));
+                let far = (img.width >= across && (cx - base.0).abs() > 80) || (img.height >= across && (cz - base.1).abs() > 80);
+                if far {
+                    // (The old picture stays up, for the 3D view too, till the new one has chunks.)
+                    if let Some(p) = self.progress.take() {
+                        p.cancel();
+                    }
+                    self.window = Some((cx, cz));
+                    restart = true;
+                }
+            }
+        }
+        if (self.image.is_none() || restart) && self.job.is_none() && self.error.is_none() {
             let (p, e, d, s) = (
                 self.path.clone(),
                 self.edition,
@@ -1944,6 +1993,8 @@ impl MapView {
                 self.applied_slicer,
             );
             let progress = Arc::new(MapProgress::default());
+            *progress.around.lock().expect("map around") = self.window;
+            progress.skip_overview.store(self.world_overview.is_some(), std::sync::atomic::Ordering::Relaxed);
             let shared = Arc::clone(&progress);
             self.job = Some(Job::spawn(t!("map_view.rendering_map_2"), &ctx, move || {
                 let (min_y, max_y) = s.map_or((i32::MIN, None), |(lo, hi)| (lo, Some(hi)));
@@ -2109,6 +2160,10 @@ impl MapView {
             // (While chunks are still coming in, it stays under them: no holes.)
             // (The Prune tab's map stays under its blocks, chunk by chunk: see `prune_blocks`.)
             let under_3d = look.is_some() && self.fade_3d >= 1.0 && self.tilt > 0.0 && self.task != Task::Prune &&self.gpu.as_ref().is_some_and(|w| !w.unfinished());
+            if let Some((ov, otex)) = &self.world_overview {
+                let (a, k) = (vec2(ov.min_x as f32 * 16.0, ov.min_z as f32 * 16.0), ov.scale as f32 * 16.0);
+                draw_turned(&clip, otex.id(), &frame, a, a + vec2(ov.width as f32 * k, ov.height as f32 * k), Color32::WHITE);
+            }
             if !under_3d {
                 draw_turned(&clip, tex.id(), &frame, org, org + vec2(img.width as f32, img.height as f32), Color32::WHITE);
             }
@@ -3648,7 +3703,7 @@ impl MapView {
                     self.zoom_by(rest - 0.001 / TILT_RATE, rect, can_tilt);
                 }
             } else {
-                self.zoom = want.clamp(0.03, TOP_MAX);
+                self.zoom = want.clamp(MIN_ZOOM, TOP_MAX);
                 self.center = hold(self.zoom, before - turn((p - rect.center()) / self.zoom, -yaw));
             }
             return;
@@ -4738,6 +4793,7 @@ impl MapView {
             );
             if resp.clicked() && !selected {
                 self.dimension = d.to_string();
+                self.window = None;
                 self.invalidate();
                 self.error = None;
                 self.fitted = false;

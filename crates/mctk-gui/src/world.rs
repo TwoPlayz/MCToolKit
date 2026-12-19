@@ -1,4 +1,4 @@
-//! Top-down map rendering; edition detection and chunk lists come from `mctk-world`.
+﻿//! Top-down map rendering; edition detection and chunk lists come from `mctk-world`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -693,6 +693,8 @@ pub struct MapImage {
     pub ground: Vec<i16>,
     pub top: Vec<i16>,
     pub biome: Vec<u16>,
+    /// All of a world wider than this picture, coarsely (see [`Overview`]).
+    pub overview: Option<std::sync::Arc<Overview>>,
 }
 
 impl MapImage {
@@ -713,6 +715,7 @@ impl MapImage {
             ground: vec![0; n],
             top: vec![0; n],
             biome: vec![0; n],
+            overview: None,
         }
     }
 
@@ -739,7 +742,34 @@ impl MapImage {
 
 /// Largest map rendered at one pixel per block; bigger areas are capped around the
 /// densest region of chunks.
-const MAX_CHUNKS_ACROSS: i32 = 256;
+pub const MAX_CHUNKS_ACROSS: i32 = 256;
+
+/// The most pixels across the overview of a world wider than that (a cell of several chunks per
+/// pixel beyond it), so a world of any size costs at most this squared.
+const OVERVIEW_PIXELS: i32 = 2048;
+
+/// A coarse picture of a whole world too big to draw block by block: one pixel per `scale` ×
+/// `scale` chunks, from the chunk at hand in each (transparent where there is none).
+pub struct Overview {
+    pub min_x: i32,
+    pub min_z: i32,
+    pub scale: i32,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// The mean color of a chunk's drawn columns.
+fn average_color(p: &Painted) -> Option<[u8; 3]> {
+    let (mut sum, mut n) = ([0u32; 3], 0u32);
+    for px in p.px.chunks_exact(4).filter(|px| px[3] > 0) {
+        for k in 0..3 {
+            sum[k] += px[k] as u32;
+        }
+        n += 1;
+    }
+    (n > 0).then(|| [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8])
+}
 
 /// Progress of a map render, read by the UI while worker threads fill it in.
 #[derive(Default)]
@@ -755,6 +785,12 @@ pub struct MapProgress {
     /// The chunk the view is over: the chunks nearest it are drawn first (set by the UI, so it
     /// follows panning; the middle of the world until then).
     pub focus: Mutex<Option<(i32, i32)>>,
+    /// The chunk a world bigger than [`MAX_CHUNKS_ACROSS`] is drawn around (the middle of its
+    /// chunks when `None`); the UI moves it as the view pans out of the picture.
+    pub around: Mutex<Option<(i32, i32)>>,
+    /// Set when the overview of a big world is already made (drawing the picture around a new
+    /// place does not read the rest of the world again).
+    pub skip_overview: AtomicBool,
     /// A console save's time of day, read here while the save is open (opening it again on the
     /// interface thread stalled the first 3D frame).
     pub console_time: std::sync::OnceLock<Option<i64>>,
@@ -775,7 +811,7 @@ impl MapProgress {
     }
 }
 
-/// One rendered chunk: 16 × 16 RGBA pixels (transparent where nothing was drawn) and the block
+/// One rendered chunk: 16 Ã— 16 RGBA pixels (transparent where nothing was drawn) and the block
 /// each column shows.
 pub type Tile = (i32, i32, Painted);
 
@@ -816,7 +852,7 @@ pub fn render_map(
 }
 
 /// Draws the chunks in `all` (chunk x, chunk z, what is needed to read it) on every core.
-/// `draw` returns a chunk's 16 × 16 RGBA pixels, or `None` when it cannot be read.
+/// `draw` returns a chunk's 16 Ã— 16 RGBA pixels, or `None` when it cannot be read.
 fn draw_chunks<T: Sync>(
     all: &[(i32, i32, T)],
     dimension: &str,
@@ -829,8 +865,12 @@ fn draw_chunks<T: Sync>(
     let (mut xs, mut zs): (Vec<i32>, Vec<i32>) = all.iter().map(|c| (c.0, c.1)).unzip();
     xs.sort_unstable();
     zs.sort_unstable();
-    // Center on the median chunk and cap the extent.
-    let (mx, mz) = (xs[xs.len() / 2], zs[zs.len() / 2]);
+    // Center on the chunk asked for (else the median chunk) and cap the extent.
+    let (mut mx, mut mz) = (xs[xs.len() / 2], zs[zs.len() / 2]);
+    if let Some((ax, az)) = *progress.around.lock().expect("map around") {
+        mx = ax.clamp(xs[0], xs[xs.len() - 1]);
+        mz = az.clamp(zs[0], zs[zs.len() - 1]);
+    }
     let half = MAX_CHUNKS_ACROSS / 2;
     let min_x = xs[0].max(mx - half);
     let max_x = xs[xs.len() - 1].min(mx + half - 1);
@@ -845,12 +885,29 @@ fn draw_chunks<T: Sync>(
         ((max_x - min_x + 1) * 16) as usize,
         ((max_z - min_z + 1) * 16) as usize,
     );
+    // A world wider than the picture also gets a coarse overview of all of it (one chunk, per
+    // cell of `scale` chunks across, stands for the cell), so no part of it is out of reach.
+    let (x0, z0) = (xs[0], zs[0]);
+    let across = (xs[xs.len() - 1] - x0 + 1).max(zs[zs.len() - 1] - z0 + 1);
+    let want_overview = across > MAX_CHUNKS_ACROSS && !progress.skip_overview.load(Ordering::Relaxed);
+    let scale = (across + OVERVIEW_PIXELS - 1) / OVERVIEW_PIXELS;
+    let cell = |cx: i32, cz: i32| ((cx - x0).div_euclid(scale.max(1)), (cz - z0).div_euclid(scale.max(1)));
+    let mut jobs: Vec<&(i32, i32, T)> = wanted.clone();
+    if want_overview {
+        let mut seen: std::collections::HashSet<(i32, i32)> = wanted.iter().map(|c| cell(c.0, c.1)).collect();
+        for c in all {
+            if (c.0 < min_x || c.0 > max_x || c.1 < min_z || c.1 > max_z) && seen.insert(cell(c.0, c.1)) {
+                jobs.push(c);
+            }
+        }
+    }
+    let in_picture = wanted.len();
     progress.done.store(0, Ordering::Relaxed);
-    progress.total.store(wanted.len(), Ordering::Relaxed);
+    progress.total.store(jobs.len(), Ordering::Relaxed);
     *progress.layout.lock().expect("map layout") = Some((min_x, min_z, w, h));
     // Nearest the view first: the chunks left, farthest first (taken from the end), and the
     // spot (in 4-chunk steps) they were sorted around; sorted again when the view moves on.
-    let queue = Mutex::new(((0..wanted.len()).collect::<Vec<usize>>(), None::<(i32, i32)>));
+    let queue = Mutex::new(((0..jobs.len()).collect::<Vec<usize>>(), None::<(i32, i32)>));
     let take = || {
         let at = progress.focus.lock().expect("map focus").unwrap_or((mx, mz));
         let at = (at.0 >> 2, at.1 >> 2);
@@ -858,20 +915,24 @@ fn draw_chunks<T: Sync>(
         if q.1 != Some(at) {
             q.1 = Some(at);
             let (x, z) = (at.0 * 4 + 2, at.1 * 4 + 2);
-            q.0.sort_unstable_by_key(|&i| std::cmp::Reverse((wanted[i].0 - x).pow(2) as i64 + (wanted[i].1 - z).pow(2) as i64));
+            q.0.sort_unstable_by_key(|&i| std::cmp::Reverse((jobs[i].0 - x).pow(2) as i64 + (jobs[i].1 - z).pow(2) as i64));
         }
         q.0.pop()
     };
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let tiles: Vec<Tile> = par_map(&vec![(); cores], |_| {
+    let drawn: Vec<(i32, i32, Option<Painted>, Option<[u8; 3]>)> = par_map(&vec![(); cores], |_| {
         let mut out = Vec::new();
         while !progress.is_cancelled() {
             let Some(i) = take() else { break };
-            let c = wanted[i];
+            let c = jobs[i];
             if let Some(p) = draw(&c.2) {
-                let tile = (c.0, c.1, p);
-                progress.fresh.lock().expect("map tiles").push(tile.clone());
-                out.push(tile);
+                let color = want_overview.then(|| average_color(&p)).flatten();
+                if i < in_picture {
+                    progress.fresh.lock().expect("map tiles").push((c.0, c.1, p.clone()));
+                    out.push((c.0, c.1, Some(p), color));
+                } else {
+                    out.push((c.0, c.1, None, color));
+                }
             }
             progress.done.fetch_add(1, Ordering::Relaxed);
         }
@@ -881,8 +942,26 @@ fn draw_chunks<T: Sync>(
         return Err(t!("world.cancelled").into());
     }
     let mut img = MapImage::blank(min_x, min_z, w, h);
-    for (cx, cz, p) in &tiles {
-        img.put(*cx, *cz, p);
+    for (cx, cz, p, _) in &drawn {
+        if let Some(p) = p {
+            img.put(*cx, *cz, p);
+        }
+    }
+    if want_overview {
+        let (ow, oh) = (
+            ((xs[xs.len() - 1] - x0) / scale + 1) as usize,
+            ((zs[zs.len() - 1] - z0) / scale + 1) as usize,
+        );
+        let mut rgba = vec![0u8; ow * oh * 4];
+        for (cx, cz, _, color) in &drawn {
+            if let Some(rgb) = color {
+                let (ox, oz) = cell(*cx, *cz);
+                let i = (oz as usize * ow + ox as usize) * 4;
+                rgba[i..i + 3].copy_from_slice(rgb);
+                rgba[i + 3] = 255;
+            }
+        }
+        img.overview = Some(std::sync::Arc::new(Overview { min_x: x0, min_z: z0, scale, width: ow, height: oh, rgba }));
     }
     // Lit again over the whole picture, so the slopes carry across chunk borders without seams.
     let MapImage { rgba, blocks, albedo, heights, water, .. } = &mut img;
@@ -1279,5 +1358,55 @@ mod edition_names {
         assert_eq!(legacy_java_state(35, 14).name, "minecraft:red_wool");
         let stairs = legacy_java_state(53, 6);
         assert_eq!(stairs.properties.get("half").map(String::as_str), Some("top"));
+    }
+}
+
+#[cfg(test)]
+mod huge_world_window {
+    use super::*;
+
+    fn tile() -> Painted {
+        Painted {
+            px: vec![255; 16 * 16 * 4],
+            base: vec![1; 256],
+            over: vec![0; 256],
+            albedo: vec![100; 256 * 3],
+            y: vec![64; 256],
+            water: vec![0; 256],
+            ground: vec![64; 256],
+            top: vec![64; 256],
+            biome: vec![0; 256],
+        }
+    }
+
+    /// A world 1000 chunks across, explored everywhere along two lines (so no chunk set is dense).
+    fn world() -> Vec<(i32, i32, ())> {
+        let mut all = Vec::new();
+        for i in -500..500 {
+            all.push((i, 0, ()));
+            all.push((0, i, ()));
+        }
+        all
+    }
+
+    #[test]
+    fn the_picture_follows_the_chunk_asked_for() {
+        let all = world();
+        let p = MapProgress::default();
+        let near = draw_chunks(&all, "minecraft:overworld", &p, |_| Some(tile())).unwrap();
+        assert!(near.width <= MAX_CHUNKS_ACROSS as usize * 16);
+        // Far out east: the picture sits there and holds chunks the first one could not.
+        *p.around.lock().unwrap() = Some((450, 0));
+        let far = draw_chunks(&all, "minecraft:overworld", &MapProgress { around: std::sync::Mutex::new(Some((450, 0))), ..Default::default() }, |_| Some(tile())).unwrap();
+        assert!(far.min_x >= 450 - 128 && far.min_x + (far.width / 16) as i32 > 450);
+        let at = |img: &MapImage, cx: i32| img.blocks[(0 - img.min_z) as usize * 16 * img.width + (cx - img.min_x) as usize * 16] != 0;
+        assert!(at(&far, 450) && !near.blocks.is_empty() && (near.min_x + (near.width / 16) as i32) < 450);
+        // Asked for beyond the world: held to its edge, never an empty or negative picture.
+        let edge = draw_chunks(&all, "minecraft:overworld", &MapProgress { around: std::sync::Mutex::new(Some((9999, 0))), ..Default::default() }, |_| Some(tile())).unwrap();
+        assert!(edge.width > 0 && edge.height > 0 && at(&edge, 499));
+        // The whole 1000-chunk world is there, coarsely, whatever the picture holds.
+        let ov = near.overview.as_ref().expect("overview");
+        assert!(ov.width as i32 * ov.scale >= 1000 && ov.width <= 2048 && ov.rgba.chunks(4).any(|p| p[3] == 255));
+        assert!(far.overview.is_some() && edge.overview.is_some());
     }
 }
