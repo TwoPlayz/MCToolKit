@@ -766,33 +766,56 @@ impl MapImage {
 /// densest region of chunks.
 pub const MAX_CHUNKS_ACROSS: i32 = 256;
 
+/// A world whose chunks cover no more than this many (as a box) is drawn whole, however wide (a long, low world).
+pub const MAX_CHUNKS_AREA: i32 = MAX_CHUNKS_ACROSS * MAX_CHUNKS_ACROSS;
+
 /// The most pixels across the overview of a world wider than that (a cell of several chunks per
 /// pixel beyond it), so a world of any size costs at most this squared.
-const OVERVIEW_PIXELS: i32 = 2048;
+const OVERVIEW_PIXELS: i32 = 1024;
 
-/// A coarse picture of a whole world too big to draw block by block: one pixel per `scale` ×
-/// `scale` chunks, from the chunk at hand in each (transparent where there is none).
+/// Pixels across one cell of the overview (each cell's chunk, 16 across, shrunk to this many by averaging).
+pub const OVERVIEW_CELL: usize = 4;
+
+/// A coarse picture of a whole world too big to draw block by block: a cell of `OVERVIEW_CELL` pixels across per
+/// `scale` × `scale` chunks, drawn from the chunk at hand in each (transparent where there is none).
 pub struct Overview {
     pub min_x: i32,
     pub min_z: i32,
     pub scale: i32,
+    /// Pixels across and down (cells times `OVERVIEW_CELL`).
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
 }
 
-/// The mean color of a chunk's drawn columns.
-fn average_color(p: &Painted) -> Option<[u8; 3]> {
-    let (mut sum, mut n) = ([0u32; 3], 0u32);
-    for px in p.px.chunks_exact(4).filter(|px| px[3] > 0) {
-        for k in 0..3 {
-            sum[k] += px[k] as u32;
+/// A chunk's drawn columns shrunk to `OVERVIEW_CELL` pixels across: each the mean color of the columns it covers
+/// (None where there are none).
+fn average_cell(p: &Painted) -> Option<Vec<Option<[u8; 3]>>> {
+    let k = 16 / OVERVIEW_CELL;
+    let mut out = vec![None; OVERVIEW_CELL * OVERVIEW_CELL];
+    let mut any = false;
+    for cy in 0..OVERVIEW_CELL {
+        for cx in 0..OVERVIEW_CELL {
+            let (mut sum, mut n) = ([0u32; 3], 0u32);
+            for y in cy * k..(cy + 1) * k {
+                for x in cx * k..(cx + 1) * k {
+                    let px = &p.px[(y * 16 + x) * 4..(y * 16 + x) * 4 + 4];
+                    if px[3] > 0 {
+                        for c in 0..3 {
+                            sum[c] += px[c] as u32;
+                        }
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                out[cy * OVERVIEW_CELL + cx] = Some([(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8]);
+                any = true;
+            }
         }
-        n += 1;
     }
-    (n > 0).then(|| [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8])
+    any.then_some(out)
 }
-
 /// Progress of a map render, read by the UI while worker threads fill it in.
 #[derive(Default)]
 pub struct MapProgress {
@@ -977,10 +1000,13 @@ fn draw_chunks<T: Sync>(
         mz = az.clamp(zs[0], zs[zs.len() - 1]);
     }
     let half = MAX_CHUNKS_ACROSS / 2;
-    let min_x = xs[0].max(mx - half);
-    let max_x = xs[xs.len() - 1].min(mx + half - 1);
-    let min_z = zs[0].max(mz - half);
-    let max_z = zs[zs.len() - 1].min(mz + half - 1);
+    let (span_x, span_z) = (xs[xs.len() - 1] - xs[0] + 1, zs[zs.len() - 1] - zs[0] + 1);
+    let whole = (span_x as i64) * (span_z as i64) <= MAX_CHUNKS_AREA as i64;
+    let (min_x, max_x, min_z, max_z) = if whole {
+        (xs[0], xs[xs.len() - 1], zs[0], zs[zs.len() - 1])
+    } else {
+        (xs[0].max(mx - half), xs[xs.len() - 1].min(mx + half - 1), zs[0].max(mz - half), zs[zs.len() - 1].min(mz + half - 1))
+    };
     let wanted: Vec<&(i32, i32, T)> = all
         .iter()
         .filter(|c| c.0 >= min_x && c.0 <= max_x && c.1 >= min_z && c.1 <= max_z)
@@ -994,7 +1020,7 @@ fn draw_chunks<T: Sync>(
     // cell of `scale` chunks across, stands for the cell), so no part of it is out of reach.
     let (x0, z0) = (xs[0], zs[0]);
     let across = (xs[xs.len() - 1] - x0 + 1).max(zs[zs.len() - 1] - z0 + 1);
-    let want_overview = across > MAX_CHUNKS_ACROSS && !progress.skip_overview.load(Ordering::Relaxed);
+    let want_overview = !whole && across > MAX_CHUNKS_ACROSS && !progress.skip_overview.load(Ordering::Relaxed);
     let scale = (across + OVERVIEW_PIXELS - 1) / OVERVIEW_PIXELS;
     let cell = |cx: i32, cz: i32| ((cx - x0).div_euclid(scale.max(1)), (cz - z0).div_euclid(scale.max(1)));
     let mut jobs: Vec<&(i32, i32, T)> = wanted.clone();
@@ -1025,13 +1051,13 @@ fn draw_chunks<T: Sync>(
         q.0.pop()
     };
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let drawn: Vec<(i32, i32, Option<Painted>, Option<[u8; 3]>)> = par_map(&vec![(); cores], |_| {
+    let drawn: Vec<(i32, i32, Option<Painted>, Option<Vec<Option<[u8; 3]>>>)> = par_map(&vec![(); cores], |_| {
         let mut out = Vec::new();
         while !progress.is_cancelled() {
             let Some(i) = take() else { break };
             let c = jobs[i];
             if let Some(p) = draw(&c.2) {
-                let color = want_overview.then(|| average_color(&p)).flatten();
+                let color = want_overview.then(|| average_cell(&p)).flatten();
                 if i < in_picture {
                     progress.fresh.lock().expect("map tiles").push((c.0, c.1, p.clone()));
                     out.push((c.0, c.1, Some(p), color));
@@ -1054,16 +1080,20 @@ fn draw_chunks<T: Sync>(
     }
     if want_overview {
         let (ow, oh) = (
-            ((xs[xs.len() - 1] - x0) / scale + 1) as usize,
-            ((zs[zs.len() - 1] - z0) / scale + 1) as usize,
+            ((xs[xs.len() - 1] - x0) / scale + 1) as usize * OVERVIEW_CELL,
+            ((zs[zs.len() - 1] - z0) / scale + 1) as usize * OVERVIEW_CELL,
         );
         let mut rgba = vec![0u8; ow * oh * 4];
         for (cx, cz, _, color) in &drawn {
-            if let Some(rgb) = color {
+            if let Some(px) = color {
                 let (ox, oz) = cell(*cx, *cz);
-                let i = (oz as usize * ow + ox as usize) * 4;
-                rgba[i..i + 3].copy_from_slice(rgb);
-                rgba[i + 3] = 255;
+                for (n, rgb) in px.iter().enumerate() {
+                    let Some(rgb) = rgb else { continue };
+                    let (x, z) = (ox as usize * OVERVIEW_CELL + n % OVERVIEW_CELL, oz as usize * OVERVIEW_CELL + n / OVERVIEW_CELL);
+                    let i = (z * ow + x) * 4;
+                    rgba[i..i + 3].copy_from_slice(rgb);
+                    rgba[i + 3] = 255;
+                }
             }
         }
         img.overview = Some(std::sync::Arc::new(Overview { min_x: x0, min_z: z0, scale, width: ow, height: oh, rgba }));
@@ -1685,7 +1715,7 @@ mod huge_world_window {
         assert!(edge.width > 0 && edge.height > 0 && at(&edge, 499));
         // The whole 1000-chunk world is there, coarsely, whatever the picture holds.
         let ov = near.overview.as_ref().expect("overview");
-        assert!(ov.width as i32 * ov.scale >= 1000 && ov.width <= 2048 && ov.rgba.chunks(4).any(|p| p[3] == 255));
+        assert!((ov.width / OVERVIEW_CELL) as i32 * ov.scale >= 1000 && ov.width <= 4096 && ov.rgba.chunks(4).any(|p| p[3] == 255));
         assert!(far.overview.is_some() && edge.overview.is_some());
     }
 
@@ -1695,7 +1725,8 @@ mod huge_world_window {
         let base = crate::tile_cache::Key::for_save(&dir, "test", false);
         // (A folder that does not exist has no key: build the shards over keys of our own.)
         let _ = base;
-        let coords: Vec<(i32, i32)> = (-2500..2500).map(|x| (x, 0)).collect();
+        // (A cross: wide and tall, so the whole of it is more chunks than a picture holds.)
+        let coords: Vec<(i32, i32)> = (-2500..2500).flat_map(|i| [(i, 0), (0, if i == 0 { 2500 } else { i })]).collect();
         let all: Vec<(i32, i32, (i32, i32))> = coords.iter().map(|&(x, z)| (x, z, (x, z))).collect();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("level.dat"), b"x").unwrap();
@@ -1734,3 +1765,29 @@ mod huge_world_window {
         assert_eq!(draws.load(Ordering::Relaxed), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }}
+
+#[cfg(test)]
+mod big_world_probe {
+    /// With MCTK_PROBE_WORLD set to a Bedrock world folder: how the map of it renders and how long it takes.
+    #[test]
+    fn probe_big_bedrock_world() {
+        let Ok(p) = std::env::var("MCTK_PROBE_WORLD") else { return };
+        let path = std::path::PathBuf::from(p);
+        let t = std::time::Instant::now();
+        let prog = super::MapProgress::default();
+        let img = super::render_map_with(&path, super::Edition::Bedrock, "minecraft:overworld", None, i32::MIN, &prog).expect("renders");
+        println!("render {:?}: picture {}x{} px, overview {:?}, layout {:?}, total chunks {}", t.elapsed(), img.width, img.height, img.overview.as_ref().map(|o| (o.width, o.height)), prog.layout.lock().unwrap(), prog.total.load(std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod open_probe {
+    /// With MCTK_PROBE_MCWORLD set to a .mcworld: how long opening it as a workspace takes.
+    #[test]
+    fn probe_open_mcworld() {
+        let Ok(p) = std::env::var("MCTK_PROBE_MCWORLD") else { return };
+        let t = std::time::Instant::now();
+        let ws = crate::workspace::Workspace::open(std::path::Path::new(&p), crate::world_picker::UiEdition::Bedrock, &crate::settings::Settings::default(), false, false).expect("opens");
+        println!("open took {:?} ({} docs)", t.elapsed(), ws.docs.len());
+    }
+}

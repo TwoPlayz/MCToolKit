@@ -497,6 +497,34 @@ pub(crate) fn zip_dir(src: &Path, zip_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Unpacks a `.mcworld` into `dst` (an archive may hold the world inside one top-level folder: that folder is dropped).
+fn unpack_mcworld(archive: &Path, dst: &Path) -> Result<(), String> {
+    let e = |e: std::io::Error| e.to_string();
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).map_err(e)?).map_err(|e| e.to_string())?;
+    let mut names: Vec<(usize, String)> = Vec::new();
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        if let (false, Some(n)) = (entry.is_dir(), entry.enclosed_name()) {
+            names.push((i, n.to_string_lossy().replace('\\', "/")));
+        }
+    }
+    let prefix = if names.iter().any(|(_, n)| n == "level.dat") {
+        String::new()
+    } else {
+        names.iter().find_map(|(_, n)| n.strip_suffix("level.dat").filter(|p| p.ends_with('/')).map(str::to_string)).unwrap_or_default()
+    };
+    for (i, name) in names {
+        let Some(rel) = name.strip_prefix(&prefix) else { continue };
+        let out = dst.join(rel);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(e)?;
+        }
+        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let mut f = std::fs::File::create(out).map_err(e)?;
+        std::io::copy(&mut entry, &mut f).map_err(e)?;
+    }
+    Ok(())
+}
 fn backup_name(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
@@ -598,25 +626,37 @@ impl Workspace {
                 }
             }
             UiEdition::Bedrock => {
-                let w = BedrockWorld::open(path).map_err(|e| e.to_string())?;
-                ws.name = w
-                    .level_name_txt
-                    .clone()
-                    .or_else(|| w.level.level_name().map(str::to_string))
-                    .unwrap_or(ws.name);
-                if copy_bedrock || path.is_file() {
-                    let dst = settings
-                        .new_workspace("EDITOR", &ws.name)
-                        .map_err(|e| e.to_string())?;
-                    w.save_to_folder(&dst).map_err(|e| e.to_string())?;
+                if path.is_file() {
+                    // A .mcworld: unpacked straight into the working folder (not read whole, written out again
+                    // and read again, which took most of a minute on a big world), then opened once.
+                    let stem = path.file_stem().map_or_else(|| "World".to_string(), |s| s.to_string_lossy().into_owned());
+                    let dst = settings.new_workspace("EDITOR", &stem).map_err(|e| e.to_string())?;
+                    unpack_mcworld(path, &dst)?;
+                    let w = BedrockWorld::open(&dst).map_err(|e| e.to_string())?;
+                    ws.name = w.level_name_txt.clone().or_else(|| w.level.level_name().map(str::to_string)).unwrap_or(stem);
                     ws.path = dst;
                     ws.copied = true;
-                    ws.bedrock = Some(BedrockWorld::open(&ws.path).map_err(|e| e.to_string())?);
-                } else {
                     ws.bedrock = Some(w);
+                } else {
+                    let w = BedrockWorld::open(path).map_err(|e| e.to_string())?;
+                    ws.name = w
+                        .level_name_txt
+                        .clone()
+                        .or_else(|| w.level.level_name().map(str::to_string))
+                        .unwrap_or(ws.name);
+                    if copy_bedrock {
+                        let dst = settings
+                            .new_workspace("EDITOR", &ws.name)
+                            .map_err(|e| e.to_string())?;
+                        w.save_to_folder(&dst).map_err(|e| e.to_string())?;
+                        ws.path = dst;
+                        ws.copied = true;
+                        ws.bedrock = Some(BedrockWorld::open(&ws.path).map_err(|e| e.to_string())?);
+                    } else {
+                        ws.bedrock = Some(w);
+                    }
                 }
-            }
-            _ => {
+            }            _ => {
                 ws.console = Some(ConsoleSave::open(path).map_err(|e| e.to_string())?);
             }
         }

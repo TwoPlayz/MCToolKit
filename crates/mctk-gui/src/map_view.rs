@@ -1996,7 +1996,7 @@ impl MapView {
         // A world wider than the picture (`MAX_CHUNKS_ACROSS` chunks) is drawn again around the
         // view once it has panned most of the way to the picture's edge.
         let mut restart = false;
-        if self.fitted && self.job.is_none() && self.error.is_none() {
+        if self.fitted && self.job.is_none() && self.error.is_none() && self.world_overview.is_some() {
             if let Some((img, _)) = &self.image {
                 let across = world::MAX_CHUNKS_ACROSS as usize * 16;
                 let (cx, cz) = ((self.center.x / 16.0).floor() as i32, (self.center.y / 16.0).floor() as i32);
@@ -2198,7 +2198,7 @@ impl MapView {
             // (The Prune tab's map stays under its blocks, chunk by chunk: see `prune_blocks`.)
             let under_3d = look.is_some() && self.fade_3d >= 1.0 && self.tilt > 0.0 && self.task != Task::Prune &&self.gpu.as_ref().is_some_and(|w| !w.unfinished());
             if let Some((ov, otex)) = &self.world_overview {
-                let (a, k) = (vec2(ov.min_x as f32 * 16.0, ov.min_z as f32 * 16.0), ov.scale as f32 * 16.0);
+                let (a, k) = (vec2(ov.min_x as f32 * 16.0, ov.min_z as f32 * 16.0), ov.scale as f32 * 16.0 / world::OVERVIEW_CELL as f32);
                 draw_turned(&clip, otex.id(), &frame, a, a + vec2(ov.width as f32 * k, ov.height as f32 * k), Color32::WHITE);
             }
             if !under_3d {
