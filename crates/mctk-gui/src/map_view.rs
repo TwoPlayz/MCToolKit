@@ -4212,7 +4212,9 @@ impl MapView {
                     entity_outline(&inside, &cam, e, frame.rect, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
                 }
                 if let Some(e) = &self.sel_entity {
-                    entity_outline(&inside, &cam, e, frame.rect, Color32::from_rgb(255, 220, 60));
+                    // (As drawn: a mob just turned is outlined the way it still shows, so the two agree.)
+                    let drawn = tag_pos(e).and_then(|p| self.gpu.as_ref()?.drawn_entity(p));
+                    entity_outline(&inside, &cam, drawn.as_ref().unwrap_or(e), frame.rect, Color32::from_rgb(255, 220, 60));
                 }
                 // Moving: where it would stand. Else the turn handle under what is selected.
                 self.draw_move_preview(&inside, &cam, frame.rect);

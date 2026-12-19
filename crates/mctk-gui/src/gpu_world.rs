@@ -2663,6 +2663,9 @@ pub struct World {
     reread: HashSet<Key>,
     /// The window's context, to ask for a frame when an edit has chunks to read again.
     wake: Option<egui::Context>,
+    /// The chunk data each mesh handed on was made from (so the mob outlined is the mob as drawn, not as just edited).
+    mesh_src: HashMap<(Key, u32), Arc<Blocks>>,
+    shown_src: HashMap<Key, Arc<Blocks>>,
     /// The mesh version on the GPU for each chunk (a newer one is taken as it comes).
     shown: HashMap<Key, u32>,
 }
@@ -2763,6 +2766,8 @@ impl World {
             ghost_version: 0,
             reread: HashSet::new(),
             wake: None,
+            mesh_src: HashMap::new(),
+            shown_src: HashMap::new(),
             shown: HashMap::new(),
         }
     }
@@ -2791,6 +2796,13 @@ impl World {
     }
 
     /// Whether this was made for the same world, dimension and Slicer.
+    /// The entity standing at `pos` as the meshes drawn now have it (a mob just turned still shows its old
+    /// way till the new mesh arrives: its outline follows what is drawn).
+    pub fn drawn_entity(&self, pos: [f64; 3]) -> Option<Arc<mctk_nbt::Tag>> {
+        let key = ((pos[0] / 16.0).floor() as i32, (pos[2] / 16.0).floor() as i32);
+        let b = self.shown_src.get(&key)?;
+        b.entities.iter().find(|e| entity_pos(e).is_some_and(|p| (0..3).all(|i| (p[i] as f64 - pos[i]).abs() < 0.01))).cloned()
+    }
     /// For tests: the yaws of the entities of a chunk as the world holds it now, and the version of its mesh
     /// that was last handed on.
     #[cfg(test)]
@@ -2865,6 +2877,7 @@ impl World {
         let version = self.gens.entry(key).or_insert(0);
         *version += 1;
         let version = *version;
+        self.mesh_src.insert((key, version), me.clone());
         let near = [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|(dx, dz)| self.loaded.get(&(key.0 + dx, key.1 + dz)).cloned());
         self.send(Job::Mesh { key, version, me, near });
     }
@@ -2947,8 +2960,13 @@ impl World {
                     }
                 }
                 Done::Meshed(key, version, data) => {
+                    let src = self.mesh_src.remove(&(key, version));
+                    self.mesh_src.retain(|(k, v), _| *k != key || *v > version);
                     if self.loaded.contains_key(&key) && self.shown.get(&key).is_none_or(|v| version > *v) {
                         self.shown.insert(key, version);
+                        if let Some(src) = src {
+                            self.shown_src.insert(key, src);
+                        }
                         if let Ok(mut up) = self.uploads.lock() {
                             up.add.push((key, data));
                         }
