@@ -7,6 +7,8 @@
 //! deflate on PS3, XMem LZX on Xbox 360.
 
 mod archive;
+mod backup;
+pub use backup::{back_up_file, fresh_backup_path};
 mod chunk;
 mod compressed;
 mod grf;

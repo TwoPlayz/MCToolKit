@@ -527,25 +527,12 @@ fn unpack_mcworld(archive: &Path, dst: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn backup_name(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(suffix);
-    path.with_file_name(name)
-}
 
 /// Where the next backup of `path` goes: `<name><suffix>` the first time, and `<name>_MCTBackup_2`
 /// and so on after (before the extension, for a zip), so every save keeps what it replaced and the
 /// first backup, the world as it was, is never written over.
 fn fresh_backup_name(path: &Path, suffix: &str) -> PathBuf {
-    let first = backup_name(path, suffix);
-    if !first.exists() {
-        return first;
-    }
-    let (stem, ext) = suffix.split_once('.').map_or((suffix, String::new()), |(s, e)| (s, format!(".{e}")));
-    (2..)
-        .map(|n| backup_name(path, &format!("{stem}_{n}{ext}")))
-        .find(|p| !p.exists())
-        .expect("a free name")
+    mctk_console::fresh_backup_path(path, suffix)
 }
 
 fn bedrock_nbt(bytes: &[u8]) -> Option<NamedTag> {

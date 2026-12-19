@@ -203,14 +203,9 @@ fn open(t: &TargetArgs) -> Result<(Source, NamedTag)> {
     Ok((Source::File(file, format), root))
 }
 
-/// Copies what is about to be written over to `<name>_MCTBackup`, the first time.
+/// Copies what is about to be written over to `<name>_MCTBackup` (then `_MCTBackup_2`...).
 fn back_up(path: &Path) -> Result<()> {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push("_MCTBackup");
-    let backup = path.with_file_name(name);
-    if path.is_file() && !backup.exists() {
-        std::fs::copy(path, backup)?;
-    }
+    mctk_console::back_up_file(path)?;
     Ok(())
 }
 
@@ -279,15 +274,11 @@ fn write(source: Source, root: &NamedTag) -> Result<PathBuf> {
             }
             let mut opened = mctk_bedrock::BedrockWorld::open(&world)?;
             opened.db.entries.insert(key, mctk_nbt::to_bytes(root, Flavor::Bedrock)?);
-            let (db, new, backup) = (world.join("db"), world.join("db_mctk_new"), world.join("db_MCTBackup"));
+            let (db, new, backup) = (world.join("db"), world.join("db_mctk_new"), mctk_console::fresh_backup_path(&world.join("db"), "_MCTBackup"));
             let _ = std::fs::remove_dir_all(&new);
             mctk_leveldb::write_db(&new, &opened.db.entries, mctk_leveldb::WriteOptions::default())?;
-            // The database as it was is kept the first time.
-            if backup.exists() {
-                std::fs::remove_dir_all(&db)?;
-            } else {
-                std::fs::rename(&db, &backup)?;
-            }
+            // The database as it was is kept, at every change.
+            std::fs::rename(&db, &backup)?;
             std::fs::rename(&new, &db)?;
             Ok(world)
         }

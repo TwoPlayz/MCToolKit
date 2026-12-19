@@ -270,7 +270,7 @@ mctk nbt get my-ps3-save Level/InhabitedTime --chunk "9,0"
 ```
 
 `mctk convert <route> --help` lists a route's options. `mctk nbt set`, `remove` and `rename` change the file where it
-is and keep what was there first as `..._MCTBackup`. Like the app, it uses newer block tables the app has
+is and keep what was there before as `..._MCTBackup` (then `_MCTBackup_2`... at each change). Like the app, it uses newer block tables the app has
 downloaded.
 Settings are stored under `%APPDATA%\MCToolKit` (`~/.config/MCToolKit`
 elsewhere). Working copies and unsaved conversion results are removed after a week, and stale
@@ -333,7 +333,8 @@ open (not minimized) while the AI works.
 ### Safety
 
 - Changes are held until `save_world`; the whole world is copied to `%APPDATA%\MCToolKit\mcp-backups` before the
-  first save. These backups are not removed automatically.
+  first save, and every save keeps the files it replaces beside them (`_MCTBackup`, `_MCTBackup_2`...). These
+  backups are not removed automatically.
 - Nothing is written while a game has the world open, or if the world changed on disk since it was read. Seeing a
   game's lock works on Windows only, and some emulators take none: close the game first anyway.
 - Converting, pruning, copying and restoring never write over an existing world. `nbt` and console commands that

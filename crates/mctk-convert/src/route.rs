@@ -763,13 +763,10 @@ pub fn newest_minecraft_package(folder: &Path) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
-/// Keeps the files a save folder is signed with, as they first were, beside them.
+/// Keeps the files a save folder is signed with beside them, as they were before this save.
 pub fn back_up_signing(folder: &Path) -> Result<(), String> {
     for file in ["PARAM.SFO", "PARAM.PFD", "METADATA"] {
-        let (from, backup) = (folder.join(file), folder.join(format!("{file}_MCTBackup")));
-        if from.is_file() && !backup.exists() {
-            std::fs::copy(from, backup).map_err(|e| e.to_string())?;
-        }
+        mctk_console::back_up_file(&folder.join(file)).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
