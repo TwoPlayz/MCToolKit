@@ -383,8 +383,7 @@ impl ConverterPage {
     }
 
     /// Output editions this build can write. Any input reaches Java or Bedrock: a route with no
-    /// direct converter goes through a temporary Java world on the way (see `start`). Console
-    /// saves cannot be written yet.
+    /// direct converter goes through a temporary Java world on the way (see `start`), console saves included.
     fn supported(&self, _out: UiEdition) -> bool {
         self.input.is_some()
     }
@@ -2172,7 +2171,7 @@ mod tests {
     }
 
     /// Every input reaches Java and Bedrock (through a temporary Java world where there is no
-    /// direct converter); only the console outputs, which cannot be written yet, stay off.
+    /// direct converter); console outputs are written too.
     #[test]
     fn every_input_reaches_java_and_bedrock() {
         let settings = Settings::default();

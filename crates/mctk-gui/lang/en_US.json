@@ -1631,7 +1631,7 @@
   "workspace.removed_the_rider": "Removed the rider",
   "workspace.took_it_off_its_mount": "Took it off its mount",
   "workspace.put_it_on_as_a_rider": "Put it on as a rider",
-  "workspace.riders_are_set_in_java_worlds_on_mobs": "Riders are set in Java worlds, on mobs that are there",
+  "workspace.riders_are_set_in_java_worlds_on_mobs": "The rider could not be put there (the mob was not found, or it cannot ride that)",
   "workspace.placed_a_potion_cloud": "Placed a potion cloud",
   "workspace.potion_clouds_are_placed_in_java_worlds": "This world's edition has no such thing, or it could not be put there",
   "workspace.put_a_rider_on_it": "Put a rider on it",
