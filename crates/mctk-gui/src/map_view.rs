@@ -377,6 +377,10 @@ pub struct MapView {
     pub hide_hover: bool,
     /// The Biome Atlas tiles built (as `lods`).
     atlas_tiles: std::collections::HashMap<(usize, usize, usize), egui::TextureHandle>,
+    /// Atlas tiles made before more chunks came in under them: kept on screen, and made again
+    /// (in place, so nothing blinks) every so often while the map loads.
+    atlas_stale: std::collections::HashSet<(usize, usize, usize)>,
+    atlas_redone: Option<Instant>,
     last_atlas_f: usize,
     palette: atlas::Palette,
     /// The street view: how far it is tilted from top-down (0, the flat map, to 1), turned from
@@ -817,6 +821,8 @@ impl MapView {
             land_outline: false,
             hide_hover: false,
             atlas_tiles: Default::default(),
+            atlas_stale: Default::default(),
+            atlas_redone: None,
             last_atlas_f: 0,
             palette: Default::default(),
             street: Street::default(),
@@ -1873,11 +1879,13 @@ impl MapView {
             img.put(*cx, *cz, painted);
             // Atlas tiles that took in this chunk (and the ring of cells around each) are made again.
             let (px, pz) = ((cx - img.min_x) as usize * 16, (cz - img.min_z) as usize * 16);
-            self.atlas_tiles.retain(|&(f, tx, ty), _| {
+            for &(f, tx, ty) in self.atlas_tiles.keys() {
                 let (x0, z0) = ((tx * atlas::TILE).saturating_sub(1) * f, (ty * atlas::TILE).saturating_sub(1) * f);
                 let (x1, z1) = (((tx + 1) * atlas::TILE + 1) * f, ((ty + 1) * atlas::TILE + 1) * f);
-                px + 16 <= x0 || px >= x1 || pz + 16 <= z0 || pz >= z1
-            });
+                if !(px + 16 <= x0 || px >= x1 || pz + 16 <= z0 || pz >= z1) {
+                    self.atlas_stale.insert((f, tx, ty));
+                }
+            }
             self.stream_dirty.insert(((cx - img.min_x) as usize * 16 / STREAM_TILE, (cz - img.min_z) as usize * 16 / STREAM_TILE));
         }
         // Only the parts that changed are uploaded: the whole of a large picture each time
@@ -2260,10 +2268,8 @@ impl MapView {
                     self.atlas_tiles.retain(|(ff, _, _), _| *ff == f || *ff == prev);
                 }
                 let span = (atlas::TILE * f) as f32;
-                let mut missing: Vec<_> = tiles_in_view(img, plo, phi, f, atlas::TILE)
-                    .into_iter()
-                    .filter(|(tx, ty)| !self.atlas_tiles.contains_key(&(f, *tx, *ty)))
-                    .collect();
+                let in_view = tiles_in_view(img, plo, phi, f, atlas::TILE);
+                let mut missing: Vec<_> = in_view.iter().copied().filter(|(tx, ty)| !self.atlas_tiles.contains_key(&(f, *tx, *ty))).collect();
                 missing.sort_by(|a, b| {
                     let d = |t: &(usize, usize)| (vec2((t.0 as f32 + 0.5) * span, (t.1 as f32 + 0.5) * span) - focus).length_sq();
                     d(a).total_cmp(&d(b))
@@ -2277,6 +2283,26 @@ impl MapView {
                     let t = atlas::tile(&ctx, img, &mut self.palette, f, tx, ty);
                     self.atlas_tiles.insert((f, tx, ty), t);
                     left -= 1;
+                }
+                // Tiles made before their chunks all came in: made again in place, a few times a
+                // second while loading (and at once after), the old one showing till then.
+                if left == 0 && !self.atlas_stale.is_empty() {
+                    if self.job.is_none() || self.atlas_redone.is_none_or(|t| t.elapsed().as_millis() >= 700) {
+                        for (tx, ty) in in_view {
+                            if started.elapsed().as_millis() >= 8 {
+                                ctx.request_repaint();
+                                break;
+                            }
+                            if self.atlas_stale.remove(&(f, tx, ty)) {
+                                let t = atlas::tile(&ctx, img, &mut self.palette, f, tx, ty);
+                                self.atlas_tiles.insert((f, tx, ty), t);
+                                self.atlas_redone = Some(Instant::now());
+                            }
+                        }
+                    }
+                    if self.job.is_some() {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    }
                 }
                 if left > 0 {
                     ctx.request_repaint();
