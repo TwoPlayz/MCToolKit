@@ -379,8 +379,7 @@ pub struct MapView {
     atlas_tiles: std::collections::HashMap<(usize, usize, usize), egui::TextureHandle>,
     /// Atlas tiles made before more chunks came in under them: kept on screen, and made again
     /// (in place, so nothing blinks) every so often while the map loads.
-    atlas_stale: std::collections::HashSet<(usize, usize, usize)>,
-    atlas_redone: Option<Instant>,
+    atlas_stale: std::collections::HashMap<(usize, usize, usize), Instant>,
     last_atlas_f: usize,
     palette: atlas::Palette,
     /// The street view: how far it is tilted from top-down (0, the flat map, to 1), turned from
@@ -822,7 +821,6 @@ impl MapView {
             hide_hover: false,
             atlas_tiles: Default::default(),
             atlas_stale: Default::default(),
-            atlas_redone: None,
             last_atlas_f: 0,
             palette: Default::default(),
             street: Street::default(),
@@ -1883,7 +1881,7 @@ impl MapView {
                 let (x0, z0) = ((tx * atlas::TILE).saturating_sub(1) * f, (ty * atlas::TILE).saturating_sub(1) * f);
                 let (x1, z1) = (((tx + 1) * atlas::TILE + 1) * f, ((ty + 1) * atlas::TILE + 1) * f);
                 if !(px + 16 <= x0 || px >= x1 || pz + 16 <= z0 || pz >= z1) {
-                    self.atlas_stale.insert((f, tx, ty));
+                    self.atlas_stale.entry((f, tx, ty)).or_insert_with(Instant::now);
                 }
             }
             self.stream_dirty.insert(((cx - img.min_x) as usize * 16 / STREAM_TILE, (cz - img.min_z) as usize * 16 / STREAM_TILE));
@@ -2284,27 +2282,30 @@ impl MapView {
                     self.atlas_tiles.insert((f, tx, ty), t);
                     left -= 1;
                 }
-                // Tiles made before their chunks all came in: made again in place, a few times a
-                // second while loading (and at once after), the old one showing till then.
-                if left == 0 && !self.atlas_stale.is_empty() {
-                    if self.job.is_none() || self.atlas_redone.is_none_or(|t| t.elapsed().as_millis() >= 700) {
-                        for (tx, ty) in in_view {
-                            if started.elapsed().as_millis() >= 8 {
-                                ctx.request_repaint();
-                                break;
-                            }
-                            if self.atlas_stale.remove(&(f, tx, ty)) {
-                                let t = atlas::tile(&ctx, img, &mut self.palette, f, tx, ty);
-                                self.atlas_tiles.insert((f, tx, ty), t);
-                                self.atlas_redone = Some(Instant::now());
-                            }
+                // Tiles made before more chunks came in under them: made again in place (the old
+                // one showing till then), each once it has been out of date a moment, oldest first,
+                // so the biomes fill in steadily as the map loads.
+                if !self.atlas_stale.is_empty() {
+                    let settle = if self.job.is_some() { 150 } else { 0 };
+                    let mut due: Vec<_> = in_view
+                        .iter()
+                        .filter_map(|&(tx, ty)| self.atlas_stale.get(&(f, tx, ty)).map(|t| (*t, tx, ty)))
+                        .filter(|(t, _, _)| t.elapsed().as_millis() >= settle)
+                        .collect();
+                    due.sort_by_key(|d| d.0);
+                    for (_, tx, ty) in due {
+                        if started.elapsed().as_millis() >= 8 {
+                            ctx.request_repaint();
+                            break;
                         }
+                        self.atlas_stale.remove(&(f, tx, ty));
+                        let t = atlas::tile(&ctx, img, &mut self.palette, f, tx, ty);
+                        self.atlas_tiles.insert((f, tx, ty), t);
                     }
                     if self.job.is_some() {
-                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(60));
                     }
-                }
-                if left > 0 {
+                }                if left > 0 {
                     ctx.request_repaint();
                 }
                 let tint = Color32::from_white_alpha((atlas_w * 255.0) as u8);
