@@ -12,8 +12,8 @@
 //! | tail | height map (256), `u16` terrain-populated flags, biomes (256), an NBT compound |
 //!
 //! A section is a table of 64 `u16 LE` cell headers (4x4x4 cells of 4x4x4 blocks, index
-//! `x*16 + z*4 + y`) followed by the cells' data, zero-padded so the whole section is a multiple of 256
-//! bytes (an exact fit gets a further 256). A block value is `(id << 4) | data`; every cell also has a
+//! `x*16 + z*4 + y`) followed by the cells' data in table order, zero-padded so the whole section is a
+//! multiple of 256 bytes (an exact fit gets no padding). A block value is `(id << 4) | data`; every cell also has a
 //! second *liquid* layer in the same encoding. A cell header is
 //!
 //! * a value below `0x1000`: all 64 blocks have that value (no liquid), nothing else is stored;
@@ -28,9 +28,13 @@
 //! bits), so 128 bytes. A 128-byte table says per layer: `0x80` all zero, `0x81` all 15 (sky light only),
 //! else the index of the stored tile. Each half is `u32` tile count, table, tiles.
 //!
-//! The layout was read on all 3,024 chunks of each of three genuine saves. The writer does not reproduce
-//! the game's bytes: the game keeps a cell's palette as it grew while editing (wider than the blocks need, with
-//! entries nothing uses), which the saved blocks do not say, so the writer uses the narrowest palette.
+//! The layout was read on all 3,024 chunks of each of three genuine saves. A cell's palette is not a function
+//! of its blocks: the game keeps it as it grew while the world was built and edited (the terrain first, ores
+//! and edits after; wider than the blocks need, with entries nothing uses), and a re-saved chunk keeps every
+//! cell as it was (all sections of the 493 chunks a play session re-saved were byte-identical). So a cell read
+//! from a file keeps its bytes while its blocks are unchanged; a changed one keeps its palette, a new value
+//! taking the first free entry and the palette widening only when full; a cell with no stored form gets its
+//! palette in order of first appearance, as narrow as it can be.
 
 use mctk_nbt::{Compound, Flavor, List, NamedTag, Tag, TagType};
 
@@ -127,6 +131,13 @@ pub struct ChunkV12 {
     /// so [`to_bytes`](Self::to_bytes) writes these bytes back unchanged while `extra` still equals what
     /// they parse to, and serialises `extra` only after it was edited.
     pub extra_raw: Option<Vec<u8>>,
+    /// The 16 sections as read (`None` for an absent one; empty when the chunk was not read from a file).
+    /// [`to_bytes`](Self::to_bytes) keeps the stored encoding of every cell whose blocks are unchanged, and
+    /// a whole section unchanged is written back as it was read.
+    pub stored_sections: Vec<Option<Vec<u8>>>,
+    /// The four light halves as read (sky light's two, then block light's; empty when the chunk was not
+    /// read from a file): their tile layout is kept (see [`write_light`]).
+    pub stored_light: Vec<Vec<u8>>,
 }
 
 struct Reader<'a> {
@@ -180,6 +191,7 @@ impl ChunkV12 {
 
         let mut blocks = vec![0u16; CELLS];
         let mut liquid = vec![0u16; CELLS];
+        let mut stored_sections = vec![None; SECTIONS];
         for s in 0..SECTIONS {
             if lens[s] == 0 {
                 continue;
@@ -188,12 +200,13 @@ impl ChunkV12 {
                 .get(starts[s]..starts[s] + lens[s])
                 .ok_or_else(|| bad(format!("section {s} lies outside the section data (base {base})")))?;
             read_section(blob, s, &mut blocks, &mut liquid)?;
+            stored_sections[s] = Some(blob.to_vec());
         }
 
         let mut sky_light = vec![0u8; LIGHT_BYTES];
         let mut block_light = vec![0u8; LIGHT_BYTES];
-        read_light(&mut r, &mut sky_light)?;
-        read_light(&mut r, &mut block_light)?;
+        let mut stored_light = read_light(&mut r, &mut sky_light)?;
+        stored_light.extend(read_light(&mut r, &mut block_light)?);
         let height_map = r.take(256)?.to_vec();
         let terrain_populated = r.u16()?;
         let biomes = r.take(256)?.to_vec();
@@ -213,6 +226,8 @@ impl ChunkV12 {
             biomes,
             extra,
             extra_raw,
+            stored_sections,
+            stored_light,
         })
     }
 
@@ -229,8 +244,8 @@ impl ChunkV12 {
         }
     }
 
-    /// Encodes the chunk with the narrowest palette for each cell (see the module notes: the game's own bytes
-    /// cannot be reproduced from the blocks).
+    /// Encodes the chunk. A cell read from a file keeps its stored encoding while its blocks are unchanged,
+    /// so an unchanged chunk is written back as it was read; see the module notes for the other cells.
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
         if self.blocks.len() != CELLS || self.liquid.len() != CELLS {
             return Err(bad("Version 12 chunk needs 65,536 block and liquid cells"));
@@ -247,7 +262,8 @@ impl ChunkV12 {
         let mut total = 0usize;
         for s in 0..SECTIONS {
             starts[s] = u16::try_from(total).map_err(|_| bad("Version 12 sections exceed 64 KiB"))?;
-            if let Some(blob) = encode_section(s, &self.blocks, &self.liquid) {
+            let stored = self.stored_sections.get(s).and_then(|b| b.as_deref());
+            if let Some(blob) = encode_section(s, &self.blocks, &self.liquid, stored) {
                 lens[s] = u8::try_from(blob.len() / 256).map_err(|_| bad("Version 12 section larger than 255 x 256 bytes"))?;
                 total += blob.len();
                 blobs.push(blob);
@@ -267,8 +283,8 @@ impl ChunkV12 {
         for b in &blobs {
             out.extend_from_slice(b);
         }
-        write_light(&self.sky_light, true, &mut out);
-        write_light(&self.block_light, false, &mut out);
+        write_light(&self.sky_light, true, self.stored_light.get(0..2).unwrap_or(&[]), &mut out);
+        write_light(&self.block_light, false, self.stored_light.get(2..4).unwrap_or(&[]), &mut out);
         out.extend_from_slice(&self.height_map);
         out.extend_from_slice(&self.terrain_populated.to_be_bytes());
         out.extend_from_slice(&self.biomes);
@@ -417,7 +433,33 @@ impl ChunkV12 {
             biomes: array("Biomes", 256)?,
             extra: NamedTag { name: String::new(), tag: Tag::Compound(extra) },
             extra_raw: None,
+            stored_sections: Vec::new(),
+            stored_light: Vec::new(),
         })
+    }
+
+    /// [`from_level_tree`](Self::from_level_tree) for a tree read from `original` (with
+    /// [`to_level_tree`](Self::to_level_tree)) and then edited: every block the tree still shows as it was
+    /// keeps the original's block and liquid layer (ids above 255 and water included), the stored cell
+    /// encodings are kept, and the tail NBT bytes are kept while the entities are unchanged.
+    pub fn from_level_tree_over(tree: &NamedTag, original: &ChunkV12) -> Result<Self, Error> {
+        let mut c = Self::from_level_tree(tree)?;
+        if original.blocks.len() == CELLS && original.liquid.len() == CELLS {
+            for i in 0..CELLS {
+                if c.liquid[i] == 0 && c.blocks[i] == tree_value(original.blocks[i], original.liquid[i]) {
+                    c.blocks[i] = original.blocks[i];
+                    c.liquid[i] = original.liquid[i];
+                }
+            }
+        }
+        c.stored_sections = original.stored_sections.clone();
+        c.stored_light = original.stored_light.clone();
+        // A list the original did not have stays out while the tree has it empty.
+        if let (Tag::Compound(mine), Tag::Compound(theirs)) = (&mut c.extra.tag, &original.extra.tag) {
+            mine.retain(|k, v| theirs.contains_key(k) || !matches!(v, Tag::List(l) if l.is_empty()));
+        }
+        c.extra_raw = original.extra_raw.clone();
+        Ok(c)
     }
 }
 
@@ -430,8 +472,8 @@ pub(crate) fn relight(bytes: &[u8], sky: &[u8], block: &[u8]) -> Result<Vec<u8>,
     r.take(sections)?;
     let start = r.at;
     let mut old = vec![0u8; LIGHT_BYTES];
-    read_light(&mut r, &mut old)?;
-    read_light(&mut r, &mut old)?;
+    let mut stored = read_light(&mut r, &mut old)?;
+    stored.extend(read_light(&mut r, &mut old)?);
     let (mut sky_light, mut block_light) = (vec![0u8; LIGHT_BYTES], vec![0u8; LIGHT_BYTES]);
     for x in 0..16 {
         for z in 0..16 {
@@ -444,18 +486,24 @@ pub(crate) fn relight(bytes: &[u8], sky: &[u8], block: &[u8]) -> Result<Vec<u8>,
     }
     let mut out = Vec::with_capacity(bytes.len());
     out.extend_from_slice(&bytes[..start]);
-    write_light(&sky_light, true, &mut out);
-    write_light(&block_light, false, &mut out);
+    write_light(&sky_light, true, &stored[0..2], &mut out);
+    write_light(&block_light, false, &stored[2..4], &mut out);
     out.extend_from_slice(&bytes[r.at..]);
     Ok(out)
 }
 
 // --- sections ---------------------------------------------------------------------------------
 
-fn read_section(blob: &[u8], s: usize, blocks: &mut [u16], liquid: &mut [u16]) -> Result<(), Error> {
-    if blob.len() < 128 {
-        return Err(bad("Version 12 section shorter than its cell table"));
-    }
+/// One stored cell: its header without the offset (`code << 13 | has_liquid << 12`, or the value itself
+/// for a cell of one value) and its data.
+struct StoredCell {
+    kind: u16,
+    data: Vec<u8>,
+}
+
+/// Cell `ci` of a section: how it is stored, and its 64 block and liquid values (element `i` is block
+/// `(i / 16, i % 4, (i / 4) % 4)` of the cell, as x, y, z).
+fn read_cell(blob: &[u8], ci: usize) -> Result<(StoredCell, [u16; 64], [u16; 64]), Error> {
     let data = &blob[128..];
     let u16le = |off: usize| -> Result<u16, Error> {
         data.get(off..off + 2).map(|b| u16::from_le_bytes([b[0], b[1]])).ok_or_else(|| bad("Version 12 cell data is truncated"))
@@ -465,55 +513,63 @@ fn read_section(blob: &[u8], s: usize, blocks: &mut [u16], liquid: &mut [u16]) -
             .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
             .ok_or_else(|| bad("Version 12 cell data is truncated"))
     };
-    for ci in 0..64 {
-        let h = u16::from_le_bytes([blob[2 * ci], blob[2 * ci + 1]]);
-        let mut vals = [0u16; 64];
-        let mut liq = [0u16; 64];
-        if h & 0xF000 == 0 {
-            vals = [h; 64];
-        } else {
-            let code = (h >> 13) as usize;
-            let has_liquid = h & 0x1000 != 0;
-            let mut at = (h & 0x0FFF) as usize * 4;
-            match code {
-                7 => {
-                    for v in vals.iter_mut() {
-                        *v = u16le(at)?;
-                        at += 2;
-                    }
-                    if has_liquid {
-                        for v in liq.iter_mut() {
-                            *v = u16le(at)?;
-                            at += 2;
-                        }
-                    }
+    let h = u16::from_le_bytes([blob[2 * ci], blob[2 * ci + 1]]);
+    let mut vals = [0u16; 64];
+    let mut liq = [0u16; 64];
+    if h & 0xF000 == 0 {
+        return Ok((StoredCell { kind: h, data: Vec::new() }, [h; 64], liq));
+    }
+    let code = (h >> 13) as usize;
+    let has_liquid = h & 0x1000 != 0;
+    let start = (h & 0x0FFF) as usize * 4;
+    let mut at = start;
+    match code {
+        7 => {
+            for v in vals.iter_mut() {
+                *v = u16le(at)?;
+                at += 2;
+            }
+            if has_liquid {
+                for v in liq.iter_mut() {
+                    *v = u16le(at)?;
+                    at += 2;
                 }
-                1..=4 => {
-                    let bits = code;
-                    let mut palette = [0u16; 16];
-                    for p in palette.iter_mut().take(1 << bits) {
-                        *p = u16le(at)?;
-                        at += 2;
-                    }
-                    for layer in 0..(1 + usize::from(has_liquid)) {
-                        let mut words = [0u64; 4];
-                        for w in words.iter_mut().take(bits) {
-                            *w = u64be(at)?;
-                            at += 8;
-                        }
-                        for i in 0..64 {
-                            let idx = (0..bits).fold(0usize, |acc, j| acc | (((words[j] >> (63 - i)) & 1) as usize) << j);
-                            let v = palette[idx];
-                            if v == 0xFFFF {
-                                return Err(bad("Version 12 cell index points at palette padding"));
-                            }
-                            if layer == 0 { vals[i] = v } else { liq[i] = v }
-                        }
-                    }
-                }
-                _ => return Err(bad(format!("unknown Version 12 cell header {h:#06x}"))),
             }
         }
+        1..=4 => {
+            let bits = code;
+            let mut palette = [0u16; 16];
+            for p in palette.iter_mut().take(1 << bits) {
+                *p = u16le(at)?;
+                at += 2;
+            }
+            for layer in 0..(1 + usize::from(has_liquid)) {
+                let mut words = [0u64; 4];
+                for w in words.iter_mut().take(bits) {
+                    *w = u64be(at)?;
+                    at += 8;
+                }
+                for i in 0..64 {
+                    let idx = (0..bits).fold(0usize, |acc, j| acc | (((words[j] >> (63 - i)) & 1) as usize) << j);
+                    let v = palette[idx];
+                    if v == 0xFFFF {
+                        return Err(bad("Version 12 cell index points at palette padding"));
+                    }
+                    if layer == 0 { vals[i] = v } else { liq[i] = v }
+                }
+            }
+        }
+        _ => return Err(bad(format!("unknown Version 12 cell header {h:#06x}"))),
+    }
+    Ok((StoredCell { kind: h & 0xF000, data: data[start..at].to_vec() }, vals, liq))
+}
+
+fn read_section(blob: &[u8], s: usize, blocks: &mut [u16], liquid: &mut [u16]) -> Result<(), Error> {
+    if blob.len() < 128 {
+        return Err(bad("Version 12 section shorter than its cell table"));
+    }
+    for ci in 0..64 {
+        let (_, vals, liq) = read_cell(blob, ci)?;
         let (xc, zc, yc) = (ci / 16, (ci / 4) % 4, ci % 4);
         for i in 0..64 {
             let (a, b, c) = (i / 16, (i / 4) % 4, i % 4);
@@ -525,98 +581,169 @@ fn read_section(blob: &[u8], s: usize, blocks: &mut [u16], liquid: &mut [u16]) -
     Ok(())
 }
 
-/// One section, or `None` when it holds neither blocks nor liquid.
-fn encode_section(s: usize, blocks: &[u16], liquid: &[u16]) -> Option<Vec<u8>> {
+/// The values a cell's palette needs, in order of first appearance: each block value, then (where there is
+/// liquid) the liquid value and the empty value.
+fn needed_values(vals: &[u16; 64], liq: &[u16; 64]) -> Vec<u16> {
+    let mut palette: Vec<u16> = Vec::new();
+    let mut add = |v: u16| {
+        if !palette.contains(&v) {
+            palette.push(v);
+        }
+    };
+    for i in 0..64 {
+        add(vals[i]);
+        if liq[i] != 0 {
+            add(liq[i]);
+            add(0);
+        }
+    }
+    palette
+}
+
+/// 64 plain values (and 64 more for the liquid layer).
+fn raw_cell(vals: &[u16; 64], liq: &[u16; 64], has_liquid: bool) -> StoredCell {
+    let mut data = Vec::with_capacity(256);
+    for v in vals {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    if has_liquid {
+        for v in liq {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    StoredCell { kind: 7 << 13 | if has_liquid { 0x1000 } else { 0 }, data }
+}
+
+/// A palette cell of `bits` bits per index over `palette` (padded with `0xFFFF`), the first matching
+/// entry standing for each value.
+fn palette_cell(palette: &[u16], bits: usize, vals: &[u16; 64], liq: &[u16; 64], has_liquid: bool) -> StoredCell {
+    let mut data = Vec::new();
+    let mut padded = palette.to_vec();
+    padded.resize(1 << bits, 0xFFFF);
+    for v in &padded {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    let layers: [&[u16; 64]; 2] = [vals, liq];
+    for layer in &layers[..1 + usize::from(has_liquid)] {
+        let mut words = [0u64; 4];
+        for (i, v) in layer.iter().enumerate() {
+            let idx = padded.iter().position(|p| p == v).expect("value is in its palette");
+            for (j, w) in words.iter_mut().enumerate().take(bits) {
+                *w |= (((idx >> j) & 1) as u64) << (63 - i);
+            }
+        }
+        for w in words.iter().take(bits) {
+            data.extend_from_slice(&w.to_be_bytes());
+        }
+    }
+    StoredCell { kind: (bits as u16) << 13 | if has_liquid { 0x1000 } else { 0 }, data }
+}
+
+fn bits_for(entries: usize) -> usize {
+    match entries {
+        0..=2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        _ => 4,
+    }
+}
+
+/// A cell with no stored form: the palette in order of first appearance, as narrow as it can be.
+fn fresh_cell(vals: &[u16; 64], liq: &[u16; 64]) -> StoredCell {
+    let mut palette = needed_values(vals, liq);
+    let has_liquid = liq.iter().any(|v| *v != 0);
+    if palette.len() == 1 && palette[0] & 0xF000 == 0 {
+        return StoredCell { kind: palette[0], data: Vec::new() }; // one value, small enough to be its own header
+    }
+    if palette.len() == 1 {
+        palette.push(0); // a value too large for a header gets a two-entry palette
+    }
+    if palette.len() > 16 {
+        return raw_cell(vals, liq, has_liquid);
+    }
+    palette_cell(&palette, bits_for(palette.len()), vals, liq, has_liquid)
+}
+
+/// A stored cell whose blocks changed, changed the way the game grows a cell: its palette is kept (entries
+/// no block uses any more included), a new value takes the first free (`0xFFFF`) entry, and the palette
+/// widens only when it is full.
+fn grown_cell(old: &StoredCell, vals: &[u16; 64], liq: &[u16; 64]) -> StoredCell {
+    let needed = needed_values(vals, liq);
+    let has_liquid = liq.iter().any(|v| *v != 0);
+    if needed.len() == 1 && needed[0] & 0xF000 == 0 {
+        return StoredCell { kind: needed[0], data: Vec::new() };
+    }
+    let (mut palette, old_bits, old_liquid) = if old.kind & 0xF000 == 0 {
+        (vec![old.kind], 1, false)
+    } else {
+        let code = (old.kind >> 13) as usize;
+        let old_liquid = old.kind & 0x1000 != 0;
+        if code == 7 {
+            return raw_cell(vals, liq, has_liquid || old_liquid);
+        }
+        let palette = old.data[..2 << code].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        (palette, code, old_liquid)
+    };
+    // A layer of liquid, once there, stays (empty), with the empty value it points at.
+    let liquid_layer = has_liquid || old_liquid;
+    let mut wanted = needed;
+    if liquid_layer && !wanted.contains(&0) {
+        wanted.push(0);
+    }
+    for v in wanted {
+        if !palette.contains(&v) {
+            match palette.iter().position(|p| *p == 0xFFFF) {
+                Some(free) => palette[free] = v,
+                None => palette.push(v),
+            }
+        }
+    }
+    if palette.len() > 16 {
+        return raw_cell(vals, liq, liquid_layer);
+    }
+    palette_cell(&palette, old_bits.max(bits_for(palette.len())), vals, liq, liquid_layer)
+}
+
+/// One section, or `None` when it holds neither blocks nor liquid and none was read. `stored` is the section as read, whose
+/// cells keep their encoding while their blocks are the same (all of them unchanged: the section is
+/// written back as read).
+fn encode_section(s: usize, blocks: &[u16], liquid: &[u16], stored: Option<&[u8]>) -> Option<Vec<u8>> {
     let at = |xc: usize, zc: usize, yc: usize, i: usize| {
         let (a, b, c) = (i / 16, (i / 4) % 4, i % 4);
         cell(xc * 4 + a, s * 16 + yc * 4 + c, zc * 4 + b)
     };
-    let mut any = false;
-    for xc in 0..4 {
-        for zc in 0..4 {
-            for yc in 0..4 {
-                any |= (0..64).any(|i| blocks[at(xc, zc, yc, i)] != 0 || liquid[at(xc, zc, yc, i)] != 0);
-            }
+    let mut cells: Vec<([u16; 64], [u16; 64])> = Vec::with_capacity(64);
+    for ci in 0..64 {
+        let (xc, zc, yc) = (ci / 16, (ci / 4) % 4, ci % 4);
+        cells.push((std::array::from_fn(|i| blocks[at(xc, zc, yc, i)]), std::array::from_fn(|i| liquid[at(xc, zc, yc, i)])));
+    }
+    let old: Option<Vec<(StoredCell, [u16; 64], [u16; 64])>> =
+        stored.filter(|b| b.len() >= 128).and_then(|b| (0..64).map(|ci| read_cell(b, ci).ok()).collect());
+    if let (Some(blob), Some(old)) = (stored, &old) {
+        if old.iter().zip(&cells).all(|((_, v, l), (nv, nl))| v == nv && l == nl) {
+            return Some(blob.to_vec()); // the game keeps a section once made, even when it is all air again
         }
     }
-    if !any {
+    if old.is_none() && cells.iter().all(|(v, l)| v.iter().all(|b| *b == 0) && l.iter().all(|b| *b == 0)) {
         return None;
     }
     let mut header = [0u16; 64];
     let mut data: Vec<u8> = Vec::new();
-    for xc in 0..4 {
-        for zc in 0..4 {
-            for yc in 0..4 {
-                let ci = xc * 16 + zc * 4 + yc;
-                let vals: [u16; 64] = std::array::from_fn(|i| blocks[at(xc, zc, yc, i)]);
-                let liq: [u16; 64] = std::array::from_fn(|i| liquid[at(xc, zc, yc, i)]);
-                // The palette in order of first appearance: each block value, then (when there is liquid)
-                // the liquid value and the empty value.
-                let mut palette: Vec<u16> = Vec::new();
-                let add = |p: &mut Vec<u16>, v: u16| {
-                    if !p.contains(&v) {
-                        p.push(v);
-                    }
-                };
-                let mut has_liquid = false;
-                for i in 0..64 {
-                    add(&mut palette, vals[i]);
-                    if liq[i] != 0 {
-                        has_liquid = true;
-                        add(&mut palette, liq[i]);
-                        add(&mut palette, 0);
-                    }
-                }
-                if palette.len() == 1 && palette[0] & 0xF000 == 0 {
-                    header[ci] = palette[0]; // one value, small enough to be its own header
-                    continue;
-                }
-                if palette.len() == 1 {
-                    palette.push(0); // a value too large for a header gets a two-entry palette
-                }
-                let offset = u16::try_from(data.len() / 4).expect("cell data offset fits 12 bits");
-                if palette.len() > 16 {
-                    header[ci] = offset.wrapping_add(7 * 0x2000) | if has_liquid { 0x1000 } else { 0 };
-                    for v in &vals {
-                        data.extend_from_slice(&v.to_le_bytes());
-                    }
-                    if has_liquid {
-                        for v in &liq {
-                            data.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                } else {
-                    let bits = match palette.len() {
-                        2 => 1,
-                        3..=4 => 2,
-                        5..=8 => 3,
-                        _ => 4,
-                    };
-                    header[ci] = offset + bits as u16 * 0x2000 + if has_liquid { 0x1000 } else { 0 };
-                    let mut padded = palette.clone();
-                    padded.resize(1 << bits, 0xFFFF);
-                    for v in &padded {
-                        data.extend_from_slice(&v.to_le_bytes());
-                    }
-                    let layers: [&[u16]; 2] = [&vals, &liq];
-                    for layer in &layers[..1 + usize::from(has_liquid)] {
-                        let mut words = [0u64; 4];
-                        for (i, v) in layer.iter().enumerate() {
-                            let idx = palette.iter().position(|p| p == v).expect("value is in its palette");
-                            for (j, w) in words.iter_mut().enumerate().take(bits) {
-                                *w |= (((idx >> j) & 1) as u64) << (63 - i);
-                            }
-                        }
-                        for w in words.iter().take(bits) {
-                            data.extend_from_slice(&w.to_be_bytes());
-                        }
-                    }
-                }
-            }
+    for (ci, (vals, liq)) in cells.iter().enumerate() {
+        let enc = match old.as_ref().map(|o| &o[ci]) {
+            Some((c, v, l)) if v == vals && l == liq => StoredCell { kind: c.kind, data: c.data.clone() },
+            Some((c, _, _)) => grown_cell(c, vals, liq),
+            None => fresh_cell(vals, liq),
+        };
+        if enc.kind & 0xF000 == 0 {
+            header[ci] = enc.kind;
+        } else {
+            header[ci] = enc.kind | u16::try_from(data.len() / 4).expect("cell data offset fits 12 bits");
+            data.extend_from_slice(&enc.data);
         }
     }
-    // 128-byte table, the data, then padding up to the next multiple of 256 past the end (always at least 1 byte more).
-    let total = (128 + data.len()) / 256 * 256 + 256;
+    // The 128-byte table, the cells in table order, then zeros up to a multiple of 256 bytes.
+    let total = (128 + data.len()).div_ceil(256) * 256;
     let mut blob = Vec::with_capacity(total);
     for h in header {
         blob.extend_from_slice(&h.to_le_bytes());
@@ -634,8 +761,11 @@ fn light_cell(half: usize, layer: usize, column: usize) -> usize {
     cell(column / 16, half * 128 + layer, column % 16)
 }
 
-fn read_light(r: &mut Reader, out: &mut [u8]) -> Result<(), Error> {
+/// Reads both halves of one light array into `out`; returns each half's bytes as stored.
+fn read_light(r: &mut Reader, out: &mut [u8]) -> Result<Vec<Vec<u8>>, Error> {
+    let mut stored = Vec::with_capacity(2);
     for half in 0..2 {
+        let start = r.at;
         let count = r.u32()? as usize;
         let table = r.take(128)?;
         let tiles = r.take(count.checked_mul(128).ok_or_else(|| bad("Version 12 tile count overflows"))?)?;
@@ -652,42 +782,48 @@ fn read_light(r: &mut Reader, out: &mut [u8]) -> Result<(), Error> {
                 set_nibble(out, light_cell(half, e, 2 * s + 1), hi);
             }
         }
+        stored.push(r.b[start..r.at].to_vec());
     }
-    Ok(())
+    Ok(stored)
 }
 
-fn write_light(light: &[u8], sky: bool, out: &mut Vec<u8>) {
+/// Writes both halves of one light array. `stored` is the two halves as read (or empty): the game keeps a
+/// half's tiles as they were made (in that order, and still stored when a layer turned all dark or all lit),
+/// so a stored half keeps its table and tiles, a changed layer is rewritten in its tile, and a layer that
+/// had none gets a new tile at the end. Without a stored half, uniform layers get no tile.
+fn write_light(light: &[u8], sky: bool, stored: &[Vec<u8>], out: &mut Vec<u8>) {
     for half in 0..2 {
-        let mut table = [if sky { 0x81u8 } else { 0x80 }; 128];
-        let mut tiles: Vec<u8> = Vec::new();
-        let mut count = 0u8;
+        let layer = |e: usize| -> Vec<u8> {
+            (0..128).map(|s| nibble(light, light_cell(half, e, 2 * s)) | (nibble(light, light_cell(half, e, 2 * s + 1)) << 4)).collect()
+        };
+        let old = stored.get(half).filter(|b| b.len() >= 132).and_then(|b| {
+            let count = u32::from_be_bytes(b[..4].try_into().unwrap()) as usize;
+            let table: [u8; 128] = b[4..132].try_into().unwrap();
+            (b.len() == 132 + count * 128 && table.iter().all(|&e| e == 0x80 || e == 0x81 || (e as usize) < count))
+                .then(|| (table, b[132..].to_vec()))
+        });
+        let (mut table, mut tiles) = old.clone().unwrap_or(([if sky { 0x81u8 } else { 0x80 }; 128], Vec::new()));
         for (e, entry) in table.iter_mut().enumerate() {
-            let tile: Vec<u8> = (0..128)
-                .map(|s| nibble(light, light_cell(half, e, 2 * s)) | (nibble(light, light_cell(half, e, 2 * s + 1)) << 4))
-                .collect();
+            let tile = layer(e);
             let zero = tile.iter().all(|b| *b == 0);
             let full = tile.iter().all(|b| *b == 0xff);
-            if sky {
-                if full {
-                    continue; // stays 0x81
+            match *entry {
+                i if i < 0x80 => tiles[i as usize * 128..i as usize * 128 + 128].copy_from_slice(&tile),
+                0x80 if zero => {}
+                0x81 if full => {}
+                _ if zero => *entry = 0x80,
+                _ if full && sky => *entry = 0x81,
+                _ => {
+                    *entry = (tiles.len() / 128) as u8;
+                    tiles.extend_from_slice(&tile);
                 }
-                if zero {
-                    *entry = 0x80;
-                    continue;
-                }
-            } else if zero {
-                continue; // stays 0x80
             }
-            *entry = count;
-            count += 1;
-            tiles.extend_from_slice(&tile);
         }
-        out.extend_from_slice(&u32::from(count).to_be_bytes());
+        out.extend_from_slice(&((tiles.len() / 128) as u32).to_be_bytes());
         out.extend_from_slice(&table);
         out.extend_from_slice(&tiles);
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,6 +843,8 @@ mod tests {
             biomes: vec![1; 256],
             extra: NamedTag { name: String::new(), tag: Tag::Compound(Compound::new()) },
             extra_raw: None,
+            stored_sections: Vec::new(),
+            stored_light: Vec::new(),
         };
         for x in 0..16 {
             for z in 0..16 {
@@ -731,9 +869,82 @@ mod tests {
         assert!(is_v12(&bytes));
         let mut back = ChunkV12::parse(&bytes).unwrap();
         assert!(back.extra_raw.is_some());
-        back.extra_raw = None; // only parsing sets it
+        back.extra_raw = None; // only parsing sets these
+        back.stored_sections = Vec::new();
+        back.stored_light = Vec::new();
         assert_eq!(back, c);
         assert_eq!(ChunkV12::parse(&bytes).unwrap().to_bytes().unwrap(), bytes, "encoding is stable");
+    }
+
+    #[test]
+    fn an_edit_through_the_tree_keeps_everything_else_as_read() {
+        let bytes = chunk().to_bytes().unwrap();
+        let read = ChunkV12::parse(&bytes).unwrap();
+        // unchanged: the same bytes, with the water layer and the id above 255 the tree cannot hold
+        let same = ChunkV12::from_level_tree_over(&read.to_level_tree(), &read).unwrap();
+        assert_eq!(same.to_bytes().unwrap(), bytes);
+        // one block changed at y 30: only section 1 is written again
+        let mut tree = read.to_level_tree();
+        let level = tree.tag.as_compound_mut().unwrap().get_mut("Level").unwrap().as_compound_mut().unwrap();
+        let Some(Tag::ByteArray(ids)) = level.get_mut("Blocks") else { panic!() };
+        ids[console_block_index(1, 30, 1)] = 0x30;
+        let edited = ChunkV12::from_level_tree_over(&tree, &read).unwrap();
+        let back = ChunkV12::parse(&edited.to_bytes().unwrap()).unwrap();
+        assert_eq!(back.blocks[cell(1, 30, 1)], 0x300);
+        assert_eq!((back.blocks[cell(5, 70, 5)], back.liquid[cell(2, 61, 3)]), (0x1234, 0x80));
+        for s in 0..SECTIONS {
+            if s != 1 {
+                assert_eq!(back.stored_sections[s], read.stored_sections[s], "section {s}");
+            }
+        }
+        assert_ne!(back.stored_sections[1], read.stored_sections[1]);
+    }
+
+    #[test]
+    fn a_changed_cell_keeps_its_palette_and_grows_into_free_entries() {
+        let mut vals = [0x10u16; 64];
+        vals[5] = 0x11;
+        let none = [0u16; 64];
+        let old = fresh_cell(&vals, &none);
+        assert_eq!(old.kind, 1 << 13);
+        // the second value gone: its entry stays, the width too
+        let kept = grown_cell(&old, &[0x10; 64], &none);
+        assert_eq!(kept.kind, 0x10, "one value left: the cell is that value");
+        let mut two = [0x10u16; 64];
+        two[9] = 0x30;
+        let grown = grown_cell(&old, &two, &none);
+        assert_eq!(grown.kind, 2 << 13, "a third value widens the full two-entry palette");
+        let pal: Vec<u16> = grown.data[..8].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(pal, [0x10, 0x11, 0x30, 0xFFFF]);
+        // a fourth value takes the free entry, no wider
+        two[10] = 0x40;
+        let again = grown_cell(&grown, &two, &none);
+        assert_eq!(again.kind, 2 << 13);
+        let pal: Vec<u16> = again.data[..8].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(pal, [0x10, 0x11, 0x30, 0x40]);
+    }
+
+    #[test]
+    fn a_section_that_fills_whole_blocks_of_256_gets_no_padding() {
+        // a stone floor: 16 two-value cells of 2 x 2 + 8 bytes, 128 + 192 = 320, padded to 512
+        let mut blocks = vec![0u16; CELLS];
+        let liquid = vec![0u16; CELLS];
+        for x in 0..16 {
+            for z in 0..16 {
+                blocks[cell(x, 0, z)] = 0x10;
+            }
+        }
+        assert_eq!(encode_section(0, &blocks, &liquid, None).unwrap().len(), 512);
+        // one cell of 20 values is stored raw (128 bytes): 128 + 128 = 256 exactly, so no padding
+        let mut blocks = vec![0u16; CELLS];
+        for (i, y) in (0..4).enumerate() {
+            for z in 0..4 {
+                for x in 0..4 {
+                    blocks[cell(x, y, z)] = 0x10 * (1 + (i * 16 + z * 4 + x) as u16 % 20);
+                }
+            }
+        }
+        assert_eq!(encode_section(0, &blocks, &liquid, None).unwrap().len(), 256);
     }
 
     #[test]

@@ -2253,7 +2253,23 @@ impl Workspace {
                 }
                 for (lx, lz, root) in chunks {
                     let raw = match root {
-                        Some(r) => Some(RawConsoleChunk::encode(&r, codec, now).map_err(|e| e.to_string())?),
+                        // A Version 12 chunk is written back in its own layout over what was read, so the blocks
+                        // the tree cannot hold (water layers, ids above 255) and every untouched cell stay as the
+                        // game wrote them.
+                        Some(root) => {
+                            let read = r.raw_chunk(lx, lz).ok().flatten();
+                            let original = read.as_ref().and_then(|c| Some((c.v12().ok().flatten()?, c.v12_layout)));
+                            Some(
+                                match original {
+                                    // record bit 30 kept as it was: genuine saves have it on only some chunks
+                                    Some((v12, flagged)) => mctk_console::ChunkV12::from_level_tree_over(&root, &v12)
+                                        .and_then(|c| RawConsoleChunk::from_v12(&c, codec, now))
+                                        .map(|c| RawConsoleChunk { v12_layout: flagged, ..c }),
+                                    None => RawConsoleChunk::encode(&root, codec, now),
+                                }
+                                .map_err(|e| e.to_string())?,
+                            )
+                        }
                         None => None,
                     };
                     b.set(lx, lz, raw);
