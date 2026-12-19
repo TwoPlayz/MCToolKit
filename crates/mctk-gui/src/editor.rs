@@ -304,7 +304,7 @@ impl EditorPage {
 
     /// Takes in the world being opened once it is ready (and says it is being opened while it is not).
     pub fn poll_open(&mut self, ctx: &egui::Context, settings: &Settings) {
-        let Some((name, rx)) = &self.opening else { return };
+        let Some((_, rx)) = &self.opening else { return };
         match rx.try_recv() {
             Ok(Ok(ws)) => {
                 heads::prefetch(&settings.working_dir().join("heads"), ws.players().into_iter().map(|(label, _)| label));
@@ -319,18 +319,7 @@ impl EditorPage {
                 self.opening = None;
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.opening = None,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                let label = t!("main.opening", path = name);
-                egui::Area::new(egui::Id::new("opening-world")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new());
-                            ui.label(label);
-                        });
-                    });
-                });
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
         }
     }
     pub fn open_world(&mut self, path: &Path, edition: UiEdition, settings: &Settings) {
@@ -465,6 +454,20 @@ impl EditorPage {
         heads::set_cache(settings.working_dir().join("heads"));
         self.show_notice(ui.ctx());
         self.show_toast(ui.ctx());
+        // A world being opened: only that is shown (not the chooser it was picked from).
+        if let Some((name, _)) = &self.opening {
+            let area = ui.max_rect();
+            let label = t!("main.opening", path = name);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_center_size(area.center(), egui::vec2(320.0, 40.0))), |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label(label);
+                    });
+                });
+            });
+            return request;
+        }
         if self.workspaces.is_empty() || self.choosing {
             // Shown across the whole page, as when no world is open yet.
             let area = ui.max_rect();
