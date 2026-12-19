@@ -228,6 +228,9 @@ pub struct MapView {
     window: Option<(i32, i32)>,
     /// The coarse picture of the whole of a world wider than the one drawn block by block.
     world_overview: Option<(Arc<world::Overview>, egui::TextureHandle)>,
+    /// The background pass that draws the rest of a world wider than the picture into the disk
+    /// cache, and what it is for (path, dimension).
+    warm: Option<((PathBuf, String), Arc<MapProgress>)>,
     started: Option<Instant>,
     /// The parts of the picture (squares of `STREAM_TILE` pixels) filled in since the last
     /// upload.
@@ -740,6 +743,7 @@ impl MapView {
             progress: None,
             window: None,
             world_overview: None,
+            warm: None,
             started: None,
             stream_dirty: Default::default(),
             last_upload: None,
@@ -1952,6 +1956,15 @@ impl MapView {
             self.job = None;
             match r {
                 Ok(mut img) => {
+                    if img.overview.is_some() && self.applied_slicer.is_none() {
+                        let what = (self.path.clone(), self.dimension.clone());
+                        if self.warm.as_ref().is_none_or(|(w, _)| *w != what) {
+                            if let Some((_, old)) = self.warm.take() {
+                                old.cancel();
+                            }
+                            self.warm = Some((what, world::warm_cache(&self.path, self.edition, &self.dimension)));
+                        }
+                    }
                     if let Some(ov) = img.overview.take() {
                         let color = egui::ColorImage::from_rgba_unmultiplied([ov.width, ov.height], &ov.rgba);
                         let tex = ctx.load_texture("world-overview", color, egui::TextureOptions::NEAREST);

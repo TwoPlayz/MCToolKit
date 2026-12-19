@@ -813,6 +813,10 @@ pub struct MapProgress {
     /// Set when the overview of a big world is already made (drawing the picture around a new
     /// place does not read the rest of the world again).
     pub skip_overview: AtomicBool,
+    /// Draws every chunk of the world only to fill the disk cache (no picture), on 	hreads cores
+    /// (0: all of them).
+    pub cache_only: AtomicBool,
+    pub threads: AtomicUsize,
     /// A console save's time of day, read here while the save is open (opening it again on the
     /// interface thread stalled the first 3D frame).
     pub console_time: std::sync::OnceLock<Option<i64>>,
@@ -873,16 +877,63 @@ pub fn render_map(
     render_map_with(path, edition, dimension, max_y, i32::MIN, &MapProgress::default())
 }
 
-/// A save drawn before, from the disk cache: its map, without opening the save at all.
-fn from_cache(key: &Option<crate::tile_cache::Key>, dimension: &str, progress: &MapProgress, console: bool) -> Option<Result<MapImage, String>> {
-    let (extra, map) = crate::tile_cache::load(key.as_ref()?)?;
+/// A chunk from the disk cache if it is there, else drawn by `make` (and put in the cache).
+fn through(shards: &Option<crate::tile_cache::Shards>, shard: (i32, i32), chunk: (i32, i32), make: impl FnOnce() -> Option<Painted>) -> Option<Painted> {
+    if let Some(s) = shards {
+        if let Some(p) = s.take(shard, chunk) {
+            return Some(p);
+        }
+    }
+    let p = make()?;
+    if let Some(s) = shards {
+        s.put(shard, chunk, &p);
+    }
+    Some(p)
+}
+
+/// The shard (32 × 32 chunks, like a Java region) a chunk of a save without region files is in.
+fn grid_shard(cx: i32, cz: i32) -> (i32, i32) {
+    (cx >> 5, cz >> 5)
+}
+
+/// The cache of a save by blocks of 32 × 32 chunks, for the chunks in `coords`.
+fn grid_shards(base: &crate::tile_cache::Key, coords: impl Iterator<Item = (i32, i32)>) -> crate::tile_cache::Shards {
+    let mut counts: BTreeMap<(i32, i32), usize> = BTreeMap::new();
+    for (x, z) in coords {
+        *counts.entry(grid_shard(x, z)).or_default() += 1;
+    }
+    crate::tile_cache::Shards::new(counts.into_iter().map(|(at, n)| (at, base.shard(at.0, at.1), n)).collect())
+}
+
+/// A save whose chunks are all in the disk cache, drawn without opening it at all.
+fn from_manifest(base: &Option<crate::tile_cache::Key>, dimension: &str, progress: &MapProgress, console: bool) -> Option<Result<MapImage, String>> {
+    let base = base.as_ref()?;
+    let (extra, chunks) = crate::tile_cache::load_manifest(base)?;
+    let shards = grid_shards(base, chunks.iter().copied());
+    if !shards.all_on_disk() {
+        return None;
+    }
     if console {
         let _ = progress.console_time.set((extra != i64::MIN).then_some(extra));
     }
-    let all: Vec<(i32, i32, Painted)> = map.into_iter().map(|((x, z), p)| (x, z, p)).collect();
-    Some(draw_chunks(&all, dimension, progress, |p| Some(p.clone()), None))
+    let all: Vec<(i32, i32, (i32, i32))> = chunks.iter().map(|&(x, z)| (x, z, (x, z))).collect();
+    let shards = Some(shards);
+    let r = draw_chunks(&all, dimension, progress, |&(cx, cz)| through(&shards, grid_shard(cx, cz), (cx, cz), || None));
+    if shards.as_ref().is_some_and(|s| s.broken()) {
+        crate::tile_cache::drop_manifest(base);
+    }
+    Some(r)
 }
 
+/// Once every chunk of a save is in the cache, writes the list of them (see `from_manifest`).
+fn finish_manifest(base: &Option<crate::tile_cache::Key>, shards: &Option<crate::tile_cache::Shards>, extra: i64, coords: impl Iterator<Item = (i32, i32)>) {
+    if let (Some(base), Some(shards)) = (base, shards) {
+        if shards.complete() {
+            let chunks: Vec<(i32, i32)> = coords.collect();
+            crate::tile_cache::store_manifest(base, extra, &chunks);
+        }
+    }
+}
 /// Draws the chunks in `all` (chunk x, chunk z, what is needed to read it) on every core.
 /// `draw` returns a chunk's 16 Ã— 16 RGBA pixels, or `None` when it cannot be read.
 fn draw_chunks<T: Sync>(
@@ -890,10 +941,31 @@ fn draw_chunks<T: Sync>(
     dimension: &str,
     progress: &MapProgress,
     draw: impl Fn(&T) -> Option<Painted> + Sync,
-    save: Option<(&crate::tile_cache::Key, i64)>,
 ) -> Result<MapImage, String> {
     if all.is_empty() {
         return Err(t!("world.no_chunks_in", dimension = dimension));
+    }
+    // Only to fill the disk cache: every chunk drawn (and put in it by draw), no picture.
+    if progress.cache_only.load(Ordering::Relaxed) {
+        let threads = match progress.threads.load(Ordering::Relaxed) {
+            0 => std::thread::available_parallelism().map_or(4, |n| n.get()),
+            n => n,
+        };
+        progress.done.store(0, Ordering::Relaxed);
+        progress.total.store(all.len(), Ordering::Relaxed);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    while !progress.is_cancelled() {
+                        let Some(c) = all.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                        let _ = draw(&c.2);
+                        progress.done.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        return if progress.is_cancelled() { Err(t!("world.cancelled").into()) } else { Ok(MapImage::blank(0, 0, 1, 1)) };
     }
     let (mut xs, mut zs): (Vec<i32>, Vec<i32>) = all.iter().map(|c| (c.0, c.1)).unzip();
     xs.sort_unstable();
@@ -974,13 +1046,6 @@ fn draw_chunks<T: Sync>(
     if progress.is_cancelled() {
         return Err(t!("world.cancelled").into());
     }
-    // Every chunk drawn: kept on the disk for the next time this save is opened.
-    if let Some((key, extra)) = save {
-        if drawn.len() == all.len() && drawn.iter().all(|d| d.2.is_some()) {
-            let chunks: Vec<(i32, i32, Painted)> = drawn.iter().filter_map(|(cx, cz, p, _)| Some((*cx, *cz, p.clone()?))).collect();
-            crate::tile_cache::store(key, extra, &chunks);
-        }
-    }
     let mut img = MapImage::blank(min_x, min_z, w, h);
     for (cx, cz, p, _) in &drawn {
         if let Some(p) = p {
@@ -1018,6 +1083,21 @@ fn draw_chunks<T: Sync>(
         }
     }
     Ok(img)
+}
+
+/// Draws all of a world in the background, only to fill the disk cache (so the next time it is opened
+/// it is quick all over, not just around where it was looked at). Uses half the cores; stop it with
+/// [`MapProgress::cancel`].
+pub fn warm_cache(path: &Path, edition: Edition, dimension: &str) -> std::sync::Arc<MapProgress> {
+    let progress = std::sync::Arc::new(MapProgress::default());
+    progress.cache_only.store(true, Ordering::Relaxed);
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    progress.threads.store((cores / 2).max(1), Ordering::Relaxed);
+    let (path, dimension, shared) = (path.to_path_buf(), dimension.to_string(), std::sync::Arc::clone(&progress));
+    std::thread::spawn(move || {
+        let _ = render_map_with(&path, edition, &dimension, None, i32::MIN, &shared);
+    });
+    progress
 }
 
 /// [`render_map`] on all cores, reporting through `progress` and stopping when it is cancelled.
@@ -1062,64 +1142,42 @@ pub fn render_map_with(
             }
             // Chunks drawn before are read back from the disk cache (see `tile_cache`), a region at
             // a time; what is drawn here is written to it once a whole region is done.
-            enum Saved {
-                Unread,
-                Hit(std::collections::HashMap<(i32, i32), Painted>),
-                Miss,
-            }
             let sliced = max_y != i32::MAX || min_y != i32::MIN;
             crate::tile_cache::trim();
-            let keys: Vec<Option<crate::tile_cache::Key>> =
-                headers.iter().map(|(r, _)| crate::tile_cache::Key::new(path, dimension, &dir.join(r.file_name()), sliced)).collect();
-            let saved: Vec<Mutex<Saved>> = headers.iter().map(|_| Mutex::new(Saved::Unread)).collect();
-            let expected: Vec<usize> = headers.iter().map(|(_, h)| h.chunks().count()).collect();
-            let made: Vec<Mutex<Vec<(i32, i32, Painted)>>> = headers.iter().map(|_| Mutex::new(Vec::new())).collect();
+            let shards: Option<crate::tile_cache::Shards> = (!sliced).then(|| {
+                crate::tile_cache::Shards::new(
+                    headers
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ri, (r, h))| {
+                            let key = crate::tile_cache::Key::new(path, dimension, &dir.join(r.file_name()), false)?;
+                            Some(((ri as i32, 0), key, h.chunks().count()))
+                        })
+                        .collect(),
+                )
+            });
             draw_chunks(&all, dimension, progress, |&(ri, lx, lz)| {
-                if let Some(key) = &keys[ri] {
-                    let mut s = saved[ri].lock().expect("map cache");
-                    if matches!(*s, Saved::Unread) {
-                        *s = crate::tile_cache::load(key).map_or(Saved::Miss, |(_, m)| Saved::Hit(m));
-                    }
-                    if let Saved::Hit(map) = &mut *s {
-                        if let Some(p) = map.remove(&(lx as i32, lz as i32)) {
-                            return Some(p);
+                through(&shards, (ri as i32, 0), (lx as i32, lz as i32), || {
+                    let region = full[ri].get_or_init(|| Region::open(dir.join(headers[ri].0.file_name())).ok()).as_ref()?;
+                    let root = region.read_chunk(lx, lz).ok()??;
+                    let chunk = Chunk::from_nbt_read_only(root).ok()?;
+                    let mut cols = [None; 256];
+                    let view = JavaView::new(&chunk, max_y, min_y);
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            cols[z * 16 + x] = match &view {
+                                Some(v) => v.column(x, z, max_y, min_y),
+                                None => make_column(|visit| java_visit(&chunk, x, z, max_y, min_y, visit)),
+                            };
                         }
                     }
-                }
-                let p = (|| {
-                let region = full[ri].get_or_init(|| Region::open(dir.join(headers[ri].0.file_name())).ok()).as_ref()?;
-                let root = region.read_chunk(lx, lz).ok()??;
-                let chunk = Chunk::from_nbt_read_only(root).ok()?;
-                let mut cols = [None; 256];
-                let view = JavaView::new(&chunk, max_y, min_y);
-                for z in 0..16 {
-                    for x in 0..16 {
-                        cols[z * 16 + x] = match &view {
-                            Some(v) => v.column(x, z, max_y, min_y),
-                            None => make_column(|visit| java_visit(&chunk, x, z, max_y, min_y, visit)),
-                        };
-                    }
-                }
-                Some(paint(&cols, |x, z, y| java_biome(&chunk, x, z, y)))
-                })()?;
-                if let Some(key) = &keys[ri] {
-                    if matches!(*saved[ri].lock().expect("map cache"), Saved::Miss) {
-                        let mut v = made[ri].lock().expect("map cache");
-                        v.push((lx as i32, lz as i32, p.clone()));
-                        if v.len() == expected[ri] {
-                            let done = std::mem::take(&mut *v);
-                            drop(v);
-                            crate::tile_cache::store(key, 0, &done);
-                        }
-                    }
-                }
-                Some(p)
-            }, None)
-        }
-        Edition::Bedrock => {
+                    Some(paint(&cols, |x, z, y| java_biome(&chunk, x, z, y)))
+                })
+            })
+        }        Edition::Bedrock => {
             let sliced = max_y != i32::MAX || min_y != i32::MIN;
             let key = crate::tile_cache::Key::for_save(path, dimension, sliced);
-            if let Some(r) = from_cache(&key, dimension, progress, false) {
+            if let Some(r) = from_manifest(&key, dimension, progress, false) {
                 return r;
             }
             let world = BedrockWorld::open(path).map_err(|e| e.to_string())?;
@@ -1147,12 +1205,15 @@ pub fn render_map_with(
                 .into_iter()
                 .map(|((cx, cz), mut subs)| {
                     subs.sort_by_key(|(sy, _)| std::cmp::Reverse(*sy));
-                    (cx, cz, (subs, data3d.get(&(cx, cz)).copied()))
+                    (cx, cz, ((cx, cz), subs, data3d.get(&(cx, cz)).copied()))
                 })
                 .collect();
             // The overworld's biome storages start at y = -64; the other dimensions' at 0.
             let biome_floor = if dim_id == 0 { -64 } else { 0 };
-            draw_chunks(&all, dimension, progress, |(subs, d3)| {
+            crate::tile_cache::trim();
+            let shards = key.as_ref().map(|k| grid_shards(k, all.iter().map(|c| (c.0, c.1))));
+            let r = draw_chunks(&all, dimension, progress, |((cx, cz), subs, d3)| {
+                through(&shards, grid_shard(*cx, *cz), (*cx, *cz), || {
                 let d3 = d3.and_then(|raw| mctk_bedrock::Data3D::parse(raw).ok());
                 // Each subchunk's blocks with their palette under the Java names (Bedrock spells
                 // many differently: `deadbush`, `tallgrass`...).
@@ -1186,12 +1247,17 @@ pub fn render_map_with(
                     }
                 }
                 Some(paint(&cols, |x, z, y| d3.as_ref().map_or(0, |d| bedrock_biome(d, biome_floor, x, z, y))))
-            }, key.as_ref().map(|k| (k, i64::MIN)))
+                })
+            });
+            if r.is_ok() {
+                finish_manifest(&key, &shards, i64::MIN, all.iter().map(|c| (c.0, c.1)));
+            }
+            r
         }
         Edition::Console => {
             let sliced = max_y != i32::MAX || min_y != i32::MIN;
             let key = crate::tile_cache::Key::for_save(path, dimension, sliced);
-            if let Some(r) = from_cache(&key, dimension, progress, true) {
+            if let Some(r) = from_manifest(&key, dimension, progress, true) {
                 return r;
             }
             let save = crate::console_open::open(path)?;
@@ -1204,10 +1270,14 @@ pub fn render_map_with(
             let mut all = Vec::new();
             for (&(_, rx, rz), region) in save.regions.range((want, i32::MIN, i32::MIN)..=(want, i32::MAX, i32::MAX)) {
                 for (lx, lz) in region.chunks() {
-                    all.push((rx * 32 + lx as i32, rz * 32 + lz as i32, (region, lx, lz)));
+                    let (cx, cz) = (rx * 32 + lx as i32, rz * 32 + lz as i32);
+                    all.push((cx, cz, ((cx, cz), region, lx, lz)));
                 }
             }
-            draw_chunks(&all, dimension, progress, |(region, lx, lz)| {
+            crate::tile_cache::trim();
+            let shards = key.as_ref().map(|k| grid_shards(k, all.iter().map(|c| (c.0, c.1))));
+            let r = draw_chunks(&all, dimension, progress, |((cx, cz), region, lx, lz)| {
+                through(&shards, grid_shard(*cx, *cz), (*cx, *cz), || {
                 let raw = region.raw_chunk(*lx, *lz).ok()??;
                 let chunk = ConsoleChunk::from_nbt(raw.nbt().ok()?).ok()?;
                 // The block array is looked up once; `ConsoleChunk::block` would search the
@@ -1249,7 +1319,12 @@ pub fn render_map_with(
                 Some(paint(&cols, |x, z, _| {
                     biomes.as_ref().and_then(|b| b.get(z * 16 + x)).map(|id| mctk_convert::console_biome_str(*id)).map_or(0, intern_biome)
                 }))
-            }, key.as_ref().map(|k| (k, save.time.unwrap_or(i64::MIN))))
+                })
+            });
+            if r.is_ok() {
+                finish_manifest(&key, &shards, save.time.unwrap_or(i64::MIN), all.iter().map(|c| (c.0, c.1)));
+            }
+            r
         }
     }
 }
@@ -1572,7 +1647,7 @@ mod huge_world_window {
     fn tile() -> Painted {
         Painted {
             px: vec![255; 16 * 16 * 4],
-            base: vec![1; 256],
+            base: vec![intern("stone"); 256],
             over: vec![0; 256],
             albedo: vec![100; 256 * 3],
             y: vec![64; 256],
@@ -1597,20 +1672,65 @@ mod huge_world_window {
     fn the_picture_follows_the_chunk_asked_for() {
         let all = world();
         let p = MapProgress::default();
-        let near = draw_chunks(&all, "minecraft:overworld", &p, |_| Some(tile()), None).unwrap();
+        let near = draw_chunks(&all, "minecraft:overworld", &p, |_| Some(tile())).unwrap();
         assert!(near.width <= MAX_CHUNKS_ACROSS as usize * 16);
         // Far out east: the picture sits there and holds chunks the first one could not.
         *p.around.lock().unwrap() = Some((450, 0));
-        let far = draw_chunks(&all, "minecraft:overworld", &MapProgress { around: std::sync::Mutex::new(Some((450, 0))), ..Default::default() }, |_| Some(tile()), None).unwrap();
+        let far = draw_chunks(&all, "minecraft:overworld", &MapProgress { around: std::sync::Mutex::new(Some((450, 0))), ..Default::default() }, |_| Some(tile())).unwrap();
         assert!(far.min_x >= 450 - 128 && far.min_x + (far.width / 16) as i32 > 450);
         let at = |img: &MapImage, cx: i32| img.blocks[(0 - img.min_z) as usize * 16 * img.width + (cx - img.min_x) as usize * 16] != 0;
         assert!(at(&far, 450) && !near.blocks.is_empty() && (near.min_x + (near.width / 16) as i32) < 450);
         // Asked for beyond the world: held to its edge, never an empty or negative picture.
-        let edge = draw_chunks(&all, "minecraft:overworld", &MapProgress { around: std::sync::Mutex::new(Some((9999, 0))), ..Default::default() }, |_| Some(tile()), None).unwrap();
+        let edge = draw_chunks(&all, "minecraft:overworld", &MapProgress { around: std::sync::Mutex::new(Some((9999, 0))), ..Default::default() }, |_| Some(tile())).unwrap();
         assert!(edge.width > 0 && edge.height > 0 && at(&edge, 499));
         // The whole 1000-chunk world is there, coarsely, whatever the picture holds.
         let ov = near.overview.as_ref().expect("overview");
         assert!(ov.width as i32 * ov.scale >= 1000 && ov.width <= 2048 && ov.rgba.chunks(4).any(|p| p[3] == 255));
         assert!(far.overview.is_some() && edge.overview.is_some());
     }
-}
+
+    #[test]
+    fn a_world_wider_than_the_picture_is_cached_whole_by_the_background_pass() {
+        let dir = std::env::temp_dir().join(format!("mctk-shards-test-{}", std::process::id()));
+        let base = crate::tile_cache::Key::for_save(&dir, "test", false);
+        // (A folder that does not exist has no key: build the shards over keys of our own.)
+        let _ = base;
+        let coords: Vec<(i32, i32)> = (-2500..2500).map(|x| (x, 0)).collect();
+        let all: Vec<(i32, i32, (i32, i32))> = coords.iter().map(|&(x, z)| (x, z, (x, z))).collect();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("level.dat"), b"x").unwrap();
+        let base = crate::tile_cache::Key::for_save(&dir, "test", false).expect("key");
+        let shards = Some(grid_shards(&base, coords.iter().copied()));
+        let draws = std::sync::atomic::AtomicUsize::new(0);
+        let draw = |&(cx, cz): &(i32, i32)| {
+            through(&shards, grid_shard(cx, cz), (cx, cz), || {
+                draws.fetch_add(1, Ordering::Relaxed);
+                Some(tile())
+            })
+        };
+        // Looked at: only the chunks around the middle are drawn.
+        draw_chunks(&all, "test", &MapProgress::default(), draw).unwrap();
+        assert!(!shards.as_ref().unwrap().complete());
+        // The background pass (a pass of its own) draws all the rest.
+        let shards = Some(grid_shards(&base, coords.iter().copied()));
+        let draw = |&(cx, cz): &(i32, i32)| {
+            through(&shards, grid_shard(cx, cz), (cx, cz), || {
+                draws.fetch_add(1, Ordering::Relaxed);
+                Some(tile())
+            })
+        };
+        let warm = MapProgress::default();
+        warm.cache_only.store(true, Ordering::Relaxed);
+        draw_chunks(&all, "test", &warm, draw).unwrap();
+        assert!(shards.as_ref().unwrap().complete());
+        // Opened again (with the manifest): nothing is drawn, anywhere in the world.
+        crate::tile_cache::store_manifest(&base, i64::MIN, &coords);
+        draws.store(0, Ordering::Relaxed);
+        let img = from_manifest(&Some(base.clone()), "test", &MapProgress::default(), false).expect("cached").unwrap();
+        assert!(img.width > 0);
+        let far = MapProgress { around: std::sync::Mutex::new(Some((2400, 0))), ..Default::default() };
+        let img = from_manifest(&Some(base), "test", &far, false).expect("cached").unwrap();
+        assert!(img.min_x >= 2400 - 128 && img.blocks.iter().any(|b| *b != 0));
+        assert_eq!(draws.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }}

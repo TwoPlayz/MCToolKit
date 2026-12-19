@@ -29,6 +29,8 @@ fn folder() -> PathBuf {
 pub struct Key {
     file: PathBuf,
     stamp: (u64, u64),
+    /// What the file name was made from (shards and the manifest of a save are named from it).
+    id: u64,
 }
 
 impl Key {
@@ -52,7 +54,7 @@ impl Key {
             h.write(part.as_bytes());
             h.write(&[0]);
         }
-        Some(Key { file: folder().join(format!("{:016x}.mtc", h.0)), stamp: (meta.len(), modified) })
+        Some(Key { file: folder().join(format!("{:016x}.mtc", h.0)), stamp: (meta.len(), modified), id: h.0 })
     }
 }
 
@@ -77,7 +79,165 @@ impl Key {
             h.write(part.as_bytes());
             h.write(&[0]);
         }
-        Some(Key { file: folder().join(format!("{:016x}.mtc", h.0)), stamp: (names.0, times.0) })
+        Some(Key { file: folder().join(format!("{:016x}.mtc", h.0)), stamp: (names.0, times.0), id: h.0 })
+    }
+}
+
+impl Key {
+    /// The key of one shard (a block of chunks) of a save.
+    pub fn shard(&self, x: i32, z: i32) -> Key {
+        let mut h = Fnv(self.id);
+        h.write(&x.to_le_bytes());
+        h.write(&z.to_le_bytes());
+        Key { file: folder().join(format!("{:016x}.mtc", h.0)), stamp: self.stamp, id: h.0 }
+    }
+
+    fn manifest_file(&self) -> PathBuf {
+        folder().join(format!("{:016x}-list.mtc", self.id))
+    }
+}
+
+/// The chunks of a whole save (and one number of the caller's), so the save need not be opened to
+/// know what is in it; written once every shard of it is cached.
+pub fn store_manifest(key: &Key, extra: i64, chunks: &[(i32, i32)]) {
+    let mut body = Vec::with_capacity(chunks.len() * 8 + 32);
+    put_u32(&mut body, MAGIC);
+    put_u32(&mut body, VERSION);
+    body.extend_from_slice(&key.stamp.0.to_le_bytes());
+    body.extend_from_slice(&key.stamp.1.to_le_bytes());
+    body.extend_from_slice(&extra.to_le_bytes());
+    put_u32(&mut body, chunks.len() as u32);
+    for (x, z) in chunks {
+        body.extend_from_slice(&x.to_le_bytes());
+        body.extend_from_slice(&z.to_le_bytes());
+    }
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+    if enc.write_all(&body).is_err() {
+        return;
+    }
+    let Ok(packed) = enc.finish() else { return };
+    let file = key.manifest_file();
+    if file.parent().is_none_or(|dir| std::fs::create_dir_all(dir).is_err()) {
+        return;
+    }
+    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, packed).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// What [`store_manifest`] wrote, if it is there and the save is as it was.
+pub fn load_manifest(key: &Key) -> Option<(i64, Vec<(i32, i32)>)> {
+    let packed = std::fs::read(key.manifest_file()).ok()?;
+    let mut body = Vec::with_capacity(packed.len() * 4);
+    DeflateDecoder::new(&packed[..]).read_to_end(&mut body).ok()?;
+    let mut r = Reader(&body);
+    if r.u32()? != MAGIC || r.u32()? != VERSION || (r.u64()?, r.u64()?) != key.stamp {
+        return None;
+    }
+    let extra = i64::from_le_bytes(r.take(8)?.try_into().ok()?);
+    let n = r.u32()? as usize;
+    let mut chunks = Vec::with_capacity(n.min(1 << 24));
+    for _ in 0..n {
+        chunks.push((r.u32()? as i32, r.u32()? as i32));
+    }
+    Some((extra, chunks))
+}
+
+/// Forgets a save's manifest (a shard it lists could not be read).
+pub fn drop_manifest(key: &Key) {
+    let _ = std::fs::remove_file(key.manifest_file());
+}
+
+enum Slot {
+    Unread,
+    /// Cached chunks not taken yet.
+    Hit(HashMap<(i32, i32), Painted>),
+    /// Not cached: chunks drawn so far, written once there are all of them.
+    Miss(Vec<(i32, i32, Painted)>),
+    /// Written.
+    Done,
+}
+
+/// The cache of a save by shard (a region, a block of chunks): chunks are taken from it where it
+/// has them, and what is drawn instead is written to it once a shard is whole.
+pub struct Shards {
+    index: HashMap<(i32, i32), usize>,
+    keys: Vec<Key>,
+    expected: Vec<usize>,
+    slots: Vec<std::sync::Mutex<Slot>>,
+    unreadable: std::sync::atomic::AtomicBool,
+}
+
+impl Shards {
+    /// `shards`: each shard's coordinates, its key and how many chunks it has.
+    pub fn new(shards: Vec<((i32, i32), Key, usize)>) -> Shards {
+        let mut s = Shards { index: HashMap::new(), keys: Vec::new(), expected: Vec::new(), slots: Vec::new(), unreadable: Default::default() };
+        for (at, key, n) in shards {
+            s.index.insert(at, s.keys.len());
+            s.keys.push(key);
+            s.expected.push(n);
+            s.slots.push(std::sync::Mutex::new(Slot::Unread));
+        }
+        s
+    }
+
+    /// Whether every shard has its file (for reading a save without opening it).
+    pub fn all_on_disk(&self) -> bool {
+        self.keys.iter().all(|k| k.file.is_file())
+    }
+
+    /// A chunk from the cache, if its shard is cached and has it.
+    pub fn take(&self, shard: (i32, i32), chunk: (i32, i32)) -> Option<Painted> {
+        let i = *self.index.get(&shard)?;
+        let mut slot = self.slots[i].lock().ok()?;
+        if matches!(*slot, Slot::Unread) {
+            *slot = match load(&self.keys[i]) {
+                Some((_, map)) => Slot::Hit(map),
+                None => Slot::Miss(Vec::new()),
+            };
+        }
+        match &mut *slot {
+            Slot::Hit(map) => {
+                let p = map.remove(&chunk);
+                if p.is_none() {
+                    self.unreadable.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                p
+            }
+            _ => None,
+        }
+    }
+
+    /// A chunk drawn because the cache did not have it.
+    pub fn put(&self, shard: (i32, i32), chunk: (i32, i32), p: &Painted) {
+        let Some(&i) = self.index.get(&shard) else { return };
+        let Ok(mut slot) = self.slots[i].lock() else { return };
+        if matches!(*slot, Slot::Unread) {
+            *slot = Slot::Miss(Vec::new());
+        }
+        if let Slot::Miss(v) = &mut *slot {
+            if v.iter().any(|c| (c.0, c.1) == chunk) {
+                return;
+            }
+            v.push((chunk.0, chunk.1, p.clone()));
+            if v.len() == self.expected[i] {
+                let all = std::mem::take(v);
+                *slot = Slot::Done;
+                drop(slot);
+                store(&self.keys[i], 0, &all);
+            }
+        }
+    }
+
+    /// Whether every shard is in the cache now (so the save's manifest can be written).
+    pub fn complete(&self) -> bool {
+        self.slots.iter().all(|s| s.lock().is_ok_and(|s| matches!(*s, Slot::Hit(_) | Slot::Done)))
+    }
+
+    /// Whether a chunk a manifest listed was not where its shard said (the cache is stale).
+    pub fn broken(&self) -> bool {
+        self.unreadable.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -298,7 +458,7 @@ mod tests {
     #[test]
     fn chunks_come_back_as_they_went_and_only_while_the_save_is_unchanged() {
         let dir = std::env::temp_dir().join(format!("mctk-cache-test-{}", std::process::id()));
-        let key = Key { file: dir.join("a.mtc"), stamp: (10, 20) };
+        let key = Key { file: dir.join("a.mtc"), stamp: (10, 20), id: 1 };
         store(&key, 42, &[(-3, 7, chunk(1)), (5, -9, chunk(2))]);
         let (extra, map) = load(&key).expect("cached");
         assert_eq!(extra, 42);
@@ -306,8 +466,8 @@ mod tests {
         assert_eq!((&a.px, &a.y, &a.water), (&chunk(1).px, &chunk(1).y, &chunk(1).water));
         assert_eq!((&b.albedo, &b.ground, &b.top), (&chunk(2).albedo, &chunk(2).ground, &chunk(2).top));
         // The save changed (another size or time): not used.
-        assert!(load(&Key { file: key.file.clone(), stamp: (11, 20) }).is_none());
-        assert!(load(&Key { file: key.file.clone(), stamp: (10, 21) }).is_none());
+        assert!(load(&Key { file: key.file.clone(), stamp: (11, 20), id: 1 }).is_none());
+        assert!(load(&Key { file: key.file.clone(), stamp: (10, 21), id: 1 }).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
