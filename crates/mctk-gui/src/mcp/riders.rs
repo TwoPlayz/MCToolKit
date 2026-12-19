@@ -94,7 +94,7 @@ fn seat_pos(mount: [f64; 3], seat: usize) -> [f64; 3] {
 }
 
 /// Puts the entity standing at `rider` on the one standing at `mount`.
-fn mount(ed: &mut Editor, at: [f64; 3], path: &[usize], rider: [f64; 3]) -> Result<Value, String> {
+pub(crate) fn mount(ed: &mut Editor, at: [f64; 3], path: &[usize], rider: [f64; 3]) -> Result<Value, String> {
     let r = standing_at(ed, rider).ok_or("no entity stands at rider_pos")?;
     let m = standing_at(ed, at).ok_or("no entity stands at pos")?;
     if path.is_empty() && at == rider {
@@ -154,7 +154,7 @@ fn mount(ed: &mut Editor, at: [f64; 3], path: &[usize], rider: [f64; 3]) -> Resu
 }
 
 /// Takes riders off (`delete`: out of the world too); how many.
-fn unmount(ed: &mut Editor, at: [f64; 3], path: &[usize], seat: Option<usize>, delete: bool) -> Result<usize, String> {
+pub(crate) fn unmount(ed: &mut Editor, at: [f64; 3], path: &[usize], seat: Option<usize>, delete: bool) -> Result<usize, String> {
     let beside = |p: [f64; 3], n: usize| [p[0] + 1.5 + n as f64 * 0.25, p[1], p[2]];
     let m = standing_at(ed, at).ok_or("no entity stands at pos")?;
     match style(ed, at) {

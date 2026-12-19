@@ -393,6 +393,18 @@ mod tests {
             let kinds = |c: &crate::edit::tools::Clipboard| -> String { c.entities.iter().flat_map(|(_, e)| e.values()).filter_map(|v| v.as_str()).map(|s| s.to_lowercase()).collect::<Vec<_>>().join(" ") };
             let held = states(&ws, ([x - 1, y - 1, z - 1], [x + 1, y + 2, z + 1]));
             assert!(kinds(&held).contains("creeper") && !kinds(&held).contains("pig"), "{label}: the pig is a creeper ({said}) in {}", kinds(&held));
+            // A chicken rides the creeper, then gets off it again.
+            let said = ws.run_edit(EditTool::Ride(at, "minecraft:chicken".into())).unwrap();
+            assert_eq!(said, t!("workspace.put_a_rider_on_it"), "{label}: the rider");
+            if label != "Java" {
+                let held = states(&ws, ([x - 1, y - 1, z - 1], [x + 1, y + 3, z + 1]));
+                assert!(kinds(&held).contains("chicken"), "{label}: the chicken is there in {}", kinds(&held));
+                let said = ws.run_edit(EditTool::Unmount { mount: if label == "console" { [at[0], at[1] + 1.0, at[2]] } else { at }, path: Vec::new(), seat: None, delete: false }).unwrap();
+                // (In the older console form the rider is what stands in the world, and holds its mount.)
+                assert_eq!(said, t!("workspace.took_it_off_its_mount"), "{label}: gets off");
+                let held = states(&ws, ([x - 3, y - 1, z - 3], [x + 3, y + 3, z + 3]));
+                assert!(kinds(&held).contains("creeper") && kinds(&held).contains("chicken"), "{label}: both stand again in {}", kinds(&held));
+            }
             let cloud = crate::cloud::Cloud::default();
             let said = ws.run_edit(EditTool::PlaceCloud { at, cloud: cloud.clone() }).unwrap();
             assert_eq!(said, t!("workspace.placed_a_potion_cloud"), "{label}: the cloud");

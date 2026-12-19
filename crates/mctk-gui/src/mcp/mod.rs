@@ -10,7 +10,7 @@ mod chunks;
 mod clouds;
 pub(crate) use clouds::put as put_cloud;
 mod mobs;
-mod riders;
+pub(crate) mod riders;
 mod safety;
 mod session;
 mod tools;

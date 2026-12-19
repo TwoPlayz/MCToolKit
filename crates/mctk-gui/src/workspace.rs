@@ -1,4 +1,4 @@
-﻿//! An opened world: its working copy, open NBT documents, and saving back with backups.
+//! An opened world: its working copy, open NBT documents, and saving back with backups.
 //!
 //! Saving never loses what it replaces: a copied workspace is written back after the
 //! original is zipped to `<name>_MCTBackup.zip`; an in-place Java world backs up each
@@ -2049,7 +2049,14 @@ impl Workspace {
             }
             EditTool::Ride(p, id) => {
                 let id = id.clone();
-                if tools::edit_entity_at(ed, *p, &move |e| tools::add_passenger(e, &id, None)) { t!("workspace.put_a_rider_on_it").into() } else { t!("workspace.it_was_not_found_there").into() }
+                let done = if matches!(ed.base, crate::edit::chunks::Base::Java { .. }) {
+                    tools::edit_entity_at(ed, *p, &move |e| tools::add_passenger(e, &id, None))
+                } else {
+                    // Here each rider stands on its own: put one over the mount, then seat it.
+                    let over = [p[0], p[1] + 1.0, p[2]];
+                    tools::place_mob(ed, &id, over) && crate::mcp::riders::mount(ed, *p, &[], over).is_ok()
+                };
+                if done { t!("workspace.put_a_rider_on_it").into() } else { t!("workspace.it_was_not_found_there").into() }
             }
         })?;
         Ok(match notes.first() {

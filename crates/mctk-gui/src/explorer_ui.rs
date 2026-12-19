@@ -1054,8 +1054,7 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
     let mut edit_mob_trades: Option<[f64; 3]> = None;
     let mut edit_player: Option<crate::workspace::DocSource> = None;
     let edition = ws.edition;
-    // Only Java worlds say what rides what in a form we can write.
-    let can_ride = ws.edition == crate::world_picker::UiEdition::Java;
+    let can_ride = true;
     // (The consoles name entities their own old way: changing one's kind is left to its tab.)
     let can_retype = true;
     ctx_menu::context(ui, resp, |ui, cx| {
@@ -1221,7 +1220,7 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                         }
                         ctx_menu::separator(ui);
                     }
-                    let riders = c.get("Passengers").and_then(mctk_nbt::Tag::as_list).map_or(0, |l| l.len());
+                    let riders = ["Passengers", "LinksTag"].iter().filter_map(|k| c.get(*k).and_then(mctk_nbt::Tag::as_list)).map(|l| l.len()).sum::<usize>() + usize::from(c.contains_key("Riding"));
                     if can_ride && riders > 0 && ctx_menu::item(ui, Icon::ArrowRight, if riders > 1 { t!("explorer_ui.unmount_riders") } else { t!("explorer_ui.unmount_rider") }, "", true) {
                         tool = Some(EditTool::Unmount { mount: at, path: rpath.clone(), seat: None, delete: false });
                     }

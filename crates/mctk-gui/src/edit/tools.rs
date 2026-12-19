@@ -382,7 +382,7 @@ fn push_passenger(e: &mut Compound, rider: Compound) {
 /// worlds): it leaves the world's list and is saved with its mount. Gives whether it was done.
 pub fn mount_existing(ed: &mut Editor, mount: [f64; 3], path: &[usize], rider: [f64; 3]) -> bool {
     if !matches!(ed.base, Base::Java { .. }) {
-        return false;
+        return crate::mcp::riders::mount(ed, mount, path, rider).is_ok();
     }
     let cell = |p: [f64; 3]| [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
     let is_at = |p: [f64; 3]| move |c: &Compound| entity_pos(c).is_some_and(|q| (0..3).all(|i| (q[i] - p[i]).abs() < 0.01));
@@ -414,7 +414,7 @@ pub fn rider_at<'a>(e: &'a mut Compound, path: &[usize]) -> Option<&'a mut Compo
 /// taken off (Java worlds).
 pub fn unmount(ed: &mut Editor, mount: [f64; 3], path: &[usize], seat: Option<usize>, delete: bool) -> usize {
     if !matches!(ed.base, Base::Java { .. }) {
-        return 0;
+        return crate::mcp::riders::unmount(ed, mount, path, seat, delete).unwrap_or(0);
     }
     let off = std::cell::RefCell::new(Vec::<Compound>::new());
     let done = edit_entity_at(ed, mount, &|root| {
