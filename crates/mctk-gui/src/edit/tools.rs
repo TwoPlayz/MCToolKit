@@ -627,12 +627,17 @@ pub fn change_block_entity(ed: &mut Editor, at: [i32; 3], change: &crate::mob_ed
     // A block put down in the World Explorer has no block entity yet: a Java world's gets one made
     // (an empty one) so it can be given its powers or its lock.
     let fresh = || -> Option<Compound> {
-        if !matches!(ed.base, Base::Java { .. }) {
+        let bedrock = matches!(ed.base, Base::Bedrock { .. });
+        if !bedrock && !matches!(ed.base, Base::Java { .. }) {
             return None;
         }
         let name = chunk.get(at[0].rem_euclid(16) as usize, at[1], at[2].rem_euclid(16) as usize).name;
         let bare = name.trim_start_matches("minecraft:");
         let id = if bare.ends_with("shulker_box") { "shulker_box" } else { bare };
+        if bedrock {
+            // (Bedrock's beacon is the one block entity made here: it is how the game saves it.)
+            return (id == "beacon").then(|| crate::mob_edit::new_bedrock_beacon(at));
+        }
         let mut be = Compound::new();
         be.insert("id".into(), Tag::String(format!("minecraft:{id}")));
         be.insert("x".into(), Tag::Int(at[0]));
@@ -686,6 +691,12 @@ pub fn apply_change(e: &mut Compound, change: &crate::workspace::EntityChange, d
             } else {
                 e.shift_remove(key.as_str());
             }
+        }
+        C::StandNumber(n) => {
+            let mut pose = Compound::new();
+            pose.insert("LastSignal".into(), Tag::Int(0));
+            pose.insert("PoseIndex".into(), Tag::Int(*n as i32));
+            e.insert("Pose".into(), Tag::Compound(pose));
         }
         C::StandPose(name) => {
             e.shift_remove("Pose");

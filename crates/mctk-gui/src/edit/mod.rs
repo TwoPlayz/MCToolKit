@@ -405,6 +405,20 @@ mod tests {
                 let held = states(&ws, ([x - 3, y - 1, z - 3], [x + 3, y + 3, z + 3]));
                 assert!(kinds(&held).contains("creeper") && kinds(&held).contains("chicken"), "{label}: both stand again in {}", kinds(&held));
             }
+            if label == "Bedrock" {
+                // An armor stand takes a numbered pose, and a beacon block a power, as Bedrock keeps them.
+                let cell = [x + 2, y, z + 2];
+                let stand = [f64::from(cell[0]) + 0.5, f64::from(cell[1]), f64::from(cell[2]) + 0.5];
+                ws.run_edit(EditTool::PlaceEntity { cell, id: "minecraft:armor_stand".into(), facing: None }).unwrap();
+                ws.run_edit(EditTool::Change { at: stand, path: Vec::new(), change: crate::workspace::EntityChange::StandNumber(5) }).unwrap();
+                let beacon = [x + 4, y, z + 4];
+                ws.run_edit(EditTool::SetBlock(beacon, mctk_java::BlockState::new("minecraft:beacon"))).unwrap();
+                let said = ws.run_edit(EditTool::BlockEntity(beacon, crate::mob_edit::MobEdit::BeaconPower { secondary: false, effect: Some("speed".into()) })).unwrap();
+                let held = states(&ws, ([x, y - 1, z], [x + 5, y + 2, z + 5]));
+                let posed = held.entities.iter().any(|(_, e)| e.get("Pose").and_then(|p| p.get("PoseIndex")).and_then(mctk_nbt::Tag::as_i64) == Some(5));
+                assert!(posed, "the stand is in pose 5");
+                assert!(held.block_entities.iter().any(|(_, b)| b.get("primary").and_then(mctk_nbt::Tag::as_i64) == Some(1)), "the beacon has speed ({said})");
+            }
             let cloud = crate::cloud::Cloud::default();
             let said = ws.run_edit(EditTool::PlaceCloud { at, cloud: cloud.clone() }).unwrap();
             assert_eq!(said, t!("workspace.placed_a_potion_cloud"), "{label}: the cloud");

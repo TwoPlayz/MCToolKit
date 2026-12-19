@@ -74,6 +74,8 @@ pub enum EntityChange {
     Flag(String, bool),
     /// An armor stand put in a pose (one of `tools::STAND_POSES`, by name).
     StandPose(String),
+    /// A stand's pose by number (Bedrock and the newer console games keep it so).
+    StandNumber(i64),
 }
 
 /// One of the World Explorer's editing tools.

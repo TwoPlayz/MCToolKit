@@ -1006,13 +1006,30 @@ fn effect_of_number(n: i64) -> Option<&'static str> {
 
 /// Whether a block entity is a beacon (Java and the console editions).
 pub fn is_beacon(c: &Compound) -> bool {
-    !bedrock_block(c) && raw_id(c).trim_start_matches("minecraft:").eq_ignore_ascii_case("beacon")
+    raw_id(c).trim_start_matches("minecraft:").eq_ignore_ascii_case("beacon")
 }
 
 /// A beacon's primary and secondary power, as effect names (`speed`), and how many levels its
 /// pyramid had when it was saved. The game works the levels out again from the blocks below the
 /// beacon, so they only say what it was.
+/// An empty Bedrock beacon at `at`, as the game saves one: its powers are effect numbers.
+pub fn new_bedrock_beacon(at: [i32; 3]) -> Compound {
+    let mut be = Compound::new();
+    be.insert("id".into(), Tag::String("Beacon".into()));
+    be.insert("isMovable".into(), Tag::Byte(1));
+    be.insert("primary".into(), Tag::Int(0));
+    be.insert("secondary".into(), Tag::Int(0));
+    be.insert("x".into(), Tag::Int(at[0]));
+    be.insert("y".into(), Tag::Int(at[1]));
+    be.insert("z".into(), Tag::Int(at[2]));
+    be
+}
+
 pub fn beacon_powers(c: &Compound) -> (Option<String>, Option<String>) {
+    if bedrock_block(c) {
+        let of = |k: &str| c.get(k).and_then(Tag::as_i64).filter(|n| *n > 0).and_then(effect_of_number).map(str::to_string);
+        return (of("primary"), of("secondary"));
+    }
     let power = |named: &str, numbered: &str| -> Option<String> {
         if let Some(n) = c.get(named).and_then(Tag::as_str) {
             return Some(n.trim_start_matches("minecraft:").to_string());
@@ -1038,6 +1055,12 @@ pub fn beacon_reach(levels: i64, primary: Option<&str>, secondary: Option<&str>)
 /// Sets a beacon's primary (or `secondary`) power to an effect name (`None`: no power), in the form
 /// the world keeps it in.
 pub fn set_beacon_power(c: &mut Compound, secondary: bool, effect: Option<&str>, data_version: Option<i64>) {
+    if bedrock_block(c) {
+        let key = if secondary { "secondary" } else { "primary" };
+        let n = effect.and_then(|e| effect_number(e.trim_start_matches("minecraft:"))).unwrap_or(0);
+        c.insert(key.into(), Tag::Int(n as i32));
+        return;
+    }
     let (named, numbered) = if secondary { ("secondary_effect", "Secondary") } else { ("primary_effect", "Primary") };
     c.shift_remove(named);
     c.shift_remove(numbered);

@@ -1157,14 +1157,38 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                         }
                     }
                     // An armor stand: what is on each slot, and whether it shows.
-                    if java && bare == "armor_stand" {
+                    if bare == "armor_stand" {
                         use crate::workspace::EntityChange as Ch;
                         ctx_menu::separator(ui);
+                        // (Bedrock keeps no invisible flag, nor small, arms or base plate, and numbers its poses.)
+                        let numbered = c.contains_key("identifier") || c.get("Pose").and_then(|p| p.get("PoseIndex")).is_some();
                         let hidden = crate::mob_edit::invisible(&c, &id).unwrap_or(false);
-                        if ctx_menu::item(ui, Icon::Check, if hidden { t!("explorer_ui.make_visible") } else { t!("explorer_ui.make_invisible") }, "", true) {
+                        if !c.contains_key("identifier") && ctx_menu::item(ui, Icon::Check, if hidden { t!("explorer_ui.make_visible") } else { t!("explorer_ui.make_invisible") }, "", true) {
                             tool = Some(EditTool::Change { at, path: rpath.clone(), change: Ch::Invisible(!hidden) });
                         }
+                        if numbered {
+                            let names = mctk_convert::single::STAND_POSE_NAMES;
+                            let now = c.get("Pose").and_then(|p| p.get("PoseIndex")).and_then(mctk_nbt::Tag::as_i64).unwrap_or(0);
+                            let pretty = |n: &str| { let s = n.replace('_', " "); let mut ch = s.chars(); ch.next().map(|f| f.to_uppercase().collect::<String>() + ch.as_str()).unwrap_or_default() };
+                            let label = t!("explorer_ui.pose", value = pretty(names.get(now as usize).copied().unwrap_or("default")));
+                            let posed = ctx_menu::submenu_painted(ui, cx, |p, r, ink| crate::icons::paint(p, r, Icon::Refresh, ink), &label, 200.0, 20.0 + names.len() as f32 * 26.0, |ui| {
+                                let old = ctx_menu::set_row_width(ui.ctx(), 200.0);
+                                let mut pick = None;
+                                for (i, name) in names.iter().enumerate() {
+                                    let on = i as i64 == now;
+                                    if ctx_menu::painted(ui, &pretty(name), if on { "\u{2713}" } else { "" }, true, |p, r, ink| crate::icons::paint(p, r, Icon::ArrowRight, ink)) && !on {
+                                        pick = Some(i as i64);
+                                    }
+                                }
+                                ctx_menu::set_row_width(ui.ctx(), old);
+                                pick
+                            });
+                            if let Some(n) = posed {
+                                tool = Some(EditTool::Change { at, path: rpath.clone(), change: Ch::StandNumber(n) });
+                            }
+                        }
                         // Its pose, and the flags of the stand.
+                        if !numbered {
                         let now_pose = crate::edit::tools::stand_pose_name(&c);
                         let pose_label = t!("explorer_ui.pose", value = now_pose.map_or(t!("explorer_ui.custom"), stand_pose_label));
                         let posed = ctx_menu::submenu_painted(ui, cx, |p, r, ink| crate::icons::paint(p, r, Icon::Refresh, ink), &pose_label, 200.0, 20.0 + crate::edit::tools::STAND_POSES.len() as f32 * 26.0, |ui| {
@@ -1188,6 +1212,7 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                             if ctx_menu::item(ui, Icon::Check, &format!("{label}: {}", if on { t!("explorer_ui.on") } else { t!("explorer_ui.off") }), "", true) {
                                 tool = Some(EditTool::Change { at, path: rpath.clone(), change: Ch::Flag(key.to_string(), !on) });
                             }
+                        }
                         }
                     }
                     // A mob's own inventory (a villager's, a donkey's chest): the game's inventory screen.
@@ -1288,6 +1313,9 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                     ws.map.block_entity_at(*p).as_ref().and_then(|b| b.as_compound().cloned()).or_else(|| {
                         // A beacon or container put down here has no block entity yet: an empty one is
                         // shown, and made when something is set (Java worlds).
+                        if ws.edition == crate::world_picker::UiEdition::Bedrock {
+                            return (name.trim_start_matches("minecraft:") == "beacon").then(|| crate::mob_edit::new_bedrock_beacon(*p));
+                        }
                         if ws.edition != crate::world_picker::UiEdition::Java {
                             return None;
                         }
