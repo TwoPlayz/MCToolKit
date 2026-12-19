@@ -1871,6 +1871,13 @@ impl MapView {
         };
         for (cx, cz, painted) in &fresh {
             img.put(*cx, *cz, painted);
+            // Atlas tiles that took in this chunk (and the ring of cells around each) are made again.
+            let (px, pz) = ((cx - img.min_x) as usize * 16, (cz - img.min_z) as usize * 16);
+            self.atlas_tiles.retain(|&(f, tx, ty), _| {
+                let (x0, z0) = ((tx * atlas::TILE).saturating_sub(1) * f, (ty * atlas::TILE).saturating_sub(1) * f);
+                let (x1, z1) = (((tx + 1) * atlas::TILE + 1) * f, ((ty + 1) * atlas::TILE + 1) * f);
+                px + 16 <= x0 || px >= x1 || pz + 16 <= z0 || pz >= z1
+            });
             self.stream_dirty.insert(((cx - img.min_x) as usize * 16 / STREAM_TILE, (cz - img.min_z) as usize * 16 / STREAM_TILE));
         }
         // Only the parts that changed are uploaded: the whole of a large picture each time
@@ -1951,7 +1958,6 @@ impl MapView {
                     let tex = ctx.load_texture("world-map", color, egui::TextureOptions::NEAREST);
                     self.image = Some((img, tex));
                     self.lods.clear();
-                    self.atlas_tiles.clear();
                     self.street = Street::default();
                     self.error = None;
                 }
@@ -2245,7 +2251,8 @@ impl MapView {
                 }
             }
             // The Biome Atlas over the terrain, fading in as the map is zoomed out.
-            if atlas_w > 0.0 && self.job.is_none() {
+            // (Also while the map is still loading: the biomes show as the chunks come in.)
+            if atlas_w > 0.0 {
                 const STEPS: [usize; 15] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 48, 64, 128];
                 let f = STEPS.iter().copied().find(|f| *f as f32 * zoom >= 1.0).unwrap_or(256);
                 let prev = self.last_atlas_f;
