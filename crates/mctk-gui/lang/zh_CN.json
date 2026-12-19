@@ -1457,7 +1457,7 @@
   "settings.set_where_the_debug_log_should_be": "设置调试日志的显示位置。",
   "settings.bottom": "底部",
   "settings.right": "右侧",
-  "settings.nothing_is_changed_on_disk_until_you_save": "保存之前不会更改磁盘上的任何内容：编辑内容保存在内存中，因此打开世界时不会复制。每次保存都会在覆盖前备份每个文件：第一次为 <name>_MCTBackup，之后依次为 _MCTBackup_2、_MCTBackup_3 等。",
+  "settings.nothing_is_changed_on_disk_until_you_save": "保存之前不会更改磁盘上的任何内容：编辑内容保存在内存中，因此打开世界时不会复制。每次保存都会在覆盖前备份每个文件，文件名带有保存的日期和时间，例如 <name>_MCTBackup_2026-12-19_23-45-12。",
   "settings.full_floating_point_precision": "完整浮点精度",
   "settings.display_full_floating_point_precision_for": "以完整浮点精度显示单精度和双精度浮点型 NBT 标签。",
   "settings.remember_conversion_options": "记住转换选项",

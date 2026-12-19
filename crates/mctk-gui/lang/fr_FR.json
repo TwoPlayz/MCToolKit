@@ -1477,7 +1477,7 @@
   "settings.set_where_the_debug_log_should_be": "Choisir où placer le journal de débogage.",
   "settings.bottom": "En bas",
   "settings.right": "À droite",
-  "settings.nothing_is_changed_on_disk_until_you_save": "Rien n'est modifié sur le disque avant l'enregistrement : les modifications sont gardées en mémoire, les mondes ne sont donc pas copiés à l'ouverture. Chaque enregistrement copie chaque fichier avant de l'écraser : <name>_MCTBackup la première fois, puis _MCTBackup_2, _MCTBackup_3, etc.",
+  "settings.nothing_is_changed_on_disk_until_you_save": "Rien n'est modifié sur le disque avant l'enregistrement : les modifications sont gardées en mémoire, les mondes ne sont donc pas copiés à l'ouverture. Chaque enregistrement copie chaque fichier avant de l'écraser, sous un nom portant la date et l'heure de l'enregistrement, par exemple <name>_MCTBackup_2026-12-19_23-45-12.",
   "settings.full_floating_point_precision": "Précision flottante complète",
   "settings.display_full_floating_point_precision_for": "Afficher toute la précision des tags NBT Float et Double.",
   "settings.remember_conversion_options": "Mémoriser les options de conversion",

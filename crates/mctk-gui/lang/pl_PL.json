@@ -1517,7 +1517,7 @@
   "settings.set_where_the_debug_log_should_be": "Ustaw, gdzie ma się znajdować dziennik debugowania.",
   "settings.bottom": "Na dole",
   "settings.right": "Po prawej",
-  "settings.nothing_is_changed_on_disk_until_you_save": "Dopóki nie zapiszesz, na dysku nic się nie zmienia: edycje są trzymane w pamięci, więc światy nie są kopiowane przy otwieraniu. Każdy zapis tworzy kopię zapasową każdego pliku przed jego nadpisaniem: za pierwszym razem <name>_MCTBackup, potem _MCTBackup_2, _MCTBackup_3 i tak dalej.",
+  "settings.nothing_is_changed_on_disk_until_you_save": "Dopóki nie zapiszesz, na dysku nic się nie zmienia: edycje są trzymane w pamięci, więc światy nie są kopiowane przy otwieraniu. Każdy zapis tworzy kopię zapasową każdego pliku przed jego nadpisaniem, z datą i godziną zapisu w nazwie, np. <name>_MCTBackup_2026-12-19_23-45-12.",
   "settings.full_floating_point_precision": "Pełna precyzja zmiennoprzecinkowa",
   "settings.display_full_floating_point_precision_for": "Wyświetlaj pełną precyzję zmiennoprzecinkową tagów NBT Float i Double.",
   "settings.remember_conversion_options": "Zapamiętuj opcje konwersji",

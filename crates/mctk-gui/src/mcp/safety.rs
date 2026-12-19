@@ -120,12 +120,14 @@ pub fn back_up(app_dir: &Path, world: &Path, name: &str) -> Result<PathBuf, Stri
     let safe = if safe.trim().is_empty() { "world".to_string() } else { safe.trim().to_string() };
     let extension = if source.is_dir() { "zip".to_string() } else { source.extension().map_or("bak".to_string(), |x| x.to_string_lossy().to_string()) };
     let t = now();
-    let mut dest = dir.join(format!("{safe}-{t}.{extension}"));
+    // (Named with the local date and time; `time` in the note beside it orders them.)
+    let stamp = mctk_console::backup_stamp();
+    let mut dest = dir.join(format!("{safe}-{stamp}.{extension}"));
     for n in 2.. {
         if !dest.exists() {
             break;
         }
-        dest = dir.join(format!("{safe}-{t}-{n}.{extension}"));
+        dest = dir.join(format!("{safe}-{stamp}-{n}.{extension}"));
     }
     if source.is_dir() {
         crate::workspace::zip_dir(&source, &dest).map_err(e)?;

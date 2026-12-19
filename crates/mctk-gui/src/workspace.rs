@@ -3,8 +3,8 @@
 //! Saving never loses what it replaces: a copied workspace is written back after the
 //! original is zipped to `<name>_MCTBackup.zip`; an in-place Java world backs up each
 //! file as `<file>_MCTBackup` before overwriting it; console saves keep `<file>_MCTBackup`.
-//! The first backup is the world as it was; every later save keeps its own as `_MCTBackup_2`,
-//! `_MCTBackup_3`... (see `fresh_backup_name`).
+//! Every save keeps its own, named with the date and time of the save
+//! (`<file>_MCTBackup_2026-12-19_23-45-12`; see `fresh_backup_name`), so none is written over.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -528,9 +528,8 @@ fn unpack_mcworld(archive: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Where the next backup of `path` goes: `<name><suffix>` the first time, and `<name>_MCTBackup_2`
-/// and so on after (before the extension, for a zip), so every save keeps what it replaced and the
-/// first backup, the world as it was, is never written over.
+/// Where the backup of `path` goes: `<name><suffix>` with the date and time of the save (before
+/// the extension, for a zip), so every save keeps what it replaced and none is written over.
 fn fresh_backup_name(path: &Path, suffix: &str) -> PathBuf {
     mctk_console::fresh_backup_path(path, suffix)
 }
@@ -2289,6 +2288,8 @@ impl Workspace {
         // Every save keeps what it replaces (see `fresh_backup_name`): a file is backed up once
         // within a save, not once for the whole time the world is open.
         self.backed_up.clear();
+        // (Every file this save replaces is named with the same time.)
+        let _stamp = mctk_console::pin_backup_stamp();
         // Files marked deleted go first, so the flags below see what they changed.
         let deleted = self.gone.len();
         if only.is_none() {
@@ -2739,22 +2740,21 @@ mod backup_names {
     use super::*;
 
     #[test]
-    fn every_save_gets_a_backup_of_its_own_and_the_first_is_kept() {
+    fn every_save_gets_a_backup_of_its_own_named_by_its_time() {
         let dir = std::env::temp_dir().join(format!("mctk-backup-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("r.0.0.mca");
         let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        let _pin = mctk_console::pin_backup_stamp();
+        let stamp = mctk_console::backup_stamp();
         let mut got = Vec::new();
         for _ in 0..3 {
             let b = fresh_backup_name(&file, "_MCTBackup");
             std::fs::write(&b, b"x").unwrap();
             got.push(name(&b));
         }
-        assert_eq!(got, ["r.0.0.mca_MCTBackup", "r.0.0.mca_MCTBackup_2", "r.0.0.mca_MCTBackup_3"]);
-        let world = dir.join("World");
-        let z1 = fresh_backup_name(&world, "_MCTBackup.zip");
-        std::fs::write(&z1, b"x").unwrap();
-        assert_eq!((name(&z1), name(&fresh_backup_name(&world, "_MCTBackup.zip"))), ("World_MCTBackup.zip".into(), "World_MCTBackup_2.zip".into()));
+        assert_eq!(got, [format!("r.0.0.mca_MCTBackup_{stamp}"), format!("r.0.0.mca_MCTBackup_{stamp}_2"), format!("r.0.0.mca_MCTBackup_{stamp}_3")]);
+        assert_eq!(name(&fresh_backup_name(&dir.join("World"), "_MCTBackup.zip")), format!("World_MCTBackup_{stamp}.zip"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

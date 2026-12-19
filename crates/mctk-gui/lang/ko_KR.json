@@ -1457,7 +1457,7 @@
   "settings.set_where_the_debug_log_should_be": "디버그 로그를 배치할 위치를 설정합니다.",
   "settings.bottom": "아래",
   "settings.right": "오른쪽",
-  "settings.nothing_is_changed_on_disk_until_you_save": "저장하기 전에는 디스크의 내용이 바뀌지 않습니다. 수정 내용은 메모리에 보관되므로 세계를 열 때 복사하지 않습니다. 저장할 때마다 모든 파일을 덮어쓰기 전에 백업합니다. 처음에는 <이름>_MCTBackup, 그다음에는 _MCTBackup_2, _MCTBackup_3 순입니다.",
+  "settings.nothing_is_changed_on_disk_until_you_save": "저장하기 전에는 디스크의 내용이 바뀌지 않습니다. 수정 내용은 메모리에 보관되므로 세계를 열 때 복사하지 않습니다. 저장할 때마다 모든 파일을 덮어쓰기 전에 저장한 날짜와 시간이 붙은 이름으로 백업합니다(예: <이름>_MCTBackup_2026-12-19_23-45-12).",
   "settings.full_floating_point_precision": "부동소수점 전체 정밀도",
   "settings.display_full_floating_point_precision_for": "Float 및 Double NBT 태그를 부동소수점 전체 정밀도로 표시합니다.",
   "settings.remember_conversion_options": "변환 옵션 기억",

@@ -1477,7 +1477,7 @@
   "settings.set_where_the_debug_log_should_be": "Elige dónde se coloca el registro de depuración.",
   "settings.bottom": "Abajo",
   "settings.right": "Derecha",
-  "settings.nothing_is_changed_on_disk_until_you_save": "No se cambia nada en el disco hasta que guardas: los cambios se mantienen en memoria, así que los mundos no se copian al abrirlos. Cada vez que guardas se hace una copia de seguridad de cada archivo antes de sobrescribirlo: <name>_MCTBackup la primera vez y después _MCTBackup_2, _MCTBackup_3, etc.",
+  "settings.nothing_is_changed_on_disk_until_you_save": "No se cambia nada en el disco hasta que guardas: los cambios se mantienen en memoria, así que los mundos no se copian al abrirlos. Cada vez que guardas se hace una copia de seguridad de cada archivo antes de sobrescribirlo, con la fecha y la hora del guardado en el nombre, como <name>_MCTBackup_2026-12-19_23-45-12.",
   "settings.full_floating_point_precision": "Precisión decimal completa",
   "settings.display_full_floating_point_precision_for": "Muestra la precisión completa de coma flotante en las etiquetas NBT Float y Double.",
   "settings.remember_conversion_options": "Recordar opciones de conversión",

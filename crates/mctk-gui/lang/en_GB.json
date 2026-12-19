@@ -1477,7 +1477,7 @@
   "settings.set_where_the_debug_log_should_be": "Set where the debug log should be positioned.",
   "settings.bottom": "Bottom",
   "settings.right": "Right",
-  "settings.nothing_is_changed_on_disk_until_you_save": "Nothing is changed on disk until you save: edits are held in memory, so worlds are not copied when opened. Every save backs up each file before overwriting it: <name>_MCTBackup the first time, then _MCTBackup_2, _MCTBackup_3 and so on.",
+  "settings.nothing_is_changed_on_disk_until_you_save": "Nothing is changed on disk until you save: edits are held in memory, so worlds are not copied when opened. Every save backs up each file before overwriting it, named with the date and time of the save, such as <name>_MCTBackup_2026-12-19_23-45-12.",
   "settings.full_floating_point_precision": "Full Floating Point Precision",
   "settings.display_full_floating_point_precision_for": "Display full floating-point precision for Float and Double NBT tags.",
   "settings.remember_conversion_options": "Remember Conversion Options",

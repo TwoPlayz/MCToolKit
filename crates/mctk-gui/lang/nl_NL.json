@@ -1477,7 +1477,7 @@
   "settings.set_where_the_debug_log_should_be": "Stel in waar het foutopsporingslog moet staan.",
   "settings.bottom": "Onder",
   "settings.right": "Rechts",
-  "settings.nothing_is_changed_on_disk_until_you_save": "Op schijf verandert niets tot je opslaat: bewerkingen blijven in het geheugen, dus werelden worden bij het openen niet gekopieerd. Bij elke keer opslaan wordt van elk bestand een back-up gemaakt voordat het wordt overschreven: de eerste keer <name>_MCTBackup, daarna _MCTBackup_2, _MCTBackup_3 enzovoort.",
+  "settings.nothing_is_changed_on_disk_until_you_save": "Op schijf verandert niets tot je opslaat: bewerkingen blijven in het geheugen, dus werelden worden bij het openen niet gekopieerd. Bij elke keer opslaan wordt van elk bestand een back-up gemaakt voordat het wordt overschreven, met de datum en tijd van het opslaan in de naam, zoals <name>_MCTBackup_2026-12-19_23-45-12.",
   "settings.full_floating_point_precision": "Volledige drijvendekommaprecisie",
   "settings.display_full_floating_point_precision_for": "Toon de volledige drijvendekommaprecisie voor NBT-tags van het type Float en Double.",
   "settings.remember_conversion_options": "Conversie-opties onthouden",

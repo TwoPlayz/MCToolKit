@@ -1477,7 +1477,7 @@
   "settings.set_where_the_debug_log_should_be": "Lege fest, wo das Debug-Protokoll erscheinen soll.",
   "settings.bottom": "Unten",
   "settings.right": "Rechts",
-  "settings.nothing_is_changed_on_disk_until_you_save": "Bis zum Speichern wird auf dem Datenträger nichts geändert: Änderungen bleiben im Arbeitsspeicher, daher werden Welten beim Öffnen nicht kopiert. Jedes Speichern sichert jede Datei, bevor sie überschrieben wird: beim ersten Mal als <name>_MCTBackup, danach als _MCTBackup_2, _MCTBackup_3 und so weiter.",
+  "settings.nothing_is_changed_on_disk_until_you_save": "Bis zum Speichern wird auf dem Datenträger nichts geändert: Änderungen bleiben im Arbeitsspeicher, daher werden Welten beim Öffnen nicht kopiert. Jedes Speichern sichert jede Datei, bevor sie überschrieben wird, benannt mit Datum und Uhrzeit des Speicherns, etwa <name>_MCTBackup_2026-12-19_23-45-12.",
   "settings.full_floating_point_precision": "Volle Gleitkommagenauigkeit",
   "settings.display_full_floating_point_precision_for": "Float- und Double-NBT-Tags mit voller Gleitkommagenauigkeit anzeigen.",
   "settings.remember_conversion_options": "Umwandlungsoptionen merken",

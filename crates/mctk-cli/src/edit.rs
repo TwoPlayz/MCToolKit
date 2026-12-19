@@ -203,7 +203,7 @@ fn open(t: &TargetArgs) -> Result<(Source, NamedTag)> {
     Ok((Source::File(file, format), root))
 }
 
-/// Copies what is about to be written over to `<name>_MCTBackup` (then `_MCTBackup_2`...).
+/// Copies what is about to be written over to `<name>_MCTBackup_<date>_<time>`.
 fn back_up(path: &Path) -> Result<()> {
     mctk_console::back_up_file(path)?;
     Ok(())

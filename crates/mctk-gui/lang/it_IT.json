@@ -1477,7 +1477,7 @@
   "settings.set_where_the_debug_log_should_be": "Imposta dove posizionare il registro di debug.",
   "settings.bottom": "In basso",
   "settings.right": "A destra",
-  "settings.nothing_is_changed_on_disk_until_you_save": "Su disco non cambia nulla finché non salvi: le modifiche restano in memoria, quindi i mondi non vengono copiati all'apertura. Ogni salvataggio crea un backup di ogni file prima di sovrascriverlo: <name>_MCTBackup la prima volta, poi _MCTBackup_2, _MCTBackup_3 e così via.",
+  "settings.nothing_is_changed_on_disk_until_you_save": "Su disco non cambia nulla finché non salvi: le modifiche restano in memoria, quindi i mondi non vengono copiati all'apertura. Ogni salvataggio crea un backup di ogni file prima di sovrascriverlo, con la data e l'ora del salvataggio nel nome, ad esempio <name>_MCTBackup_2026-12-19_23-45-12.",
   "settings.full_floating_point_precision": "Precisione completa in virgola mobile",
   "settings.display_full_floating_point_precision_for": "Mostra la precisione completa in virgola mobile per i tag NBT Float e Double.",
   "settings.remember_conversion_options": "Ricorda le opzioni di conversione",

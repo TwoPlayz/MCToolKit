@@ -358,7 +358,7 @@ pub fn new_package(savegame: &[u8], details: &PackageDetails, picture: Option<&[
 }
 
 /// Saves `savegame` as the package at `path`: into the package already there, which is kept beside it
-/// (`..._MCTBackup`, then `_MCTBackup_2`... at every save), or as a new one (with `picture`). Signed with `keys` when there
+/// (`..._MCTBackup_<date>_<time>`, at every save), or as a new one (with `picture`). Signed with `keys` when there
 /// are some; a console identifier the details do not give is then the keyvault's.
 pub fn write_package(path: &Path, savegame: &[u8], details: &PackageDetails, picture: Option<&[u8]>, keys: Option<&KeyVault>) -> Result<(), Error> {
     let old = std::fs::read(path).ok().filter(|b| is_package(b));

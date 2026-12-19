@@ -1517,7 +1517,7 @@
   "settings.set_where_the_debug_log_should_be": "Где располагать журнал отладки.",
   "settings.bottom": "Снизу",
   "settings.right": "Справа",
-  "settings.nothing_is_changed_on_disk_until_you_save": "Пока вы не сохраните, на диске ничего не меняется: изменения хранятся в памяти, поэтому при открытии миры не копируются. Каждое сохранение создает резервную копию каждого файла перед перезаписью: в первый раз <name>_MCTBackup, затем _MCTBackup_2, _MCTBackup_3 и так далее.",
+  "settings.nothing_is_changed_on_disk_until_you_save": "Пока вы не сохраните, на диске ничего не меняется: изменения хранятся в памяти, поэтому при открытии миры не копируются. Каждое сохранение создает резервную копию каждого файла перед перезаписью, с датой и временем сохранения в имени, например <name>_MCTBackup_2026-12-19_23-45-12.",
   "settings.full_floating_point_precision": "Полная точность дробных чисел",
   "settings.display_full_floating_point_precision_for": "Показывать NBT-теги Float и Double с полной точностью.",
   "settings.remember_conversion_options": "Запоминать параметры конвертации",

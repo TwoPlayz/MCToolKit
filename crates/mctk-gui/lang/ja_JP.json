@@ -1457,7 +1457,7 @@
   "settings.set_where_the_debug_log_should_be": "デバッグログを表示する位置を設定します。",
   "settings.bottom": "下",
   "settings.right": "右",
-  "settings.nothing_is_changed_on_disk_until_you_save": "保存するまでディスク上は何も変更されません。編集内容はメモリに保持されるため、開くときにワールドはコピーされません。保存するたびに、各ファイルは上書きする前にバックアップされます。最初は<name>_MCTBackup、その後は_MCTBackup_2、_MCTBackup_3のように続きます。",
+  "settings.nothing_is_changed_on_disk_until_you_save": "保存するまでディスク上は何も変更されません。編集内容はメモリに保持されるため、開くときにワールドはコピーされません。保存するたびに、各ファイルは上書きする前に、保存した日時の名前でバックアップされます (例: <name>_MCTBackup_2026-12-19_23-45-12)。",
   "settings.full_floating_point_precision": "浮動小数点を全桁表示",
   "settings.display_full_floating_point_precision_for": "FloatとDoubleのNBTタグを省略せず全精度で表示します。",
   "settings.remember_conversion_options": "変換オプションを記憶",

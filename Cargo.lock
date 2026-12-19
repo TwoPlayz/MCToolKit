@@ -2086,9 +2086,11 @@ name = "mctk-console"
 version = "1.9.3"
 dependencies = [
  "flate2",
+ "libc",
  "lzxd",
  "mctk-nbt",
  "thiserror 1.0.69",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

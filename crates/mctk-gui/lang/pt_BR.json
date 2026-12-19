@@ -1477,7 +1477,7 @@
   "settings.set_where_the_debug_log_should_be": "Define onde o log de depuração deve ficar.",
   "settings.bottom": "Embaixo",
   "settings.right": "À direita",
-  "settings.nothing_is_changed_on_disk_until_you_save": "Nada é alterado no disco até você salvar: as edições ficam na memória, então os mundos não são copiados ao abrir. Cada salvamento faz backup de cada arquivo antes de sobrescrevê-lo: <name>_MCTBackup na primeira vez, depois _MCTBackup_2, _MCTBackup_3 e assim por diante.",
+  "settings.nothing_is_changed_on_disk_until_you_save": "Nada é alterado no disco até você salvar: as edições ficam na memória, então os mundos não são copiados ao abrir. Cada salvamento faz backup de cada arquivo antes de sobrescrevê-lo, com a data e a hora do salvamento no nome, como <name>_MCTBackup_2026-12-19_23-45-12.",
   "settings.full_floating_point_precision": "Precisão total de ponto flutuante",
   "settings.display_full_floating_point_precision_for": "Exibe a precisão total de ponto flutuante nas tags NBT Float e Double.",
   "settings.remember_conversion_options": "Lembrar opções de conversão",

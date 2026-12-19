@@ -1457,7 +1457,7 @@
   "settings.set_where_the_debug_log_should_be": "設定偵錯記錄的顯示位置。",
   "settings.bottom": "下方",
   "settings.right": "右側",
-  "settings.nothing_is_changed_on_disk_until_you_save": "儲存前不會變更磁碟上的任何內容：編輯內容保留在記憶體中，因此開啟世界時不會複製。每次儲存都會在覆寫前備份每個檔案：第一次為 <name>_MCTBackup，之後依序為 _MCTBackup_2、_MCTBackup_3 等。",
+  "settings.nothing_is_changed_on_disk_until_you_save": "儲存前不會變更磁碟上的任何內容：編輯內容保留在記憶體中，因此開啟世界時不會複製。每次儲存都會在覆寫前備份每個檔案，檔名帶有儲存的日期和時間，例如 <name>_MCTBackup_2026-12-19_23-45-12。",
   "settings.full_floating_point_precision": "完整浮點數精確度",
   "settings.display_full_floating_point_precision_for": "以完整浮點數精確度顯示 Float 與 Double NBT 標籤。",
   "settings.remember_conversion_options": "記住轉換選項",
