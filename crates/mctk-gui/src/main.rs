@@ -802,6 +802,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.editor.poll_open(ctx, &self.settings);
         theme::follow_language(ctx);
         #[cfg(debug_assertions)]
         let _timer = gpu_world::UpdateTimer::start();
@@ -1082,7 +1083,7 @@ impl eframe::App for App {
                     }
                     self.log.push(t!("main.opening", path = path.display()));
                     match purpose {
-                        Purpose::Editor => self.editor.open_world(&path, edition, &self.settings),
+                        Purpose::Editor => self.editor.open_world_in_background(&path, edition, &self.settings, ctx),
                         Purpose::Converter => self.converter.set_input(path, edition),
                     }
                 }

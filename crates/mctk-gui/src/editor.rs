@@ -1,4 +1,4 @@
-//! The NBT Editor page.
+﻿//! The NBT Editor page.
 
 use std::path::{Path, PathBuf};
 
@@ -37,6 +37,9 @@ pub struct EditorPage {
     /// A dialog with one OK button: icon, title and message.
     notice: Option<(Icon, String, String)>,
     pub status: String,
+    /// A world being opened on a thread of its own (so a big one does not freeze the window): what it is called, and
+    /// where it will arrive.
+    opening: Option<(String, std::sync::mpsc::Receiver<Result<Workspace, String>>)>,
     /// The messages showing in the top-right corner, oldest first.
     toasts: crate::toasts::Toasts,
     /// The World Explorer's Prune tools (the Pruner's shapes, with no world of their own: they
@@ -130,8 +133,8 @@ pub enum EditorRequest {
     PickWorld(UiEdition),
 }
 
-/// The centerd "Select a World to …" card with the five edition tiles. Returns the
-/// edition clicked; `more` draws the optional "More ⌄" menu (NBT Editor only).
+/// The centerd "Select a World to â€¦" card with the five edition tiles. Returns the
+/// edition clicked; `more` draws the optional "More âŒ„" menu (NBT Editor only).
 pub fn edition_chooser(
     ui: &mut Ui,
     title: &str,
@@ -277,6 +280,59 @@ impl EditorPage {
         }
     }
 
+    /// Opens a world without holding the window up: read on a thread of its own, it joins the open worlds when it is
+    /// ready (see [`EditorPage::poll_open`]).
+    pub fn open_world_in_background(&mut self, path: &Path, edition: UiEdition, settings: &Settings, ctx: &egui::Context) {
+        if self.opening.is_some() {
+            return;
+        }
+        if let Some(i) = self.workspaces.iter().position(|w| !w.is_single_file() && same_path(&w.original, path)) {
+            let name = self.workspaces[i].edition.subject(&self.workspaces[i].name);
+            self.already_open(i, &name);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p, settings, ctx2) = (path.to_path_buf(), settings.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Workspace::open(&p, edition, &settings, false, false));
+            ctx2.request_repaint();
+        });
+        let name = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        self.opening = Some((name, rx));
+        ctx.request_repaint();
+    }
+
+    /// Takes in the world being opened once it is ready (and says it is being opened while it is not).
+    pub fn poll_open(&mut self, ctx: &egui::Context, settings: &Settings) {
+        let Some((name, rx)) = &self.opening else { return };
+        match rx.try_recv() {
+            Ok(Ok(ws)) => {
+                heads::prefetch(&settings.working_dir().join("heads"), ws.players().into_iter().map(|(label, _)| label));
+                self.status.clear();
+                self.workspaces.push(ws);
+                self.current = self.workspaces.len() - 1;
+                self.choosing = false;
+                self.opening = None;
+            }
+            Ok(Err(e)) => {
+                self.status = t!("editor.could_not_open_the_world", e = e);
+                self.opening = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.opening = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                let label = t!("main.opening", path = name);
+                egui::Area::new(egui::Id::new("opening-world")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new());
+                            ui.label(label);
+                        });
+                    });
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+    }
     pub fn open_world(&mut self, path: &Path, edition: UiEdition, settings: &Settings) {
         if let Some(i) = self
             .workspaces
@@ -1699,7 +1755,7 @@ fn file_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, path: &Path,
     });
 }
 
-/// `Status Effects ▸` for a player's file or record: the effects on them now, read from it, and
+/// `Status Effects â–¸` for a player's file or record: the effects on them now, read from it, and
 /// a change made opens it and is made there (so it can be undone and saved).
 /// "Locate in Explorer" for a player's file: the World Explorer at where they stand (in their dimension).
 fn player_locate_menu(ui: &mut Ui, ws: &mut Workspace, source: &DocSource) {
