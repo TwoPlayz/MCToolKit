@@ -146,8 +146,10 @@ modifiers on Bedrock items). The report at the end of a conversion lists what wa
 How it was checked, on sample worlds only:
 
 - Java 26.3 → Bedrock: all 258 million blocks of the sample match their mapping; Bedrock → Java
-  matches all 2.3 million blocks of a Bedrock 1.26.60 world; a round trip returns 99.94 %
-  identical (the rest is flowing liquid).
+  matches all 2.3 million blocks of a Bedrock 1.26.60 world; a round trip of a 26.3 world
+  (474.8 million blocks) returns 99.86 % identical. All but 173 of the rest are cave air, which
+  Bedrock does not have, and leaf distances, which Bedrock does not store and which are worked
+  out again by Java's own rule.
 - Legacy Console → Java → Bedrock: 89 million blocks across a PS3 and an Xbox 360 save match, and
   all 80 containers and 388 item stacks in them match.
 - Pruner: each shape selection and its inverse keep exactly the expected chunks, byte for byte.

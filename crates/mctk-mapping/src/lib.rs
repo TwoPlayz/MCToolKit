@@ -354,6 +354,7 @@ impl Mappings {
             biome_b2j: HashMap::new(),
         };
         let mut shared: HashMap<String, std::sync::Arc<BedrockBlock>> = HashMap::new();
+        let mut back_rank: Vec<u8> = Vec::new();
         for (id, e) in root.tag.get("blocks")?.as_list()?.iter().enumerate() {
             let id = id as u32;
             let mut state = BlockState::new(e.get("j")?.as_str()?);
@@ -376,6 +377,9 @@ impl Mappings {
             };
             let b = corrected(&state).unwrap_or(b);
             let rank = e.get("r").and_then(Tag::as_i64).unwrap_or(0) as u8;
+            // Which of the Java states sharing a Bedrock state it turns back into (lower wins): the
+            // rank, unless the table names the one the game itself would hold (`w`).
+            let back = e.get("w").and_then(Tag::as_i64).map_or(rank, |w| w as u8);
             m.index_java(&state, id);
             m.java_by_name
                 .entry(state.name.clone())
@@ -388,7 +392,7 @@ impl Mappings {
             let key = bedrock_key(&b.name, &b.states);
             let b = shared.entry(key.clone()).or_insert_with(|| std::sync::Arc::new(b)).clone();
             match m.bedrock_index.get(&key) {
-                Some(&prev) if m.rank[prev as usize] <= rank => {}
+                Some(&prev) if back_rank[prev as usize] <= back => {}
                 _ => {
                     m.bedrock_index.insert(key, id);
                 }
@@ -400,6 +404,7 @@ impl Mappings {
             m.java.push(state);
             m.bedrock.push(b);
             m.rank.push(rank);
+            back_rank.push(back);
         }
         for e in root.tag.get("biomes")?.as_list()?.iter() {
             let name = e.get("j")?.as_str()?.to_string();

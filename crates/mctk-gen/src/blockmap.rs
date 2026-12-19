@@ -249,7 +249,9 @@ fn renamed(name: &str, bedrock: &Registry) -> Option<String> {
         if bare.ends_with("_banner") {
             c.push(if bare.ends_with("_wall_banner") { "minecraft:wall_banner".into() } else { "minecraft:standing_banner".into() });
         }
-        if bare.ends_with("_bed") {
+        // Dyed beds are one Bedrock block with the colour in its entity; a bed Bedrock names
+        // (the straw bed) is its own block.
+        if bare.ends_with("_bed") && !has(name) {
             c.push("minecraft:bed".into());
         }
         if let Some(stem) = bare.strip_suffix("_wall_head") {
@@ -334,8 +336,10 @@ fn special_name(j: &JState, bedrock: &Registry) -> Option<String> {
     let fixed = match bare {
         "dirt_path" => Some("minecraft:grass_path"),
         "powered_rail" => Some("minecraft:golden_rail"),
-        "water" if java(j, "level") == Some("0") => Some("minecraft:water"),
-        "lava" if java(j, "level") == Some("0") => Some("minecraft:lava"),
+        // Bedrock saves settled flowing liquid under the still name with its depth, as genuine
+        // worlds show; `flowing_` names only appear while a liquid is still spreading.
+        "water" => Some("minecraft:water"),
+        "lava" => Some("minecraft:lava"),
         "snow" => Some("minecraft:snow_layer"),
         "moving_piston" => Some("minecraft:moving_block"),
         "redstone_lamp" if lit => Some("minecraft:lit_redstone_lamp"),
@@ -536,6 +540,19 @@ fn conventional(q: &str) -> bool {
             | "big_dripleaf_head"
             | "big_dripleaf_tilt"
             | "dripstone_thickness"
+            | "multi_face_direction_bits"
+            | "vine_direction_bits"
+            | "kelp_age"
+            | "growing_plant_age"
+            | "weeping_vines_age"
+            | "twisting_vines_age"
+            | "minecraft:block_face"
+            | "tip"
+            | "trial_spawner_state"
+            | "potent_sulfur_state"
+            | "creaking_heart_state"
+            | "active"
+            | "can_summon"
     ) || q.starts_with("minecraft:connection_")
         || q.starts_with("wall_connection_type_")
         || q.starts_with("pale_moss_carpet_side_")
@@ -652,6 +669,17 @@ fn convention(q: &str, bname: &str, j: &JState) -> Option<String> {
             .and_then(|s| ["inactive", "active", "cooldown"].iter().position(|d| *d == s))
             .map(|n| format!("i:{n}")),
         "coral_direction" => facing.and_then(|f| ["west", "east", "north", "south"].iter().position(|d| *d == f)).map(|n| format!("i:{n}")),
+        // A grindstone's floor, wall or ceiling.
+        "attachment" if java(j, "face").is_some() => java(j, "face").map(|f| {
+            format!(
+                "s:{}",
+                match f {
+                    "floor" => "standing",
+                    "ceiling" => "hanging",
+                    _ => "side",
+                }
+            )
+        }),
         "attachment" => java(j, "attachment").map(|a| {
             format!(
                 "s:{}",
@@ -663,6 +691,7 @@ fn convention(q: &str, bname: &str, j: &JState) -> Option<String> {
                 }
             )
         }),
+        "growth" if java(j, "flower_amount").is_some() => java(j, "flower_amount").and_then(|a| a.parse::<i32>().ok()).map(|a| format!("i:{}", a - 1)),
         "growth" if java(j, "segment_amount").is_some() => java(j, "segment_amount").and_then(|a| a.parse::<i32>().ok()).map(|a| format!("i:{}", a - 1)),
         "growth" => java(j, "age").and_then(|a| a.parse::<i32>().ok()).map(|a| {
             // Beetroots and nether wart stop at 3, Bedrock's growth runs to 7.
@@ -677,13 +706,16 @@ fn convention(q: &str, bname: &str, j: &JState) -> Option<String> {
         "huge_mushroom_bits" => {
             let on = |k: &str| java(j, k) == Some("true");
             let (u, d, n, s, e, w) = (on("up"), on("down"), on("north"), on("south"), on("east"), on("west"));
+            // Bedrock keeps the legacy numbering: 0 pores, 1-9 the top and its edges (north-west round
+            // to south-east), 10 the sides of a stem, 14 cap all round, 15 stem all round. A cap side
+            // under the top (its up face covered) is the same edge piece.
             let n = if bname.contains("stem") {
-                15
-            } else if u && d && n && s && e && w {
-                14
+                if !u && !d && n && s && e && w { 10 } else { 15 }
             } else if !u && !d && n && s && e && w {
                 10
-            } else if u {
+            } else if n && s && e && w {
+                14
+            } else if u || n || s || e || w {
                 match (n, s, e, w) {
                     (true, false, false, true) => 1,
                     (true, false, false, false) => 2,
@@ -700,6 +732,24 @@ fn convention(q: &str, bname: &str, j: &JState) -> Option<String> {
             };
             Some(format!("i:{n}"))
         }
+        "multi_face_direction_bits" => {
+            // Measured on real Bedrock worlds: each bit is the side the block rests on.
+            let faces = [("down", 1), ("up", 2), ("south", 4), ("west", 8), ("north", 16), ("east", 32)];
+            Some(format!("i:{}", faces.iter().filter(|(f, _)| is_true(j, f) == Some(true)).map(|(_, b)| b).sum::<i32>()))
+        }
+        "vine_direction_bits" => {
+            let faces = [("south", 1), ("west", 2), ("north", 4), ("east", 8)];
+            Some(format!("i:{}", faces.iter().filter(|(f, _)| is_true(j, f) == Some(true)).map(|(_, b)| b).sum::<i32>()))
+        }
+        "kelp_age" | "growing_plant_age" | "weeping_vines_age" | "twisting_vines_age" => java(j, "age").map(|a| format!("i:{a}")),
+        "minecraft:block_face" => facing.map(|f| format!("s:{f}")),
+        "tip" => is_true(j, "tip").map(bit),
+        "trial_spawner_state" => java(j, "trial_spawner_state")
+            .and_then(|s| ["inactive", "waiting_for_players", "active", "waiting_for_reward_ejection", "ejecting_reward", "cooldown"].iter().position(|d| *d == s))
+            .map(|n| format!("i:{n}")),
+        "potent_sulfur_state" | "creaking_heart_state" => java(j, q).map(|v| format!("s:{v}")),
+        "active" => is_true(j, "shrieking").map(bit),
+        "can_summon" => is_true(j, "can_summon").map(bit),
         "candles" => java(j, "candles").and_then(|c| c.parse::<i32>().ok()).map(|c| format!("i:{}", c - 1)),
         "redstone_signal" => java(j, "power").or(java(j, "powered").map(|p| if p == "true" { "15" } else { "0" })).map(|p| format!("i:{p}")),
         "redstone_north" | "redstone_east" | "redstone_south" | "redstone_west" => {
@@ -876,6 +926,37 @@ pub fn compare(prefix: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// Which of the Java states sharing a Bedrock state it turns back into, where the plainest one is
+/// not what the game holds (lower wins; `None` leaves it to the rank): the faces a huge mushroom
+/// piece shows by its number, a vine with no side hanging from the block above it, and the tip of
+/// kelp and of vines rather than the stem below it, which the blocks around it tell apart after
+/// converting.
+fn back_weight(j: &JState, b: &BState, rank: usize) -> Option<usize> {
+    let name = j.0.trim_start_matches("minecraft:");
+    if matches!(name, "kelp_plant" | "cave_vines_plant" | "weeping_vines_plant" | "twisting_vines_plant") {
+        return Some(rank + 30);
+    }
+    let bits = |q: &str| b.1.get(q).and_then(|v| v.strip_prefix("i:")).and_then(|v| v.parse::<i32>().ok());
+    let faces: Vec<(&str, bool)> = if let Some(v) = bits("huge_mushroom_bits") {
+        // 1-9: the top and its edges, north-west round to south-east; the underside is pores.
+        let (n, s, e, w, u, d) = match v {
+            0 => (false, false, false, false, false, false),
+            1..=9 => {
+                let (row, col) = ((v - 1) / 3, (v - 1) % 3);
+                (row == 0, row == 2, col == 2, col == 0, true, false)
+            }
+            10 => (true, true, true, true, false, false),
+            _ => (true, true, true, true, true, true),
+        };
+        vec![("north", n), ("south", s), ("east", e), ("west", w), ("up", u), ("down", d)]
+    } else if let Some(v) = bits("vine_direction_bits") {
+        vec![("south", v & 1 != 0), ("west", v & 2 != 0), ("north", v & 4 != 0), ("east", v & 8 != 0), ("up", v == 0)]
+    } else {
+        return None;
+    };
+    Some(faces.iter().filter(|(k, want)| (j.1.get(*k).map(String::as_str) == Some("true")) != *want).count())
+}
+
 /// Writes `mappings.nbt.gz`: every Java state with the Bedrock state this tool derived for it, and
 /// the biome ids. `r` is how many of a Java state's properties differ from the block's default,
 /// which makes the plainest Java state win when several map to one Bedrock state.
@@ -895,6 +976,9 @@ pub fn emit(out: &std::path::Path) -> Result<(), String> {
         let rank = j.1.iter().filter(|(k, v)| defaults.get(*k) != Some(*v)).count();
         if rank > 0 {
             e.insert("r".into(), Tag::Byte(rank as i8));
+        }
+        if let Some(w) = back_weight(j, b, rank).filter(|w| *w != rank) {
+            e.insert("w".into(), Tag::Byte(w as i8));
         }
         if b.0 != j.0 {
             e.insert("b".into(), Tag::String(b.0.clone()));
