@@ -47,6 +47,8 @@ const TILT_LENS: f32 = 0.3;
 const USUAL_NEAREST: f32 = 8.0;
 /// From this zoom in (pixels a block), where the flat map would stop showing the lie of the land,
 /// the map is drawn in 3D looking straight down (the "above view"), with cliffs and trees standing.
+/// The furthest the map zooms out (a world of any size fits: its overview is one pixel a few chunks).
+const MIN_ZOOM: f32 = 0.004;
 const ABOVE_FROM: f32 = 4.0;
 /// From this zoom in (looking down) the block under the pointer is outlined; further out the
 /// blocks are too small to be seen as blocks and only the chunk is.
@@ -222,6 +224,14 @@ pub struct MapView {
     ui_k: f32,
     job: Option<Job<MapImage>>,
     progress: Option<Arc<MapProgress>>,
+    /// The chunk the picture of a huge world was last drawn around (`None`: the middle).
+    window: Option<(i32, i32)>,
+    far_since: Option<Instant>,
+    /// The coarse picture of the whole of a world wider than the one drawn block by block.
+    world_overview: Option<(Arc<world::Overview>, egui::TextureHandle)>,
+    /// The background pass that draws the rest of a world wider than the picture into the disk
+    /// cache, and what it is for (path, dimension).
+    warm: Option<((PathBuf, String), Arc<MapProgress>)>,
     started: Option<Instant>,
     /// The parts of the picture (squares of `STREAM_TILE` pixels) filled in since the last
     /// upload.
@@ -371,6 +381,9 @@ pub struct MapView {
     pub hide_hover: bool,
     /// The Biome Atlas tiles built (as `lods`).
     atlas_tiles: std::collections::HashMap<(usize, usize, usize), egui::TextureHandle>,
+    /// Atlas tiles made before more chunks came in under them: kept on screen, and made again
+    /// (in place, so nothing blinks) every so often while the map loads.
+    atlas_stale: std::collections::HashMap<(usize, usize, usize), Instant>,
     last_atlas_f: usize,
     palette: atlas::Palette,
     /// The street view: how far it is tilted from top-down (0, the flat map, to 1), turned from
@@ -729,6 +742,10 @@ impl MapView {
             ui_k: 1.0,
             job: None,
             progress: None,
+            window: None,
+            far_since: None,
+            world_overview: None,
+            warm: None,
             started: None,
             stream_dirty: Default::default(),
             last_upload: None,
@@ -809,6 +826,7 @@ impl MapView {
             land_outline: false,
             hide_hover: false,
             atlas_tiles: Default::default(),
+            atlas_stale: Default::default(),
             last_atlas_f: 0,
             palette: Default::default(),
             street: Street::default(),
@@ -875,7 +893,7 @@ impl MapView {
             match (k.trim(), n) {
                 ("x", Some(n)) => self.center.x = n,
                 ("z", Some(n)) => self.center.y = n,
-                ("zoom", Some(n)) => self.zoom = n.clamp(0.03, TOP_MAX),
+                ("zoom", Some(n)) => self.zoom = n.clamp(MIN_ZOOM, TOP_MAX),
                 ("tilt", Some(n)) => self.tilt = n.clamp(0.0, 1.0),
                 ("yaw", Some(n)) => self.yaw = n,
                 ("pitch", Some(n)) => hand = Some(n),
@@ -910,6 +928,7 @@ impl MapView {
     pub(crate) fn show_at(&mut self, dimension: &str, preset: &str) {
         if self.dimension != dimension {
             self.dimension = dimension.to_string();
+            self.window = None;
             self.invalidate();
             self.error = None;
             self.selected.clear();
@@ -1599,6 +1618,7 @@ impl MapView {
     pub fn locate(&mut self, dimension: Option<&str>, at: [f64; 3]) {
         if let Some(d) = dimension.filter(|d| *d != self.dimension) {
             self.dimension = d.to_string();
+            self.window = None;
             self.invalidate();
             self.error = None;
             self.selected.clear();
@@ -1812,6 +1832,7 @@ impl MapView {
             p.cancel();
         }
         self.image = None;
+        self.world_overview = None;
         self.lods.clear();
         self.atlas_tiles.clear();
         self.palette = Default::default();
@@ -1837,6 +1858,18 @@ impl MapView {
             return;
         };
         let fresh = std::mem::take(&mut *p.fresh.lock().expect("map tiles"));
+        // Drawn around somewhere else: the old picture goes once the new one has something.
+        let stale = self.image.as_ref().is_some_and(|(i, _)| (i.min_x, i.min_z, i.width, i.height) != (min_x, min_z, width, height));
+        if stale && fresh.is_empty() {
+            return;
+        }
+        if stale {
+            self.image = None;
+            self.lods.clear();
+            self.atlas_tiles.clear();
+            self.street = Street::default();
+            self.stream_dirty.clear();
+        }
         if self.image.is_none() {
             let img = MapImage::blank(min_x, min_z, width, height);
             let color = egui::ColorImage::from_rgba_unmultiplied([width, height], &img.rgba);
@@ -1848,6 +1881,15 @@ impl MapView {
         };
         for (cx, cz, painted) in &fresh {
             img.put(*cx, *cz, painted);
+            // Atlas tiles that took in this chunk (and the ring of cells around each) are made again.
+            let (px, pz) = ((cx - img.min_x) as usize * 16, (cz - img.min_z) as usize * 16);
+            for &(f, tx, ty) in self.atlas_tiles.keys() {
+                let (x0, z0) = ((tx * atlas::TILE).saturating_sub(1) * f, (ty * atlas::TILE).saturating_sub(1) * f);
+                let (x1, z1) = (((tx + 1) * atlas::TILE + 1) * f, ((ty + 1) * atlas::TILE + 1) * f);
+                if !(px + 16 <= x0 || px >= x1 || pz + 16 <= z0 || pz >= z1) {
+                    self.atlas_stale.entry((f, tx, ty)).or_insert_with(Instant::now);
+                }
+            }
             self.stream_dirty.insert(((cx - img.min_x) as usize * 16 / STREAM_TILE, (cz - img.min_z) as usize * 16 / STREAM_TILE));
         }
         // Only the parts that changed are uploaded: the whole of a large picture each time
@@ -1915,7 +1957,21 @@ impl MapView {
         if let Some(r) = self.job.as_ref().and_then(Job::take) {
             self.job = None;
             match r {
-                Ok(img) => {
+                Ok(mut img) => {
+                    if img.overview.is_some() && self.applied_slicer.is_none() {
+                        let what = (self.path.clone(), self.dimension.clone());
+                        if self.warm.as_ref().is_none_or(|(w, _)| *w != what) {
+                            if let Some((_, old)) = self.warm.take() {
+                                old.cancel();
+                            }
+                            self.warm = Some((what, world::warm_cache(&self.path, self.edition, &self.dimension)));
+                        }
+                    }
+                    if let Some(ov) = img.overview.take() {
+                        let color = egui::ColorImage::from_rgba_unmultiplied([ov.width, ov.height], &ov.rgba);
+                        let tex = ctx.load_texture("world-overview", color, egui::TextureOptions::NEAREST);
+                        self.world_overview = Some((ov, tex));
+                    }
                     let color = egui::ColorImage::from_rgba_unmultiplied(
                         [img.width, img.height],
                         &img.rgba,
@@ -1923,6 +1979,7 @@ impl MapView {
                     let tex = ctx.load_texture("world-map", color, egui::TextureOptions::NEAREST);
                     self.image = Some((img, tex));
                     self.lods.clear();
+                    self.street = Street::default();
                     self.error = None;
                 }
                 Err(e) => {
@@ -1936,7 +1993,36 @@ impl MapView {
             self.stream(&ctx);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if self.image.is_none() && self.job.is_none() && self.error.is_none() {
+        // A world wider than the picture (`MAX_CHUNKS_ACROSS` chunks) is drawn again around the
+        // view once it has panned most of the way to the picture's edge.
+        let mut restart = false;
+        if self.fitted && self.job.is_none() && self.error.is_none() && self.world_overview.is_some() {
+            if let Some((img, _)) = &self.image {
+                let across = world::MAX_CHUNKS_ACROSS as usize * 16;
+                let (cx, cz) = ((self.center.x / 16.0).floor() as i32, (self.center.y / 16.0).floor() as i32);
+                let base = self.window.unwrap_or((img.min_x + img.width as i32 / 32, img.min_z + img.height as i32 / 32));
+                let far = (img.width >= across && (cx - base.0).abs() > 80) || (img.height >= across && (cz - base.1).abs() > 80);
+                // Only once it has stayed there a moment, zoomed in far enough for the blocks to matter:
+                // zooming out about the pointer swings the view across the world (the overview is
+                // what shows then), and drawing the picture again at each swing made the map jump.
+                let settled = far && self.zoom >= 0.25 && self.pending_zoom == 0.0 && !ctx.input(|i| i.pointer.any_down());
+                if !settled {
+                    self.far_since = None;
+                } else if self.far_since.get_or_insert_with(Instant::now).elapsed().as_millis() < 300 {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                if settled && self.far_since.is_some_and(|t| t.elapsed().as_millis() >= 300) {
+                    self.far_since = None;
+                    // (The old picture stays up, for the 3D view too, till the new one has chunks.)
+                    if let Some(p) = self.progress.take() {
+                        p.cancel();
+                    }
+                    self.window = Some((cx, cz));
+                    restart = true;
+                }
+            }
+        }
+        if (self.image.is_none() || restart) && self.job.is_none() && self.error.is_none() {
             let (p, e, d, s) = (
                 self.path.clone(),
                 self.edition,
@@ -1944,6 +2030,8 @@ impl MapView {
                 self.applied_slicer,
             );
             let progress = Arc::new(MapProgress::default());
+            *progress.around.lock().expect("map around") = self.window;
+            progress.skip_overview.store(self.world_overview.is_some(), std::sync::atomic::Ordering::Relaxed);
             let shared = Arc::clone(&progress);
             self.job = Some(Job::spawn(t!("map_view.rendering_map_2"), &ctx, move || {
                 let (min_y, max_y) = s.map_or((i32::MIN, None), |(lo, hi)| (lo, Some(hi)));
@@ -2109,6 +2197,10 @@ impl MapView {
             // (While chunks are still coming in, it stays under them: no holes.)
             // (The Prune tab's map stays under its blocks, chunk by chunk: see `prune_blocks`.)
             let under_3d = look.is_some() && self.fade_3d >= 1.0 && self.tilt > 0.0 && self.task != Task::Prune &&self.gpu.as_ref().is_some_and(|w| !w.unfinished());
+            if let Some((ov, otex)) = &self.world_overview {
+                let (a, k) = (vec2(ov.min_x as f32 * 16.0, ov.min_z as f32 * 16.0), ov.scale as f32 * 16.0 / world::OVERVIEW_CELL as f32);
+                draw_turned(&clip, otex.id(), &frame, a, a + vec2(ov.width as f32 * k, ov.height as f32 * k), Color32::WHITE);
+            }
             if !under_3d {
                 draw_turned(&clip, tex.id(), &frame, org, org + vec2(img.width as f32, img.height as f32), Color32::WHITE);
             }
@@ -2190,7 +2282,8 @@ impl MapView {
                 }
             }
             // The Biome Atlas over the terrain, fading in as the map is zoomed out.
-            if atlas_w > 0.0 && self.job.is_none() {
+            // (Also while the map is still loading: the biomes show as the chunks come in.)
+            if atlas_w > 0.0 {
                 const STEPS: [usize; 15] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 48, 64, 128];
                 let f = STEPS.iter().copied().find(|f| *f as f32 * zoom >= 1.0).unwrap_or(256);
                 let prev = self.last_atlas_f;
@@ -2198,10 +2291,8 @@ impl MapView {
                     self.atlas_tiles.retain(|(ff, _, _), _| *ff == f || *ff == prev);
                 }
                 let span = (atlas::TILE * f) as f32;
-                let mut missing: Vec<_> = tiles_in_view(img, plo, phi, f, atlas::TILE)
-                    .into_iter()
-                    .filter(|(tx, ty)| !self.atlas_tiles.contains_key(&(f, *tx, *ty)))
-                    .collect();
+                let in_view = tiles_in_view(img, plo, phi, f, atlas::TILE);
+                let mut missing: Vec<_> = in_view.iter().copied().filter(|(tx, ty)| !self.atlas_tiles.contains_key(&(f, *tx, *ty))).collect();
                 missing.sort_by(|a, b| {
                     let d = |t: &(usize, usize)| (vec2((t.0 as f32 + 0.5) * span, (t.1 as f32 + 0.5) * span) - focus).length_sq();
                     d(a).total_cmp(&d(b))
@@ -2216,7 +2307,30 @@ impl MapView {
                     self.atlas_tiles.insert((f, tx, ty), t);
                     left -= 1;
                 }
-                if left > 0 {
+                // Tiles made before more chunks came in under them: made again in place (the old
+                // one showing till then), each once it has been out of date a moment, oldest first,
+                // so the biomes fill in steadily as the map loads.
+                if !self.atlas_stale.is_empty() {
+                    let settle = if self.job.is_some() { 150 } else { 0 };
+                    let mut due: Vec<_> = in_view
+                        .iter()
+                        .filter_map(|&(tx, ty)| self.atlas_stale.get(&(f, tx, ty)).map(|t| (*t, tx, ty)))
+                        .filter(|(t, _, _)| t.elapsed().as_millis() >= settle)
+                        .collect();
+                    due.sort_by_key(|d| d.0);
+                    for (_, tx, ty) in due {
+                        if started.elapsed().as_millis() >= 8 {
+                            ctx.request_repaint();
+                            break;
+                        }
+                        self.atlas_stale.remove(&(f, tx, ty));
+                        let t = atlas::tile(&ctx, img, &mut self.palette, f, tx, ty);
+                        self.atlas_tiles.insert((f, tx, ty), t);
+                    }
+                    if self.job.is_some() {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                    }
+                }                if left > 0 {
                     ctx.request_repaint();
                 }
                 let tint = Color32::from_white_alpha((atlas_w * 255.0) as u8);
@@ -2442,20 +2556,10 @@ impl MapView {
         // Right-drag turns the camera (the free one where it is, the usual one about the point it
         // looks at), Alt+drag orbits that point, and
         // middle-drag (or dragging with no tool) moves the view; let go while moving, it glides on
-        // and slows. In the Top-down view a look or orbit starts from straight down, into 3D.
+        // and slows. In the Top-down view (orthographic) a drag never tilts or turns it: scrolling in is the way into 3D.
         // (The flat map further out stays north-up: right-drag moves it. With the brush, Alt+drag
         // paints.)
         let alt_drag = alt && !(self.brush.is_some() && self.selectable);
-        let street_now = self.tilt > 0.0;
-        let orbit_from_above = !street_now && self.camera.is_some() && can_tilt && (response.drag_started_by(egui::PointerButton::Secondary) || (alt_drag && response.drag_started_by(egui::PointerButton::Primary)));
-        if orbit_from_above {
-            // Into 3D at the same scale, straight down and facing north.
-            self.dolly = (TOP_MAX / self.zoom).clamp(1.0, TOP_MAX / ABOVE_FROM);
-            self.tilt = 0.001;
-            self.yaw = self.map_yaw();
-            self.pitch_hand = None;
-            self.momentum = Vec2::ZERO;
-        }
         let street_now = self.tilt > 0.0;
         let orbits = street_now && alt_drag && response.dragged_by(egui::PointerButton::Primary);
         let looks = street_now && !orbits && response.dragged_by(egui::PointerButton::Secondary);
@@ -3648,7 +3752,7 @@ impl MapView {
                     self.zoom_by(rest - 0.001 / TILT_RATE, rect, can_tilt);
                 }
             } else {
-                self.zoom = want.clamp(0.03, TOP_MAX);
+                self.zoom = want.clamp(MIN_ZOOM, TOP_MAX);
                 self.center = hold(self.zoom, before - turn((p - rect.center()) / self.zoom, -yaw));
             }
             return;
@@ -4108,7 +4212,9 @@ impl MapView {
                     entity_outline(&inside, &cam, e, frame.rect, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
                 }
                 if let Some(e) = &self.sel_entity {
-                    entity_outline(&inside, &cam, e, frame.rect, Color32::from_rgb(255, 220, 60));
+                    // (As drawn: a mob just turned is outlined the way it still shows, so the two agree.)
+                    let drawn = tag_pos(e).and_then(|p| self.gpu.as_ref()?.drawn_entity(p));
+                    entity_outline(&inside, &cam, drawn.as_ref().unwrap_or(e), frame.rect, Color32::from_rgb(255, 220, 60));
                 }
                 // Moving: where it would stand. Else the turn handle under what is selected.
                 self.draw_move_preview(&inside, &cam, frame.rect);
@@ -4738,6 +4844,7 @@ impl MapView {
             );
             if resp.clicked() && !selected {
                 self.dimension = d.to_string();
+                self.window = None;
                 self.invalidate();
                 self.error = None;
                 self.fitted = false;

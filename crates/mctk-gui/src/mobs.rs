@@ -1,4 +1,4 @@
-//! Mobs as the game builds them: each from boxes laid out on its texture (the game's
+﻿//! Mobs as the game builds them: each from boxes laid out on its texture (the game's
 //! `LayerDefinition`s), in its resting pose, turned the way it faces, with its variant's
 //! texture and the armor it wears. A mob not built here is marked by its spawn egg.
 
@@ -885,7 +885,9 @@ pub fn mob(b: &mut Builder, e: &Tag, id: &str, local: &Mat, yaw: f32) -> bool {
                 }
             }
             for (k, t) in layers.iter().enumerate() {
-                let g = k as f32 * 0.02;
+                // Each layer stands out a quarter of a pixel from the one under it (any less and the two
+                // faces flicker as the camera moves: they are too close for the depth buffer to tell apart).
+                let g = k as f32 * 0.25;
                 b.cube(&r.pose([0.0, 11.0, 5.0], [0.0; 3]), t, 0.0, 32.0, [-5.0, -8.0, -17.0], [10.0, 10.0, 22.0], 0.05 + g, false);
                 let neck = r.pose([0.0, 4.0, -12.0], [PI / 6.0, 0.0, 0.0]);
                 b.cube(&neck, t, 0.0, 35.0, [-2.05, -6.0, -2.0], [4.0, 12.0, 7.0], g, false);
@@ -899,7 +901,8 @@ pub fn mob(b: &mut Builder, e: &Tag, id: &str, local: &Mat, yaw: f32) -> bool {
                 b.cube(&r.pose([-4.0, 14.0, 7.0], [0.0; 3]), t, 48.0, 21.0, [-1.0, -1.01, -1.0], [4.0, 11.0, 4.0], g, false);
                 b.cube(&r.pose([4.0, 14.0, -12.0], [0.0; 3]), t, 48.0, 21.0, [-3.0, -1.01, -1.9], [4.0, 11.0, 4.0], g, true);
                 b.cube(&r.pose([-4.0, 14.0, -12.0], [0.0; 3]), t, 48.0, 21.0, [-1.0, -1.01, -1.9], [4.0, 11.0, 4.0], g, false);
-                b.cube(&r.pose([0.0, 4.0, 11.0], [PI / 6.0, 0.0, 0.0]), t, 42.0, 36.0, [-1.5, 0.0, 0.0], [3.0, 14.0, 4.0], g, false);
+                // The tail hangs from the back of the rump, at its top (the body's back face is 10 pixels behind its middle).
+                b.cube(&r.pose([0.0, 3.5, 9.5], [PI / 6.0, 0.0, 0.0]), t, 42.0, 36.0, [-1.5, 0.0, 0.0], [3.0, 14.0, 4.0], g, false);
             }
         }
         "fox" => {
@@ -1297,7 +1300,7 @@ fn parts(b: &mut Builder, r: &Mat, t: &Tex, list: &[Part], grow: f32) {
     }
 }
 
-/// Four legs of `d` (x, y, z) standing at x = ±`x` and z = `front`/`back` (their middles), from
+/// Four legs of `d` (x, y, z) standing at x = Â±`x` and z = `front`/`back` (their middles), from
 /// the picture's places `uvs` (front right, front left, back right, back left).
 fn baby_legs(x: f32, front: f32, back: f32, d: [f32; 3], uvs: [[f32; 2]; 4]) -> [Part; 4] {
     let at = |cx: f32, cz: f32, uv: [f32; 2]| part(uv, [cx - d[0] / 2.0, 24.0 - d[1], cz - d[2] / 2.0], d);
@@ -1428,7 +1431,8 @@ fn baby_model(b: &mut Builder, e: &Tag, id: &str, r: &Mat) -> bool {
                 part([0.0, 13.0], [-4.0, 8.0, -7.0], [8.0, 7.0, 14.0]),
                 Part { uv: [30.0, 0.0], o: [-2.0, -7.0, -2.0], d: [4.0, 7.0, 4.0], pivot: [0.0, 10.0, -6.0], rot: [0.35, 0.0, 0.0] },
                 Part { uv: [0.0, 0.0], o: [-3.0, -3.0, -9.0], d: [6.0, 3.0, 9.0], pivot: [0.0, 3.5, -6.5], rot: [0.35, 0.0, 0.0] },
-                Part { uv: [32.0, 34.0], o: [-1.5, 0.0, 0.0], d: [3.0, 8.0, 3.0], pivot: [0.0, 9.0, 6.5], rot: [0.5, 0.0, 0.0] },
+                Part { uv: [32.0, 34.0], o: [-1.5, 0.0, 0.0], d: [3.0, 8.0, 3.0], pivot: [0.0, 8.2, 6.2], rot: [0.4, 0.0, 0.0] },
+                Part { uv: [32.0, 34.0], o: [-1.5, 0.0, 0.0], d: [3.0, 8.0, 3.0], pivot: [0.0, 8.6, 6.0], rot: [0.5, 0.0, 0.0] },
             ], 0.0);
             parts(b, r, &t, &baby_legs(2.5, -5.0, 5.0, [3.0, 9.0, 3.0], [[0.0, 34.0], [12.0, 34.0], [0.0, 46.0], [12.0, 46.0]]), 0.0);
         }
@@ -1687,6 +1691,29 @@ mod tests {
         quads.iter().flat_map(|q| q.pos.iter()).map(|p| p[1]).fold(f32::MAX, f32::min)
     }
 
+    /// A mob drawn after it is turned faces the new way: its model's quads move.
+    #[test]
+    fn a_turned_mob_is_drawn_turned() {
+        let facing = |id: &str, yaw: f32| {
+            let mut t = mob(id, false);
+            let r = Tag::List(List::from_tags(TagType::Float, vec![Tag::Float(yaw), Tag::Float(0.0)]).expect("floats"));
+            t.as_compound_mut().unwrap().insert("Rotation".into(), r);
+            let quads = crate::entities::entity(&t, [0.0; 3]).expect("a model").0;
+            // Which way the model is longer: along x or along z.
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for p in quads.iter().flat_map(|q| q.pos.iter()) {
+                for i in 0..3 {
+                    lo[i] = lo[i].min(p[i]);
+                    hi[i] = hi[i].max(p[i]);
+                }
+            }
+            (hi[0] - lo[0], hi[2] - lo[2])
+        };
+        for id in ["cow", "horse", "pig"] {
+            let (a, b) = (facing(id, 0.0), facing(id, 90.0));
+            assert!((a.0 - b.1).abs() < 0.05 && (a.1 - b.0).abs() < 0.05 && (a.0 - a.1).abs() > 0.2, "{id}: {a:?} {b:?}");
+        }
+    }
     #[test]
     fn riders_sit_with_their_legs_forward() {
         // (A villager's long robe hangs to the ground over its legs, so it is not judged by its lowest point.)

@@ -1,4 +1,4 @@
-//! MCToolKit desktop app: a frameless dark window, an app picker, and a sidebar with the NBT
+﻿//! MCToolKit desktop app: a frameless dark window, an app picker, and a sidebar with the NBT
 //! Editor (its World Explorer prunes too), the Converter and Settings. Long tasks run on background threads.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -14,6 +14,7 @@ mod text_edit;
 mod console_open;
 mod array_view;
 mod atlas;
+mod tile_cache;
 mod cleanup;
 mod heads;
 mod splash;
@@ -801,6 +802,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.editor.poll_open(ctx, &self.settings);
         theme::follow_language(ctx);
         #[cfg(debug_assertions)]
         let _timer = gpu_world::UpdateTimer::start();
@@ -1081,7 +1083,7 @@ impl eframe::App for App {
                     }
                     self.log.push(t!("main.opening", path = path.display()));
                     match purpose {
-                        Purpose::Editor => self.editor.open_world(&path, edition, &self.settings),
+                        Purpose::Editor => self.editor.open_world_in_background(&path, edition, &self.settings, ctx),
                         Purpose::Converter => self.converter.set_input(path, edition),
                     }
                 }

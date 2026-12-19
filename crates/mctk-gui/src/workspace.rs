@@ -1,9 +1,10 @@
-//! An opened world: its working copy, open NBT documents, and saving back with backups.
+﻿//! An opened world: its working copy, open NBT documents, and saving back with backups.
 //!
-//! Saving never loses the original: a copied workspace is written back after the
+//! Saving never loses what it replaces: a copied workspace is written back after the
 //! original is zipped to `<name>_MCTBackup.zip`; an in-place Java world backs up each
-//! file as `<file>_MCTBackup` before first overwriting it; console saves keep
-//! `<file>_MCTBackup`.
+//! file as `<file>_MCTBackup` before overwriting it; console saves keep `<file>_MCTBackup`.
+//! The first backup is the world as it was; every later save keeps its own as `_MCTBackup_2`,
+//! `_MCTBackup_3`... (see `fresh_backup_name`).
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -452,7 +453,7 @@ fn remove_any(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// `name` in `dir`, or "name - Copy", "name - Copy (2)", … when that is taken.
+/// `name` in `dir`, or "name - Copy", "name - Copy (2)", â€¦ when that is taken.
 fn unused_name(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
     let first = dir.join(name);
     if !first.exists() {
@@ -496,10 +497,53 @@ pub(crate) fn zip_dir(src: &Path, zip_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Unpacks a `.mcworld` into `dst` (an archive may hold the world inside one top-level folder: that folder is dropped).
+fn unpack_mcworld(archive: &Path, dst: &Path) -> Result<(), String> {
+    let e = |e: std::io::Error| e.to_string();
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).map_err(e)?).map_err(|e| e.to_string())?;
+    let mut names: Vec<(usize, String)> = Vec::new();
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        if let (false, Some(n)) = (entry.is_dir(), entry.enclosed_name()) {
+            names.push((i, n.to_string_lossy().replace('\\', "/")));
+        }
+    }
+    let prefix = if names.iter().any(|(_, n)| n == "level.dat") {
+        String::new()
+    } else {
+        names.iter().find_map(|(_, n)| n.strip_suffix("level.dat").filter(|p| p.ends_with('/')).map(str::to_string)).unwrap_or_default()
+    };
+    for (i, name) in names {
+        let Some(rel) = name.strip_prefix(&prefix) else { continue };
+        let out = dst.join(rel);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(e)?;
+        }
+        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let mut f = std::fs::File::create(out).map_err(e)?;
+        std::io::copy(&mut entry, &mut f).map_err(e)?;
+    }
+    Ok(())
+}
 fn backup_name(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     path.with_file_name(name)
+}
+
+/// Where the next backup of `path` goes: `<name><suffix>` the first time, and `<name>_MCTBackup_2`
+/// and so on after (before the extension, for a zip), so every save keeps what it replaced and the
+/// first backup, the world as it was, is never written over.
+fn fresh_backup_name(path: &Path, suffix: &str) -> PathBuf {
+    let first = backup_name(path, suffix);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = suffix.split_once('.').map_or((suffix, String::new()), |(s, e)| (s, format!(".{e}")));
+    (2..)
+        .map(|n| backup_name(path, &format!("{stem}_{n}{ext}")))
+        .find(|p| !p.exists())
+        .expect("a free name")
 }
 
 fn bedrock_nbt(bytes: &[u8]) -> Option<NamedTag> {
@@ -582,25 +626,37 @@ impl Workspace {
                 }
             }
             UiEdition::Bedrock => {
-                let w = BedrockWorld::open(path).map_err(|e| e.to_string())?;
-                ws.name = w
-                    .level_name_txt
-                    .clone()
-                    .or_else(|| w.level.level_name().map(str::to_string))
-                    .unwrap_or(ws.name);
-                if copy_bedrock || path.is_file() {
-                    let dst = settings
-                        .new_workspace("EDITOR", &ws.name)
-                        .map_err(|e| e.to_string())?;
-                    w.save_to_folder(&dst).map_err(|e| e.to_string())?;
+                if path.is_file() {
+                    // A .mcworld: unpacked straight into the working folder (not read whole, written out again
+                    // and read again, which took most of a minute on a big world), then opened once.
+                    let stem = path.file_stem().map_or_else(|| "World".to_string(), |s| s.to_string_lossy().into_owned());
+                    let dst = settings.new_workspace("EDITOR", &stem).map_err(|e| e.to_string())?;
+                    unpack_mcworld(path, &dst)?;
+                    let w = BedrockWorld::open(&dst).map_err(|e| e.to_string())?;
+                    ws.name = w.level_name_txt.clone().or_else(|| w.level.level_name().map(str::to_string)).unwrap_or(stem);
                     ws.path = dst;
                     ws.copied = true;
-                    ws.bedrock = Some(BedrockWorld::open(&ws.path).map_err(|e| e.to_string())?);
-                } else {
                     ws.bedrock = Some(w);
+                } else {
+                    let w = BedrockWorld::open(path).map_err(|e| e.to_string())?;
+                    ws.name = w
+                        .level_name_txt
+                        .clone()
+                        .or_else(|| w.level.level_name().map(str::to_string))
+                        .unwrap_or(ws.name);
+                    if copy_bedrock {
+                        let dst = settings
+                            .new_workspace("EDITOR", &ws.name)
+                            .map_err(|e| e.to_string())?;
+                        w.save_to_folder(&dst).map_err(|e| e.to_string())?;
+                        ws.path = dst;
+                        ws.copied = true;
+                        ws.bedrock = Some(BedrockWorld::open(&ws.path).map_err(|e| e.to_string())?);
+                    } else {
+                        ws.bedrock = Some(w);
+                    }
                 }
-            }
-            _ => {
+            }            _ => {
                 ws.console = Some(ConsoleSave::open(path).map_err(|e| e.to_string())?);
             }
         }
@@ -608,7 +664,7 @@ impl Workspace {
         Ok(ws)
     }
 
-    /// A pseudo-workspace holding one loose NBT file (More → Open/New NBT File).
+    /// A pseudo-workspace holding one loose NBT file (More â†’ Open/New NBT File).
     pub fn for_file(path: &Path, name: &str) -> Workspace {
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let mut expanded = HashSet::new();
@@ -2202,7 +2258,7 @@ impl Workspace {
 
     fn backup_file(&mut self, path: &Path) -> std::io::Result<()> {
         if !self.copied && path.is_file() && self.backed_up.insert(path.to_path_buf()) {
-            std::fs::copy(path, backup_name(path, "_MCTBackup"))?;
+            std::fs::copy(path, fresh_backup_name(path, "_MCTBackup"))?;
         }
         Ok(())
     }
@@ -2218,6 +2274,9 @@ impl Workspace {
     }
 
     fn save_docs(&mut self, only: Option<usize>) -> Result<String, String> {
+        // Every save keeps what it replaces (see `fresh_backup_name`): a file is backed up once
+        // within a save, not once for the whole time the world is open.
+        self.backed_up.clear();
         // Files marked deleted go first, so the flags below see what they changed.
         let deleted = self.gone.len();
         if only.is_none() {
@@ -2371,7 +2430,7 @@ impl Workspace {
                 .map_err(|e| e.to_string())?;
             let old = self.path.join("db");
             if !self.copied {
-                zip_dir(&old, &backup_name(&self.path, "_db_MCTBackup.zip"))
+                zip_dir(&old, &fresh_backup_name(&self.path, "_db_MCTBackup.zip"))
                     .map_err(|e| e.to_string())?;
             }
             std::fs::remove_dir_all(&old).map_err(|e| e.to_string())?;
@@ -2385,14 +2444,8 @@ impl Workspace {
             if let Some(folder) = target.parent() {
                 std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
             }
-            if target.is_file() && !target
-                .with_file_name(format!(
-                    "{}_MCTBackup",
-                    target.file_name().unwrap_or_default().to_string_lossy()
-                ))
-                .exists()
-            {
-                std::fs::copy(&target, backup_name(&target, "_MCTBackup"))
+            if target.is_file() {
+                std::fs::copy(&target, fresh_backup_name(&target, "_MCTBackup"))
                     .map_err(|e| e.to_string())?;
             }
             std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
@@ -2533,9 +2586,8 @@ impl Workspace {
     pub fn copy_save_to(&self, dest: &Path) -> Result<(), String> {
         let e = |e: std::io::Error| e.to_string();
         let save = self.console.as_ref().ok_or(t!("workspace.save_not_loaded"))?;
-        let backup = backup_name(dest, "_MCTBackup");
-        if dest.is_file() && !backup.exists() {
-            std::fs::copy(dest, backup).map_err(e)?;
+        if dest.is_file() {
+            std::fs::copy(dest, fresh_backup_name(dest, "_MCTBackup")).map_err(e)?;
         }
         std::fs::copy(&save.source, dest).map_err(e)?;
         std::fs::write(dest.with_file_name("icon.png"), mctk_convert::route::default_png(64, 64)).map_err(e)?;
@@ -2548,17 +2600,17 @@ impl Workspace {
         if self.original.is_dir() {
             zip_dir(
                 &self.original,
-                &backup_name(&self.original, "_MCTBackup.zip"),
+                &fresh_backup_name(&self.original, "_MCTBackup.zip"),
             )
             .map_err(e)?;
             std::fs::remove_dir_all(&self.original).map_err(e)?;
             copy_dir(&self.path, &self.original).map_err(e)?;
         } else if self.edition == UiEdition::Bedrock {
             // .mcworld: re-pack.
-            std::fs::copy(&self.original, backup_name(&self.original, "_MCTBackup")).map_err(e)?;
+            std::fs::copy(&self.original, fresh_backup_name(&self.original, "_MCTBackup")).map_err(e)?;
             zip_dir(&self.path, &self.original).map_err(e)?;
         } else {
-            std::fs::copy(&self.original, backup_name(&self.original, "_MCTBackup")).map_err(e)?;
+            std::fs::copy(&self.original, fresh_backup_name(&self.original, "_MCTBackup")).map_err(e)?;
             std::fs::copy(&self.path, &self.original).map_err(e)?;
         }
         Ok(())
@@ -2667,5 +2719,30 @@ mod player_list_tests {
             assert!(is_bedrock_player_key(yes));
         }
         assert!(!is_bedrock_player_key(b"map_1") && !is_bedrock_player_key(b"actorprefix"));
+    }
+}
+
+#[cfg(test)]
+mod backup_names {
+    use super::*;
+
+    #[test]
+    fn every_save_gets_a_backup_of_its_own_and_the_first_is_kept() {
+        let dir = std::env::temp_dir().join(format!("mctk-backup-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("r.0.0.mca");
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let b = fresh_backup_name(&file, "_MCTBackup");
+            std::fs::write(&b, b"x").unwrap();
+            got.push(name(&b));
+        }
+        assert_eq!(got, ["r.0.0.mca_MCTBackup", "r.0.0.mca_MCTBackup_2", "r.0.0.mca_MCTBackup_3"]);
+        let world = dir.join("World");
+        let z1 = fresh_backup_name(&world, "_MCTBackup.zip");
+        std::fs::write(&z1, b"x").unwrap();
+        assert_eq!((name(&z1), name(&fresh_backup_name(&world, "_MCTBackup.zip"))), ("World_MCTBackup.zip".into(), "World_MCTBackup_2.zip".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

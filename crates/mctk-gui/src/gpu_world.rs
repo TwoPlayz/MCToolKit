@@ -1,4 +1,4 @@
-//! The world viewer's 3D drawn on the GPU with wgpu: the chunks around the camera are read as
+﻿//! The world viewer's 3D drawn on the GPU with wgpu: the chunks around the camera are read as
 //! real blocks (caves, overhangs and the insides of buildings included), made into meshes of
 //! the block faces that touch air on worker threads, kept on the GPU, and drawn with a depth
 //! buffer each frame. Nothing is built or sent again while the camera only moves, and nothing
@@ -1062,6 +1062,22 @@ pub(crate) fn entity_places(path: &std::path::Path, edition: Edition, edits: &cr
     let Ok(source) = open_source(path, edition, dim) else { return Vec::new() };
     let Some(b) = load(&source, cx, cz, None, edits, dim) else { return Vec::new() };
     b.entities.iter().filter_map(|e| entity_pos(e)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect()
+}
+
+/// For tests: where the entities in a chunk stand and which way (yaw) each faces, as the 3D view has them.
+#[cfg(test)]
+pub(crate) fn entity_facings(path: &std::path::Path, edition: Edition, edits: &crate::edit::EditLayer, cx: i32, cz: i32) -> Vec<([f64; 3], f32)> {
+    let dim = "minecraft:overworld";
+    let Ok(source) = open_source(path, edition, dim) else { return Vec::new() };
+    let Some(b) = load(&source, cx, cz, None, edits, dim) else { return Vec::new() };
+    b.entities
+        .iter()
+        .filter_map(|e| {
+            let p = entity_pos(e)?;
+            let yaw = e.get("Rotation").and_then(mctk_nbt::Tag::as_list).and_then(|l| l.get(0)).and_then(mctk_nbt::Tag::as_f64).unwrap_or(0.0) as f32;
+            Some(([p[0] as f64, p[1] as f64, p[2] as f64], yaw))
+        })
+        .collect()
 }
 
 /// For tests: what the 3D view reads in a box of a world (through `edits`): its solid blocks,
@@ -2645,6 +2661,11 @@ pub struct World {
     ghost_version: u64,
     /// Chunks changed by the editing tools, to be read again (see refresh_chunks).
     reread: HashSet<Key>,
+    /// The window's context, to ask for a frame when an edit has chunks to read again.
+    wake: Option<egui::Context>,
+    /// The chunk data each mesh handed on was made from (so the mob outlined is the mob as drawn, not as just edited).
+    mesh_src: HashMap<(Key, u32), Arc<Blocks>>,
+    shown_src: HashMap<Key, Arc<Blocks>>,
     /// The mesh version on the GPU for each chunk (a newer one is taken as it comes).
     shown: HashMap<Key, u32>,
 }
@@ -2744,6 +2765,9 @@ impl World {
             lost: Arc::default(),
             ghost_version: 0,
             reread: HashSet::new(),
+            wake: None,
+            mesh_src: HashMap::new(),
+            shown_src: HashMap::new(),
             shown: HashMap::new(),
         }
     }
@@ -2772,6 +2796,20 @@ impl World {
     }
 
     /// Whether this was made for the same world, dimension and Slicer.
+    /// The entity standing at `pos` as the meshes drawn now have it (a mob just turned still shows its old
+    /// way till the new mesh arrives: its outline follows what is drawn).
+    pub fn drawn_entity(&self, pos: [f64; 3]) -> Option<Arc<mctk_nbt::Tag>> {
+        let key = ((pos[0] / 16.0).floor() as i32, (pos[2] / 16.0).floor() as i32);
+        let b = self.shown_src.get(&key)?;
+        b.entities.iter().find(|e| entity_pos(e).is_some_and(|p| (0..3).all(|i| (p[i] as f64 - pos[i]).abs() < 0.01))).cloned()
+    }
+    /// For tests: the yaws of the entities of a chunk as the world holds it now, and the version of its mesh
+    /// that was last handed on.
+    #[cfg(test)]
+    pub(crate) fn test_state(&self, key: Key) -> (Option<Vec<f32>>, Option<u32>) {
+        let yaws = self.loaded.get(&key).map(|b| b.entities.iter().map(|e| e.get("Rotation").and_then(mctk_nbt::Tag::as_list).and_then(|l| l.get(0)).and_then(mctk_nbt::Tag::as_f64).unwrap_or(0.0) as f32).collect());
+        (yaws, self.shown.get(&key).copied())
+    }
     pub fn is_for(&self, path: &std::path::Path, dimension: &str, slicer: Option<(i32, i32)>) -> bool {
         self.shared.path == path && self.shared.dimension == dimension && self.shared.slicer == slicer
     }
@@ -2825,6 +2863,11 @@ impl World {
             self.reread.insert(*k);
             self.lod_chunks.remove(k);
         }
+        self.unfinished = true;
+        // (Nothing else may draw a frame after an edit, and the chunks are read again in one.)
+        if let Some(c) = &self.wake {
+            c.request_repaint();
+        }
         // The tiles holding them are asked for again.
         self.lods.retain(|tile, _| !keys.iter().any(|k| (k.0.div_euclid(LOD_TILE), k.1.div_euclid(LOD_TILE)) == *tile));
     }
@@ -2834,6 +2877,7 @@ impl World {
         let version = self.gens.entry(key).or_insert(0);
         *version += 1;
         let version = *version;
+        self.mesh_src.insert((key, version), me.clone());
         let near = [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|(dx, dz)| self.loaded.get(&(key.0 + dx, key.1 + dz)).cloned());
         self.send(Job::Mesh { key, version, me, near });
     }
@@ -2861,6 +2905,7 @@ impl World {
     /// blocks) not read yet, nearest first; drops those well out of range. Asks egui to draw
     /// again while there is work going on.
     pub fn update(&mut self, ctx: &egui::Context, at: (f32, f32), radius: i32) {
+        self.wake.get_or_insert_with(|| ctx.clone());
         self.resend_if_lost();
         while let Ok(done) = self.rx.try_recv() {
             self.busy = self.busy.saturating_sub(1);
@@ -2915,8 +2960,13 @@ impl World {
                     }
                 }
                 Done::Meshed(key, version, data) => {
+                    let src = self.mesh_src.remove(&(key, version));
+                    self.mesh_src.retain(|(k, v), _| *k != key || *v > version);
                     if self.loaded.contains_key(&key) && self.shown.get(&key).is_none_or(|v| version > *v) {
                         self.shown.insert(key, version);
+                        if let Some(src) = src {
+                            self.shown_src.insert(key, src);
+                        }
                         if let Ok(mut up) = self.uploads.lock() {
                             up.add.push((key, data));
                         }

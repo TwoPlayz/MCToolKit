@@ -1,4 +1,4 @@
-//! Top-down map rendering; edition detection and chunk lists come from `mctk-world`.
+﻿//! Top-down map rendering; edition detection and chunk lists come from `mctk-world`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -192,6 +192,13 @@ pub(crate) fn intern(name: &str) -> u16 {
     id
 }
 
+/// Every block name and biome name given a number so far, in number order (the first is number 1).
+pub(crate) fn name_tables() -> (Vec<String>, Vec<String>) {
+    let blocks = NAMES.lock().map(|g| g.0.clone()).unwrap_or_default();
+    let biomes = BIOME_NAMES.lock().map(|g| g.0.clone()).unwrap_or_default();
+    (blocks, biomes)
+}
+
 /// The block name a map number stands for.
 pub fn block_name(id: u16) -> Option<String> {
     let g = NAMES.lock().ok()?;
@@ -333,18 +340,33 @@ fn resolve(name: &str) -> Resolved {
 /// A plant or leaves is shown over the ground beneath it; water over what is beneath, deeper
 /// the more of it there is.
 fn make_column(each: impl FnOnce(&mut dyn FnMut(&str, i32) -> bool)) -> Option<Column> {
+    build_column(|visit| {
+        each(&mut |name, y| {
+            // Blocks that cannot be seen (barriers, light blocks, structure voids) are left out, as
+            // the game shows them: a world floored with them reads as the void it looks like.
+            let bare = name.trim_start_matches("minecraft:");
+            let bare = bare.split(['#', '@', '[']).next().unwrap_or(bare);
+            if matches!(bare, "barrier" | "light" | "structure_void" | "air" | "cave_air" | "void_air" | "moving_piston") {
+                return true;
+            }
+            visit(resolve(name), y)
+        })
+    })
+}
+
+/// Whether a block name is one the map leaves out (see [`make_column`]).
+fn hidden_block(name: &str) -> bool {
+    let bare = name.trim_start_matches("minecraft:");
+    let bare = bare.split(['#', '@', '[']).next().unwrap_or(bare);
+    matches!(bare, "barrier" | "light" | "structure_void" | "air" | "cave_air" | "void_air" | "moving_piston")
+}
+
+/// [`make_column`] over blocks already worked out (hidden ones are not reported at all).
+fn build_column(each: impl FnOnce(&mut dyn FnMut(Resolved, i32) -> bool)) -> Option<Column> {
     let mut top: Option<(Resolved, i32)> = None;
     let mut ground: Option<(Resolved, i32)> = None;
     let (mut water, mut below) = (0, 0);
-    each(&mut |name, y| {
-        // Blocks that cannot be seen (barriers, light blocks, structure voids) are left out, as
-        // the game shows them: a world floored with them reads as the void it looks like.
-        let bare = name.trim_start_matches("minecraft:");
-        let bare = bare.split(['#', '@', '[']).next().unwrap_or(bare);
-        if matches!(bare, "barrier" | "light" | "structure_void" | "air" | "cave_air" | "void_air" | "moving_piston") {
-            return true;
-        }
-        let r = resolve(name);
+    each(&mut |r, y| {
         match top {
             None => {
                 top = Some((r, y));
@@ -425,7 +447,7 @@ thread_local! {
 }
 
 /// The number a biome name is known by on the map.
-fn intern_biome(name: &str) -> u16 {
+pub(crate) fn intern_biome(name: &str) -> u16 {
     let n = name.trim_start_matches("minecraft:");
     BIOME_CACHE.with(|c| {
         if let Some(i) = c.borrow().get(n) {
@@ -693,6 +715,8 @@ pub struct MapImage {
     pub ground: Vec<i16>,
     pub top: Vec<i16>,
     pub biome: Vec<u16>,
+    /// All of a world wider than this picture, coarsely (see [`Overview`]).
+    pub overview: Option<std::sync::Arc<Overview>>,
 }
 
 impl MapImage {
@@ -713,6 +737,7 @@ impl MapImage {
             ground: vec![0; n],
             top: vec![0; n],
             biome: vec![0; n],
+            overview: None,
         }
     }
 
@@ -739,8 +764,58 @@ impl MapImage {
 
 /// Largest map rendered at one pixel per block; bigger areas are capped around the
 /// densest region of chunks.
-const MAX_CHUNKS_ACROSS: i32 = 256;
+pub const MAX_CHUNKS_ACROSS: i32 = 256;
 
+/// A world whose chunks cover no more than this many (as a box) is drawn whole, however wide (a long, low world).
+pub const MAX_CHUNKS_AREA: i32 = MAX_CHUNKS_ACROSS * MAX_CHUNKS_ACROSS;
+
+/// The most pixels across the overview of a world wider than that (a cell of several chunks per
+/// pixel beyond it), so a world of any size costs at most this squared.
+const OVERVIEW_PIXELS: i32 = 1024;
+
+/// Pixels across one cell of the overview (each cell's chunk, 16 across, shrunk to this many by averaging).
+pub const OVERVIEW_CELL: usize = 4;
+
+/// A coarse picture of a whole world too big to draw block by block: a cell of `OVERVIEW_CELL` pixels across per
+/// `scale` × `scale` chunks, drawn from the chunk at hand in each (transparent where there is none).
+pub struct Overview {
+    pub min_x: i32,
+    pub min_z: i32,
+    pub scale: i32,
+    /// Pixels across and down (cells times `OVERVIEW_CELL`).
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// A chunk's drawn columns shrunk to `OVERVIEW_CELL` pixels across: each the mean color of the columns it covers
+/// (None where there are none).
+fn average_cell(p: &Painted) -> Option<Vec<Option<[u8; 3]>>> {
+    let k = 16 / OVERVIEW_CELL;
+    let mut out = vec![None; OVERVIEW_CELL * OVERVIEW_CELL];
+    let mut any = false;
+    for cy in 0..OVERVIEW_CELL {
+        for cx in 0..OVERVIEW_CELL {
+            let (mut sum, mut n) = ([0u32; 3], 0u32);
+            for y in cy * k..(cy + 1) * k {
+                for x in cx * k..(cx + 1) * k {
+                    let px = &p.px[(y * 16 + x) * 4..(y * 16 + x) * 4 + 4];
+                    if px[3] > 0 {
+                        for c in 0..3 {
+                            sum[c] += px[c] as u32;
+                        }
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                out[cy * OVERVIEW_CELL + cx] = Some([(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8]);
+                any = true;
+            }
+        }
+    }
+    any.then_some(out)
+}
 /// Progress of a map render, read by the UI while worker threads fill it in.
 #[derive(Default)]
 pub struct MapProgress {
@@ -755,6 +830,16 @@ pub struct MapProgress {
     /// The chunk the view is over: the chunks nearest it are drawn first (set by the UI, so it
     /// follows panning; the middle of the world until then).
     pub focus: Mutex<Option<(i32, i32)>>,
+    /// The chunk a world bigger than [`MAX_CHUNKS_ACROSS`] is drawn around (the middle of its
+    /// chunks when `None`); the UI moves it as the view pans out of the picture.
+    pub around: Mutex<Option<(i32, i32)>>,
+    /// Set when the overview of a big world is already made (drawing the picture around a new
+    /// place does not read the rest of the world again).
+    pub skip_overview: AtomicBool,
+    /// Draws every chunk of the world only to fill the disk cache (no picture), on 	hreads cores
+    /// (0: all of them).
+    pub cache_only: AtomicBool,
+    pub threads: AtomicUsize,
     /// A console save's time of day, read here while the save is open (opening it again on the
     /// interface thread stalled the first 3D frame).
     pub console_time: std::sync::OnceLock<Option<i64>>,
@@ -775,7 +860,7 @@ impl MapProgress {
     }
 }
 
-/// One rendered chunk: 16 × 16 RGBA pixels (transparent where nothing was drawn) and the block
+/// One rendered chunk: 16 Ã— 16 RGBA pixels (transparent where nothing was drawn) and the block
 /// each column shows.
 pub type Tile = (i32, i32, Painted);
 
@@ -815,8 +900,65 @@ pub fn render_map(
     render_map_with(path, edition, dimension, max_y, i32::MIN, &MapProgress::default())
 }
 
+/// A chunk from the disk cache if it is there, else drawn by `make` (and put in the cache).
+fn through(shards: &Option<crate::tile_cache::Shards>, shard: (i32, i32), chunk: (i32, i32), make: impl FnOnce() -> Option<Painted>) -> Option<Painted> {
+    if let Some(s) = shards {
+        if let Some(p) = s.take(shard, chunk) {
+            return Some(p);
+        }
+    }
+    let p = make()?;
+    if let Some(s) = shards {
+        s.put(shard, chunk, &p);
+    }
+    Some(p)
+}
+
+/// The shard (32 × 32 chunks, like a Java region) a chunk of a save without region files is in.
+fn grid_shard(cx: i32, cz: i32) -> (i32, i32) {
+    (cx >> 5, cz >> 5)
+}
+
+/// The cache of a save by blocks of 32 × 32 chunks, for the chunks in `coords`.
+fn grid_shards(base: &crate::tile_cache::Key, coords: impl Iterator<Item = (i32, i32)>) -> crate::tile_cache::Shards {
+    let mut counts: BTreeMap<(i32, i32), usize> = BTreeMap::new();
+    for (x, z) in coords {
+        *counts.entry(grid_shard(x, z)).or_default() += 1;
+    }
+    crate::tile_cache::Shards::new(counts.into_iter().map(|(at, n)| (at, base.shard(at.0, at.1), n)).collect())
+}
+
+/// A save whose chunks are all in the disk cache, drawn without opening it at all.
+fn from_manifest(base: &Option<crate::tile_cache::Key>, dimension: &str, progress: &MapProgress, console: bool) -> Option<Result<MapImage, String>> {
+    let base = base.as_ref()?;
+    let (extra, chunks) = crate::tile_cache::load_manifest(base)?;
+    let shards = grid_shards(base, chunks.iter().copied());
+    if !shards.all_on_disk() {
+        return None;
+    }
+    if console {
+        let _ = progress.console_time.set((extra != i64::MIN).then_some(extra));
+    }
+    let all: Vec<(i32, i32, (i32, i32))> = chunks.iter().map(|&(x, z)| (x, z, (x, z))).collect();
+    let shards = Some(shards);
+    let r = draw_chunks(&all, dimension, progress, |&(cx, cz)| through(&shards, grid_shard(cx, cz), (cx, cz), || None));
+    if shards.as_ref().is_some_and(|s| s.broken()) {
+        crate::tile_cache::drop_manifest(base);
+    }
+    Some(r)
+}
+
+/// Once every chunk of a save is in the cache, writes the list of them (see `from_manifest`).
+fn finish_manifest(base: &Option<crate::tile_cache::Key>, shards: &Option<crate::tile_cache::Shards>, extra: i64, coords: impl Iterator<Item = (i32, i32)>) {
+    if let (Some(base), Some(shards)) = (base, shards) {
+        if shards.complete() {
+            let chunks: Vec<(i32, i32)> = coords.collect();
+            crate::tile_cache::store_manifest(base, extra, &chunks);
+        }
+    }
+}
 /// Draws the chunks in `all` (chunk x, chunk z, what is needed to read it) on every core.
-/// `draw` returns a chunk's 16 × 16 RGBA pixels, or `None` when it cannot be read.
+/// `draw` returns a chunk's 16 Ã— 16 RGBA pixels, or `None` when it cannot be read.
 fn draw_chunks<T: Sync>(
     all: &[(i32, i32, T)],
     dimension: &str,
@@ -826,16 +968,45 @@ fn draw_chunks<T: Sync>(
     if all.is_empty() {
         return Err(t!("world.no_chunks_in", dimension = dimension));
     }
+    // Only to fill the disk cache: every chunk drawn (and put in it by draw), no picture.
+    if progress.cache_only.load(Ordering::Relaxed) {
+        let threads = match progress.threads.load(Ordering::Relaxed) {
+            0 => std::thread::available_parallelism().map_or(4, |n| n.get()),
+            n => n,
+        };
+        progress.done.store(0, Ordering::Relaxed);
+        progress.total.store(all.len(), Ordering::Relaxed);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    while !progress.is_cancelled() {
+                        let Some(c) = all.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                        let _ = draw(&c.2);
+                        progress.done.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        return if progress.is_cancelled() { Err(t!("world.cancelled").into()) } else { Ok(MapImage::blank(0, 0, 1, 1)) };
+    }
     let (mut xs, mut zs): (Vec<i32>, Vec<i32>) = all.iter().map(|c| (c.0, c.1)).unzip();
     xs.sort_unstable();
     zs.sort_unstable();
-    // Center on the median chunk and cap the extent.
-    let (mx, mz) = (xs[xs.len() / 2], zs[zs.len() / 2]);
+    // Center on the chunk asked for (else the median chunk) and cap the extent.
+    let (mut mx, mut mz) = (xs[xs.len() / 2], zs[zs.len() / 2]);
+    if let Some((ax, az)) = *progress.around.lock().expect("map around") {
+        mx = ax.clamp(xs[0], xs[xs.len() - 1]);
+        mz = az.clamp(zs[0], zs[zs.len() - 1]);
+    }
     let half = MAX_CHUNKS_ACROSS / 2;
-    let min_x = xs[0].max(mx - half);
-    let max_x = xs[xs.len() - 1].min(mx + half - 1);
-    let min_z = zs[0].max(mz - half);
-    let max_z = zs[zs.len() - 1].min(mz + half - 1);
+    let (span_x, span_z) = (xs[xs.len() - 1] - xs[0] + 1, zs[zs.len() - 1] - zs[0] + 1);
+    let whole = (span_x as i64) * (span_z as i64) <= MAX_CHUNKS_AREA as i64;
+    let (min_x, max_x, min_z, max_z) = if whole {
+        (xs[0], xs[xs.len() - 1], zs[0], zs[zs.len() - 1])
+    } else {
+        (xs[0].max(mx - half), xs[xs.len() - 1].min(mx + half - 1), zs[0].max(mz - half), zs[zs.len() - 1].min(mz + half - 1))
+    };
     let wanted: Vec<&(i32, i32, T)> = all
         .iter()
         .filter(|c| c.0 >= min_x && c.0 <= max_x && c.1 >= min_z && c.1 <= max_z)
@@ -845,12 +1016,29 @@ fn draw_chunks<T: Sync>(
         ((max_x - min_x + 1) * 16) as usize,
         ((max_z - min_z + 1) * 16) as usize,
     );
+    // A world wider than the picture also gets a coarse overview of all of it (one chunk, per
+    // cell of `scale` chunks across, stands for the cell), so no part of it is out of reach.
+    let (x0, z0) = (xs[0], zs[0]);
+    let across = (xs[xs.len() - 1] - x0 + 1).max(zs[zs.len() - 1] - z0 + 1);
+    let want_overview = !whole && across > MAX_CHUNKS_ACROSS && !progress.skip_overview.load(Ordering::Relaxed);
+    let scale = (across + OVERVIEW_PIXELS - 1) / OVERVIEW_PIXELS;
+    let cell = |cx: i32, cz: i32| ((cx - x0).div_euclid(scale.max(1)), (cz - z0).div_euclid(scale.max(1)));
+    let mut jobs: Vec<&(i32, i32, T)> = wanted.clone();
+    if want_overview {
+        let mut seen: std::collections::HashSet<(i32, i32)> = wanted.iter().map(|c| cell(c.0, c.1)).collect();
+        for c in all {
+            if (c.0 < min_x || c.0 > max_x || c.1 < min_z || c.1 > max_z) && seen.insert(cell(c.0, c.1)) {
+                jobs.push(c);
+            }
+        }
+    }
+    let in_picture = wanted.len();
     progress.done.store(0, Ordering::Relaxed);
-    progress.total.store(wanted.len(), Ordering::Relaxed);
+    progress.total.store(jobs.len(), Ordering::Relaxed);
     *progress.layout.lock().expect("map layout") = Some((min_x, min_z, w, h));
     // Nearest the view first: the chunks left, farthest first (taken from the end), and the
     // spot (in 4-chunk steps) they were sorted around; sorted again when the view moves on.
-    let queue = Mutex::new(((0..wanted.len()).collect::<Vec<usize>>(), None::<(i32, i32)>));
+    let queue = Mutex::new(((0..jobs.len()).collect::<Vec<usize>>(), None::<(i32, i32)>));
     let take = || {
         let at = progress.focus.lock().expect("map focus").unwrap_or((mx, mz));
         let at = (at.0 >> 2, at.1 >> 2);
@@ -858,20 +1046,24 @@ fn draw_chunks<T: Sync>(
         if q.1 != Some(at) {
             q.1 = Some(at);
             let (x, z) = (at.0 * 4 + 2, at.1 * 4 + 2);
-            q.0.sort_unstable_by_key(|&i| std::cmp::Reverse((wanted[i].0 - x).pow(2) as i64 + (wanted[i].1 - z).pow(2) as i64));
+            q.0.sort_unstable_by_key(|&i| std::cmp::Reverse((jobs[i].0 - x).pow(2) as i64 + (jobs[i].1 - z).pow(2) as i64));
         }
         q.0.pop()
     };
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let tiles: Vec<Tile> = par_map(&vec![(); cores], |_| {
+    let drawn: Vec<(i32, i32, Option<Painted>, Option<Vec<Option<[u8; 3]>>>)> = par_map(&vec![(); cores], |_| {
         let mut out = Vec::new();
         while !progress.is_cancelled() {
             let Some(i) = take() else { break };
-            let c = wanted[i];
+            let c = jobs[i];
             if let Some(p) = draw(&c.2) {
-                let tile = (c.0, c.1, p);
-                progress.fresh.lock().expect("map tiles").push(tile.clone());
-                out.push(tile);
+                let color = want_overview.then(|| average_cell(&p)).flatten();
+                if i < in_picture {
+                    progress.fresh.lock().expect("map tiles").push((c.0, c.1, p.clone()));
+                    out.push((c.0, c.1, Some(p), color));
+                } else {
+                    out.push((c.0, c.1, None, color));
+                }
             }
             progress.done.fetch_add(1, Ordering::Relaxed);
         }
@@ -881,8 +1073,30 @@ fn draw_chunks<T: Sync>(
         return Err(t!("world.cancelled").into());
     }
     let mut img = MapImage::blank(min_x, min_z, w, h);
-    for (cx, cz, p) in &tiles {
-        img.put(*cx, *cz, p);
+    for (cx, cz, p, _) in &drawn {
+        if let Some(p) = p {
+            img.put(*cx, *cz, p);
+        }
+    }
+    if want_overview {
+        let (ow, oh) = (
+            ((xs[xs.len() - 1] - x0) / scale + 1) as usize * OVERVIEW_CELL,
+            ((zs[zs.len() - 1] - z0) / scale + 1) as usize * OVERVIEW_CELL,
+        );
+        let mut rgba = vec![0u8; ow * oh * 4];
+        for (cx, cz, _, color) in &drawn {
+            if let Some(px) = color {
+                let (ox, oz) = cell(*cx, *cz);
+                for (n, rgb) in px.iter().enumerate() {
+                    let Some(rgb) = rgb else { continue };
+                    let (x, z) = (ox as usize * OVERVIEW_CELL + n % OVERVIEW_CELL, oz as usize * OVERVIEW_CELL + n / OVERVIEW_CELL);
+                    let i = (z * ow + x) * 4;
+                    rgba[i..i + 3].copy_from_slice(rgb);
+                    rgba[i + 3] = 255;
+                }
+            }
+        }
+        img.overview = Some(std::sync::Arc::new(Overview { min_x: x0, min_z: z0, scale, width: ow, height: oh, rgba }));
     }
     // Lit again over the whole picture, so the slopes carry across chunk borders without seams.
     let MapImage { rgba, blocks, albedo, heights, water, .. } = &mut img;
@@ -899,6 +1113,21 @@ fn draw_chunks<T: Sync>(
         }
     }
     Ok(img)
+}
+
+/// Draws all of a world in the background, only to fill the disk cache (so the next time it is opened
+/// it is quick all over, not just around where it was looked at). Uses half the cores; stop it with
+/// [`MapProgress::cancel`].
+pub fn warm_cache(path: &Path, edition: Edition, dimension: &str) -> std::sync::Arc<MapProgress> {
+    let progress = std::sync::Arc::new(MapProgress::default());
+    progress.cache_only.store(true, Ordering::Relaxed);
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    progress.threads.store((cores / 2).max(1), Ordering::Relaxed);
+    let (path, dimension, shared) = (path.to_path_buf(), dimension.to_string(), std::sync::Arc::clone(&progress));
+    std::thread::spawn(move || {
+        let _ = render_map_with(&path, edition, &dimension, None, i32::MIN, &shared);
+    });
+    progress
 }
 
 /// [`render_map`] on all cores, reporting through `progress` and stopping when it is cancelled.
@@ -941,20 +1170,46 @@ pub fn render_map_with(
                     all.push((pos.x, pos.z, (ri, lx, lz)));
                 }
             }
+            // Chunks drawn before are read back from the disk cache (see `tile_cache`), a region at
+            // a time; what is drawn here is written to it once a whole region is done.
+            let sliced = max_y != i32::MAX || min_y != i32::MIN;
+            crate::tile_cache::trim();
+            let shards: Option<crate::tile_cache::Shards> = (!sliced).then(|| {
+                crate::tile_cache::Shards::new(
+                    headers
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ri, (r, h))| {
+                            let key = crate::tile_cache::Key::new(path, dimension, &dir.join(r.file_name()), false)?;
+                            Some(((ri as i32, 0), key, h.chunks().count()))
+                        })
+                        .collect(),
+                )
+            });
             draw_chunks(&all, dimension, progress, |&(ri, lx, lz)| {
-                let region = full[ri].get_or_init(|| Region::open(dir.join(headers[ri].0.file_name())).ok()).as_ref()?;
-                let root = region.read_chunk(lx, lz).ok()??;
-                let chunk = Chunk::from_nbt_read_only(root).ok()?;
-                let mut cols = [None; 256];
-                for z in 0..16 {
-                    for x in 0..16 {
-                        cols[z * 16 + x] = make_column(|visit| java_visit(&chunk, x, z, max_y, min_y, visit));
+                through(&shards, (ri as i32, 0), (lx as i32, lz as i32), || {
+                    let region = full[ri].get_or_init(|| Region::open(dir.join(headers[ri].0.file_name())).ok()).as_ref()?;
+                    let root = region.read_chunk(lx, lz).ok()??;
+                    let chunk = Chunk::from_nbt_read_only(root).ok()?;
+                    let mut cols = [None; 256];
+                    let view = JavaView::new(&chunk, max_y, min_y);
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            cols[z * 16 + x] = match &view {
+                                Some(v) => v.column(x, z, max_y, min_y),
+                                None => make_column(|visit| java_visit(&chunk, x, z, max_y, min_y, visit)),
+                            };
+                        }
                     }
-                }
-                Some(paint(&cols, |x, z, y| java_biome(&chunk, x, z, y)))
+                    Some(paint(&cols, |x, z, y| java_biome(&chunk, x, z, y)))
+                })
             })
-        }
-        Edition::Bedrock => {
+        }        Edition::Bedrock => {
+            let sliced = max_y != i32::MAX || min_y != i32::MIN;
+            let key = crate::tile_cache::Key::for_save(path, dimension, sliced);
+            if let Some(r) = from_manifest(&key, dimension, progress, false) {
+                return r;
+            }
             let world = BedrockWorld::open(path).map_err(|e| e.to_string())?;
             let dim_id = match dimension {
                 "minecraft:the_nether" => 1,
@@ -980,12 +1235,15 @@ pub fn render_map_with(
                 .into_iter()
                 .map(|((cx, cz), mut subs)| {
                     subs.sort_by_key(|(sy, _)| std::cmp::Reverse(*sy));
-                    (cx, cz, (subs, data3d.get(&(cx, cz)).copied()))
+                    (cx, cz, ((cx, cz), subs, data3d.get(&(cx, cz)).copied()))
                 })
                 .collect();
             // The overworld's biome storages start at y = -64; the other dimensions' at 0.
             let biome_floor = if dim_id == 0 { -64 } else { 0 };
-            draw_chunks(&all, dimension, progress, |(subs, d3)| {
+            crate::tile_cache::trim();
+            let shards = key.as_ref().map(|k| grid_shards(k, all.iter().map(|c| (c.0, c.1))));
+            let r = draw_chunks(&all, dimension, progress, |((cx, cz), subs, d3)| {
+                through(&shards, grid_shard(*cx, *cz), (*cx, *cz), || {
                 let d3 = d3.and_then(|raw| mctk_bedrock::Data3D::parse(raw).ok());
                 // Each subchunk's blocks with their palette under the Java names (Bedrock spells
                 // many differently: `deadbush`, `tallgrass`...).
@@ -1019,9 +1277,19 @@ pub fn render_map_with(
                     }
                 }
                 Some(paint(&cols, |x, z, y| d3.as_ref().map_or(0, |d| bedrock_biome(d, biome_floor, x, z, y))))
-            })
+                })
+            });
+            if r.is_ok() {
+                finish_manifest(&key, &shards, i64::MIN, all.iter().map(|c| (c.0, c.1)));
+            }
+            r
         }
         Edition::Console => {
+            let sliced = max_y != i32::MAX || min_y != i32::MIN;
+            let key = crate::tile_cache::Key::for_save(path, dimension, sliced);
+            if let Some(r) = from_manifest(&key, dimension, progress, true) {
+                return r;
+            }
             let save = crate::console_open::open(path)?;
             let _ = progress.console_time.set(save.time);
             let want = match dimension {
@@ -1032,10 +1300,14 @@ pub fn render_map_with(
             let mut all = Vec::new();
             for (&(_, rx, rz), region) in save.regions.range((want, i32::MIN, i32::MIN)..=(want, i32::MAX, i32::MAX)) {
                 for (lx, lz) in region.chunks() {
-                    all.push((rx * 32 + lx as i32, rz * 32 + lz as i32, (region, lx, lz)));
+                    let (cx, cz) = (rx * 32 + lx as i32, rz * 32 + lz as i32);
+                    all.push((cx, cz, ((cx, cz), region, lx, lz)));
                 }
             }
-            draw_chunks(&all, dimension, progress, |(region, lx, lz)| {
+            crate::tile_cache::trim();
+            let shards = key.as_ref().map(|k| grid_shards(k, all.iter().map(|c| (c.0, c.1))));
+            let r = draw_chunks(&all, dimension, progress, |((cx, cz), region, lx, lz)| {
+                through(&shards, grid_shard(*cx, *cz), (*cx, *cz), || {
                 let raw = region.raw_chunk(*lx, *lz).ok()??;
                 let chunk = ConsoleChunk::from_nbt(raw.nbt().ok()?).ok()?;
                 // The block array is looked up once; `ConsoleChunk::block` would search the
@@ -1077,7 +1349,12 @@ pub fn render_map_with(
                 Some(paint(&cols, |x, z, _| {
                     biomes.as_ref().and_then(|b| b.get(z * 16 + x)).map(|id| mctk_convert::console_biome_str(*id)).map_or(0, intern_biome)
                 }))
-            })
+                })
+            });
+            if r.is_ok() {
+                finish_manifest(&key, &shards, save.time.unwrap_or(i64::MIN), all.iter().map(|c| (c.0, c.1)));
+            }
+            r
         }
     }
 }
@@ -1203,7 +1480,118 @@ pub(crate) fn bedrock_biome_name(d: &mctk_bedrock::Data3D, floor: i32, x: usize,
     mctk_mapping::mappings().bedrock_biome_to_java(id).or_else(|| numeric_biome(id))
 }
 
-/// Reports a Java chunk column's blocks from the top down (see `make_column`).
+/// What a palette entry of a Java section is to the map, worked out once for the chunk.
+#[derive(Clone, Copy)]
+enum Cell {
+    Air,
+    /// Not drawn (a barrier and the like).
+    Hidden,
+    /// Worked out (in `SectionView::plain`) only if a column shows it.
+    Plain,
+    /// Grass, leaves and the like, whose color depends on the biome (resolved per biome).
+    Tinted,
+}
+
+struct SectionView<'a> {
+    y: i32,
+    blocks: &'a mctk_java::PalettedContainer<mctk_java::BlockState>,
+    biomes: Option<&'a mctk_java::PalettedContainer<String>>,
+    cells: Vec<Cell>,
+    plain: Vec<(String, std::cell::OnceCell<Resolved>)>,
+    /// Tinted blocks as met, by (palette entry, biome palette entry).
+    tinted: std::cell::RefCell<std::collections::HashMap<(u16, u16), Option<Resolved>>>,
+}
+
+/// A Java chunk's blocks ready for reading columns from, without working out each block's name
+/// again for every column.
+struct JavaView<'a>(Vec<SectionView<'a>>);
+
+impl<'a> JavaView<'a> {
+    /// `None` when a section is in the pre-1.13 format (read the slow way).
+    fn new(chunk: &'a Chunk, max_y: i32, min_y: i32) -> Option<Self> {
+        let mut secs = Vec::new();
+        for s in chunk.sections.iter().rev().filter(|s| s.y as i32 * 16 <= max_y && s.y as i32 * 16 + 15 >= min_y) {
+            match &s.blocks {
+                Some(BlockStorage::Palette(p)) => {
+                    if p.palette.iter().all(|b| b.is_air()) {
+                        continue;
+                    }
+                    let mut plain = Vec::with_capacity(p.palette.len());
+                    let cells = p
+                        .palette
+                        .iter()
+                        .map(|b| {
+                            if b.is_air() {
+                                plain.push((String::new(), std::cell::OnceCell::new()));
+                                return Cell::Air;
+                            }
+                            let name = java_map_name(b, None);
+                            let cell = if java_map_name(b, Some("x")).contains('@') {
+                                Cell::Tinted
+                            } else if hidden_block(&name) {
+                                Cell::Hidden
+                            } else {
+                                Cell::Plain
+                            };
+                            plain.push((name, std::cell::OnceCell::new()));
+                            cell
+                        })
+                        .collect::<Vec<_>>();
+                    secs.push(SectionView { y: s.y as i32, blocks: p, biomes: s.biomes.as_ref(), cells, plain, tinted: Default::default() });
+                }
+                Some(BlockStorage::Legacy { .. }) => return None,
+                None => {}
+            }
+        }
+        Some(JavaView(secs))
+    }
+
+    /// The column at `x`, `z` (as [`java_visit`] and [`make_column`] make it).
+    fn column(&self, x: usize, z: usize, max_y: i32, min_y: i32) -> Option<Column> {
+        build_column(|visit| {
+            for s in &self.0 {
+                for y in (0..16usize).rev() {
+                    let by = s.y * 16 + y as i32;
+                    if by < min_y || by > max_y {
+                        continue;
+                    }
+                    let i = mctk_java::block_index(x, y, z);
+                    let k = s.blocks.indices[i];
+                    let r = match s.cells[k as usize] {
+                        Cell::Air | Cell::Hidden => continue,
+                        Cell::Plain => {
+                            let (name, once) = &s.plain[k as usize];
+                            *once.get_or_init(|| resolve(name))
+                        }
+                        Cell::Tinted => {
+                            let bi = s.biomes.map(|bm| (bm.indices[(y / 4) * 16 + (z / 4) * 4 + x / 4], bm));
+                            let key = (k, bi.map_or(u16::MAX, |b| b.0));
+                            let cached = s.tinted.borrow().get(&key).copied();
+                            match cached {
+                                Some(Some(r)) => r,
+                                Some(None) => continue,
+                                None => {
+                                    let name = java_map_name(&s.blocks.palette[k as usize], bi.map(|(j, bm)| bm.palette[j as usize].as_str()));
+                                    let r = (!hidden_block(&name)).then(|| resolve(&name));
+                                    s.tinted.borrow_mut().insert(key, r);
+                                    match r {
+                                        Some(r) => r,
+                                        None => continue,
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if !visit(r, by) {
+                        return;
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Reports a Java chunk column's blocks from the top down (see ``make_column``).
 fn java_visit(chunk: &Chunk, x: usize, z: usize, max_y: i32, min_y: i32, visit: &mut dyn FnMut(&str, i32) -> bool) {
     for s in chunk
         .sections
@@ -1279,5 +1667,127 @@ mod edition_names {
         assert_eq!(legacy_java_state(35, 14).name, "minecraft:red_wool");
         let stairs = legacy_java_state(53, 6);
         assert_eq!(stairs.properties.get("half").map(String::as_str), Some("top"));
+    }
+}
+
+#[cfg(test)]
+mod huge_world_window {
+    use super::*;
+
+    fn tile() -> Painted {
+        Painted {
+            px: vec![255; 16 * 16 * 4],
+            base: vec![intern("stone"); 256],
+            over: vec![0; 256],
+            albedo: vec![100; 256 * 3],
+            y: vec![64; 256],
+            water: vec![0; 256],
+            ground: vec![64; 256],
+            top: vec![64; 256],
+            biome: vec![0; 256],
+        }
+    }
+
+    /// A world 1000 chunks across, explored everywhere along two lines (so no chunk set is dense).
+    fn world() -> Vec<(i32, i32, ())> {
+        let mut all = Vec::new();
+        for i in -500..500 {
+            all.push((i, 0, ()));
+            all.push((0, i, ()));
+        }
+        all
+    }
+
+    #[test]
+    fn the_picture_follows_the_chunk_asked_for() {
+        let all = world();
+        let p = MapProgress::default();
+        let near = draw_chunks(&all, "minecraft:overworld", &p, |_| Some(tile())).unwrap();
+        assert!(near.width <= MAX_CHUNKS_ACROSS as usize * 16);
+        // Far out east: the picture sits there and holds chunks the first one could not.
+        *p.around.lock().unwrap() = Some((450, 0));
+        let far = draw_chunks(&all, "minecraft:overworld", &MapProgress { around: std::sync::Mutex::new(Some((450, 0))), ..Default::default() }, |_| Some(tile())).unwrap();
+        assert!(far.min_x >= 450 - 128 && far.min_x + (far.width / 16) as i32 > 450);
+        let at = |img: &MapImage, cx: i32| img.blocks[(0 - img.min_z) as usize * 16 * img.width + (cx - img.min_x) as usize * 16] != 0;
+        assert!(at(&far, 450) && !near.blocks.is_empty() && (near.min_x + (near.width / 16) as i32) < 450);
+        // Asked for beyond the world: held to its edge, never an empty or negative picture.
+        let edge = draw_chunks(&all, "minecraft:overworld", &MapProgress { around: std::sync::Mutex::new(Some((9999, 0))), ..Default::default() }, |_| Some(tile())).unwrap();
+        assert!(edge.width > 0 && edge.height > 0 && at(&edge, 499));
+        // The whole 1000-chunk world is there, coarsely, whatever the picture holds.
+        let ov = near.overview.as_ref().expect("overview");
+        assert!((ov.width / OVERVIEW_CELL) as i32 * ov.scale >= 1000 && ov.width <= 4096 && ov.rgba.chunks(4).any(|p| p[3] == 255));
+        assert!(far.overview.is_some() && edge.overview.is_some());
+    }
+
+    #[test]
+    fn a_world_wider_than_the_picture_is_cached_whole_by_the_background_pass() {
+        let dir = std::env::temp_dir().join(format!("mctk-shards-test-{}", std::process::id()));
+        let base = crate::tile_cache::Key::for_save(&dir, "test", false);
+        // (A folder that does not exist has no key: build the shards over keys of our own.)
+        let _ = base;
+        // (A cross: wide and tall, so the whole of it is more chunks than a picture holds.)
+        let coords: Vec<(i32, i32)> = (-2500..2500).flat_map(|i| [(i, 0), (0, if i == 0 { 2500 } else { i })]).collect();
+        let all: Vec<(i32, i32, (i32, i32))> = coords.iter().map(|&(x, z)| (x, z, (x, z))).collect();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("level.dat"), b"x").unwrap();
+        let base = crate::tile_cache::Key::for_save(&dir, "test", false).expect("key");
+        let shards = Some(grid_shards(&base, coords.iter().copied()));
+        let draws = std::sync::atomic::AtomicUsize::new(0);
+        let draw = |&(cx, cz): &(i32, i32)| {
+            through(&shards, grid_shard(cx, cz), (cx, cz), || {
+                draws.fetch_add(1, Ordering::Relaxed);
+                Some(tile())
+            })
+        };
+        // Looked at: only the chunks around the middle are drawn.
+        draw_chunks(&all, "test", &MapProgress::default(), draw).unwrap();
+        assert!(!shards.as_ref().unwrap().complete());
+        // The background pass (a pass of its own) draws all the rest.
+        let shards = Some(grid_shards(&base, coords.iter().copied()));
+        let draw = |&(cx, cz): &(i32, i32)| {
+            through(&shards, grid_shard(cx, cz), (cx, cz), || {
+                draws.fetch_add(1, Ordering::Relaxed);
+                Some(tile())
+            })
+        };
+        let warm = MapProgress::default();
+        warm.cache_only.store(true, Ordering::Relaxed);
+        draw_chunks(&all, "test", &warm, draw).unwrap();
+        assert!(shards.as_ref().unwrap().complete());
+        // Opened again (with the manifest): nothing is drawn, anywhere in the world.
+        crate::tile_cache::store_manifest(&base, i64::MIN, &coords);
+        draws.store(0, Ordering::Relaxed);
+        let img = from_manifest(&Some(base.clone()), "test", &MapProgress::default(), false).expect("cached").unwrap();
+        assert!(img.width > 0);
+        let far = MapProgress { around: std::sync::Mutex::new(Some((2400, 0))), ..Default::default() };
+        let img = from_manifest(&Some(base), "test", &far, false).expect("cached").unwrap();
+        assert!(img.min_x >= 2400 - 128 && img.blocks.iter().any(|b| *b != 0));
+        assert_eq!(draws.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }}
+
+#[cfg(test)]
+mod big_world_probe {
+    /// With MCTK_PROBE_WORLD set to a Bedrock world folder: how the map of it renders and how long it takes.
+    #[test]
+    fn probe_big_bedrock_world() {
+        let Ok(p) = std::env::var("MCTK_PROBE_WORLD") else { return };
+        let path = std::path::PathBuf::from(p);
+        let t = std::time::Instant::now();
+        let prog = super::MapProgress::default();
+        let img = super::render_map_with(&path, super::Edition::Bedrock, "minecraft:overworld", None, i32::MIN, &prog).expect("renders");
+        println!("render {:?}: picture {}x{} px, overview {:?}, layout {:?}, total chunks {}", t.elapsed(), img.width, img.height, img.overview.as_ref().map(|o| (o.width, o.height)), prog.layout.lock().unwrap(), prog.total.load(std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod open_probe {
+    /// With MCTK_PROBE_MCWORLD set to a .mcworld: how long opening it as a workspace takes.
+    #[test]
+    fn probe_open_mcworld() {
+        let Ok(p) = std::env::var("MCTK_PROBE_MCWORLD") else { return };
+        let t = std::time::Instant::now();
+        let ws = crate::workspace::Workspace::open(std::path::Path::new(&p), crate::world_picker::UiEdition::Bedrock, &crate::settings::Settings::default(), false, false).expect("opens");
+        println!("open took {:?} ({} docs)", t.elapsed(), ws.docs.len());
     }
 }
