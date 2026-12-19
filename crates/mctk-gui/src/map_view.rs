@@ -2556,20 +2556,10 @@ impl MapView {
         // Right-drag turns the camera (the free one where it is, the usual one about the point it
         // looks at), Alt+drag orbits that point, and
         // middle-drag (or dragging with no tool) moves the view; let go while moving, it glides on
-        // and slows. In the Top-down view a look or orbit starts from straight down, into 3D.
+        // and slows. In the Top-down view (orthographic) a drag never tilts or turns it: scrolling in is the way into 3D.
         // (The flat map further out stays north-up: right-drag moves it. With the brush, Alt+drag
         // paints.)
         let alt_drag = alt && !(self.brush.is_some() && self.selectable);
-        let street_now = self.tilt > 0.0;
-        let orbit_from_above = !street_now && self.camera.is_some() && can_tilt && (response.drag_started_by(egui::PointerButton::Secondary) || (alt_drag && response.drag_started_by(egui::PointerButton::Primary)));
-        if orbit_from_above {
-            // Into 3D at the same scale, straight down and facing north.
-            self.dolly = (TOP_MAX / self.zoom).clamp(1.0, TOP_MAX / ABOVE_FROM);
-            self.tilt = 0.001;
-            self.yaw = self.map_yaw();
-            self.pitch_hand = None;
-            self.momentum = Vec2::ZERO;
-        }
         let street_now = self.tilt > 0.0;
         let orbits = street_now && alt_drag && response.dragged_by(egui::PointerButton::Primary);
         let looks = street_now && !orbits && response.dragged_by(egui::PointerButton::Secondary);
