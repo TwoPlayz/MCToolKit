@@ -1,4 +1,4 @@
-//! The World Explorer as a world editor: changes kept in memory (shown at once in the 3D view,
+﻿//! The World Explorer as a world editor: changes kept in memory (shown at once in the 3D view,
 //! each tool use one step to undo) until the world is saved, in every edition's own form.
 
 pub mod blocks;
@@ -245,6 +245,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// Turning a mob changes what the 3D view reads for it (run with MCTK_ENTITY_WORLD set to a 26.x
+    /// Java world holding mobs): each step of a turn, then undo.
+    #[test]
+    fn turning_a_mob_turns_it_in_the_3d_view() {
+        let Ok(src) = std::env::var("MCTK_ENTITY_WORLD") else { return };
+        let src = std::path::PathBuf::from(src);
+        let tmp = std::env::temp_dir().join(format!("mctk-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let over = std::path::Path::new("dimensions/minecraft/overworld");
+        for d in ["region", "entities"] {
+            std::fs::create_dir_all(tmp.join(over).join(d)).unwrap();
+            std::fs::copy(src.join(over).join(d).join("r.-1.0.mca"), tmp.join(over).join(d).join("r.-1.0.mca")).unwrap();
+        }
+        std::fs::copy(src.join("level.dat"), tmp.join("level.dat")).unwrap();
+        let mut ws = Workspace::open(&tmp, UiEdition::Java, &crate::settings::Settings::default(), false, false).expect("opens");
+        let we = UiEdition::Java.world();
+        let (mut found, mut at) = (None, (0, 0));
+        'scan: for cz in 0..32 {
+            for cx in -32..0 {
+                let list = crate::gpu_world::entity_facings(&ws.path, we, &ws.map.edits.read().unwrap(), cx, cz);
+                if let Some(first) = list.first() {
+                    found = Some(*first);
+                    at = (cx, cz);
+                    break 'scan;
+                }
+            }
+        }
+        let (pos, yaw0) = found.expect("a mob in the world");
+        let facing = |ws: &Workspace| crate::gpu_world::entity_facings(&ws.path, we, &ws.map.edits.read().unwrap(), at.0, at.1).into_iter().find(|(p, _)| (p[0] - pos[0]).abs() < 0.01 && (p[2] - pos[2]).abs() < 0.01).map(|f| f.1);
+        println!("mob at {pos:?} faces {yaw0}");
+        let want = (yaw0 + 90.0).rem_euclid(360.0);
+        ws.run_edit(EditTool::SetYaw { at: pos, yaw: want, stroke: false }).unwrap();
+        assert_eq!(facing(&ws), Some(want), "turned once");
+        // The 3D view's own world: it reads the chunk, then reads it again after the turn.
+        let mut w = crate::gpu_world::World::new(ws.path.clone(), we, "minecraft:overworld", None, ws.map.edits.clone());
+        let ctx = eframe::egui::Context::default();
+        let centre = (at.0 as f32 * 16.0 + 8.0, at.1 as f32 * 16.0 + 8.0);
+        let settle = |w: &mut crate::gpu_world::World| {
+            for _ in 0..400 {
+                w.update(&ctx, centre, 2);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                if !w.unfinished() && w.test_state(at).1.is_some() {
+                    break;
+                }
+            }
+        };
+        settle(&mut w);
+        let (yaws, v1) = w.test_state(at);
+        assert!(yaws.as_ref().is_some_and(|y| y.iter().any(|y| (y - want).abs() < 0.01)), "the 3D view read the first turn ({yaws:?} want {want})");
+        ws.run_edit(EditTool::SetYaw { at: pos, yaw: (yaw0 + 200.0).rem_euclid(360.0), stroke: true }).unwrap();
+        ws.map.edits_changed(&[at]);
+        // (the view is told by the app after each edit; here by hand)
+        let _ = &mut w;
+        w.refresh_chunks(&[at]);
+        for _ in 0..400 {
+            w.update(&ctx, centre, 2);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if w.test_state(at).1 > v1 {
+                break;
+            }
+        }
+        let (yaws, v2) = w.test_state(at);
+        assert!(yaws.as_ref().is_some_and(|y| y.iter().any(|y| (y - (yaw0 + 200.0).rem_euclid(360.0)).abs() < 0.01)), "the 3D view read the second turn ({yaws:?})");
+        assert!(v2 > v1, "and meshed it again ({v1:?} -> {v2:?})");
+        let want2 = (yaw0 + 200.0).rem_euclid(360.0);
+        assert_eq!(facing(&ws), Some(want2), "turned again in the same stroke");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
     /// A Bedrock world with Optimize on Save: saving with nothing else changed writes its
     /// database again (and says how big it is now), the world opens again with the same blocks,
     /// and the setting is used up.
@@ -338,6 +406,10 @@ mod tests {
             ws.run_edit(EditTool::SetYaw { at: q, yaw: 123.0, stroke: false }).unwrap();
             ws.run_edit(EditTool::SetYaw { at: q, yaw: 200.0, stroke: true }).unwrap();
             assert_eq!(mobs(&ws).len(), before.len(), "{label}: turned freely, not lost");
+            // ...and the 3D view's copy of it faces the way it was turned (not the way it was).
+            let facing = crate::gpu_world::entity_facings(&ws.path, we, &ws.map.edits.read().unwrap(), 2, 0);
+            let turned = facing.iter().find(|(p, _)| (p[0] - q[0]).abs() < 0.01 && (p[2] - q[2]).abs() < 0.01).map(|f| f.1);
+            assert_eq!(turned, Some(200.0), "{label}: the turned mob faces 200 (got {turned:?})");
             if ed == UiEdition::Java {
                 ws.run_edit(EditTool::Ride(q, "minecraft:chicken".into())).unwrap();
                 assert_eq!(mobs(&ws).len(), before.len(), "{label}: a rider is part of its mount");

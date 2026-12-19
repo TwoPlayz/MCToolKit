@@ -226,6 +226,7 @@ pub struct MapView {
     progress: Option<Arc<MapProgress>>,
     /// The chunk the picture of a huge world was last drawn around (`None`: the middle).
     window: Option<(i32, i32)>,
+    far_since: Option<Instant>,
     /// The coarse picture of the whole of a world wider than the one drawn block by block.
     world_overview: Option<(Arc<world::Overview>, egui::TextureHandle)>,
     /// The background pass that draws the rest of a world wider than the picture into the disk
@@ -742,6 +743,7 @@ impl MapView {
             job: None,
             progress: None,
             window: None,
+            far_since: None,
             world_overview: None,
             warm: None,
             started: None,
@@ -2000,7 +2002,17 @@ impl MapView {
                 let (cx, cz) = ((self.center.x / 16.0).floor() as i32, (self.center.y / 16.0).floor() as i32);
                 let base = self.window.unwrap_or((img.min_x + img.width as i32 / 32, img.min_z + img.height as i32 / 32));
                 let far = (img.width >= across && (cx - base.0).abs() > 80) || (img.height >= across && (cz - base.1).abs() > 80);
-                if far {
+                // Only once it has stayed there a moment, zoomed in far enough for the blocks to matter:
+                // zooming out about the pointer swings the view across the world (the overview is
+                // what shows then), and drawing the picture again at each swing made the map jump.
+                let settled = far && self.zoom >= 0.25 && self.pending_zoom == 0.0 && !ctx.input(|i| i.pointer.any_down());
+                if !settled {
+                    self.far_since = None;
+                } else if self.far_since.get_or_insert_with(Instant::now).elapsed().as_millis() < 300 {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                if settled && self.far_since.is_some_and(|t| t.elapsed().as_millis() >= 300) {
+                    self.far_since = None;
                     // (The old picture stays up, for the 3D view too, till the new one has chunks.)
                     if let Some(p) = self.progress.take() {
                         p.cancel();
