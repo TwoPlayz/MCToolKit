@@ -1,4 +1,4 @@
-//! The World Explorer's frame around the map, laid out as an editor: the tabs on top, a rail of
+﻿//! The World Explorer's frame around the map, laid out as an editor: the tabs on top, a rail of
 //! tools down the left, the settings of what is being done in a panel on the right (see
 //! [`context_row`]) and a status bar along the bottom. The Prune tab's shapes are in the same
 //! panel.
@@ -824,8 +824,10 @@ fn run_view_requests(ws: &mut Workspace, status: &mut String) {
         (Some(crate::map_view::RotateOrder::Entity { .. }), Some(e)) if e.get("MctkPlayer").is_some() => Some(e.clone()),
         _ => None,
     };
-    if let (Some(e), Some(crate::map_view::RotateOrder::Entity { yaw, stroke, .. })) = (turning_player, ws.map.rotate_request.take()) {
-        if let Err(m) = turn_player(ws, &e, yaw, stroke) {
+    // (Only a player's turn is taken here: the request of any other mob is left for the tool below.)
+    if let (Some(e), Some(&crate::map_view::RotateOrder::Entity { yaw, stroke, .. })) = (turning_player.as_ref(), ws.map.rotate_request.as_ref()) {
+        ws.map.rotate_request = None;
+        if let Err(m) = turn_player(ws, e, yaw, stroke) {
             *status = m;
         }
     } else if let Some(o) = ws.map.rotate_request.take() {
@@ -857,7 +859,7 @@ fn run_view_requests(ws: &mut Workspace, status: &mut String) {
     }
 }
 
-/// `Beacon ▸`: its primary and secondary power (any effect). The same effect in both is level II: the game works that
+/// `Beacon â–¸`: its primary and secondary power (any effect). The same effect in both is level II: the game works that
 /// out itself, so there is nothing more to set. Shared by the World Explorer's menu and the NBT tree's. Gives the change.
 pub(crate) fn beacon_submenu(ui: &mut Ui, cx: &mut ctx_menu::Cx, c: &mctk_nbt::Compound) -> Option<crate::mob_edit::MobEdit> {
     use crate::mob_edit::MobEdit;
@@ -883,7 +885,7 @@ pub(crate) fn beacon_submenu(ui: &mut Ui, cx: &mut ctx_menu::Cx, c: &mctk_nbt::C
         got
     })
 }
-/// `Primary Power ▸` or `Secondary Power ▸` of a beacon: every effect there is, in one list, the one it has
+/// `Primary Power â–¸` or `Secondary Power â–¸` of a beacon: every effect there is, in one list, the one it has
 /// ticked, and none. Gives the one chosen (`Some(None)`: none).
 fn beacon_power_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, secondary: bool, now: &Option<String>) -> Option<Option<String>> {
     let shown = now.as_deref().map_or_else(|| t!("explorer_ui.none").to_string(), crate::item_picker::display_name);
@@ -917,7 +919,7 @@ fn beacon_power_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, secondary: bool, now: &
     })
 }
 
-/// `Occupation ▸` of a villager: each job with the block it works at, the one it has ticked.
+/// `Occupation â–¸` of a villager: each job with the block it works at, the one it has ticked.
 pub fn profession_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, now: &str) -> Option<String> {
     let shown = crate::item_picker::display_name(now);
     let job_block = crate::mob_edit::PROFESSIONS.iter().find(|(n, _)| *n == now).map_or("barrier", |(_, b)| *b);
@@ -943,7 +945,7 @@ pub fn profession_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, now: &str) -> Option<
     )
 }
 
-/// `Lock ▸` of a container: the name of the key that opens it (an item named so), and unlocking it.
+/// `Lock â–¸` of a container: the name of the key that opens it (an item named so), and unlocking it.
 /// Gives the key typed (`""`: unlocked).
 fn lock_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, key: &str) -> Option<String> {
     let label = if key.is_empty() { t!("common.lock").to_string() } else { t!("common.lock_2", key = key) };

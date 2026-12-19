@@ -311,6 +311,37 @@ mod tests {
         assert!(v2 > v1, "and meshed it again ({v1:?} -> {v2:?})");
         let want2 = (yaw0 + 200.0).rem_euclid(360.0);
         assert_eq!(facing(&ws), Some(want2), "turned again in the same stroke");
+        // The same turn in a Bedrock copy and a console copy of it.
+        let bedrock = tmp.with_file_name(format!("mctk-turn-bedrock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bedrock);
+        mctk_convert::java_to_bedrock(&tmp, &bedrock).expect("to Bedrock");
+        let console = tmp.with_file_name(format!("mctk-turn-{}.dat", std::process::id()));
+        mctk_convert::java_to_console(&tmp, &console, mctk_console::Platform::Xbox360, &Default::default(), &Default::default(), &Default::default()).expect("to console");
+        for (label, path, ed) in [("Bedrock", bedrock.clone(), UiEdition::Bedrock), ("console", console.clone(), UiEdition::Xbox360)] {
+            let mut ws = Workspace::open(&path, ed, &crate::settings::Settings::default(), false, false).expect("opens");
+            let we = ed.world();
+            let mut found = None;
+            'scan: for cz in -2..34 {
+                for cx in -34..2 {
+                    let list = crate::gpu_world::entity_facings(&ws.path, we, &ws.map.edits.read().unwrap(), cx, cz);
+                    if let Some(first) = list.first() {
+                        found = Some((*first, (cx, cz)));
+                        break 'scan;
+                    }
+                }
+            }
+            let Some(((pos, yaw0), at)) = found else {
+                println!("{label}: no mob read");
+                continue;
+            };
+            let facing = |ws: &Workspace| crate::gpu_world::entity_facings(&ws.path, we, &ws.map.edits.read().unwrap(), at.0, at.1).into_iter().find(|(p, _)| (p[0] - pos[0]).abs() < 0.01 && (p[2] - pos[2]).abs() < 0.01).map(|f| f.1);
+            let want = (yaw0 + 90.0).rem_euclid(360.0);
+            let said = ws.run_edit(EditTool::SetYaw { at: pos, yaw: want, stroke: false }).unwrap();
+            println!("{label}: mob at {pos:?} faced {yaw0}, turned to {want}: {said}; now {:?}", facing(&ws));
+            assert_eq!(facing(&ws), Some(want), "{label}: turned");
+        }
+        let _ = std::fs::remove_dir_all(&bedrock);
+        let _ = std::fs::remove_file(&console);
         let _ = std::fs::remove_dir_all(&tmp);
     }
     /// A Bedrock world with Optimize on Save: saving with nothing else changed writes its
