@@ -41,7 +41,7 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 | **Converter** | Java 1.8 – 26.3 (every release, as source and target) ↔ Bedrock (writes 1.17.41 to 1.26.60), and Legacy Console (Xbox 360, PS3; Wii U untested) ↔ Java, with a replace step for blocks the target cannot hold. Also reads older Java worlds (before 1.13, with numeric block ids) and older Bedrock worlds (from 1.2.13) when converting. |
 | **World Explorer** | A 3D view and flat map of a world (Java, Bedrock and Console) with real blocks, lighting, mobs, particles and a time of day, and the tools to change it, below. |
 | **Prune** | A tab of the World Explorer: remove chunks (or keep only some) by Box, Circle, Polygon, Split or Time shapes drawn on the map, with a backup. |
-| **NBT Editor** | Open worlds, players, maps and single NBT files; typed tree with undo; a hex editor for byte, int and long arrays; find by name or value (Ctrl+F, then Enter); tags copy and paste as SNBT text; search every record of a Bedrock database by text or hex; **Edit Sign** and **Edit Book** screens (right-click a sign or a book and quill / signed book) with a line or page at a time, the game's limits, and buttons for colors and styles (bold, italic, underline, strikethrough and the scrambled text that animates in the game) so no codes need typing. |
+| **NBT Editor** | Open worlds, players, maps and single NBT files; typed tree with undo; a hex editor for byte, int and long arrays; find by name or value (Ctrl+F, then Enter); tags copy and paste as SNBT text; search every record of a Bedrock database by text or hex; **Edit Sign** and **Edit Book** screens (right-click a sign or a book and quill / signed book) with a line or page at a time, the game's limits, and buttons for colors and styles (bold, italic, underline, strikethrough and the scrambled text that animates in the game) so no codes need typing. **World settings and game rules** of a Java or Bedrock world as switches and boxes: game mode, difficulty, hardcore, cheats, weather, spawn and every game rule (in the Files list, or right-click a `level.dat`). |
 | **GRF Editor** | Read, edit and create console game rules files (`.grf`): their rules, boxes, schematics and files, and add one to a console world. |
 | **AI (MCP)** | Let an AI app (Claude, ChatGPT etc.) use all of this: [Using it with an AI](#using-it-with-an-ai-mcp). |
 
@@ -112,10 +112,10 @@ the camera never turns.
 Changes made in the explorer are shown in the NBT tree and chunk tabs without saving first
 (marked edited, added or deleted), and share one undo history with the tree.
 
-Editing Java worlds is the most complete. Bedrock and Console worlds support the block, mob
-move/turn/change, box, biome and prune tools, but in the app's World Explorer, placing mobs, items,
-riders and potion clouds is Java only for now ([the MCP tools](#using-it-with-an-ai-mcp) do these
-on every edition).
+Every edition can place mobs, armor stands, item frames, minecarts, boats, riders and potion clouds, and
+edit mob gear, villager jobs and trades, armor stand poses, beacons and locks. What an edition does not keep
+is not offered: Bedrock and the newer console games pose armor stands only in their 13 numbered poses,
+Bedrock potion clouds cannot hide their particles, and the older console games allow one rider per mount.
 
 ### What the converter carries over
 
