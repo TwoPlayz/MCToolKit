@@ -478,6 +478,7 @@ enum Action {
     /// Open the trades screen on the villager at this path.
     OpenTrades(TagPath),
     OpenGrf,
+    OpenRules,
     /// Change an item stack's attributes or adventure-mode blocks (see item_edit).
     EditItem(TagPath, crate::item_edit::ItemEdit),
     /// Put a new item stack at the end of the list at this path.
@@ -1146,6 +1147,8 @@ pub struct NbtTree {
     numbered_items: bool,
     /// The game rules editor, while it is open (see `grf_view`).
     grf: Option<crate::grf_view::State>,
+    /// The world settings and game rules screen of a Java or Bedrock `level.dat`, while it is open (see `rules_view`).
+    rules: Option<crate::rules_view::State>,
     /// The large chests' halves (see RowCtx::chests), and the tree generation they were found for.
     chests: (Option<u64>, HashMap<TagPath, (bool, usize)>),
     /// The document read as a Java chunk (for its block states), and the generation it was read at.
@@ -1385,6 +1388,7 @@ impl NbtTree {
             trades: None,
             text_edit: None,
             grf: None,
+            rules: None,
             numbered_items: false,
             decoded: RefCell::new(None),
             open_map_request: None,
@@ -2512,6 +2516,12 @@ impl NbtTree {
             }
             ctx_menu::separator(ui);
         }
+        if root && crate::rules_view::detect(tag).is_some() {
+            if ctx_menu::item(ui, Icon::Level, t!("rules_view.edit_world_settings"), "", true) {
+                actions.push(Action::OpenRules);
+            }
+            ctx_menu::separator(ui);
+        }
         if several && !root {
             // Several tags selected: only what applies to all of them.
             let mut item = |ui: &mut Ui, icon: Icon, text: &str, hint: &str, a: Action| {
@@ -3518,6 +3528,10 @@ impl NbtTree {
                 self.open_grf_editor(None);
                 return;
             }
+            Action::OpenRules => {
+                self.open_rules_editor();
+                return;
+            }
             Action::OpenTrades(path) => {
                 self.trades = Some(path);
                 return;
@@ -3932,6 +3946,43 @@ impl NbtTree {
         self.numbered_items = true;
         let state = crate::inventory::State::bare();
         self.inventory = Some((vec![Seg::Key("Inventory".into())], state));
+    }
+
+    /// Opens the world settings and game rules screen over the tags; false when they are not a world's.
+    pub fn open_rules_editor(&mut self) -> bool {
+        if crate::rules_view::detect(&self.root.tag).is_none() {
+            return false;
+        }
+        self.hex = None;
+        self.rules = Some(crate::rules_view::State::default());
+        true
+    }
+
+    /// Draws the world settings screen and keeps what it changes as undo steps: a drag, or the
+    /// typing in one box, is one step.
+    fn rules_screen(&mut self, ui: &mut Ui) {
+        let Some(mut state) = self.rules.take() else { return };
+        let mut tag = self.root.tag.clone();
+        let title = self.root.tag.get("LevelName").or_else(|| self.root.tag.get("Data").and_then(|d| d.get("LevelName"))).and_then(Tag::as_str).unwrap_or("").to_string();
+        let open = crate::rules_view::show(ui, &mut tag, &mut state, &title) && crate::rules_view::detect(&tag).is_some();
+        let group = if ui.input(|i| i.pointer.any_down()) { Some(Id::new("rules-drag")) } else { ui.memory(|m| m.focused()) };
+        self.typing = ui.ctx().wants_keyboard_input();
+        if tag != self.root.tag && !self.read_only {
+            if group.is_some() && group == state.group && self.dirty {
+                self.root.tag = tag;
+                self.generation += 1;
+            } else {
+                let before = self.snap();
+                self.root.tag = tag;
+                self.push_undo(before);
+            }
+            state.group = group;
+        } else if group.is_none() {
+            state.group = None;
+        }
+        if open {
+            self.rules = Some(state);
+        }
     }
 
     pub fn open_grf_editor(&mut self, file: Option<std::path::PathBuf>) -> bool {
@@ -4806,6 +4857,10 @@ impl NbtTree {
         }
         if self.grf.is_some() {
             self.grf_screen(ui);
+            return;
+        }
+        if self.rules.is_some() {
+            self.rules_screen(ui);
             return;
         }
         if self.rename.is_none() && ui.input_mut(|i| crate::keys::consume(i, crate::keys::Cmd::Find)) {

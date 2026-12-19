@@ -1700,5 +1700,16 @@
   "xbox_save.choose_xenia_folder": "Xeniaのフォルダーを選択...",
   "xbox_save.no_xenia_profile": "このXeniaにはまだプロフィールがありません。先にエミュレーターで作成してください。",
   "xbox_save.added_to_xenia": "{name}をXeniaのプロフィール{profile}に追加しました",
-  "xbox_save.no_keyvault_available_the_bin_is_left": "keyvaultがないため、.binは署名されません。製品版の本体では読み込めません。"
+  "xbox_save.no_keyvault_available_the_bin_is_left": "keyvaultがないため、.binは署名されません。製品版の本体では読み込めません。",
+  "rules_view.title": "ワールド設定とゲームルール",
+  "rules_view.edit_world_settings": "ワールド設定とゲームルールを編集",
+  "rules_view.row": "設定とゲームルール",
+  "rules_view.cheats": "チート許可",
+  "rules_view.weather": "天気",
+  "rules_view.clear": "晴れ",
+  "rules_view.rain": "雨",
+  "rules_view.thunder": "雷雨",
+  "rules_view.add_a_rule": "ルールを追加",
+  "rules_view.rules_elsewhere": "このバージョンはゲームルールを data/minecraft/game_rules.dat に保存します。変更するにはそのファイルを開いてください。",
+  "rules_view.not_a_world": "ワールドの設定ファイルではありません"
 }

@@ -1700,5 +1700,16 @@
   "xbox_save.choose_xenia_folder": "選取 Xenia 資料夾...",
   "xbox_save.no_xenia_profile": "此 Xenia 尚無設定檔。請先在模擬器中建立。",
   "xbox_save.added_to_xenia": "已將 {name} 加入 Xenia，設定檔 {profile}",
-  "xbox_save.no_keyvault_available_the_bin_is_left": "沒有可用的 keyvault：.bin 保持未簽署，零售版主機會拒絕讀取。"
+  "xbox_save.no_keyvault_available_the_bin_is_left": "沒有可用的 keyvault：.bin 保持未簽署，零售版主機會拒絕讀取。",
+  "rules_view.title": "世界設定與遊戲規則",
+  "rules_view.edit_world_settings": "編輯世界設定與遊戲規則",
+  "rules_view.row": "設定與遊戲規則",
+  "rules_view.cheats": "允許作弊",
+  "rules_view.weather": "天氣",
+  "rules_view.clear": "晴朗",
+  "rules_view.rain": "下雨",
+  "rules_view.thunder": "雷暴",
+  "rules_view.add_a_rule": "新增規則",
+  "rules_view.rules_elsewhere": "此版本將遊戲規則存放在 data/minecraft/game_rules.dat。開啟該檔案即可修改。",
+  "rules_view.not_a_world": "這不是世界的設定檔"
 }

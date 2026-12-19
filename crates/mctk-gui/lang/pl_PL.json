@@ -1760,5 +1760,16 @@
   "xbox_save.choose_xenia_folder": "Wybierz folder emulatora Xenia...",
   "xbox_save.no_xenia_profile": "W tym emulatorze Xenia nie ma jeszcze profilu. Najpierw utwórz w nim profil.",
   "xbox_save.added_to_xenia": "Dodano {name} do emulatora Xenia, profil {profile}",
-  "xbox_save.no_keyvault_available_the_bin_is_left": "Brak keyvault: plik .bin pozostaje niepodpisany, więc zwykła konsola go odrzuci."
+  "xbox_save.no_keyvault_available_the_bin_is_left": "Brak keyvault: plik .bin pozostaje niepodpisany, więc zwykła konsola go odrzuci.",
+  "rules_view.title": "Ustawienia świata i zasady gry",
+  "rules_view.edit_world_settings": "Edytuj ustawienia świata i zasady gry",
+  "rules_view.row": "Ustawienia i zasady gry",
+  "rules_view.cheats": "Cheaty dozwolone",
+  "rules_view.weather": "Pogoda",
+  "rules_view.clear": "Bezchmurnie",
+  "rules_view.rain": "Deszcz",
+  "rules_view.thunder": "Burza",
+  "rules_view.add_a_rule": "Dodaj zasadę",
+  "rules_view.rules_elsewhere": "Ta wersja przechowuje zasady gry w data/minecraft/game_rules.dat. Otwórz ten plik, aby je zmienić.",
+  "rules_view.not_a_world": "To nie jest plik ustawień świata"
 }

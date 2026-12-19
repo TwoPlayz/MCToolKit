@@ -1,4 +1,4 @@
-﻿//! MCToolKit desktop app: a frameless dark window, an app picker, and a sidebar with the NBT
+//! MCToolKit desktop app: a frameless dark window, an app picker, and a sidebar with the NBT
 //! Editor (its World Explorer prunes too), the Converter and Settings. Long tasks run on background threads.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -59,6 +59,7 @@ mod nbt_view;
 mod pruner;
 mod ps3_save;
 mod resource_pack;
+mod rules_view;
 mod settings;
 #[cfg(test)]
 mod snapshot;

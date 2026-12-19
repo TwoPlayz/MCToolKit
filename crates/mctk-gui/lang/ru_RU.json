@@ -1760,5 +1760,16 @@
   "xbox_save.choose_xenia_folder": "Выбрать папку Xenia...",
   "xbox_save.no_xenia_profile": "В этой Xenia еще нет профиля. Сначала создайте его в эмуляторе.",
   "xbox_save.added_to_xenia": "Добавлено в Xenia: {name}, профиль {profile}",
-  "xbox_save.no_keyvault_available_the_bin_is_left": "Keyvault недоступен: .bin останется без подписи, и обычная консоль его не примет."
+  "xbox_save.no_keyvault_available_the_bin_is_left": "Keyvault недоступен: .bin останется без подписи, и обычная консоль его не примет.",
+  "rules_view.title": "Настройки мира и игровые правила",
+  "rules_view.edit_world_settings": "Изменить настройки мира и игровые правила",
+  "rules_view.row": "Настройки и игровые правила",
+  "rules_view.cheats": "Читы разрешены",
+  "rules_view.weather": "Погода",
+  "rules_view.clear": "Ясно",
+  "rules_view.rain": "Дождь",
+  "rules_view.thunder": "Гроза",
+  "rules_view.add_a_rule": "Добавить правило",
+  "rules_view.rules_elsewhere": "В этой версии игровые правила хранятся в data/minecraft/game_rules.dat. Откройте этот файл, чтобы изменить их.",
+  "rules_view.not_a_world": "Это не файл настроек мира"
 }

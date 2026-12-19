@@ -1,4 +1,4 @@
-﻿//! The NBT Editor page.
+//! The NBT Editor page.
 
 use std::path::{Path, PathBuf};
 
@@ -1171,6 +1171,17 @@ impl EditorPage {
                             if resp.clicked() {
                                 clicked = Some(src);
                             }
+                            // The world's settings and game rules as switches (Java and Bedrock; a console save has its game rules file).
+                            if ws.console.is_none() {
+                                let rules = file_row_img(ui, 1, None, Icon::Level, t!("rules_view.row"), None);
+                                if rules.clicked() {
+                                    let modern = ws.path.join("data/minecraft/game_rules.dat");
+                                    let source = if ws.edition == crate::world_picker::UiEdition::Java && modern.is_file() { DocSource::File(modern) } else { ws.level_source() };
+                                    if let Err(e) = edit_rules(ws, source) {
+                                        self.status = e;
+                                    }
+                                }
+                            }
                         }
                         "players" => {
                             for (label, src) in ws.players() {
@@ -2054,6 +2065,14 @@ fn grf_menu(ui: &mut Ui, ws: &mut Workspace, name: &str) {
         ws.file_note = e;
     }
     ctx_menu::separator(ui);
+}
+
+/// Opens a world's settings and game rules screen over its level.dat (or, in the newest Java, its game_rules.dat).
+fn edit_rules(ws: &mut Workspace, source: DocSource) -> Result<(), String> {
+    ws.show_explorer = false;
+    ws.open_doc(source)?;
+    let opened = ws.active.and_then(|i| ws.docs.get_mut(i)).is_some_and(|d| d.tree.open_rules_editor());
+    if opened { Ok(()) } else { Err(t!("rules_view.not_a_world").into()) }
 }
 
 /// Opens a game rules file in its editor.

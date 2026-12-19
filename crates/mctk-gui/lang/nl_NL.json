@@ -1720,5 +1720,16 @@
   "xbox_save.choose_xenia_folder": "Xenia-map kiezen...",
   "xbox_save.no_xenia_profile": "Nog geen profiel in deze Xenia. Maak er eerst een in de emulator.",
   "xbox_save.added_to_xenia": "{name} toegevoegd aan Xenia, profiel {profile}",
-  "xbox_save.no_keyvault_available_the_bin_is_left": "Geen keyvault beschikbaar: de .bin blijft niet ondertekend en wordt door een normale console geweigerd."
+  "xbox_save.no_keyvault_available_the_bin_is_left": "Geen keyvault beschikbaar: de .bin blijft niet ondertekend en wordt door een normale console geweigerd.",
+  "rules_view.title": "Wereldinstellingen en spelregels",
+  "rules_view.edit_world_settings": "Wereldinstellingen en spelregels bewerken",
+  "rules_view.row": "Instellingen en spelregels",
+  "rules_view.cheats": "Cheats toegestaan",
+  "rules_view.weather": "Weer",
+  "rules_view.clear": "Helder",
+  "rules_view.rain": "Regen",
+  "rules_view.thunder": "Onweer",
+  "rules_view.add_a_rule": "Regel toevoegen",
+  "rules_view.rules_elsewhere": "Deze versie bewaart de spelregels in data/minecraft/game_rules.dat. Open dat bestand om ze te wijzigen.",
+  "rules_view.not_a_world": "Dat is geen instellingenbestand van een wereld"
 }
