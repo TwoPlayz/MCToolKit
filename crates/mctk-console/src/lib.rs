@@ -48,7 +48,7 @@ pub use xenia::{XeniaProfile, find_xenia, is_xenia_folder, save_to_xenia, xenia_
 pub use xsign::KeyVault;
 pub use save::{
     ConsoleSave, Platform, compress_ps3_gamedata, compress_windows64, compress_wiiu, compress_xbox360,
-    decompress_ps3_gamedata, decompress_windows64, decompress_wiiu, decompress_xbox360,
+    decompress_ps3_gamedata, decompress_windows64, decompress_xbox360, decompress_zlib_wrapped,
 };
 pub use v12::{CELLS as V12_CELLS, ChunkV12, cell as v12_cell, is_v12, tree_value as v12_tree_value, IN_WATER as V12_IN_WATER, IN_WATER_KEY as V12_IN_WATER_KEY, EXTENDED_KEY as V12_EXTENDED_KEY, VIEW_KEY as V12_VIEW_KEY};
 pub use wiiu::{EXT_NAME_BYTES, WiiUExt, build_wiiu_ext, parse_wiiu_ext, read_wiiu_ext, wiiu_ext_path, write_wiiu_ext};
