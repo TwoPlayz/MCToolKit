@@ -323,7 +323,8 @@ open (not minimized) while the AI works.
 | Move around | `copy`, `cut`, `paste`, `move_box`, `turn_box` (with rotating and mirroring), `create_chunks` (new chunks to build in), `import_schematic`, `export_schematic` |
 | Entities and containers | `spawn_entity`, `update_entity`, `delete_entities`, `set_block_entity` (chest items, spawners...), `set_sign_text` (a sign's lines with `&c` colour and `&l` style codes) |
 | Mobs and special blocks | `get_mob`, `edit_mob` (equipment, effects, villager jobs and trades, armor stand poses, item frames), `ride`, `potion_cloud`, `edit_block` (spawners, locks, beacons, gateways, Bedrock item frames) |
-| NBT | `nbt_documents`, `nbt_get`, `nbt_set`, `nbt_remove`, `nbt_revert` (level.dat, game rules, players and inventories, chunks, database records) |
+| World settings | `get_world_settings`, `set_world_settings` (game mode, difficulty, hardcore, cheats, weather, spawn and game rules of Java and Bedrock worlds, by any edition's name for a rule) |
+| NBT | `nbt_documents`, `nbt_get`, `nbt_set`, `nbt_remove`, `nbt_revert` (level.dat, players and inventories, chunks, database records) |
 | Hex editor | `hex_read`, `hex_write` (byte, int and long arrays) |
 | Names | `list_blocks`, `block_info`, `list_items`, `list_entities`, `list_biomes` |
 | Whole worlds and files | `run_command`: the converter, the pruner, NBT and `.grf` files and console saves, as the `mctk` command line has them |
@@ -411,8 +412,6 @@ and Rust dependencies with their licences is in
 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md), and in the app under
 **Settings → About & Licenses**. Per-source details:
 
-- [Project Lodestone's documentation](https://github.com/Team-Lodestone/Documentation) (CC BY 4.0):
-  documentation of the console `.grf` game rules format, which helped bring GRF support to the tool.
 - [`crates/mctk-mapping/data/NOTICE.md`](crates/mctk-mapping/data/NOTICE.md): the block, biome,
   item and entity tables, generated from the games themselves.
 

@@ -1421,8 +1421,6 @@
   "ps3_save.the_save_folder_has_no_param_sfo": "le dossier de sauvegarde n'a pas de PARAM.SFO",
   "settings.browse": "Parcourir...",
   "settings.lato_font": "Police Lato",
-  "settings.project_lodestone_documentation": "Documentation de Project Lodestone",
-  "settings.documentation_of_the_grf_format_by_team": "Documentation du format de règles du jeu .grf des consoles, par Project Lodestone. Elle a aidé à intégrer la prise en charge du GRF à MCToolKit.",
   "settings.the_apps_typeface_by_ukasz_dziedzic": "La police de l'application, par Łukasz Dziedzic",
   "settings.about_licenses": "À propos et licences",
   "settings.mctoolkit": "MCToolKit {value}",

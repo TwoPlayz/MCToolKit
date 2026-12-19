@@ -337,6 +337,148 @@ fn set_cheats(s: &mut Compound, kind: Kind, on: bool) {
     }
 }
 
+// ------------------------------------------------------------------------------ for the AI server
+
+const WEATHERS: [&str; 3] = ["clear", "rain", "thunder"];
+
+fn mode_name(v: i64) -> String {
+    match v {
+        0 => "survival".into(),
+        1 => "creative".into(),
+        2 => "adventure".into(),
+        3 | 6 => "spectator".into(),
+        n => n.to_string(),
+    }
+}
+
+fn val(v: Val) -> serde_json::Value {
+    match v {
+        Val::On(b) => serde_json::Value::Bool(b),
+        Val::Num(n) => serde_json::Value::from(n),
+    }
+}
+
+/// A world document's settings and game rules as the AI server gives them: `game_mode`,
+/// `difficulty`, `hardcore`, `cheats`, `weather`, `spawn`, and each rule under the name and with
+/// the value the world keeps it by (`rules`), with the rules it does not hold and the game's value
+/// for them apart (`rules_at_default`). `None` when it is not a world's document.
+pub fn summary(root: &Tag) -> Option<serde_json::Value> {
+    use serde_json::{Map, json};
+    let kind = detect(root)?;
+    let mut root = root.as_compound()?.clone();
+    let mut out = Map::new();
+    if let Some(s) = settings(&mut root, kind) {
+        if let Some(m) = s.get("GameType").and_then(Tag::as_i64) {
+            out.insert("game_mode".into(), json!(mode_name(m)));
+        }
+        if let Some(d) = difficulty(s, kind) {
+            out.insert("difficulty".into(), json!(DIFFICULTIES.get(d as usize).copied().unwrap_or("?")));
+        }
+        out.insert("hardcore".into(), json!(hardcore(s, kind)));
+        out.insert("cheats".into(), json!(cheats(s, kind)));
+        if let Some(w) = weather(s, kind) {
+            out.insert("weather".into(), json!(WEATHERS[w]));
+        }
+        if let Some(p) = spawn(s, kind) {
+            out.insert("spawn".into(), json!(p));
+        }
+    }
+    if let Some(c) = rules_of(&mut root, kind) {
+        let (mut held, mut default) = (Map::new(), Map::new());
+        for r in RULES {
+            let key = key_of(r, kind);
+            if key.is_empty() {
+                continue;
+            }
+            match read(c, kind, key, r.number, false) {
+                Some(v) => {
+                    held.insert(key.into(), val(v));
+                }
+                None => {
+                    // (A classic rule kept the other way round holds the opposite of the game's switch.)
+                    let v = if r.number { Val::Num(i64::from(r.default)) } else { Val::On((r.default != 0) != (r.invert && kind == Kind::JavaClassic)) };
+                    default.insert(key.into(), val(v));
+                }
+            }
+        }
+        out.insert("rules".into(), held.into());
+        out.insert("rules_at_default".into(), default.into());
+    }
+    Some(out.into())
+}
+
+/// Changes a world document's settings and rules as the AI server asks (the names of
+/// [`summary`]; a rule by any edition's name for it). Returns what it changed: what this document
+/// does not hold is left out, for another document or for the caller to report.
+pub fn apply(root: &mut Tag, changes: &serde_json::Value) -> Result<Vec<String>, String> {
+    let kind = detect(root).ok_or("not a world's settings")?;
+    let root = root.as_compound_mut().ok_or("not a world's settings")?;
+    let mut done = Vec::new();
+    if let Some(s) = settings(root, kind) {
+        if let Some(m) = changes["game_mode"].as_str() {
+            let v = match m.to_lowercase().as_str() {
+                "survival" | "0" => 0,
+                "creative" | "1" => 1,
+                "adventure" | "2" => 2,
+                "spectator" | "3" | "6" => if kind == Kind::Bedrock { 6 } else { 3 },
+                _ => return Err("`game_mode` is survival, creative, adventure or spectator".into()),
+            };
+            s.insert("GameType".into(), Tag::Int(v));
+            done.push("game_mode".to_string());
+        }
+        if let Some(d) = changes["difficulty"].as_str() {
+            let v = DIFFICULTIES.iter().position(|n| n.eq_ignore_ascii_case(d)).ok_or("`difficulty` is peaceful, easy, normal or hard")?;
+            if difficulty(s, kind).is_some() || kind != Kind::JavaModern {
+                set_difficulty(s, kind, v as i64);
+                done.push("difficulty".into());
+            }
+        }
+        if let Some(on) = changes["hardcore"].as_bool() {
+            set_hardcore(s, kind, on);
+            done.push("hardcore".into());
+        }
+        if let Some(on) = changes["cheats"].as_bool() {
+            set_cheats(s, kind, on);
+            done.push("cheats".into());
+        }
+        if let Some(w) = changes["weather"].as_str() {
+            let v = WEATHERS.iter().position(|n| n.eq_ignore_ascii_case(w)).ok_or("`weather` is clear, rain or thunder")?;
+            if weather(s, kind).is_some() {
+                set_weather(s, kind, v);
+                done.push("weather".into());
+            }
+        }
+        if let Some(a) = changes["spawn"].as_array() {
+            let p: Vec<i32> = a.iter().filter_map(serde_json::Value::as_i64).map(|n| n.clamp(-30_000_000, 30_000_000) as i32).collect();
+            let at: [i32; 3] = p.try_into().map_err(|_| "`spawn` is [x, y, z] in whole blocks")?;
+            set_spawn(s, kind, at);
+            done.push("spawn".into());
+        }
+    }
+    if let Some(asked) = changes["rules"].as_object() {
+        let bare = |n: &str| n.trim_start_matches("minecraft:").to_lowercase();
+        for (name, value) in asked {
+            let want = bare(name);
+            let r = RULES
+                .iter()
+                .find(|r| [r.modern, r.classic, r.bedrock].iter().any(|k| !k.is_empty() && bare(k) == want))
+                .ok_or_else(|| format!("there is no game rule `{name}` (get_world_settings lists them)"))?;
+            let key = key_of(r, kind);
+            let Some(c) = rules_of(root, kind).filter(|_| !key.is_empty()) else { continue };
+            // Named the way this world keeps it, a classic rule kept the other way round is not turned.
+            let invert = r.invert && bare(r.classic) != want;
+            let v = if r.number {
+                Val::Num(value.as_i64().ok_or_else(|| format!("`{name}` takes a number"))?)
+            } else {
+                Val::On(value.as_bool().ok_or_else(|| format!("`{name}` takes true or false"))?)
+            };
+            write(c, kind, key, v, invert);
+            done.push(format!("rules.{name}"));
+        }
+    }
+    Ok(done)
+}
+
 // ------------------------------------------------------------------------------ the screen
 
 fn muted(ui: &mut Ui, text: impl Into<String>) {
@@ -569,6 +711,33 @@ mod tests {
         assert_eq!(c.get("disableRaids"), Some(&Tag::String("true".into())));
         write(c, Kind::JavaClassic, "randomTickSpeed", Val::Num(9), false);
         assert_eq!(c.get("randomTickSpeed"), Some(&Tag::String("9".into())));
+    }
+
+    #[test]
+    fn the_ai_server_reads_and_changes_settings_and_rules_by_any_name() {
+        let mut t = classic();
+        let now = summary(&t).unwrap();
+        assert_eq!(now["rules"]["disableRaids"], false);
+        assert_eq!(now["rules_at_default"]["doDaylightCycle"], true);
+        assert_eq!(now["weather"], "clear");
+        // Named as Java 26 or Bedrock names it, the inverted classic rule is turned; named its own way, not.
+        let done = apply(&mut t, &serde_json::json!({"weather": "thunder", "game_mode": "creative", "rules": {"minecraft:raids": false, "keepinventory": true, "randomTickSpeed": 5}})).unwrap();
+        assert_eq!(done.len(), 5, "{done:?}");
+        let now = summary(&t).unwrap();
+        assert_eq!((now["rules"]["disableRaids"].clone(), now["rules"]["keepInventory"].clone(), now["rules"]["randomTickSpeed"].clone()), (true.into(), true.into(), 5.into()));
+        assert_eq!((now["weather"].clone(), now["game_mode"].clone()), ("thunder".into(), "creative".into()));
+        apply(&mut t, &serde_json::json!({"rules": {"disableRaids": false}})).unwrap();
+        assert_eq!(summary(&t).unwrap()["rules"]["disableRaids"], false);
+        // A Bedrock world: spectator is 6, and a Java-only rule is left for the caller to report.
+        let mut b = Compound::new();
+        b.insert("LevelName".into(), Tag::String("w".into()));
+        b.insert("GameType".into(), Tag::Int(0));
+        let mut b = Tag::Compound(b);
+        let done = apply(&mut b, &serde_json::json!({"game_mode": "spectator", "rules": {"doTraderSpawning": false, "pvp": false}})).unwrap();
+        assert_eq!(done, ["game_mode", "rules.pvp"]);
+        assert_eq!(b.as_compound().unwrap().get("GameType"), Some(&Tag::Int(6)));
+        assert_eq!(b.as_compound().unwrap().get("pvp"), Some(&Tag::Byte(0)));
+        assert!(apply(&mut b, &serde_json::json!({"rules": {"nope": true}})).is_err());
     }
 
     #[test]

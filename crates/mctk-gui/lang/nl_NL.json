@@ -1421,8 +1421,6 @@
   "ps3_save.the_save_folder_has_no_param_sfo": "de savemap heeft geen PARAM.SFO",
   "settings.browse": "Bladeren...",
   "settings.lato_font": "Lettertype Lato",
-  "settings.project_lodestone_documentation": "Documentatie van Project Lodestone",
-  "settings.documentation_of_the_grf_format_by_team": "Documentatie van de .grf-spelregelindeling voor consoles, door Project Lodestone. Die hielp GRF-ondersteuning in MCToolKit te brengen.",
   "settings.the_apps_typeface_by_ukasz_dziedzic": "Het lettertype van de app, door Łukasz Dziedzic",
   "settings.about_licenses": "Info en licenties",
   "settings.mctoolkit": "MCToolKit {value}",

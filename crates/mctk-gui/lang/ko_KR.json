@@ -1401,8 +1401,6 @@
   "ps3_save.the_save_folder_has_no_param_sfo": "저장 폴더에 PARAM.SFO가 없음",
   "settings.browse": "찾아보기...",
   "settings.lato_font": "Lato 글꼴",
-  "settings.project_lodestone_documentation": "Project Lodestone 문서",
-  "settings.documentation_of_the_grf_format_by_team": "Project Lodestone이 작성한 콘솔 .grf 게임 규칙 형식 문서입니다. MCToolKit의 GRF 지원에 도움이 되었습니다.",
   "settings.the_apps_typeface_by_ukasz_dziedzic": "앱에 사용한 글꼴(제작: Łukasz Dziedzic)",
   "settings.about_licenses": "정보 및 라이선스",
   "settings.mctoolkit": "MCToolKit {value}",

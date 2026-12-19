@@ -1197,6 +1197,65 @@ fn hex_write(ws: &mut Workspace, args: &Value) -> Result<Value, String> {
     Ok(json!({"written": new.len(), "unsaved": "call save_world to write it"}))
 }
 
+/// A Java or Bedrock world's settings and game rules, through the World settings screen's own
+/// model: read, and changed first when `set` is given. A Java 26 world keeps its rules apart, in
+/// `data/minecraft/game_rules.dat`.
+fn world_settings(ws: &mut Workspace, set: Option<&Value>) -> Result<Value, String> {
+    if !matches!(ws.edition, UiEdition::Java | UiEdition::Bedrock) {
+        return Err("a console world keeps its game rules in a .grf file: the app's GRF Editor, or run_command with nbt".into());
+    }
+    let mut documents = vec![json!({"document": "level"})];
+    if ws.path.join("data/minecraft/game_rules.dat").is_file() {
+        documents.push(json!({"document": "file:data/minecraft/game_rules.dat"}));
+    }
+    let mut changed: Vec<String> = Vec::new();
+    let mut out = Map::new();
+    for d in &documents {
+        let was_open = ws.docs.len();
+        let i = open(ws, d)?;
+        let result = (|| {
+            if let Some(set) = set {
+                let mut root = ws.docs[i].tree.root.tag.clone();
+                let done = crate::rules_view::apply(&mut root, set)?;
+                if !done.is_empty() {
+                    if ws.docs[i].tree.read_only {
+                        return Err("that world's settings are read only".to_string());
+                    }
+                    ws.docs[i].tree.replace_tag(root, false);
+                    changed.extend(done);
+                }
+            }
+            Ok(())
+        })();
+        if let Some(Value::Object(s)) = crate::rules_view::summary(&ws.docs[i].tree.root.tag) {
+            for (k, v) in s {
+                // The level of a Java 26 world has no rules: the rules file's are the ones.
+                let empty = v.as_object().is_some_and(Map::is_empty) && k.starts_with("rules");
+                if !(empty && out.contains_key(&k)) {
+                    out.insert(k, v);
+                }
+            }
+        }
+        if ws.docs.len() > was_open && !ws.docs[i].tree.dirty {
+            ws.close_doc(i);
+        }
+        result?;
+    }
+    if let Some(set) = set {
+        let mut asked: Vec<String> = ["game_mode", "difficulty", "hardcore", "cheats", "weather", "spawn"].iter().filter(|k| !set[**k].is_null()).map(|k| k.to_string()).collect();
+        asked.extend(set["rules"].as_object().into_iter().flatten().map(|(k, _)| format!("rules.{k}")));
+        let missing: Vec<&String> = asked.iter().filter(|k| !changed.contains(k)).collect();
+        out.insert("changed".into(), json!(changed));
+        if !missing.is_empty() {
+            out.insert("not_in_this_world".into(), json!(missing));
+        }
+        if !changed.is_empty() {
+            out.insert("unsaved".into(), json!("call save_world to write it"));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
 /// Throws away the unsaved NBT changes to a document.
 fn nbt_revert(ws: &mut Workspace, args: &Value) -> Result<Value, String> {
     let s = source(ws, args)?;
@@ -1271,11 +1330,11 @@ fn find(ws: &Workspace, args: &Value) -> Result<Value, String> {
 
 /// Every tool that works on one open world.
 pub const WORLD_TOOLS: &[&str] = &[
-    "world_info", "view_3d", "show_3d", "get_mob", "edit_mob", "ride", "potion_cloud", "edit_block", "hex_read", "hex_write", "get_block", "get_region", "get_surface", "map_image", "find", "get_entities", "get_block_entities", "build", "replace_blocks", "copy", "cut", "paste", "move_box", "turn_box", "set_block_properties", "delete_entities", "delete_chunks", "create_chunks", "set_biome", "spawn_entity", "update_entity", "set_block_entity", "import_schematic", "export_schematic", "nbt_documents", "nbt_get", "nbt_set", "nbt_remove", "nbt_revert",
+    "world_info", "view_3d", "show_3d", "get_mob", "edit_mob", "ride", "potion_cloud", "edit_block", "hex_read", "hex_write", "get_block", "get_region", "get_surface", "map_image", "find", "get_entities", "get_block_entities", "build", "replace_blocks", "copy", "cut", "paste", "move_box", "turn_box", "set_block_properties", "delete_entities", "delete_chunks", "create_chunks", "set_biome", "spawn_entity", "update_entity", "set_block_entity", "set_sign_text", "import_schematic", "export_schematic", "get_world_settings", "set_world_settings", "nbt_documents", "nbt_get", "nbt_set", "nbt_remove", "nbt_revert",
 ];
 
 /// The tools that only read (allowed on a world something else has open).
-pub const READ_ONLY: &[&str] = &["world_info", "view_3d", "show_3d", "get_mob", "hex_read", "get_block", "get_region", "get_surface", "map_image", "find", "get_entities", "get_block_entities", "copy", "export_schematic", "nbt_documents", "nbt_get"];
+pub const READ_ONLY: &[&str] = &["world_info", "view_3d", "show_3d", "get_mob", "hex_read", "get_block", "get_region", "get_surface", "map_image", "find", "get_entities", "get_block_entities", "copy", "export_schematic", "get_world_settings", "nbt_documents", "nbt_get"];
 
 /// Refuses when a box reaches into chunks the world does not have: what would go there is lost.
 fn all_generated(ws: &Workspace, dim: &str, lo: [i32; 3], hi: [i32; 3]) -> Result<(), String> {
@@ -1431,6 +1490,8 @@ pub fn world_tool(ws: &mut Workspace, name: &str, args: &Value) -> Result<Value,
             let message = scoped(ws, &dim, Some(b), |ws| ws.export_selection(&path))?;
             Ok(json!({"done": message, "file": path.display().to_string()}))
         }
+        "get_world_settings" => world_settings(ws, None),
+        "set_world_settings" => world_settings(ws, Some(args)),
         "nbt_documents" => Ok(documents(ws)),
         "nbt_get" => nbt_get(ws, args),
         "nbt_set" => nbt_change(ws, args, false),

@@ -1461,8 +1461,6 @@
   "ps3_save.the_save_folder_has_no_param_sfo": "в папке сохранения нет PARAM.SFO",
   "settings.browse": "Обзор...",
   "settings.lato_font": "Шрифт Lato",
-  "settings.project_lodestone_documentation": "Документация Project Lodestone",
-  "settings.documentation_of_the_grf_format_by_team": "Документация консольного формата правил игры .grf от Project Lodestone. Она помогла добавить поддержку GRF в MCToolKit.",
   "settings.the_apps_typeface_by_ukasz_dziedzic": "Шрифт приложения, автор — Łukasz Dziedzic",
   "settings.about_licenses": "О программе и лицензии",
   "settings.mctoolkit": "MCToolKit {value}",

@@ -1421,8 +1421,6 @@
   "ps3_save.the_save_folder_has_no_param_sfo": "a pasta do save não tem PARAM.SFO",
   "settings.browse": "Procurar...",
   "settings.lato_font": "Fonte Lato",
-  "settings.project_lodestone_documentation": "Documentação do Project Lodestone",
-  "settings.documentation_of_the_grf_format_by_team": "Documentação do formato de regras de jogo .grf dos consoles, pelo Project Lodestone. Ela ajudou a trazer o suporte a GRF para o MCToolKit.",
   "settings.the_apps_typeface_by_ukasz_dziedzic": "A fonte tipográfica do aplicativo, por Łukasz Dziedzic",
   "settings.about_licenses": "Sobre e licenças",
   "settings.mctoolkit": "MCToolKit {value}",

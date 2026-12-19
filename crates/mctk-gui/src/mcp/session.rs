@@ -501,6 +501,15 @@ fn names_keyvault(word: &str) -> bool {
 /// A copy of the world at `from` as `to` (which must not be there); returns what to open.
 fn copy_world(from: &Path, to: &Path) -> Result<PathBuf, String> {
     let e = |e: std::io::Error| format!("could not copy the world: {e}");
+    // A world in one file (a .mcworld) is told by its extension: a copy named without one keeps it.
+    let named;
+    let to = match from.extension().filter(|_| from.is_file() && to.extension().is_none()) {
+        Some(ext) => {
+            named = to.with_extension(ext);
+            named.as_path()
+        }
+        None => to,
+    };
     if to.exists() {
         return Err(format!("{} already exists; give a new name for the copy", to.display()));
     }
