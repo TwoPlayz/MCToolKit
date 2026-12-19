@@ -212,6 +212,13 @@ impl EditorPage {
             if let Some(n) = std::env::var("MCTK_DEV_FOLD").ok().and_then(|s| s.parse().ok()) {
                 ws.map.dev_fold(n);
             }
+            // MCTK_DEV_LOCATE=x,y,z: as "Locate in Explorer" on something there.
+            if let Ok(spec) = std::env::var("MCTK_DEV_LOCATE") {
+                let v: Vec<f64> = spec.split(&[',', ';'][..]).filter_map(|s| s.trim().parse().ok()).collect();
+                if let [x, y, z] = v[..] {
+                    ws.map.locate(None, [x, y, z]);
+                }
+            }
             // MCTK_DEV_FIND=<name>: Search finds it. MCTK_DEV_PRUNE=x,z,w,h: a Prune box drawn.
             if let Ok(q) = std::env::var("MCTK_DEV_FIND") {
                 ws.map.dev_find(&q);

@@ -83,7 +83,7 @@ the camera never turns.
   worlds), with their name and inventory on hover; right-click a player to edit their file, or drag
   the turn handle to face them another way. Signs show their text on both faces. In the NBT
   Editor, right-click a player or mob, a dropped item or a block entity, or a player in the
-  Files list, to **Locate in Explorer**.
+  Files list, to **Locate in Explorer**: the free camera starts a few blocks away, looking at it.
 - **Brush, fill, replace, copy and paste.** Spheres, cubes and whole chunks, with a mixed palette
   of blocks; paint anywhere, only where there is something, or only on the terrain below; paste
   and move boxes with a hologram, turn and mirror them.

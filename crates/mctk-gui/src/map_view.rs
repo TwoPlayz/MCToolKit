@@ -1,4 +1,4 @@
-﻿//! The world map used by the World Explorer and the Pruner: rulers, pan and zoom, a
+//! The world map used by the World Explorer and the Pruner: rulers, pan and zoom, a
 //! chunk/block tooltip, the Locate bar, dimension buttons and the Slicer.
 
 use std::path::PathBuf;
@@ -209,6 +209,8 @@ pub struct MapView {
     fixed_view: Option<FixedView>,
     /// The Free Cam tab was chosen: the camera starts on the next frame it can.
     start_free: bool,
+    /// "Locate in Explorer": how far from the place the free camera is to be put, once it starts.
+    locating: Option<f32>,
     pub path: PathBuf,
     pub edition: Edition,
     pub dimension: String,
@@ -755,6 +757,7 @@ impl MapView {
             fitted: false,
             task: Task::Edit,
             start_free: false,
+            locating: None,
             options_seen: None,
             dock: None,
             pop_h: 80.0,
@@ -1614,8 +1617,10 @@ impl MapView {
         }
     }
 
-    /// Turns the map to `at` (in `dimension`, when that is known) and centers it there.
+    /// "Locate in Explorer": the free camera, a few blocks from `at` (in `dimension`, when that is
+    /// known) and looking down at it. Leaving Free Cam goes back to the view there was.
     pub fn locate(&mut self, dimension: Option<&str>, at: [f64; 3]) {
+        self.set_task(Task::FreeCam);
         if let Some(d) = dimension.filter(|d| *d != self.dimension) {
             self.dimension = d.to_string();
             self.window = None;
@@ -1627,14 +1632,20 @@ impl MapView {
         self.center = vec2(at[0] as f32, at[2] as f32);
         self.momentum = Vec2::ZERO;
         self.pending_zoom = 0.0;
+        self.zoom_anchor = None;
         self.homing = false;
+        self.home_step = None;
         // (Not fitted to the whole map when its picture arrives: this is where it is to be.)
         self.fitted = true;
-        if self.camera.is_none() {
-            self.zoom = self.zoom.max(4.0);
-        }
-        // A street view looks at that height; the usual camera follows the land there.
-        self.look_y = if self.noclip { Some(at[1] as f32) } else { None };
+        self.zoom = TOP_MAX;
+        // Tilted, looking down at it from a little above (a body's middle: a block over its feet).
+        self.tilt = 1.0;
+        self.lens = 1.0;
+        self.lift = 0.0;
+        self.pitch_hand = Some(30f32.to_radians());
+        self.look_y = Some(at[1] as f32 + 1.0);
+        self.fade_3d = 1.0;
+        self.locating = Some(7.0);
     }
 
     /// Goes to something Find found and selects it (a block as a one-block box; a mob as the
@@ -2069,6 +2080,14 @@ impl MapView {
         } else if self.task == Task::FreeCam && !self.start_free && !self.noclip {
             // (Turned off from the view itself, as by going back to Top-down.)
             self.task = Task::Edit;
+        }
+        if let Some(d) = self.locating.filter(|_| self.noclip) {
+            self.locating = None;
+            // (At a full tilt the camera is this far off at a `dolly` of 1.)
+            self.dolly = (d / (Camera::dist_for_zoom(rect, TOP_MAX) * 0.5)).max(self.min_dolly(rect));
+        }
+        if self.task != Task::FreeCam {
+            self.locating = None;
         }
         let wants_3d = can_3d && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
         // Looking straight down, the blocks show over the flat map chunk by chunk (see
