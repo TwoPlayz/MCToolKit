@@ -1,5 +1,5 @@
-//! The two layouts of a PS3 `GAMEDATA`: the raw archive of older game versions and the compressed
-//! one of newer versions (`u32 0`, length twice, raw deflate, Adler-32), as written by a real converter.
+//! The two layouts of a PS3 `GAMEDATA`: the raw archive the game writes (older and updated
+//! versions alike) and a compressed one (`u32 0`, length twice, raw deflate, Adler-32) that is read and kept.
 
 use mctk_console::{
     ArchiveEntry, ConsoleSave, Platform, SaveArchive, compress_ps3_gamedata, decompress_ps3_gamedata,
