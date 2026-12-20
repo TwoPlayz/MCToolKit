@@ -2499,13 +2499,13 @@ fn write_console(
         }
     }
     let archive = SaveArchive::new(archive_version, files, little);
-    // Legacy keeps the raw archive, readable by older game versions; only the current layout compresses a
-    // PS3 GAMEDATA (newer PS3 game versions read both).
+    // A PS3 GAMEDATA is the raw archive, as the game itself writes it (checked on a save an updated PS3
+    // game wrote in 2026), so every game version reads it.
     let save = ConsoleSave {
         platform,
         archive,
         source: dst.to_path_buf(),
-        gamedata_compressed: current && platform == Platform::Ps3,
+        gamedata_compressed: false,
     };
     std::fs::write(dst, save.encode().map_err(Error::from)?)?;
     Ok(report)

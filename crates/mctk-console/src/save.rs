@@ -11,9 +11,10 @@ use crate::{ChunkCodec, Error, SaveArchive, Xbox360SaveHeader, bad, xmem_compres
 pub enum Platform {
     /// `savegame.dat`: a 12-byte header and an XMem LZX stream of the archive.
     Xbox360,
-    /// `GAMEDATA` inside a PS3 save folder: the archive, either uncompressed (older game versions) or,
-    /// in newer ones, `u32 0`, the archive length twice (`u32` big-endian), a raw deflate stream
-    /// and the Adler-32 of the archive (see [`ConsoleSave::gamedata_compressed`]).
+    /// `GAMEDATA` inside a PS3 save folder: the archive, uncompressed, as the game writes it (older
+    /// versions, and a 2026 save of an updated game). A compressed layout is also read: `u32 0`,
+    /// the archive length twice (`u32` big-endian), a raw deflate stream and the Adler-32 of the
+    /// archive (see [`ConsoleSave::gamedata_compressed`]).
     Ps3,
     /// `saveData.ms` of the Windows 64 build: two zeroes-and-length words and a zlib stream of the
     /// little-endian archive. It is not offered to users; the build shares its code with the
@@ -41,7 +42,8 @@ pub struct ConsoleSave {
     pub platform: Platform,
     pub archive: SaveArchive,
     pub source: PathBuf,
-    /// PS3 only: `GAMEDATA` was (and will be written) in the compressed layout of newer game versions.
+    /// PS3 only: `GAMEDATA` was (and will be written) in the compressed layout. MCToolKit's own saves
+    /// are always raw, as the game writes them.
     pub gamedata_compressed: bool,
 }
 
@@ -151,7 +153,7 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// The compressed `GAMEDATA` of newer PS3 game versions: `u32 0`, the archive length as a `u32`
+/// A compressed `GAMEDATA` (not seen in a save the game wrote): `u32 0`, the archive length as a `u32`
 /// big-endian twice, a raw deflate stream (zlib level 6) and the Adler-32 of the archive. Returns
 /// `None` when `bytes` is not in this layout (an uncompressed archive starts with its index offset,
 /// never with a zero word). Measured on a save written by a real converter.

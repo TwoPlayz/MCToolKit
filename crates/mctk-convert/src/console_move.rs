@@ -240,7 +240,7 @@ pub fn console_to_console(save: &ConsoleSave, file: &Path, platform: Platform, a
     let version = 10;
     let mut archive = SaveArchive::new(version, entries, false);
     archive.original_version = save.archive.original_version.min(version);
-    let out = ConsoleSave { platform, archive, source: file.to_path_buf(), gamedata_compressed: platform == Platform::Ps3 };
+    let out = ConsoleSave { platform, archive, source: file.to_path_buf(), gamedata_compressed: false };
     std::fs::write(file, out.encode()?)?;
     Ok(moved)
 }

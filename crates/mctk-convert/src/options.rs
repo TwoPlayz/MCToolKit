@@ -3,15 +3,16 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Which generation of console save a conversion to PS3, Xbox 360 or Wii U writes.
+/// Which generation of console save a conversion to PS3, Xbox 360 or Wii U writes. Both write a PS3
+/// `GAMEDATA` uncompressed, as the game itself does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConsoleFormat {
     /// The older layout, readable by older game versions: archive version 8, the older compact chunk
-    /// layout, an uncompressed PS3 `GAMEDATA`, and a world of 320 chunks.
+    /// layout, and a world of 320 chunks.
     #[default]
     Legacy,
     /// What the original converter writes for the current game versions: archive version 10, chunks in the
-    /// Version 12 layout (record bit 30 set), a compressed PS3 `GAMEDATA`, a `level.dat` with `DataVersion`
+    /// Version 12 layout (record bit 30 set), a `level.dat` with `DataVersion`
     /// 922, and the smallest world size class (54, 64, 192 or 320 chunks) that holds the converted chunks.
     Current,
 }
