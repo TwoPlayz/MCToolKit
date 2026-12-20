@@ -634,7 +634,8 @@ pub fn bedrock_to_java(bedrock: &Compound, block: Option<&BlockState>, notes: &m
     // Entities that only change the block.
     match id {
         "Bed" => {
-            if let (Some(c), true) = (int(bedrock, "color"), block_name.ends_with("_bed")) {
+            // The colour only says which dyed bed it is (a straw bed is a block of its own).
+            if let (Some(c), true) = (int(bedrock, "color"), dye_of(block_name, "_bed").is_some()) {
                 edit.name = Some(format!("minecraft:{}_bed", DYES[c.clamp(0, 15) as usize]));
             }
             return Some(ToJava { nbt: None, edit });

@@ -38,6 +38,7 @@ mod legacy;
 mod legacy_tables;
 mod legacy_up;
 mod options;
+mod settle;
 mod paintings;
 /// One entity or block entity from Java's form into another edition's (for the editing tools).
 pub mod single;

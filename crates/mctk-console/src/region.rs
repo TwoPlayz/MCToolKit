@@ -309,7 +309,7 @@ impl ConsoleRegion {
             return Err(bad(format!("chunk ({lx}, {lz}) points outside the region")));
         }
         let head = word(&self.data, offset, self.little);
-        // Bit 30 marks a Version 12 chunk; like the RLE bit it is not part of the length.
+        // Bit 30 is set on some Version 12 chunks; like the RLE bit it is not part of the length.
         let len = (head & !(RLE_FLAG | V12_FLAG)) as usize;
         let payload = self
             .data

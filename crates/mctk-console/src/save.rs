@@ -19,8 +19,9 @@ pub enum Platform {
     /// little-endian archive. It is not offered to users; the build shares its code with the
     /// PS3, Xbox 360 and Wii U games, which makes it the way to make test worlds without a console.
     Windows64,
-    /// `*.wii` of the Wii U game: two zeroes-and-length words (big-endian) and a zlib stream of
-    /// the big-endian archive.
+    /// `*.wii` of the Wii U game: `u32 0`, the archive length (big-endian) and a zlib stream of the
+    /// big-endian archive. (`.mcs` world files use the same wrapper on every console; see
+    /// [`decompress_zlib_wrapped`].)
     WiiU,
 }
 
@@ -87,11 +88,13 @@ impl ConsoleSave {
         let is_win64 = file
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("ms"));
+        // The zlib wrapper is told from the bytes: a Wii U save has it, and so does an `.mcs` world file
+        // of any console, which is read the same way.
         let is_wiiu = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("wii") || e.eq_ignore_ascii_case("ext"))
             || (!is_win64 && bytes.get(..4) == Some(&[0, 0, 0, 0]) && bytes.get(8) == Some(&0x78));
         let mut gamedata_compressed = false;
         let (platform, archive) = if is_wiiu {
-            (Platform::WiiU, SaveArchive::parse(&decompress_wiiu(&bytes)?)?)
+            (Platform::WiiU, SaveArchive::parse(&decompress_zlib_wrapped(&bytes)?)?)
         } else if is_win64 {
             (Platform::Windows64, SaveArchive::parse(&decompress_windows64(&bytes)?)?)
         } else if is_gamedata {
@@ -210,17 +213,18 @@ pub fn compress_windows64(archive: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// A Wii U `.wii` save to the archive: `u32 0`, `u32` archive length (big-endian), zlib stream.
-pub fn decompress_wiiu(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+/// The archive in a zlib-wrapped file (a Wii U `.wii` save, or an `.mcs` world file of any console):
+/// `u32 0`, `u32` archive length (big-endian), zlib stream.
+pub fn decompress_zlib_wrapped(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     use std::io::Read;
     let len = bytes
         .get(4..8)
         .map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize)
-        .ok_or_else(|| bad("Wii U save shorter than its header"))?;
+        .ok_or_else(|| bad("zlib-wrapped save shorter than its header"))?;
     let mut out = Vec::with_capacity(len);
     flate2::read::ZlibDecoder::new(&bytes[8..]).read_to_end(&mut out)?;
     if out.len() != len {
-        return Err(bad(format!("Wii U save holds {} bytes, expected {len}", out.len())));
+        return Err(bad(format!("zlib-wrapped save holds {} bytes, expected {len}", out.len())));
     }
     Ok(out)
 }
@@ -259,5 +263,11 @@ pub fn compress_xbox360(archive: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&header.reserved.to_be_bytes());
     out.extend_from_slice(&header.decompressed_len.to_be_bytes());
     out.extend_from_slice(&crate::xmem::terminated(stream));
+    // A genuine file is padded past the stream to a whole number of 512-byte sectors (both saves
+    // measured were: 284 and 88 bytes of it). The game reads only what the first word counts.
+    out.resize(out.len().next_multiple_of(XBOX360_SAVE_ALIGN), 0);
     out
 }
+
+/// What the length of an Xbox 360 `savegame.dat` is a multiple of.
+const XBOX360_SAVE_ALIGN: usize = 512;

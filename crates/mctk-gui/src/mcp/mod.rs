@@ -8,8 +8,9 @@ mod build;
 pub mod live;
 mod chunks;
 mod clouds;
+pub(crate) use clouds::put as put_cloud;
 mod mobs;
-mod riders;
+pub(crate) mod riders;
 mod safety;
 mod session;
 mod tools;
@@ -274,6 +275,26 @@ fn definitions() -> Vec<Value> {
         &["from", "to", "file"],
     );
 
+    add(
+        "get_world_settings",
+        "A Java or Bedrock world's settings and game rules, as the app's World settings screen shows them: game_mode, difficulty, hardcore, cheats, weather, spawn, `rules` (by the name and value the world keeps) and `rules_at_default` (rules the world does not hold yet, with the game's value).",
+        in_world(false, json!({})),
+        &[],
+    );
+    add(
+        "set_world_settings",
+        "Change a Java or Bedrock world's settings and game rules (held until save_world). Give only what changes. `rules` takes any edition's name for a rule (keepInventory, minecraft:keep_inventory, keepinventory). What the world cannot hold is listed in `not_in_this_world`.",
+        in_world(false, json!({
+            "game_mode": {"type": "string", "enum": ["survival", "creative", "adventure", "spectator"]},
+            "difficulty": {"type": "string", "enum": ["peaceful", "easy", "normal", "hard"]},
+            "hardcore": flag("hardcore"),
+            "cheats": flag("cheats (commands) allowed"),
+            "weather": {"type": "string", "enum": ["clear", "rain", "thunder"]},
+            "spawn": pos("the world spawn [x, y, z]"),
+            "rules": {"type": "object", "description": "rule name to true/false or a number, e.g. {\"keepInventory\": true, \"randomTickSpeed\": 3}"},
+        })),
+        &[],
+    );
     add("nbt_documents", "The NBT documents of a world: level, players, maps, chunks, files, records.", in_world(true, json!({})), &[]);
     add(
         "nbt_get",

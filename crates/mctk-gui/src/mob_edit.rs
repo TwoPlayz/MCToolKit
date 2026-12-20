@@ -1006,13 +1006,30 @@ fn effect_of_number(n: i64) -> Option<&'static str> {
 
 /// Whether a block entity is a beacon (Java and the console editions).
 pub fn is_beacon(c: &Compound) -> bool {
-    !bedrock_block(c) && raw_id(c).trim_start_matches("minecraft:").eq_ignore_ascii_case("beacon")
+    raw_id(c).trim_start_matches("minecraft:").eq_ignore_ascii_case("beacon")
 }
 
 /// A beacon's primary and secondary power, as effect names (`speed`), and how many levels its
 /// pyramid had when it was saved. The game works the levels out again from the blocks below the
 /// beacon, so they only say what it was.
+/// An empty Bedrock beacon at `at`, as the game saves one: its powers are effect numbers.
+pub fn new_bedrock_beacon(at: [i32; 3]) -> Compound {
+    let mut be = Compound::new();
+    be.insert("id".into(), Tag::String("Beacon".into()));
+    be.insert("isMovable".into(), Tag::Byte(1));
+    be.insert("primary".into(), Tag::Int(0));
+    be.insert("secondary".into(), Tag::Int(0));
+    be.insert("x".into(), Tag::Int(at[0]));
+    be.insert("y".into(), Tag::Int(at[1]));
+    be.insert("z".into(), Tag::Int(at[2]));
+    be
+}
+
 pub fn beacon_powers(c: &Compound) -> (Option<String>, Option<String>) {
+    if bedrock_block(c) {
+        let of = |k: &str| c.get(k).and_then(Tag::as_i64).filter(|n| *n > 0).and_then(effect_of_number).map(str::to_string);
+        return (of("primary"), of("secondary"));
+    }
     let power = |named: &str, numbered: &str| -> Option<String> {
         if let Some(n) = c.get(named).and_then(Tag::as_str) {
             return Some(n.trim_start_matches("minecraft:").to_string());
@@ -1038,6 +1055,12 @@ pub fn beacon_reach(levels: i64, primary: Option<&str>, secondary: Option<&str>)
 /// Sets a beacon's primary (or `secondary`) power to an effect name (`None`: no power), in the form
 /// the world keeps it in.
 pub fn set_beacon_power(c: &mut Compound, secondary: bool, effect: Option<&str>, data_version: Option<i64>) {
+    if bedrock_block(c) {
+        let key = if secondary { "secondary" } else { "primary" };
+        let n = effect.and_then(|e| effect_number(e.trim_start_matches("minecraft:"))).unwrap_or(0);
+        c.insert(key.into(), Tag::Int(n as i32));
+        return;
+    }
     let (named, numbered) = if secondary { ("secondary_effect", "Secondary") } else { ("primary_effect", "Primary") };
     c.shift_remove(named);
     c.shift_remove(numbered);
@@ -1075,12 +1098,19 @@ pub const PROFESSIONS: [(&str, &str); 15] = [
 /// A villager's (or zombie villager's) job, by name (`farmer`; `none` for none); `None` for
 /// anything that has no villager data.
 pub fn profession(c: &Compound) -> Option<String> {
+    if is_bedrock(c) {
+        return mctk_convert::single::bedrock_villager_job(c).map(str::to_string);
+    }
     let data = c.get("VillagerData").and_then(Tag::as_compound)?;
     Some(data.get("profession").and_then(Tag::as_str).map_or("none", |p| p.trim_start_matches("minecraft:")).to_string())
 }
 
 /// Gives a villager a job (`none`: takes it away). Its level and trades are kept.
 pub fn set_profession(c: &mut Compound, job: &str) {
+    if is_bedrock(c) {
+        mctk_convert::single::set_bedrock_villager(c, job);
+        return;
+    }
     let Some(Tag::Compound(data)) = c.get_mut("VillagerData") else { return };
     data.insert("profession".into(), Tag::String(format!("minecraft:{job}")));
     if data.get("level").and_then(Tag::as_i64).is_none_or(|l| l < 1) {
@@ -1446,5 +1476,18 @@ mod tests {
         edit_trades(&mut b, TradeEdit::Count { n: 0, which: 0, count: 120 }, None);
         let t = &trades(&b, None)[0];
         assert_eq!((t.items[0].as_ref().map(|s| s.1), t.max_count), (Some(120), 127));
+    }
+
+    /// A Bedrock villager has a job like a Java one: it is read from the actor and changed in it.
+    #[test]
+    fn a_bedrock_villager_has_a_job() {
+        let mut b = of(&[("identifier", s("minecraft:villager_v2"))]);
+        assert_eq!(profession(&b).as_deref(), Some("none"));
+        set_profession(&mut b, "farmer");
+        assert_eq!(profession(&b).as_deref(), Some("farmer"));
+        set_profession(&mut b, "none");
+        assert_eq!(profession(&b).as_deref(), Some("none"));
+        // (A pig has none.)
+        assert_eq!(profession(&of(&[("identifier", s("minecraft:pig"))])), None);
     }
 }

@@ -8,7 +8,6 @@ with the LGPL. The same information is shown in the app under **Settings → Abo
 | Work | Used for | Licence |
 |---|---|---|
 | [Lato](https://www.latofonts.com) (© Łukasz Dziedzic) | The app's typeface ([`OFL.txt`](crates/mctk-gui/assets/fonts/OFL.txt)) | SIL OFL 1.1 |
-| [Project Lodestone documentation](https://github.com/Team-Lodestone/Documentation) | Documentation of the console `.grf` format; helped bring GRF support to MCToolKit | CC BY 4.0 |
 
 Per-file provenance is in [`crates/mctk-mapping/data/NOTICE.md`](crates/mctk-mapping/data/NOTICE.md).
 

@@ -2,7 +2,9 @@
 //!
 //! Two real files were measured (frame bytes counted by walking the 32 KiB frames):
 //! * a converter's output: 9,258,551 frame bytes, word 9,258,564, no padding after the terminator;
-//! * a genuine console save: 9,429,715 frame bytes, word 9,429,728, 284 bytes of padding after it.
+//! * a genuine console save: 9,429,715 frame bytes, word 9,429,728, 284 bytes of padding after it
+//!   (9,430,016 bytes in all). A second genuine save, 1,302,016 bytes, had 88. Both files are a whole
+//!   number of 512-byte sectors, so the writer pads to that.
 //!
 //! Both satisfy `word = frames + 13` (8 header bytes + frames + 5-byte zero terminator).
 
@@ -26,13 +28,14 @@ fn sample(len: usize) -> Vec<u8> {
 }
 
 #[test]
-fn written_file_is_exactly_the_recorded_size_and_ends_in_the_terminator() {
+fn written_file_ends_in_the_terminator_and_is_padded_to_whole_sectors() {
     for len in [1usize, 100, 0x8000, 0x8001, 3 * 0x8000 + 77] {
         let archive = sample(len);
         let file = compress_xbox360(&archive);
         let header = Xbox360SaveHeader::parse(&file).unwrap();
-        assert_eq!(header.end_offset(), file.len(), "len {len}: no padding is written");
-        assert_eq!(&file[file.len() - 5..], &[0u8; 5], "len {len}: zero terminator");
+        assert_eq!(file.len() % 512, 0, "len {len}: whole sectors");
+        assert!(file.len() >= header.end_offset() && file.len() - header.end_offset() < 512, "len {len}: only as much padding as fills the sector");
+        assert_eq!(&file[header.end_offset() - 5..header.end_offset()], &[0u8; 5], "len {len}: zero terminator");
         assert_eq!(header.decompressed_len as usize, len);
         assert_eq!(decompress_xbox360(&file).unwrap(), archive, "len {len}");
     }
@@ -50,6 +53,7 @@ fn padding_after_the_recorded_size_is_ignored() {
 #[test]
 fn a_file_shorter_than_its_recorded_size_is_rejected() {
     let file = compress_xbox360(&sample(70_000));
-    assert!(decompress_xbox360(&file[..file.len() - 1]).is_err());
+    let end = Xbox360SaveHeader::parse(&file).unwrap().end_offset();
+    assert!(decompress_xbox360(&file[..end - 1]).is_err());
     assert!(decompress_xbox360(&file[..8]).is_err());
 }

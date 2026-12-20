@@ -1814,6 +1814,7 @@ struct BedrockToJavaStages<'a> {
     spawn: (i32, i32),
     /// Blocks the target cannot hold are replaced as the user chose, before they are mapped.
     replace: Option<&'a JavaReplacements>,
+    around: &'a crate::settle::Around,
 }
 
 #[derive(Default)]
@@ -1836,7 +1837,7 @@ impl ChunkStages for BedrockToJavaStages<'_> {
         let mut report = EditionReport::default();
         let mut source = job.col.lock().expect("column").take().expect("converted once");
         source.unpack()?;
-        let (chunk, frames) = java_chunk(&source, dim, job.x, job.z, self.options, self.replace, &mut report)?;
+        let (chunk, frames) = java_chunk(&source, dim, job.x, job.z, self.options, self.replace, self.around, &mut report)?;
         let (spawn_x, spawn_z) = self.spawn;
         let spawn_y = (job.dim_id == 0
             && job.x == spawn_x.div_euclid(16)
@@ -1919,6 +1920,8 @@ struct BedrockColumns {
     jobs: Vec<BedrockJob>,
     player: Option<Compound>,
     spawn: (i32, i32, i32),
+    /// The blocks whose Java state depends on the chunks around them (see [`crate::settle`]).
+    around: crate::settle::Around,
 }
 
 fn read_columns(src: &Path, options: &ConvertOptions, report: &mut EditionReport) -> Result<BedrockColumns, Error> {
@@ -2045,24 +2048,72 @@ fn read_columns(src: &Path, options: &ConvertOptions, report: &mut EditionReport
             col: Mutex::new(Some(col)),
         });
     }
-    // Packed on every core.
+    // Packed on every core, noting on the way the blocks whose Java state depends on the chunks
+    // around them.
     let per = jobs.len().div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get())).max(1);
-    std::thread::scope(|s| {
-        for batch in jobs.chunks(per) {
-            s.spawn(move || {
-                for job in batch {
-                    if let Some(col) = job.col.lock().expect("column").as_mut() {
-                        col.pack();
+    let found: Vec<Vec<((i32, i32, i32, i32), Box<[u8; 4096]>)>> = std::thread::scope(|s| {
+        let workers: Vec<_> = jobs
+            .chunks(per)
+            .map(|batch| {
+                s.spawn(move || {
+                    let mut found = Vec::new();
+                    for job in batch {
+                        if let Some(col) = job.col.lock().expect("column").as_mut() {
+                            for (sy, section) in around_sections(col) {
+                                found.push(((DIMS[job.dim_index].number, job.x, sy, job.z), section));
+                            }
+                            col.pack();
+                        }
                     }
-                }
-            });
-        }
+                    found
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().expect("a packing thread")).collect()
     });
-    Ok(BedrockColumns { world, jobs, player, spawn: (spawn_x, spawn_y, spawn_z) })
+    let mut around = crate::settle::Around::default();
+    for ((d, x, sy, z), section) in found.into_iter().flatten() {
+        around.insert(d, x, sy, z, section);
+    }
+    around.spread();
+    Ok(BedrockColumns { world, jobs, player, spawn: (spawn_x, spawn_y, spawn_z), around })
+}
+
+/// The sections of a column that [`crate::settle::Around`] keeps, by section y.
+fn around_sections(col: &Column) -> Vec<(i32, Box<[u8; 4096]>)> {
+    use crate::settle::{Around, class};
+    let m = mappings();
+    let mut report = EditionReport::default();
+    let mut out = Vec::new();
+    for (sy, raw) in &col.subchunks {
+        let Ok(sub) = SubChunk::parse(raw) else { continue };
+        let section = match &sub.body {
+            SubChunkBody::Palettized(storages) => {
+                let Some(b) = storages.first() else { continue };
+                let classes: Vec<u8> = (b.palette.iter())
+                    .map(|p| BedrockBlock::from_nbt(p).and_then(|b| m.bedrock_to_java(&b.name, &b.states)).map_or(0, |j| class(&j.name)))
+                    .collect();
+                Around::section(&classes, |i| b.indices[mctk_bedrock::block_index(i & 15, i >> 8, (i >> 4) & 15)] as usize)
+            }
+            SubChunkBody::Legacy(body) => Around::java_section(&crate::legacy::bedrock_legacy_subchunk(body, &mut report)),
+        };
+        if let Some(s) = section {
+            out.push((*sy as i32, s));
+        }
+    }
+    if let Some(t) = &col.legacy_terrain {
+        for (sy, java) in crate::legacy::bedrock_legacy_terrain(t, &mut report) {
+            if let Some(s) = Around::java_section(&java).filter(|_| !col.subchunks.contains_key(&sy)) {
+                out.push((sy as i32, s));
+            }
+        }
+    }
+    out
 }
 
 /// A column as the Java chunk it becomes, and the item frames it held (entities in Java, blocks in Bedrock).
-fn java_chunk(source: &Column, dim: &DimInfo, x: i32, z: i32, options: &ConvertOptions, replace: Option<&JavaReplacements>, report: &mut EditionReport) -> Result<(Chunk, Vec<Compound>), Error> {
+#[allow(clippy::too_many_arguments)]
+fn java_chunk(source: &Column, dim: &DimInfo, x: i32, z: i32, options: &ConvertOptions, replace: Option<&JavaReplacements>, around: &crate::settle::Around, report: &mut EditionReport) -> Result<(Chunk, Vec<Compound>), Error> {
     let replaced;
     let col = match replace {
         Some(r) => {
@@ -2079,6 +2130,7 @@ fn java_chunk(source: &Column, dim: &DimInfo, x: i32, z: i32, options: &ConvertO
         &bare
     };
     let (mut chunk, frames) = column_to_java(x + options.offset.0, z + options.offset.1, col, dim, options.offset, report)?;
+    crate::settle::settle(&mut chunk, dim.number, x, z, around);
     // Spell every block state the way 26.x does (full states; the default state as the bare
     // id), whatever the mapping tables produced.
     if let Some(reg) = java_registry() {
@@ -2142,7 +2194,7 @@ impl BedrockSource {
         let mut source = job.col.lock().expect("column").take().expect("converted once");
         source.unpack()?;
         let mut report = EditionReport::default();
-        let (chunk, frames) = java_chunk(&source, &DIMS[job.dim_index], job.x, job.z, &self.options, None, &mut report)?;
+        let (chunk, frames) = java_chunk(&source, &DIMS[job.dim_index], job.x, job.z, &self.options, None, &self.columns.around, &mut report)?;
         let (spawn_x, _, spawn_z) = self.columns.spawn;
         if job.dim_id == 0 && job.x == spawn_x.div_euclid(16) && job.z == spawn_z.div_euclid(16) {
             *self.ground.lock().expect("ground") = surface(&chunk, spawn_x, spawn_z);
@@ -2221,7 +2273,7 @@ pub fn bedrock_to_java_replacing(
 ) -> Result<EditionReport, Error> {
     let mut report = EditionReport::default();
     fresh_dir(out)?;
-    let BedrockColumns { world, jobs, player, spawn: (spawn_x, spawn_y, spawn_z) } = read_columns(src, options, &mut report)?;
+    let BedrockColumns { world, jobs, player, spawn: (spawn_x, spawn_y, spawn_z), around } = read_columns(src, options, &mut report)?;
     progress.chunks_total.store(jobs.len(), Ordering::Relaxed);
     let timestamp = now_secs() as u32;
     let mut java_spawn_y = None;
@@ -2236,6 +2288,7 @@ pub fn bedrock_to_java_replacing(
         timestamp,
         spawn: (spawn_x, spawn_z),
         replace,
+        around: &around,
     };
     // How many chunks each region still lacks, so it can be written as soon as it is whole.
     let region_of = |job: &BedrockJob| {

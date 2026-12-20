@@ -50,8 +50,9 @@ fn region(data: &[u8], platform: Platform, progress: &Progress) -> Result<(Vec<u
                                 .raw_chunk(x, z)?
                                 .map(|c| {
                                     // UMT writes the Version 12 layout on all three consoles (seen in a capture of it), so a
-                                    // chunk of the older layout is re-encoded.
-                                    if !c.v12_layout {
+                                    // chunk of the older layout is re-encoded. The layout is told from the bytes: most
+                                    // Version 12 chunks in genuine saves do not have the record's bit 30 set.
+                                    if !c.v12_layout && !mctk_console::is_v12(&c.decompress()?) {
                                         RawConsoleChunk::encode_v12(&c.nbt()?, codec, c.timestamp)
                                     } else {
                                         c.recompressed(codec)

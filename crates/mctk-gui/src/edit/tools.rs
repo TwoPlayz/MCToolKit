@@ -382,7 +382,7 @@ fn push_passenger(e: &mut Compound, rider: Compound) {
 /// worlds): it leaves the world's list and is saved with its mount. Gives whether it was done.
 pub fn mount_existing(ed: &mut Editor, mount: [f64; 3], path: &[usize], rider: [f64; 3]) -> bool {
     if !matches!(ed.base, Base::Java { .. }) {
-        return false;
+        return crate::mcp::riders::mount(ed, mount, path, rider).is_ok();
     }
     let cell = |p: [f64; 3]| [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
     let is_at = |p: [f64; 3]| move |c: &Compound| entity_pos(c).is_some_and(|q| (0..3).all(|i| (q[i] - p[i]).abs() < 0.01));
@@ -414,7 +414,7 @@ pub fn rider_at<'a>(e: &'a mut Compound, path: &[usize]) -> Option<&'a mut Compo
 /// taken off (Java worlds).
 pub fn unmount(ed: &mut Editor, mount: [f64; 3], path: &[usize], seat: Option<usize>, delete: bool) -> usize {
     if !matches!(ed.base, Base::Java { .. }) {
-        return 0;
+        return crate::mcp::riders::unmount(ed, mount, path, seat, delete).unwrap_or(0);
     }
     let off = std::cell::RefCell::new(Vec::<Compound>::new());
     let done = edit_entity_at(ed, mount, &|root| {
@@ -451,11 +451,11 @@ pub fn unmount(ed: &mut Editor, mount: [f64; 3], path: &[usize], seat: Option<us
     n
 }
 
-/// Changes the lingering cloud standing at `at` to `cloud`, keeping its identity and age (Java
-/// worlds). Gives whether it was found.
+/// Changes the lingering cloud standing at `at` to `cloud`, keeping its identity and age, in any
+/// edition's form. Gives whether it was found.
 pub fn update_cloud(ed: &mut Editor, at: [f64; 3], cloud: &crate::cloud::Cloud) -> bool {
     if !matches!(ed.base, Base::Java { .. }) {
-        return false;
+        return crate::mcp::put_cloud(ed, cloud, at, true).is_ok();
     }
     let (cx, cz) = ((at[0].floor() as i32).div_euclid(16), (at[2].floor() as i32).div_euclid(16));
     let version = ed.java(cx, cz).and_then(|jc| jc.root.as_ref().and_then(|r| r.tag.get("DataVersion")).and_then(Tag::as_i64)).unwrap_or(0);
@@ -471,11 +471,11 @@ pub fn update_cloud(ed: &mut Editor, at: [f64; 3], cloud: &crate::cloud::Cloud) 
     })
 }
 
-/// Puts a lingering potion cloud at `pos`, written for the world's version (Java worlds only).
-/// Gives whether it went in.
+/// Puts a lingering potion cloud at `pos`, written for the world's edition and version. Gives
+/// whether it went in.
 pub fn place_cloud(ed: &mut Editor, cloud: &crate::cloud::Cloud, pos: [f64; 3]) -> bool {
     if !matches!(ed.base, Base::Java { .. }) {
-        return false;
+        return crate::mcp::put_cloud(ed, cloud, pos, false).is_ok();
     }
     let (cx, cz) = ((pos[0].floor() as i32).div_euclid(16), (pos[2].floor() as i32).div_euclid(16));
     let version = ed.java(cx, cz).and_then(|jc| jc.root.as_ref().and_then(|r| r.tag.get("DataVersion")).and_then(Tag::as_i64)).unwrap_or(0);
@@ -501,22 +501,49 @@ fn new_entity(java_id: &str, pos: [f64; 3]) -> Compound {
     e
 }
 
-/// Puts a new mob of a kind (a Java id) at `pos` (Java worlds). Gives whether it went in.
-pub fn place_mob(ed: &mut Editor, java_id: &str, pos: [f64; 3]) -> bool {
-    if !matches!(ed.base, Base::Java { .. }) {
-        return false;
+/// A number for what a Bedrock world counts entities by, clear of the converter's own counting.
+pub(crate) fn unique_number() -> u32 {
+    (random_u64() as u32 & 0x0fff_ffff) | 0x1000
+}
+
+/// Whether a console chunk is written in the newer form (namespaced ids) rather than the old one:
+/// the form its other entities are in (new when it has none).
+pub(crate) fn console_is_current(ed: &Editor, at: [i32; 2]) -> bool {
+    let Some(root) = ed.console(at[0], at[1]) else { return true };
+    let level = root.tag.get("Level");
+    !["TileEntities", "Entities"]
+        .iter()
+        .filter_map(|k| level.and_then(|l| l.get(k)).and_then(Tag::as_list))
+        .flat_map(|l| l.iter())
+        .filter_map(|t| t.get("id").and_then(Tag::as_str))
+        .any(|id| !id.contains(':'))
+}
+
+/// An entity made in Java's form, in the form the world's edition keeps it.
+fn in_world_form(ed: &Editor, java: Compound, pos: [f64; 3]) -> Option<Compound> {
+    let chunk = [(pos[0].floor() as i32).div_euclid(16), (pos[2].floor() as i32).div_euclid(16)];
+    match &ed.base {
+        Base::Java { .. } => Some(java),
+        Base::Bedrock { .. } => mctk_convert::single::entity_for_bedrock(&java, unique_number()).ok(),
+        Base::Console { .. } => mctk_convert::single::entity_for_console(&java, console_is_current(ed, chunk)).ok(),
     }
-    let dv = chunk_version(ed, pos);
+}
+
+/// Puts a new mob of a kind (a Java id) at `pos`, in the world's edition. Gives whether it went in.
+pub fn place_mob(ed: &mut Editor, java_id: &str, pos: [f64; 3]) -> bool {
+    let java = matches!(ed.base, Base::Java { .. });
+    let dv = if java { chunk_version(ed, pos) } else { 0 };
     let mut e = new_entity(java_id, pos);
     mob_defaults(&mut e, (dv > 0).then_some(dv));
-    add_entities(ed, vec![e]) > 0
+    in_world_form(ed, e, pos).is_some_and(|e| add_entities(ed, vec![e]) > 0)
 }
 
 /// Puts a thing that stands on its own (an armor stand, an item frame, a minecart, a boat...) in
 /// the block `cell`: on the floor of it, or, for an item frame, against the wall opposite
-/// `facing` (the Facing byte: 2 north, 3 south, 4 west, 5 east). Java worlds. Gives whether it went in.
+/// `facing` (the Facing byte: 2 north, 3 south, 4 west, 5 east). Gives whether it went in. (A
+/// Bedrock item frame is a block there, not an entity, so it is not placed this way.)
 pub fn place_entity(ed: &mut Editor, java_id: &str, cell: [i32; 3], facing: Option<u8>) -> bool {
-    if !matches!(ed.base, Base::Java { .. }) {
+    if matches!(ed.base, Base::Bedrock { .. }) && java_id.ends_with("item_frame") {
         return false;
     }
     let centre = |i: usize| cell[i] as f64 + 0.5;
@@ -539,7 +566,11 @@ pub fn place_entity(ed: &mut Editor, java_id: &str, cell: [i32; 3], facing: Opti
     } else {
         e = new_entity(java_id, [centre(0), cell[1] as f64, centre(2)]);
     }
-    add_entities(ed, vec![e]) > 0
+    let at = [centre(0), cell[1] as f64, centre(2)];
+    if !matches!(ed.base, Base::Java { .. }) {
+        mob_defaults(&mut e, None);
+    }
+    in_world_form(ed, e, at).is_some_and(|e| add_entities(ed, vec![e]) > 0)
 }
 
 /// The poses an armor stand can be put in: a name and the angles (degrees about x, y, z) of the
@@ -596,12 +627,17 @@ pub fn change_block_entity(ed: &mut Editor, at: [i32; 3], change: &crate::mob_ed
     // A block put down in the World Explorer has no block entity yet: a Java world's gets one made
     // (an empty one) so it can be given its powers or its lock.
     let fresh = || -> Option<Compound> {
-        if !matches!(ed.base, Base::Java { .. }) {
+        let bedrock = matches!(ed.base, Base::Bedrock { .. });
+        if !bedrock && !matches!(ed.base, Base::Java { .. }) {
             return None;
         }
         let name = chunk.get(at[0].rem_euclid(16) as usize, at[1], at[2].rem_euclid(16) as usize).name;
         let bare = name.trim_start_matches("minecraft:");
         let id = if bare.ends_with("shulker_box") { "shulker_box" } else { bare };
+        if bedrock {
+            // (Bedrock's beacon is the one block entity made here: it is how the game saves it.)
+            return (id == "beacon").then(|| crate::mob_edit::new_bedrock_beacon(at));
+        }
         let mut be = Compound::new();
         be.insert("id".into(), Tag::String(format!("minecraft:{id}")));
         be.insert("x".into(), Tag::Int(at[0]));
@@ -655,6 +691,12 @@ pub fn apply_change(e: &mut Compound, change: &crate::workspace::EntityChange, d
             } else {
                 e.shift_remove(key.as_str());
             }
+        }
+        C::StandNumber(n) => {
+            let mut pose = Compound::new();
+            pose.insert("LastSignal".into(), Tag::Int(0));
+            pose.insert("PoseIndex".into(), Tag::Int(*n as i32));
+            e.insert("Pose".into(), Tag::Compound(pose));
         }
         C::StandPose(name) => {
             e.shift_remove("Pose");
@@ -734,6 +776,10 @@ pub fn retype_entity(e: &mut Compound, java_id: &str) {
     let id = if java_id.contains(':') { java_id.to_string() } else { format!("minecraft:{java_id}") };
     if e.contains_key("identifier") {
         e.insert("identifier".into(), Tag::String(id));
+    } else if e.get("id").and_then(Tag::as_str).is_some_and(|old| !old.contains(':')) {
+        // The console games (and Java before 1.9) name a kind the old way (`PigZombie`).
+        let name = mctk_mapping::legacy::legacy().old_entity_name(&id).map_or_else(|| id.trim_start_matches("minecraft:").to_string(), str::to_string);
+        e.insert("id".into(), Tag::String(name));
     } else {
         e.insert("id".into(), Tag::String(id));
     }

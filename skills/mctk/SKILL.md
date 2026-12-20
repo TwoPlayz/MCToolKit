@@ -84,7 +84,12 @@ Give `pos` exactly as `get_entities` returns it.
 
 ## Data, players and whole worlds
 
-- `nbt_documents`, then `nbt_get` / `nbt_set` / `nbt_remove` for level.dat, game rules, players and inventories.
+- `get_world_settings` / `set_world_settings` for a Java or Bedrock world's game mode, difficulty, hardcore, cheats,
+  weather, spawn and game rules. A rule can be named the way any edition names it (`keepInventory`,
+  `minecraft:keep_inventory`, `keepinventory`); what the world cannot hold comes back in `not_in_this_world` (a
+  Java 26 world keeps its weather in another file; `pvp` is Bedrock's). Console worlds keep their rules in a `.grf`
+  file: `run_command` with `nbt` reads and edits it.
+- `nbt_documents`, then `nbt_get` / `nbt_set` / `nbt_remove` for anything else in level.dat, players and inventories.
   These use the world's own format: read a tag before you set it.
 - `hex_read` / `hex_write` for byte, int and long arrays.
 - `run_command` runs MCToolKit's command line: convert between editions, prune chunks, game rule files, console
@@ -109,8 +114,9 @@ player's own document (`Pos`, `Rotation`, `Dimension`, `Inventory`).
 
 ## Console saves (`run_command`: `convert`)
 
-- Every console target (Xbox 360, PS3, Wii U) is written as UMT writes it: archive version 10, Version 12 chunks.
-  Console to console re-encodes the chunks the same way, so no world is left in an older layout.
+- Every console target (Xbox 360, PS3, Wii U) is written the way the current console games save: archive version 10,
+  Version 12 chunks. Console to console keeps Version 12 chunks byte for byte and re-encodes older ones, so no world is
+  left in an older layout. Saving an edited console world keeps every chunk that was not changed exactly as it was read.
 - PS3: the console only reads the player file named after its own account, `P_<machine>_<user>_.dat`. Give
   `--ids-from <a PS3 save folder of the user's own account>` and the players are renamed to it and the account id, PSID
   and user id are copied (otherwise the emulator's `P_ffffffffffff_00000001_.dat`). `--unencrypted` is for RPCS3.
@@ -124,8 +130,9 @@ player's own document (`Pos`, `Rotation`, `Dimension`, `Inventory`).
   `user/common/` for shared ones, per game region: USA `101d9d00`, Europe `101d7500`, Japan `101dbe00`). The region is
   only which install keeps it: nothing inside the world differs. The app's Wii U picker and Save dialog can list,
   open and send worlds over FTP to a console running FTP homebrew (it adds a new save, never replaces one); that is
-  in the app only, not a tool. A tutorial `.mcs` file in the game's data is the world before the game adds its
-  `requiredGameRules.grf` from the `Tutorial.pck` beside it, and the app does not open `.mcs` yet.
+  in the app only, not a tool.
+- An `.mcs` file in a console game's data (the tutorial world, a DLC world) is the world before the game adds its
+  `requiredGameRules.grf` from the `.pck` beside it. It is the same on every console, and the app does not open it yet.
 - The save's thumbnail is MCToolKit's logo at 64x64 for a Java or Bedrock world (a console save is the logo too) and the menu icon is MCToolKit's logo; `--icon` and
   `--thumb` override them. `--ids-from` never changes the pictures.
 - A PS3 save's Details (the Information screen) read "Made with MCToolKit" and the site link, on a new save and on an edited one.

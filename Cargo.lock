@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-anvil"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "flate2",
  "mctk-nbt",
@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-bedrock"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "mctk-leveldb",
  "mctk-nbt",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-cli"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "clap",
  "flate2",
@@ -2083,17 +2083,19 @@ dependencies = [
 
 [[package]]
 name = "mctk-console"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "flate2",
+ "libc",
  "lzxd",
  "mctk-nbt",
  "thiserror 1.0.69",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "mctk-convert"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "flate2",
  "image",
@@ -2114,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-gen"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "flate2",
  "indexmap",
@@ -2127,7 +2129,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-gui"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -2164,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-java"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "indexmap",
  "mctk-anvil",
@@ -2174,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-leveldb"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "flate2",
  "thiserror 1.0.69",
@@ -2182,7 +2184,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-mapping"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "flate2",
  "mctk-java",
@@ -2192,7 +2194,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-nbt"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "flate2",
  "indexmap",
@@ -2201,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-prune"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "mctk-anvil",
  "mctk-bedrock",
@@ -2213,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-registry"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "indexmap",
  "serde_json",
@@ -2223,7 +2225,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-replace"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "indexmap",
  "mctk-anvil",
@@ -2236,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "mctk-world"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "mctk-anvil",
  "mctk-bedrock",

@@ -41,7 +41,7 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 | **Converter** | Java 1.8 – 26.3 (every release, as source and target) ↔ Bedrock (writes 1.17.41 to 1.26.60), and Legacy Console (Xbox 360, PS3; Wii U untested) ↔ Java, with a replace step for blocks the target cannot hold. Also reads older Java worlds (before 1.13, with numeric block ids) and older Bedrock worlds (from 1.2.13) when converting. |
 | **World Explorer** | A 3D view and flat map of a world (Java, Bedrock and Console) with real blocks, lighting, mobs, particles and a time of day, and the tools to change it, below. |
 | **Prune** | A tab of the World Explorer: remove chunks (or keep only some) by Box, Circle, Polygon, Split or Time shapes drawn on the map, with a backup. |
-| **NBT Editor** | Open worlds, players, maps and single NBT files; typed tree with undo; a hex editor for byte, int and long arrays; find by name or value (Ctrl+F, then Enter); tags copy and paste as SNBT text; search every record of a Bedrock database by text or hex; **Edit Sign** and **Edit Book** screens (right-click a sign or a book and quill / signed book) with a line or page at a time, the game's limits, and buttons for colors and styles (bold, italic, underline, strikethrough and the scrambled text that animates in the game) so no codes need typing. |
+| **NBT Editor** | Open worlds, players, maps and single NBT files; typed tree with undo; a hex editor for byte, int and long arrays; find by name or value (Ctrl+F, then Enter); tags copy and paste as SNBT text; search every record of a Bedrock database by text or hex; **Edit Sign** and **Edit Book** screens (right-click a sign or a book and quill / signed book) with a line or page at a time, the game's limits, and buttons for colors and styles (bold, italic, underline, strikethrough and the scrambled text that animates in the game) so no codes need typing. **World settings and game rules** of a Java or Bedrock world as switches and boxes: game mode, difficulty, hardcore, cheats, weather, spawn and every game rule (in the Files list, or right-click a `level.dat`). |
 | **GRF Editor** | Read, edit and create console game rules files (`.grf`): their rules, boxes, schematics and files, and add one to a console world. |
 | **AI (MCP)** | Let an AI app (Claude, ChatGPT etc.) use all of this: [Using it with an AI](#using-it-with-an-ai-mcp). |
 
@@ -83,7 +83,7 @@ the camera never turns.
   worlds), with their name and inventory on hover; right-click a player to edit their file, or drag
   the turn handle to face them another way. Signs show their text on both faces. In the NBT
   Editor, right-click a player or mob, a dropped item or a block entity, or a player in the
-  Files list, to **Locate in Explorer**.
+  Files list, to **Locate in Explorer**: the free camera starts a few blocks away, looking at it.
 - **Brush, fill, replace, copy and paste.** Spheres, cubes and whole chunks, with a mixed palette
   of blocks; paint anywhere, only where there is something, or only on the terrain below; paste
   and move boxes with a hologram, turn and mirror them.
@@ -112,10 +112,10 @@ the camera never turns.
 Changes made in the explorer are shown in the NBT tree and chunk tabs without saving first
 (marked edited, added or deleted), and share one undo history with the tree.
 
-Editing Java worlds is the most complete. Bedrock and Console worlds support the block, mob
-move/turn/change, box, biome and prune tools, but in the app's World Explorer, placing mobs, items,
-riders and potion clouds is Java only for now ([the MCP tools](#using-it-with-an-ai-mcp) do these
-on every edition).
+Every edition can place mobs, armor stands, item frames, minecarts, boats, riders and potion clouds, and
+edit mob gear, villager jobs and trades, armor stand poses, beacons and locks. What an edition does not keep
+is not offered: Bedrock and the newer console games pose armor stands only in their 13 numbered poses,
+Bedrock potion clouds cannot hide their particles, and the older console games allow one rider per mount.
 
 ### What the converter carries over
 
@@ -146,8 +146,10 @@ modifiers on Bedrock items). The report at the end of a conversion lists what wa
 How it was checked, on sample worlds only:
 
 - Java 26.3 → Bedrock: all 258 million blocks of the sample match their mapping; Bedrock → Java
-  matches all 2.3 million blocks of a Bedrock 1.26.60 world; a round trip returns 99.94 %
-  identical (the rest is flowing liquid).
+  matches all 2.3 million blocks of a Bedrock 1.26.60 world; a round trip of a 26.3 world
+  (474.8 million blocks) returns 99.86 % identical. All but 173 of the rest are cave air, which
+  Bedrock does not have, and leaf distances, which Bedrock does not store and which are worked
+  out again by Java's own rule.
 - Legacy Console → Java → Bedrock: 89 million blocks across a PS3 and an Xbox 360 save match, and
   all 80 containers and 388 item stacks in them match.
 - Pruner: each shape selection and its inverse keep exactly the expected chunks, byte for byte.
@@ -268,7 +270,7 @@ mctk nbt get my-ps3-save Level/InhabitedTime --chunk "9,0"
 ```
 
 `mctk convert <route> --help` lists a route's options. `mctk nbt set`, `remove` and `rename` change the file where it
-is and keep what was there first as `..._MCTBackup`. Like the app, it uses newer block tables the app has
+is and keep what was there before, named with the date and time (`..._MCTBackup_2026-12-19_23-45-12`). Like the app, it uses newer block tables the app has
 downloaded.
 Settings are stored under `%APPDATA%\MCToolKit` (`~/.config/MCToolKit`
 elsewhere). Working copies and unsaved conversion results are removed after a week, and stale
@@ -321,7 +323,8 @@ open (not minimized) while the AI works.
 | Move around | `copy`, `cut`, `paste`, `move_box`, `turn_box` (with rotating and mirroring), `create_chunks` (new chunks to build in), `import_schematic`, `export_schematic` |
 | Entities and containers | `spawn_entity`, `update_entity`, `delete_entities`, `set_block_entity` (chest items, spawners...), `set_sign_text` (a sign's lines with `&c` colour and `&l` style codes) |
 | Mobs and special blocks | `get_mob`, `edit_mob` (equipment, effects, villager jobs and trades, armor stand poses, item frames), `ride`, `potion_cloud`, `edit_block` (spawners, locks, beacons, gateways, Bedrock item frames) |
-| NBT | `nbt_documents`, `nbt_get`, `nbt_set`, `nbt_remove`, `nbt_revert` (level.dat, game rules, players and inventories, chunks, database records) |
+| World settings | `get_world_settings`, `set_world_settings` (game mode, difficulty, hardcore, cheats, weather, spawn and game rules of Java and Bedrock worlds, by any edition's name for a rule) |
+| NBT | `nbt_documents`, `nbt_get`, `nbt_set`, `nbt_remove`, `nbt_revert` (level.dat, players and inventories, chunks, database records) |
 | Hex editor | `hex_read`, `hex_write` (byte, int and long arrays) |
 | Names | `list_blocks`, `block_info`, `list_items`, `list_entities`, `list_biomes` |
 | Whole worlds and files | `run_command`: the converter, the pruner, NBT and `.grf` files and console saves, as the `mctk` command line has them |
@@ -330,7 +333,8 @@ open (not minimized) while the AI works.
 ### Safety
 
 - Changes are held until `save_world`; the whole world is copied to `%APPDATA%\MCToolKit\mcp-backups` before the
-  first save. These backups are not removed automatically.
+  first save, and every save keeps the files it replaces beside them (`_MCTBackup_2026-12-19_23-45-12`). These
+  backups are not removed automatically.
 - Nothing is written while a game has the world open, or if the world changed on disk since it was read. Seeing a
   game's lock works on Windows only, and some emulators take none: close the game first anyway.
 - Converting, pruning, copying and restoring never write over an existing world. `nbt` and console commands that
@@ -409,8 +413,6 @@ and Rust dependencies with their licences is in
 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md), and in the app under
 **Settings → About & Licenses**. Per-source details:
 
-- [Project Lodestone's documentation](https://github.com/Team-Lodestone/Documentation) (CC BY 4.0):
-  documentation of the console `.grf` game rules format, which helped bring GRF support to the tool.
 - [`crates/mctk-mapping/data/NOTICE.md`](crates/mctk-mapping/data/NOTICE.md): the block, biome,
   item and entity tables, generated from the games themselves.
 

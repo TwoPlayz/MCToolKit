@@ -1115,11 +1115,7 @@ fn save_words(words: &mut Words) -> Result<(), String> {
         Some(pack) => mctk_console::pck_replace(pack, "languages.loc", &data).map_err(|e| e.to_string())?,
         None => data,
     };
-    let mut backup = words.path.clone().into_os_string();
-    backup.push("_MCTBackup");
-    if !Path::new(&backup).exists() {
-        std::fs::copy(&words.path, &backup).map_err(|e| e.to_string())?;
-    }
+    mctk_console::back_up_file(&words.path).map_err(|e| e.to_string())?;
     std::fs::write(&words.path, &out).map_err(|e| e.to_string())?;
     if words.pack.is_some() {
         words.pack = Some(out);

@@ -1,10 +1,10 @@
-﻿//! An opened world: its working copy, open NBT documents, and saving back with backups.
+//! An opened world: its working copy, open NBT documents, and saving back with backups.
 //!
 //! Saving never loses what it replaces: a copied workspace is written back after the
 //! original is zipped to `<name>_MCTBackup.zip`; an in-place Java world backs up each
 //! file as `<file>_MCTBackup` before overwriting it; console saves keep `<file>_MCTBackup`.
-//! The first backup is the world as it was; every later save keeps its own as `_MCTBackup_2`,
-//! `_MCTBackup_3`... (see `fresh_backup_name`).
+//! Every save keeps its own, named with the date and time of the save
+//! (`<file>_MCTBackup_2026-12-19_23-45-12`; see `fresh_backup_name`), so none is written over.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -74,6 +74,8 @@ pub enum EntityChange {
     Flag(String, bool),
     /// An armor stand put in a pose (one of `tools::STAND_POSES`, by name).
     StandPose(String),
+    /// A stand's pose by number (Bedrock and the newer console games keep it so).
+    StandNumber(i64),
 }
 
 /// One of the World Explorer's editing tools.
@@ -525,25 +527,11 @@ fn unpack_mcworld(archive: &Path, dst: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn backup_name(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(suffix);
-    path.with_file_name(name)
-}
 
-/// Where the next backup of `path` goes: `<name><suffix>` the first time, and `<name>_MCTBackup_2`
-/// and so on after (before the extension, for a zip), so every save keeps what it replaced and the
-/// first backup, the world as it was, is never written over.
+/// Where the backup of `path` goes: `<name><suffix>` with the date and time of the save (before
+/// the extension, for a zip), so every save keeps what it replaced and none is written over.
 fn fresh_backup_name(path: &Path, suffix: &str) -> PathBuf {
-    let first = backup_name(path, suffix);
-    if !first.exists() {
-        return first;
-    }
-    let (stem, ext) = suffix.split_once('.').map_or((suffix, String::new()), |(s, e)| (s, format!(".{e}")));
-    (2..)
-        .map(|n| backup_name(path, &format!("{stem}_{n}{ext}")))
-        .find(|p| !p.exists())
-        .expect("a free name")
+    mctk_console::fresh_backup_path(path, suffix)
 }
 
 fn bedrock_nbt(bytes: &[u8]) -> Option<NamedTag> {
@@ -2049,7 +2037,14 @@ impl Workspace {
             }
             EditTool::Ride(p, id) => {
                 let id = id.clone();
-                if tools::edit_entity_at(ed, *p, &move |e| tools::add_passenger(e, &id, None)) { t!("workspace.put_a_rider_on_it").into() } else { t!("workspace.it_was_not_found_there").into() }
+                let done = if matches!(ed.base, crate::edit::chunks::Base::Java { .. }) {
+                    tools::edit_entity_at(ed, *p, &move |e| tools::add_passenger(e, &id, None))
+                } else {
+                    // Here each rider stands on its own: put one over the mount, then seat it.
+                    let over = [p[0], p[1] + 1.0, p[2]];
+                    tools::place_mob(ed, &id, over) && crate::mcp::riders::mount(ed, *p, &[], over).is_ok()
+                };
+                if done { t!("workspace.put_a_rider_on_it").into() } else { t!("workspace.it_was_not_found_there").into() }
             }
         })?;
         Ok(match notes.first() {
@@ -2244,7 +2239,23 @@ impl Workspace {
                 }
                 for (lx, lz, root) in chunks {
                     let raw = match root {
-                        Some(r) => Some(RawConsoleChunk::encode(&r, codec, now).map_err(|e| e.to_string())?),
+                        // A Version 12 chunk is written back in its own layout over what was read, so the blocks
+                        // the tree cannot hold (water layers, ids above 255) and every untouched cell stay as the
+                        // game wrote them.
+                        Some(root) => {
+                            let read = r.raw_chunk(lx, lz).ok().flatten();
+                            let original = read.as_ref().and_then(|c| Some((c.v12().ok().flatten()?, c.v12_layout)));
+                            Some(
+                                match original {
+                                    // record bit 30 kept as it was: genuine saves have it on only some chunks
+                                    Some((v12, flagged)) => mctk_console::ChunkV12::from_level_tree_over(&root, &v12)
+                                        .and_then(|c| RawConsoleChunk::from_v12(&c, codec, now))
+                                        .map(|c| RawConsoleChunk { v12_layout: flagged, ..c }),
+                                    None => RawConsoleChunk::encode(&root, codec, now),
+                                }
+                                .map_err(|e| e.to_string())?,
+                            )
+                        }
                         None => None,
                     };
                     b.set(lx, lz, raw);
@@ -2277,6 +2288,8 @@ impl Workspace {
         // Every save keeps what it replaces (see `fresh_backup_name`): a file is backed up once
         // within a save, not once for the whole time the world is open.
         self.backed_up.clear();
+        // (Every file this save replaces is named with the same time.)
+        let _stamp = mctk_console::pin_backup_stamp();
         // Files marked deleted go first, so the flags below see what they changed.
         let deleted = self.gone.len();
         if only.is_none() {
@@ -2727,22 +2740,21 @@ mod backup_names {
     use super::*;
 
     #[test]
-    fn every_save_gets_a_backup_of_its_own_and_the_first_is_kept() {
+    fn every_save_gets_a_backup_of_its_own_named_by_its_time() {
         let dir = std::env::temp_dir().join(format!("mctk-backup-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("r.0.0.mca");
         let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        let _pin = mctk_console::pin_backup_stamp();
+        let stamp = mctk_console::backup_stamp();
         let mut got = Vec::new();
         for _ in 0..3 {
             let b = fresh_backup_name(&file, "_MCTBackup");
             std::fs::write(&b, b"x").unwrap();
             got.push(name(&b));
         }
-        assert_eq!(got, ["r.0.0.mca_MCTBackup", "r.0.0.mca_MCTBackup_2", "r.0.0.mca_MCTBackup_3"]);
-        let world = dir.join("World");
-        let z1 = fresh_backup_name(&world, "_MCTBackup.zip");
-        std::fs::write(&z1, b"x").unwrap();
-        assert_eq!((name(&z1), name(&fresh_backup_name(&world, "_MCTBackup.zip"))), ("World_MCTBackup.zip".into(), "World_MCTBackup_2.zip".into()));
+        assert_eq!(got, [format!("r.0.0.mca_MCTBackup_{stamp}"), format!("r.0.0.mca_MCTBackup_{stamp}_2"), format!("r.0.0.mca_MCTBackup_{stamp}_3")]);
+        assert_eq!(name(&fresh_backup_name(&dir.join("World"), "_MCTBackup.zip")), format!("World_MCTBackup_{stamp}.zip"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

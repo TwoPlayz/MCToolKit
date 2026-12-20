@@ -358,7 +358,7 @@ pub fn new_package(savegame: &[u8], details: &PackageDetails, picture: Option<&[
 }
 
 /// Saves `savegame` as the package at `path`: into the package already there, which is kept beside it
-/// (`..._MCTBackup`, made the first time only), or as a new one (with `picture`). Signed with `keys` when there
+/// (`..._MCTBackup_<date>_<time>`, at every save), or as a new one (with `picture`). Signed with `keys` when there
 /// are some; a console identifier the details do not give is then the keyvault's.
 pub fn write_package(path: &Path, savegame: &[u8], details: &PackageDetails, picture: Option<&[u8]>, keys: Option<&KeyVault>) -> Result<(), Error> {
     let old = std::fs::read(path).ok().filter(|b| is_package(b));
@@ -377,11 +377,7 @@ pub fn write_package(path: &Path, savegame: &[u8], details: &PackageDetails, pic
         return Err(bad("the new package did not read back; the old one is left alone"));
     }
     if let Some(old) = &old {
-        let mut backup = path.as_os_str().to_owned();
-        backup.push("_MCTBackup");
-        if !Path::new(&backup).exists() {
-            std::fs::write(&backup, old)?;
-        }
+        std::fs::write(crate::fresh_backup_path(path, "_MCTBackup"), old)?;
     }
     std::fs::write(path, new)?;
     Ok(())
