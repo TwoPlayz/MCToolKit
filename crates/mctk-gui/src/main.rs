@@ -1220,9 +1220,46 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Error: {e}");
+            say_not_opened(&e);
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// Tells the user that no window could be opened, and why: on Windows the app has no terminal to say it in, and
+/// it looked as if nothing had happened.
+fn say_not_opened(error: &str) {
+    #[cfg(windows)]
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("MCToolKit")
+        .set_description(t!("settings.could_not_open", file = crash_files().0.display(), error = error))
+        .show();
+    #[cfg(not(windows))]
+    let _ = error;
+}
+
+/// The renderer being started and how many there are, for `renderer_crashed` (the first plus one: 0 is none).
+#[cfg(windows)]
+static STARTING: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// Windows calls this when the program is about to be ended by a crash that is not Rust's own, as inside an old
+/// graphics driver. During a renderer's start the next one is tried, in a new process.
+#[cfg(windows)]
+unsafe extern "system" fn renderer_crashed(info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    use std::sync::atomic::Ordering::SeqCst;
+    let at = STARTING[0].swap(0, SeqCst);
+    if at == 0 || STARTED.load(SeqCst) {
+        return 0; // (Windows goes on as without this.)
+    }
+    // SAFETY: Windows hands over a valid record of the crash.
+    let code = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) }.map_or(0, |r| r.ExceptionCode);
+    let error = format!("the graphics driver crashed ({code:#010x})");
+    crash_note(&format!("renderer {} could not start: {error}", at - 1));
+    if at >= STARTING[1].load(SeqCst) || renderer::start_again(at).is_err() {
+        say_not_opened(&error);
+    }
+    std::process::exit(1)
 }
 
 fn window() -> Result<(), String> {
@@ -1267,27 +1304,45 @@ fn window() -> Result<(), String> {
     let choice = renderer::wanted(&settings.renderer);
     let attempts = renderer::attempts(choice, gpu_world::real_dx12);
     // Developer builds, for trying the fallbacks: MCTK_DEV_OLD_PC=1 leaves Direct3D 12 out, as on a PC without it
-    // (VK_LOADER_DRIVERS_DISABLE=* does the same for Vulkan); =crash makes each wgpu start crash instead.
+    // (VK_LOADER_DRIVERS_DISABLE=* does the same for Vulkan); =crash makes each wgpu start crash instead,
+    // =driver crashes it as a bad driver does, and =none lets nothing start.
     #[cfg(debug_assertions)]
     let old_pc = std::env::var("MCTK_DEV_OLD_PC").ok();
     #[cfg(debug_assertions)]
     let attempts = if old_pc.is_some() { renderer::attempts(choice, || false) } else { attempts };
+    #[cfg(debug_assertions)]
+    if old_pc.as_deref() == Some("none") {
+        return Err("MCTK_DEV_OLD_PC=none".into());
+    }
     let first = renderer::first_attempt(std::env::args()).min(attempts.len() - 1);
     let mut last_error = String::new();
     // Whether eframe's window loop was used (a program can have only one, and `dx11` has its own).
     let mut eframe_ran = false;
+    // SAFETY: the handler is a function of the program, there until its end.
+    #[cfg(windows)]
+    unsafe {
+        STARTING[1].store(attempts.len(), std::sync::atomic::Ordering::SeqCst);
+        windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(renderer_crashed));
+    }
     for (i, attempt) in attempts.iter().copied().enumerate().skip(first) {
         let own_loop = matches!(attempt, renderer::Attempt::Dx11 { .. });
         if i > first && (own_loop || !eframe_ran) && renderer::start_again(i).is_ok() {
             return Ok(());
         }
         eframe_ran |= !own_loop;
+        #[cfg(windows)]
+        STARTING[0].store(i + 1, std::sync::atomic::Ordering::SeqCst);
         let viewport = viewport.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match attempt {
             renderer::Attempt::Wgpu(backends) => {
                 #[cfg(debug_assertions)]
                 let backends = match old_pc.as_deref() {
                     Some("crash") => panic!("MCTK_DEV_OLD_PC=crash"),
+                    // SAFETY: none: the crash is what is asked for.
+                    Some("driver") => unsafe {
+                        std::ptr::null_mut::<u32>().write_volatile(1);
+                        backends
+                    },
                     Some(_) => backends - eframe::wgpu::Backends::DX12,
                     None => backends,
                 };
@@ -1324,7 +1379,8 @@ fn window() -> Result<(), String> {
             Err(crash) => {
                 let _ = std::fs::remove_file(crash_files().1);
                 if i + 1 >= attempts.len() || renderer::start_again(i + 1).is_err() {
-                    std::panic::resume_unwind(crash);
+                    let what = crash.downcast_ref::<String>().cloned().or_else(|| crash.downcast_ref::<&str>().map(|s| s.to_string()));
+                    return Err(what.unwrap_or_else(|| "it crashed".into()));
                 }
                 return Ok(());
             }

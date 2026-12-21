@@ -1420,6 +1420,7 @@
   "settings.theme": "テーマ",
   "settings.how_the_application_looks_as_windows_is": "アプリケーションの外観: Windowsの設定 (ライトまたはダーク) に合わせるか、常にダークかライトにします。",
   "settings.reduce_motion": "視差効果を減らす",
+  "settings.could_not_open": "MCToolKit のウィンドウを開けませんでした。グラフィックスドライバーを更新するか、このファイルを報告に添えて送ってください:\n{file}\n\n{error}",
   "settings.graphics": "グラフィックス",
   "settings.graphics_description": "ウィンドウの描画に使うグラフィックスAPIです。次回の起動から反映されます。「自動」は最適なものを選び、起動できなければ次のものに切り替えます。古いグラフィックスカードの場合や、ウィンドウが開かない場合は DirectX 11 を選んでください。--renderer vulkan|dx12|dx11|gl や環境変数 MCTK_RENDERER でも指定できます。",
   "settings.graphics_auto": "自動",

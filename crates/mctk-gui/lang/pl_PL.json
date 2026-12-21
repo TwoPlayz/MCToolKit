@@ -1480,6 +1480,7 @@
   "settings.theme": "Motyw",
   "settings.how_the_application_looks_as_windows_is": "Wygląd aplikacji: zgodny z ustawieniami Windows (jasny lub ciemny) albo zawsze ciemny lub jasny.",
   "settings.reduce_motion": "Ogranicz ruch",
+  "settings.could_not_open": "MCToolKit nie mógł otworzyć okna. Zaktualizuj sterownik karty graficznej lub wyślij ten plik ze zgłoszeniem:\n{file}\n\n{error}",
   "settings.graphics": "Grafika",
   "settings.graphics_description": "Interfejs graficzny, którym rysowane jest okno, od następnego uruchomienia. Automatycznie wybiera najlepszy i przechodzi do następnego, gdy nie może się uruchomić. Wybierz DirectX 11 dla starych kart graficznych lub gdy okno się nie otwiera. Także: --renderer vulkan|dx12|dx11|gl lub zmienna środowiskowa MCTK_RENDERER.",
   "settings.graphics_auto": "Automatycznie",

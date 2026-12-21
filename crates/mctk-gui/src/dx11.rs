@@ -149,6 +149,11 @@ impl Painter {
         };
         // (11.1 is not asked for: Windows 7 refuses a list that has it.)
         let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
+        // Developer builds: MCTK_DEV_DX10 draws as on a card that has Direct3D 10 only (the oldest taken), with
+        // Windows' own check of every call, told of in the terminal (see `told`).
+        let old = cfg!(debug_assertions) && std::env::var_os("MCTK_DEV_DX10").is_some();
+        let levels = if old { &levels[2..] } else { &levels[..] };
+        let flags = if old { D3D11_CREATE_DEVICE_DEBUG } else { D3D11_CREATE_DEVICE_FLAG(0) };
         let (mut chain, mut device, mut context) = (None, None, None);
         // SAFETY: every pointer is to a local that lives through the call.
         unsafe {
@@ -156,8 +161,8 @@ impl Painter {
                 None,
                 if software { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE },
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_FLAG(0),
-                Some(&levels),
+                flags,
+                Some(levels),
                 D3D11_SDK_VERSION,
                 Some(&desc),
                 Some(&mut chain),
@@ -454,7 +459,30 @@ impl Painter {
         for id in &textures.free {
             self.textures.remove(id);
         }
+        #[cfg(debug_assertions)]
+        self.told();
         Ok(shot)
+    }
+
+    /// Prints what Windows' check of the calls found (with MCTK_DEV_DX10; without it there is no such check).
+    #[cfg(debug_assertions)]
+    fn told(&self) {
+        let Ok(queue) = self.device.cast::<ID3D11InfoQueue>() else { return };
+        // SAFETY: each message is read into room of the size the queue asked for, aligned as the message is.
+        unsafe {
+            for i in 0..queue.GetNumStoredMessages() {
+                let mut size = 0usize;
+                let _ = queue.GetMessage(i, None, &mut size);
+                let mut room = vec![0u64; size.div_ceil(8)];
+                let message = room.as_mut_ptr().cast::<D3D11_MESSAGE>();
+                if size > 0 && queue.GetMessage(i, Some(message), &mut size).is_ok() {
+                    let m = &*message;
+                    let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                    eprintln!("Direct3D 11 check, severity {}: {}", m.Severity.0, String::from_utf8_lossy(text).trim_end_matches('\0'));
+                }
+            }
+            queue.ClearStoredMessages();
+        }
     }
 
     /// Binds what egui's triangles are drawn with.

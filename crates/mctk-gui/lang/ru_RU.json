@@ -1480,6 +1480,7 @@
   "settings.theme": "Тема",
   "settings.how_the_application_looks_as_windows_is": "Оформление программы: как задано в Windows (светлое или темное) либо всегда темное или светлое.",
   "settings.reduce_motion": "Уменьшить движение",
+  "settings.could_not_open": "MCToolKit не смог открыть окно. Обновите драйвер видеокарты или отправьте этот файл вместе с сообщением об ошибке:\n{file}\n\n{error}",
   "settings.graphics": "Графика",
   "settings.graphics_description": "Графический API, которым рисуется окно, со следующего запуска. «Автоматически» выбирает лучший и переходит к следующему, если он не запускается. Выберите DirectX 11 для старых видеокарт или если окно не открывается. Также: --renderer vulkan|dx12|dx11|gl или переменная среды MCTK_RENDERER.",
   "settings.graphics_auto": "Автоматически",

@@ -1,0 +1,4 @@
+# The Visual C++ runtime is built into the Windows programs: without this they need VCRUNTIME140.dll, which a PC
+# only has once something installed it, and Windows does not start them at all where it is missing.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

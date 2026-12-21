@@ -5,7 +5,7 @@ name: Build
 # command-line tools of every platform attached:
 #
 #   MCToolKit-v<version>-windows-x64.zip   Windows 64-bit (what the in-app updater installs)
-#   MCToolKit-v<version>-win32-x86.zip     Windows 32-bit (older PCs; named win32 on purpose, see update.rs)
+#   MCToolKit-v<version>-win32-x86.zip     Windows 7 and later, 32-bit (older PCs; named win32 on purpose, see update.rs)
 #   MCToolKit-v<version>-linux-x64.tar.gz  Linux 64-bit
 #   MCToolKit-v<version>-macos-arm64.tar.gz  macOS, Apple silicon
 #   MCToolKit-v<version>-macos-x64.tar.gz    macOS, Intel
@@ -50,9 +50,12 @@ jobs:
             target: x86_64-pc-windows-msvc
             ext: zip
             optional: false
+          # For Windows 7 and later (Rust's usual targets need Windows 10). Rust has no ready-made standard library
+          # for this target, so it is built along (`flags`), which the stable compiler does only when told to.
           - name: win32-x86
             os: windows-latest
-            target: i686-pc-windows-msvc
+            target: i686-win7-windows-msvc
+            flags: -Zbuild-std=std,panic_unwind
             ext: zip
             optional: true
           # Ubuntu 22.04, not the latest: a program built there runs on older distributions too
@@ -82,7 +85,13 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ !matrix.flags && matrix.target || '' }}
+          components: ${{ matrix.flags && 'rust-src' || '' }}
+
+      - name: Allow building the standard library
+        if: matrix.flags
+        shell: bash
+        run: echo "RUSTC_BOOTSTRAP=1" >> "$GITHUB_ENV"
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -101,10 +110,27 @@ jobs:
 
       - name: Test the libraries
         if: matrix.name != 'windows-x64' && matrix.name != 'macos-x64'
-        run: cargo test --release --workspace --exclude mctk-gui --target ${{ matrix.target }}
+        run: cargo test --release --workspace --exclude mctk-gui --target ${{ matrix.target }} ${{ matrix.flags }}
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }} -p mctk-gui -p mctk-cli
+        run: cargo build --release --target ${{ matrix.target }} ${{ matrix.flags }} -p mctk-gui -p mctk-cli
+
+      # Windows starts a program only when it has everything the program names. These are missing on a PC without
+      # the Visual C++ runtime (any Windows build) and on Windows 7 (the 32-bit one).
+      - name: Check what the programs need of Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          $bad = 'VCRUNTIME|MSVCP|api-ms-win-crt'
+          if ('${{ matrix.name }}' -eq 'win32-x86') { $bad += '|api-ms-win-|ProcessPrng|GetSystemTimePreciseAsFileTime|WaitOnAddress' }
+          foreach ($exe in 'MCToolKit.exe', 'mctk.exe') {
+            $all = & $dumpbin /nologo /imports "target/${{ matrix.target }}/release/$exe"
+            if ($LASTEXITCODE -ne 0 -or -not ($all -match 'KERNEL32')) { throw "$exe could not be read" }
+            $found = $all | Select-String $bad
+            if ($found) { $found; throw "$exe needs what some PCs do not have" }
+          }
 
       - name: Package (Windows)
         if: runner.os == 'Windows'

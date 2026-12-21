@@ -74,12 +74,12 @@ pub fn attempts(choice: &str, real_dx12: impl FnOnce() -> bool) -> Vec<Attempt> 
         // Vulkan first: it runs on more cards and drivers than Direct3D 12 (it reaches back to cards
         // that have no Direct3D 12 driver). Direct3D 12 follows where it has a real card (not just
         // Windows' software WARP), then Direct3D 11 on cards too old for both. Without any card it is
-        // the software renderers: Direct3D 12's, which Windows 8 and older lack, then Direct3D 11's.
+        // the software renderers: Direct3D 11's, which every Windows has and old processors run, then Direct3D 12's.
         let mut list = vec![Attempt::Wgpu(B::VULKAN)];
         if real_dx12() {
             list.push(Attempt::Wgpu(B::DX12));
         }
-        list.extend([Attempt::Dx11 { software: false }, Attempt::Wgpu(B::VULKAN | B::DX12), Attempt::Dx11 { software: true }]);
+        list.extend([Attempt::Dx11 { software: false }, Attempt::Dx11 { software: true }, Attempt::Wgpu(B::VULKAN | B::DX12)]);
         list
     } else if cfg!(target_os = "macos") {
         vec![Attempt::Wgpu(B::METAL)]

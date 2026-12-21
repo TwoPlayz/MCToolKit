@@ -1440,6 +1440,7 @@
   "settings.theme": "Thema",
   "settings.how_the_application_looks_as_windows_is": "Hoe de app eruitziet: zoals Windows is ingesteld (licht of donker), of altijd donker of licht.",
   "settings.reduce_motion": "Beweging verminderen",
+  "settings.could_not_open": "MCToolKit kon zijn venster niet openen. Werk het grafische stuurprogramma bij of stuur dit bestand mee met je melding:\n{file}\n\n{error}",
   "settings.graphics": "Graphics",
   "settings.graphics_description": "De grafische API waarmee het venster wordt getekend, vanaf de volgende start. Automatisch kiest de beste en valt terug op de volgende als die niet start. Kies DirectX 11 voor oude videokaarten of als het venster niet opent. Ook: --renderer vulkan|dx12|dx11|gl, of de omgevingsvariabele MCTK_RENDERER.",
   "settings.graphics_auto": "Automatisch",

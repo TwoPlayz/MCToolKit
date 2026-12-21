@@ -181,7 +181,7 @@ command-line tool (`mctk`) for:
 | File | For |
 | --- | --- |
 | `MCToolKit-v<version>-windows-x64.zip` | Windows 10 and 11, 64-bit (most PCs). The in-app *Update Now* installs this one. |
-| `MCToolKit-v<version>-win32-x86.zip` | Windows, 32-bit: older PCs that cannot run the 64-bit build. Needs more care with big worlds (a 32-bit program can use about 2–4 GB of memory). |
+| `MCToolKit-v<version>-win32-x86.zip` | Windows 7 and later: older PCs that cannot run the 64-bit build. It is a 32-bit program and needs more care with big worlds (a 32-bit program can use about 2–4 GB of memory). |
 | `MCToolKit-v<version>-linux-x64.tar.gz` | Linux, 64-bit (built on Ubuntu 22.04; needs GTK 3 and a recent glibc). |
 | `MCToolKit-v<version>-macos-arm64.tar.gz` | macOS on Apple silicon. |
 | `MCToolKit-v<version>-macos-x64.tar.gz` | macOS on Intel. |

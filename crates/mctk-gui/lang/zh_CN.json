@@ -1420,6 +1420,7 @@
   "settings.theme": "主题",
   "settings.how_the_application_looks_as_windows_is": "应用的外观：跟随 Windows 设置（浅色或深色），或始终使用深色或浅色。",
   "settings.reduce_motion": "减弱动态效果",
+  "settings.could_not_open": "MCToolKit 无法打开窗口。请更新显卡驱动程序，或将此文件随报告一起发送：\n{file}\n\n{error}",
   "settings.graphics": "图形",
   "settings.graphics_description": "用于绘制窗口的图形 API，下次启动时生效。“自动”会选择最佳的一个，无法启动时改用下一个。旧显卡或窗口无法打开时请选择 DirectX 11。也可以使用 --renderer vulkan|dx12|dx11|gl 或环境变量 MCTK_RENDERER。",
   "settings.graphics_auto": "自动",

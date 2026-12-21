@@ -51,7 +51,7 @@ wgpu = { version = "24", default-features = false, features = ["dx12", "wgsl", "
 
 # The viewer's worker threads run below the drawing's (Windows).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel"] }
 # The window drawn with Direct3D 11 (see src/dx11.rs), for PCs with nothing newer. The versions eframe and
 # wgpu already use.
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }

@@ -1440,6 +1440,7 @@
   "settings.theme": "Tema",
   "settings.how_the_application_looks_as_windows_is": "A aparência do aplicativo: conforme o Windows (claro ou escuro), ou sempre escuro ou claro.",
   "settings.reduce_motion": "Reduzir movimento",
+  "settings.could_not_open": "O MCToolKit não conseguiu abrir a janela. Atualize o driver de vídeo ou envie este arquivo com o seu relato:\n{file}\n\n{error}",
   "settings.graphics": "Gráficos",
   "settings.graphics_description": "A API gráfica usada para desenhar a janela, a partir da próxima inicialização. Automático escolhe a melhor e passa para a seguinte se ela não iniciar. Escolha DirectX 11 para placas de vídeo antigas ou se a janela não abrir. Também: --renderer vulkan|dx12|dx11|gl ou a variável de ambiente MCTK_RENDERER.",
   "settings.graphics_auto": "Automático",

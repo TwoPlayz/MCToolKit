@@ -1440,6 +1440,7 @@
   "settings.theme": "Tema",
   "settings.how_the_application_looks_as_windows_is": "Aspetto dell'applicazione: come impostato in Windows (chiaro o scuro), oppure sempre scuro o chiaro.",
   "settings.reduce_motion": "Riduci movimento",
+  "settings.could_not_open": "MCToolKit non è riuscito ad aprire la finestra. Aggiorna il driver grafico o invia questo file con la segnalazione:\n{file}\n\n{error}",
   "settings.graphics": "Grafica",
   "settings.graphics_description": "L’API grafica con cui viene disegnata la finestra, dal prossimo avvio. Automatico sceglie la migliore e passa alla successiva se non si avvia. Scegli DirectX 11 per schede grafiche vecchie o se la finestra non si apre. Anche: --renderer vulkan|dx12|dx11|gl, o la variabile d’ambiente MCTK_RENDERER.",
   "settings.graphics_auto": "Automatico",
