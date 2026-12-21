@@ -2098,41 +2098,6 @@ fn level_dat(level: &LevelData, size: i32, current: Option<CurrentLevel>) -> Res
     Ok(mctk_nbt::to_bytes(&root, mctk_nbt::Flavor::Java)?)
 }
 
-/// `work` done for every item on every core; the results in the items' order.
-fn in_parallel<T: Sync, R: Send>(items: &[T], progress: &Progress, work: impl Fn(&T) -> Result<R, Error> + Sync) -> Result<Vec<R>, Error> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(items.len().max(1));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let failed = std::sync::atomic::AtomicBool::new(false);
-    let mut finished: Vec<(usize, Result<R, Error>)> = Vec::with_capacity(items.len());
-    std::thread::scope(|s| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut mine = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items.get(i) else { break };
-                        if failed.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let out = if progress.is_cancelled() { Err(Error::Invalid("conversion stopped".into())) } else { work(item) };
-                        if out.is_err() {
-                            failed.store(true, Ordering::Relaxed);
-                        }
-                        mine.push((i, out));
-                    }
-                    mine
-                })
-            })
-            .collect();
-        for w in workers {
-            finished.extend(w.join().expect("a conversion thread"));
-        }
-    });
-    // In the order of the items, so the result does not depend on which core was quicker.
-    finished.sort_by_key(|(i, _)| *i);
-    finished.into_iter().map(|(_, r)| r).collect()
-}
 
 /// A chunk's light cells (two bytes each) as (value, how many in a row): every chunk's are kept until all are
 /// lit, and columns of air or stone make long runs.
@@ -2388,7 +2353,7 @@ fn write_console(
                 progress.chunk(pos.x, pos.z);
                 Ok(Chunked::Done(pos, raw, ids, report))
             };
-            for out in in_parallel(&raws, progress, work)? {
+            for out in mctk_par::map(&raws, &|| crate::pipeline::stopped(progress), work)? {
                 let (pos, raw, ids, r) = match out {
                     Chunked::Skip(r) => {
                         report.merge(r);
@@ -2406,7 +2371,7 @@ fn write_console(
         }
         // Light, now that every chunk's neighbours are there to take it from and give it to.
         let chunks: Vec<((i32, i32), &Converted)> = converted.iter().map(|(at, c)| (*at, c)).collect();
-        let lit = in_parallel(&chunks, progress, |&((x, z), (raw, _))| -> Result<RawConsoleChunk, Error> {
+        let lit = mctk_par::map(&chunks, &|| crate::pipeline::stopped(progress), |&((x, z), (raw, _))| -> Result<RawConsoleChunk, Error> {
             let mut near: [[Option<Vec<u16>>; 3]; 3] = Default::default();
             for (dz, row) in near.iter_mut().enumerate() {
                 for (dx, slot) in row.iter_mut().enumerate() {

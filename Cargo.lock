@@ -2108,6 +2108,7 @@ dependencies = [
  "mctk-leveldb",
  "mctk-mapping",
  "mctk-nbt",
+ "mctk-par",
  "mctk-registry",
  "mctk-replace",
  "serde_json",
@@ -2134,6 +2135,7 @@ dependencies = [
  "arboard",
  "bytemuck",
  "eframe",
+ "egui-winit",
  "embed-resource",
  "flate2",
  "image",
@@ -2160,7 +2162,9 @@ dependencies = [
  "tiny-skia 0.11.4",
  "ureq",
  "wgpu",
+ "windows",
  "windows-sys 0.59.0",
+ "winit",
  "zip",
 ]
 
@@ -2179,6 +2183,7 @@ name = "mctk-leveldb"
 version = "1.9.3"
 dependencies = [
  "flate2",
+ "mctk-par",
  "thiserror 1.0.69",
 ]
 
@@ -2200,6 +2205,10 @@ dependencies = [
  "indexmap",
  "thiserror 1.0.69",
 ]
+
+[[package]]
+name = "mctk-par"
+version = "1.9.3"
 
 [[package]]
 name = "mctk-prune"
@@ -2232,6 +2241,7 @@ dependencies = [
  "mctk-bedrock",
  "mctk-java",
  "mctk-nbt",
+ "mctk-par",
  "mctk-registry",
  "thiserror 1.0.69",
 ]

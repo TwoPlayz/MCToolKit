@@ -424,36 +424,21 @@ pub(crate) fn edit_bedrock_world(
 
     // Every record on every core, edited where it lies.
     let mut records: Vec<(&Vec<u8>, &mut Vec<u8>)> = world.db.entries.iter_mut().collect();
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let per = records.len().div_ceil(threads * 4).max(1);
-    let queue = std::sync::Mutex::new(records.chunks_mut(per));
-    let results = std::thread::scope(|s| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut worker = Worker::default();
-                    let mut remove = Vec::new();
-                    loop {
-                        let Some(batch) = queue.lock().expect("queue").next() else { break };
-                        if progress.is_cancelled() {
-                            return Err(Error::Invalid("conversion stopped".into()));
-                        }
-                        for (key, value) in batch {
-                            if !worker.record(&Key::decode(key), value, &blocks, layout)? {
-                                remove.push((*key).clone());
-                            }
-                        }
-                    }
-                    Ok((worker.report, remove))
-                })
-            })
-            .collect();
-        workers.into_iter().map(|w| w.join().expect("a converting thread")).collect::<Vec<_>>()
-    });
+    // (A worker keeps its own `Worker`, whose cache of what it has already mapped makes the next record quicker.)
+    let results = mctk_par::fold_mut(
+        &mut records,
+        &|| crate::pipeline::stopped(progress),
+        || (Worker::default(), Vec::new()),
+        |(worker, remove), (key, value)| {
+            if !worker.record(&Key::decode(key), value, &blocks, layout)? {
+                remove.push((*key).clone());
+            }
+            Ok(())
+        },
+    )?;
     drop(records);
-    for result in results {
-        let (part, remove) = result?;
-        report.merge(part);
+    for (worker, remove) in results {
+        report.merge(worker.report);
         for key in remove {
             world.db.entries.remove(&key);
         }

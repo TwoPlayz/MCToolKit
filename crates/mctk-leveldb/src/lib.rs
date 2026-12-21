@@ -238,7 +238,8 @@ fn build_tables(
     options: WriteOptions,
     emit: &mut dyn FnMut(String, Vec<u8>) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    // (A batch of tables per core, so every core has one to compress while the next ones are being cut.)
+    let threads = mctk_par::threads();
     let mut tables: Vec<manifest::FileMeta> = Vec::new();
     let mut next_file = 2u64;
     let mut seq = 0u64;
@@ -249,24 +250,14 @@ fn build_tables(
     let mut flush = |batch: &mut Vec<Pending>,
                      emit: &mut dyn FnMut(String, Vec<u8>) -> Result<(), Error>|
      -> Result<(), Error> {
-        let built: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = std::thread::scope(|scope| {
-            let workers: Vec<_> = batch
-                .drain(..)
-                .map(|p| {
-                    scope.spawn(move || {
-                        let mut builder = table::TableBuilder::new(options);
-                        for (k, v) in &p.entries {
-                            builder.add(k, v);
-                        }
-                        (p.smallest, p.largest, builder.finish())
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|w| w.join().expect("table builder"))
-                .collect()
-        });
+        let pending = std::mem::take(batch);
+        let built = mctk_par::map(&pending, &mctk_par::never::<Error>, |p| {
+            let mut builder = table::TableBuilder::new(options);
+            for (k, v) in &p.entries {
+                builder.add(k, v);
+            }
+            Ok((p.smallest.clone(), p.largest.clone(), builder.finish()))
+        })?;
         for (smallest, largest, bytes) in built {
             tables.push(manifest::FileMeta {
                 number: next_file,

@@ -35,17 +35,8 @@ fn region(data: &[u8], platform: Platform, progress: &Progress) -> Result<(Vec<u
     let old = ConsoleRegion::parse(data.to_vec())?;
     let coords: Vec<(usize, usize)> = old.chunks().collect();
     let codec = platform.chunk_codec();
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let per = coords.len().div_ceil(workers).max(1);
-    let done = std::thread::scope(|scope| {
-        let old = &old;
-        let handles: Vec<_> = coords
-            .chunks(per)
-            .map(|batch| {
-                scope.spawn(move || {
-                    batch
-                        .iter()
-                        .map(|&(x, z)| {
+    let old = &old;
+    let done = mctk_par::map(&coords, &|| crate::pipeline::stopped(progress), |&(x, z)| {
                             let chunk = old
                                 .raw_chunk(x, z)?
                                 .map(|c| {
@@ -60,18 +51,11 @@ fn region(data: &[u8], platform: Platform, progress: &Progress) -> Result<(Vec<u
                                 })
                                 .transpose()?;
                             progress.chunks_done.fetch_add(1, Ordering::Relaxed);
-                            Ok::<_, mctk_console::Error>((x, z, chunk))
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().expect("worker")).collect::<Vec<_>>()
-    });
+                            Ok::<_, Error>((x, z, chunk))
+    })?;
     let mut out = ConsoleRegionBuilder::default();
     let mut count = 0;
-    for r in done {
-        let (x, z, chunk) = r?;
+    for (x, z, chunk) in done {
         count += usize::from(chunk.is_some());
         out.set(x, z, chunk);
     }
