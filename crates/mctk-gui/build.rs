@@ -34,6 +34,12 @@ fn main() {
         "cargo:rerun-if-changed={}",
         manifest_dir.join("assets/logo.ico").display()
     );
+    // Direct3D 12's shader compiler is loaded when it is first used: a Windows 7 that was never updated lacks it,
+    // and would not start the program at all.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3dcompiler_47.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         if let Err(e) = embed_resource::compile(&icon_rc, embed_resource::NONE).manifest_optional()
         {

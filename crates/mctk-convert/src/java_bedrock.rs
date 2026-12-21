@@ -1133,7 +1133,7 @@ pub fn java_to_bedrock_replacing(
         _ => None,
     };
     let mut actors = crate::entity_links::BedrockActors::default();
-    run_pipeline_into(&stages, jobs.len(), 0, progress, |job, done| {
+    run_pipeline_into(&stages, jobs.len(), progress, |job, done| {
         let r = jobs[job].0;
         report.merge(done.report);
         if !done.records.is_empty() {
@@ -2050,27 +2050,20 @@ fn read_columns(src: &Path, options: &ConvertOptions, report: &mut EditionReport
     }
     // Packed on every core, noting on the way the blocks whose Java state depends on the chunks
     // around them.
-    let per = jobs.len().div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get())).max(1);
-    let found: Vec<Vec<((i32, i32, i32, i32), Box<[u8; 4096]>)>> = std::thread::scope(|s| {
-        let workers: Vec<_> = jobs
-            .chunks(per)
-            .map(|batch| {
-                s.spawn(move || {
-                    let mut found = Vec::new();
-                    for job in batch {
-                        if let Some(col) = job.col.lock().expect("column").as_mut() {
-                            for (sy, section) in around_sections(col) {
-                                found.push(((DIMS[job.dim_index].number, job.x, sy, job.z), section));
-                            }
-                            col.pack();
-                        }
-                    }
-                    found
-                })
-            })
-            .collect();
-        workers.into_iter().map(|w| w.join().expect("a packing thread")).collect()
-    });
+    let found = mctk_par::pieces(
+        &jobs,
+        &mctk_par::never::<Error>,
+        Vec::new,
+        |found, job| {
+            if let Some(col) = job.col.lock().expect("column").as_mut() {
+                for (sy, section) in around_sections(col) {
+                    found.push(((DIMS[job.dim_index].number, job.x, sy, job.z), section));
+                }
+                col.pack();
+            }
+            Ok(())
+        },
+    )?;
     let mut around = crate::settle::Around::default();
     for ((d, x, sy, z), section) in found.into_iter().flatten() {
         around.insert(d, x, sy, z, section);
@@ -2227,27 +2220,14 @@ pub(crate) fn scan_as_java(src: &Path, options: &ConvertOptions, keep: impl Fn(i
         .flat_map(|d| source.columns(d).into_iter().filter(|(_, at)| keep(d, at.x, at.z)).collect::<Vec<_>>())
         .map(|(i, _)| i)
         .collect();
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let per = wanted.len().div_ceil(threads).max(1);
     let source = &source;
-    let parts = std::thread::scope(|s| {
-        let workers: Vec<_> = wanted
-            .chunks(per)
-            .map(|batch| {
-                s.spawn(move || {
-                    let mut scan = mctk_replace::Scan::default();
-                    for &i in batch {
-                        scan.add(&source.chunk(i)?.0);
-                    }
-                    Ok::<_, Error>(scan)
-                })
-            })
-            .collect();
-        workers.into_iter().map(|w| w.join().expect("a scanning thread")).collect::<Vec<_>>()
-    });
+    let parts = mctk_par::pieces(&wanted, &mctk_par::never::<Error>, mctk_replace::Scan::default, |scan, &i| {
+        scan.add(&source.chunk(i)?.0);
+        Ok(())
+    })?;
     let mut scan = mctk_replace::Scan::default();
     for part in parts {
-        scan.merge(part?);
+        scan.merge(part);
     }
     Ok(scan)
 }
@@ -2305,7 +2285,7 @@ pub fn bedrock_to_java_replacing(
         builder.write(&dir, pos)?;
         Ok(())
     };
-    run_pipeline_into(&stages, jobs.len(), 0, progress, |_, done| {
+    run_pipeline_into(&stages, jobs.len(), progress, |_, done| {
         report.merge(done.report);
         if done.spawn_y.is_some() {
             java_spawn_y = done.spawn_y;

@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+mctk-par.workspace = true
 mctk-nbt.workspace = true
 mctk-anvil.workspace = true
 mctk-java.workspace = true

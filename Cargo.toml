@@ -1,9 +1,9 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.9.3"
+version = "1.9.4"
 edition = "2024"
 license = "LGPL-3.0-or-later"
 rust-version = "1.85"
@@ -21,6 +21,7 @@ mctk-mapping = { path = "crates/mctk-mapping" }
 mctk-world = { path = "crates/mctk-world" }
 mctk-registry = { path = "crates/mctk-registry" }
 mctk-replace = { path = "crates/mctk-replace" }
+mctk-par = { path = "crates/mctk-par" }
 zip = { version = "2.2.0", default-features = false, features = ["deflate"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 indexmap = "2.2.6"

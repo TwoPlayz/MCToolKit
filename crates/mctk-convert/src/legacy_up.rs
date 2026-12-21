@@ -1387,22 +1387,9 @@ pub fn console_to_modern(
         });
         // Chunks are converted on all cores, a region at a time.
         let coords: Vec<(usize, usize)> = region.chunks().collect();
-        let results: Vec<Option<ChunkResult>> = std::thread::scope(|scope| {
-            let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-            let per = coords.len().div_ceil(workers).max(1);
-            let handles: Vec<_> = coords
-                .chunks(per)
-                .map(|batch| {
-                    scope.spawn(move || {
-                        batch
-                            .iter()
-                            .map(|&(lx, lz)| convert_one(region, lx, lz, *dim, dv, reg, offset, timestamp, progress, (options.tile_entities, options.entities)))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles.into_iter().flat_map(|h| h.join().expect("worker")).collect()
-        });
+        let results: Vec<Option<ChunkResult>> = mctk_par::map(&coords, &|| crate::pipeline::stopped(progress), |&(lx, lz)| {
+            Ok::<_, Error>(convert_one(region, lx, lz, *dim, dv, reg, offset, timestamp, progress, (options.tile_entities, options.entities)))
+        })?;
         let unreadable = results.iter().filter(|r| r.is_none()).count();
         if unreadable > 0 {
             let what = match dim {

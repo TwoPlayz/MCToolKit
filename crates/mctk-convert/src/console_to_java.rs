@@ -418,7 +418,7 @@ pub fn console_to_java_with(
         progress,
         timestamp,
     };
-    let finished = run_pipeline(&stages, jobs.len(), 0, progress)?;
+    let finished = run_pipeline(&stages, jobs.len(), progress)?;
     for (&(r, _, _), done) in jobs.iter().zip(finished) {
         let Some((pos, raw)) = done else { continue };
         let folder = dimension_folder(work[r].0);

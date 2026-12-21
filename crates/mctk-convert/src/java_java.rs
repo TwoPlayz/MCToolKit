@@ -899,7 +899,7 @@ pub fn java_to_java(
                 progress,
                 report: Mutex::new(JavaReport::default()),
             };
-            let results = run_pipeline(&job, job.chunks.len(), 0, progress)?;
+            let results = run_pipeline(&job, job.chunks.len(), progress)?;
             let mut builder = RegionBuilder::new();
             let mut entity_builder = RegionBuilder::new();
             let mut any_entities = false;

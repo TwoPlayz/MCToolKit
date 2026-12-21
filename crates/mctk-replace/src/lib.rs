@@ -68,26 +68,10 @@ impl Scan {
                 let region = mctk_anvil::Region::open(dim.region_dir().join(rpos.file_name()))?;
                 let chunks: Vec<(usize, usize)> = region.chunks().filter(|&(lx, lz)| keep(number, rpos.x * 32 + lx as i32, rpos.z * 32 + lz as i32)).collect();
                 // On every core; added up in the chunks' order, so the result does not depend on which was quicker.
-                let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-                let per = chunks.len().div_ceil(threads).max(1);
                 let region = &region;
-                let parts = std::thread::scope(|s| {
-                    let workers: Vec<_> = chunks
-                        .chunks(per)
-                        .map(|batch| {
-                            s.spawn(move || {
-                                let mut part = Scan::default();
-                                for &(lx, lz) in batch {
-                                    part.add_chunk(region, lx, lz)?;
-                                }
-                                Ok::<_, Error>(part)
-                            })
-                        })
-                        .collect();
-                    workers.into_iter().map(|w| w.join().expect("a scanning thread")).collect::<Vec<_>>()
-                });
+                let parts = mctk_par::pieces(&chunks, &mctk_par::never::<Error>, Scan::default, |part, &(lx, lz)| part.add_chunk(region, lx, lz))?;
                 for part in parts {
-                    scan.merge(part?);
+                    scan.merge(part);
                 }
             }
         }
@@ -153,23 +137,10 @@ impl Scan {
             subchunks.push(bytes);
         }
         // Read on every core; added up in the database's order.
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let per = subchunks.len().div_ceil(threads).max(1);
-        let parts = std::thread::scope(|s| {
-            let workers: Vec<_> = subchunks
-                .chunks(per)
-                .map(|batch| {
-                    s.spawn(move || {
-                        let mut part = Scan::default();
-                        for bytes in batch {
-                            part.add_subchunk(bytes);
-                        }
-                        part
-                    })
-                })
-                .collect();
-            workers.into_iter().map(|w| w.join().expect("a scanning thread")).collect::<Vec<_>>()
-        });
+        let parts = mctk_par::pieces(&subchunks, &mctk_par::never::<Error>, Scan::default, |part, bytes| {
+            part.add_subchunk(bytes);
+            Ok(())
+        })?;
         let mut scan = Scan { chunks: columns.len() as u64, ..Scan::default() };
         for part in parts {
             scan.legacy_chunks_skipped += part.legacy_chunks_skipped;

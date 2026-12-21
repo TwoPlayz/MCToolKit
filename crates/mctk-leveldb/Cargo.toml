@@ -7,5 +7,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+mctk-par.workspace = true
 flate2.workspace = true
 thiserror.workspace = true

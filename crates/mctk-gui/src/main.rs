@@ -8,6 +8,8 @@
 #[macro_use]
 mod i18n;
 mod renderer;
+#[cfg(windows)]
+mod dx11;
 mod presence;
 mod rich_text;
 mod text_edit;
@@ -803,6 +805,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // (By now a frame has been drawn and shown: egui goes over one twice at most.)
+        if ctx.cumulative_pass_nr() >= 2 {
+            STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.editor.poll_open(ctx, &self.settings);
         theme::follow_language(ctx);
         #[cfg(debug_assertions)]
@@ -1103,8 +1109,8 @@ impl eframe::App for App {
 /// Asks Windows 11 to round the corners of the frameless window (and give it the system
 /// outline and shadow). Older Windows ignores the request.
 #[cfg(windows)]
-fn round_corners(frame: &eframe::Frame) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+fn round_corners(frame: &impl raw_window_handle::HasWindowHandle) {
+    use raw_window_handle::RawWindowHandle;
     #[link(name = "dwmapi")]
     unsafe extern "system" {
         fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const u32, size: u32) -> i32;
@@ -1128,7 +1134,7 @@ fn round_corners(frame: &eframe::Frame) {
 }
 
 #[cfg(not(windows))]
-fn round_corners(_frame: &eframe::Frame) {}
+fn round_corners(_frame: &impl raw_window_handle::HasWindowHandle) {}
 
 /// The app's icon (taskbar/Alt-Tab/window decoration), matching `Icon::Logo` and the exe
 /// icon embedded by `build.rs` (see `examples/gen_logo.rs`).
@@ -1213,13 +1219,50 @@ fn main() -> std::process::ExitCode {
     match window() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {e:?}");
+            eprintln!("Error: {e}");
+            say_not_opened(&e);
             std::process::ExitCode::FAILURE
         }
     }
 }
 
-fn window() -> eframe::Result<()> {
+/// Tells the user that no window could be opened, and why: on Windows the app has no terminal to say it in, and
+/// it looked as if nothing had happened.
+fn say_not_opened(error: &str) {
+    #[cfg(windows)]
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("MCToolKit")
+        .set_description(t!("settings.could_not_open", file = crash_files().0.display(), error = error))
+        .show();
+    #[cfg(not(windows))]
+    let _ = error;
+}
+
+/// The renderer being started and how many there are, for `renderer_crashed` (the first plus one: 0 is none).
+#[cfg(windows)]
+static STARTING: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// Windows calls this when the program is about to be ended by a crash that is not Rust's own, as inside an old
+/// graphics driver. During a renderer's start the next one is tried, in a new process.
+#[cfg(windows)]
+unsafe extern "system" fn renderer_crashed(info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    use std::sync::atomic::Ordering::SeqCst;
+    let at = STARTING[0].swap(0, SeqCst);
+    if at == 0 || STARTED.load(SeqCst) {
+        return 0; // (Windows goes on as without this.)
+    }
+    // SAFETY: Windows hands over a valid record of the crash.
+    let code = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) }.map_or(0, |r| r.ExceptionCode);
+    let error = format!("the graphics driver crashed ({code:#010x})");
+    crash_note(&format!("renderer {} could not start: {error}", at - 1));
+    if at >= STARTING[1].load(SeqCst) || renderer::start_again(at).is_err() {
+        say_not_opened(&error);
+    }
+    std::process::exit(1)
+}
+
+fn window() -> Result<(), String> {
     install_crash_log();
     let settings = Settings::load();
     i18n::set_language(&settings.language);
@@ -1255,40 +1298,100 @@ fn window() -> eframe::Result<()> {
     if let Some((x, y)) = std::env::var("MCTK_DEV_POS").ok().and_then(|s| s.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)))) {
         viewport = viewport.with_position([x, y]).with_active(false);
     }
-    // Drawn with wgpu so the world viewer's 3D runs on the GPU, with a depth buffer for it. The API is chosen
+    // Drawn so the world viewer's 3D runs on the GPU too, with a depth buffer for it. The API is chosen
     // by --renderer, MCTK_RENDERER or the Graphics setting (see `renderer`); each one that cannot start is
-    // followed by the next, ending with OpenGL (drawn without wgpu), which old cards and Mesa can do.
+    // followed by the next, down to Windows' software Direct3D 11 and plain OpenGL, both drawn without wgpu.
     let choice = renderer::wanted(&settings.renderer);
-    let mut last_error = None;
-    for attempt in renderer::attempts(choice, gpu_world::real_dx12) {
-        match attempt {
+    let attempts = renderer::attempts(choice, gpu_world::real_dx12);
+    // Developer builds, for trying the fallbacks: MCTK_DEV_OLD_PC=1 leaves Direct3D 12 out, as on a PC without it
+    // (VK_LOADER_DRIVERS_DISABLE=* does the same for Vulkan); =crash makes each wgpu start crash instead,
+    // =driver crashes it as a bad driver does, and =none lets nothing start.
+    #[cfg(debug_assertions)]
+    let old_pc = std::env::var("MCTK_DEV_OLD_PC").ok();
+    #[cfg(debug_assertions)]
+    let attempts = if old_pc.is_some() { renderer::attempts(choice, || false) } else { attempts };
+    #[cfg(debug_assertions)]
+    if old_pc.as_deref() == Some("none") {
+        return Err("MCTK_DEV_OLD_PC=none".into());
+    }
+    let first = renderer::first_attempt(std::env::args()).min(attempts.len() - 1);
+    let mut last_error = String::new();
+    // Whether eframe's window loop was used (a program can have only one, and `dx11` has its own).
+    let mut eframe_ran = false;
+    // SAFETY: the handler is a function of the program, there until its end.
+    #[cfg(windows)]
+    unsafe {
+        STARTING[1].store(attempts.len(), std::sync::atomic::Ordering::SeqCst);
+        windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(renderer_crashed));
+    }
+    for (i, attempt) in attempts.iter().copied().enumerate().skip(first) {
+        let own_loop = matches!(attempt, renderer::Attempt::Dx11 { .. });
+        if i > first && (own_loop || !eframe_ran) && renderer::start_again(i).is_ok() {
+            return Ok(());
+        }
+        eframe_ran |= !own_loop;
+        #[cfg(windows)]
+        STARTING[0].store(i + 1, std::sync::atomic::Ordering::SeqCst);
+        let viewport = viewport.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match attempt {
             renderer::Attempt::Wgpu(backends) => {
+                #[cfg(debug_assertions)]
+                let backends = match old_pc.as_deref() {
+                    Some("crash") => panic!("MCTK_DEV_OLD_PC=crash"),
+                    // SAFETY: none: the crash is what is asked for.
+                    Some("driver") => unsafe {
+                        std::ptr::null_mut::<u32>().write_volatile(1);
+                        backends
+                    },
+                    Some(_) => backends - eframe::wgpu::Backends::DX12,
+                    None => backends,
+                };
                 let options = eframe::NativeOptions {
-                    viewport: viewport.clone(),
+                    viewport,
                     renderer: eframe::Renderer::Wgpu,
                     depth_buffer: 24,
                     wgpu_options: gpu_world::wgpu_options(backends),
                     ..Default::default()
                 };
-                match eframe::run_native("mctoolkit", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => {
-                        eprintln!("wgpu ({backends:?}) could not start ({e})");
-                        last_error = Some(e);
-                    }
-                }
+                eframe::run_native("mctoolkit", options, Box::new(|cc| Ok(Box::new(App::new(cc))))).map_err(|e| e.to_string())
             }
+            #[cfg(windows)]
+            renderer::Attempt::Dx11 { software } => dx11::run(viewport, software),
+            #[cfg(not(windows))]
+            renderer::Attempt::Dx11 { .. } => Err("Direct3D 11 is only on Windows".to_string()),
             renderer::Attempt::OpenGl => {
-                let options = eframe::NativeOptions {
-                    viewport: viewport.clone(),
-                    ..Default::default()
-                };
-                return eframe::run_native("mctoolkit", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+                // (Said outright: with wgpu built in, eframe's own default is wgpu.)
+                let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
+                eframe::run_native("mctoolkit", options, Box::new(|cc| Ok(Box::new(App::new(cc))))).map_err(|e| e.to_string())
+            }
+        }));
+        match result {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => {
+                eprintln!("{attempt:?} could not start ({e})");
+                // (Kept for a report of a window that never opened: which were tried, and why each failed.)
+                crash_note(&format!("{attempt:?} could not start: {e}"));
+                last_error = e;
+            }
+            // Up and running, then a crash: that is the app's own, not the renderer's.
+            Err(crash) if STARTED.load(std::sync::atomic::Ordering::Relaxed) => std::panic::resume_unwind(crash),
+            // A crash in the renderer's start (written down by the hook): on with the next, in a new process.
+            Err(crash) => {
+                let _ = std::fs::remove_file(crash_files().1);
+                if i + 1 >= attempts.len() || renderer::start_again(i + 1).is_err() {
+                    let what = crash.downcast_ref::<String>().cloned().or_else(|| crash.downcast_ref::<&str>().map(|s| s.to_string()));
+                    return Err(what.unwrap_or_else(|| "it crashed".into()));
+                }
+                return Ok(());
             }
         }
     }
-    Err(last_error.expect("OpenGl is always the last attempt"))
+    Err(last_error)
 }
+
+/// Whether the window has been drawn (a few frames): from then on the renderer works.
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
