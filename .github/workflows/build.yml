@@ -55,7 +55,7 @@ jobs:
           - name: win32-x86
             os: windows-latest
             target: i686-win7-windows-msvc
-            flags: -Zbuild-std=std,panic_unwind
+            flags: '"-Zbuild-std=std,panic_unwind"' # (quoted: PowerShell reads a bare comma as a list)
             ext: zip
             optional: true
           # Ubuntu 22.04, not the latest: a program built there runs on older distributions too
