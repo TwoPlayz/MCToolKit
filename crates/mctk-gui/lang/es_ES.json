@@ -1441,7 +1441,7 @@
   "settings.how_the_application_looks_as_windows_is": "El aspecto de la aplicación: según Windows (claro u oscuro), o siempre oscuro o claro.",
   "settings.reduce_motion": "Reducir movimiento",
   "settings.graphics": "Gráficos",
-  "settings.graphics_description": "La API gráfica con la que se dibuja la ventana, desde el próximo inicio. Automático elige la mejor y pasa a la siguiente si no puede iniciarse. Elige OpenGL para tarjetas gráficas antiguas o si la ventana no se abre. También: --renderer vulkan|dx12|gl o la variable de entorno MCTK_RENDERER.",
+  "settings.graphics_description": "La API gráfica con la que se dibuja la ventana, desde el próximo inicio. Automático elige la mejor y pasa a la siguiente si no puede iniciarse. Elige DirectX 11 para tarjetas gráficas antiguas o si la ventana no se abre. También: --renderer vulkan|dx12|dx11|gl o la variable de entorno MCTK_RENDERER.",
   "settings.graphics_auto": "Automático",
   "settings.turn_off_animations": "Desactiva las animaciones: las páginas, los diálogos y los mensajes aparecen al instante, y el mapa se mueve sin deslizarse.",
   "settings.system": "Sistema",

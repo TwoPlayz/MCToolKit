@@ -1,11 +1,12 @@
-﻿//! The world viewer's 3D drawn on the GPU with wgpu: the chunks around the camera are read as
+//! The world viewer's 3D drawn on the GPU with wgpu: the chunks around the camera are read as
 //! real blocks (caves, overhangs and the insides of buildings included), made into meshes of
 //! the block faces that touch air on worker threads, kept on the GPU, and drawn with a depth
 //! buffer each frame. Nothing is built or sent again while the camera only moves, and nothing
 //! needs sorting.
 //!
-//! The map view falls back to its own drawing (see `street_view`) when the app is not drawing
-//! with wgpu.
+//! On Windows PCs without Vulkan and Direct3D 12 the same meshes are drawn with Direct3D 11
+//! (see `dx11_world`). The map view falls back to its own drawing (see `street_view`) when the
+//! app draws with neither (its plain OpenGL drawing).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -18,6 +19,11 @@ use wgpu::util::DeviceExt;
 
 use crate::street_view::{Atlas, Camera, Face, Form, Hit, Slot, form_of, liquid_height};
 use crate::world::{self, Edition};
+
+/// The same drawing with Direct3D 11.
+#[cfg(windows)]
+#[path = "dx11_world.rs"]
+pub mod dx11;
 
 /// How many chunks around the camera are drawn as blocks (the user can choose more).
 pub const RADIUS: i32 = 32;
@@ -69,6 +75,8 @@ pub fn wgpu_options(backends: wgpu::Backends) -> egui_wgpu::WgpuConfiguration {
             adapters
                 .iter()
                 .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                // (An OpenGL driver too old for the meshes: the plain OpenGL drawing is used instead.)
+                .filter(|a| a.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::BASE_VERTEX))
                 .min_by_key(|a| (rank(a), backend(a)))
                 .cloned()
                 .ok_or_else(|| t!("gpu_world.none_of_the_graphics_adapters_can_draw_to", adapters = adapters.len()))
@@ -77,7 +85,7 @@ pub fn wgpu_options(backends: wgpu::Backends) -> egui_wgpu::WgpuConfiguration {
     options
 }
 
-/// Marks in egui's memory that the app draws with wgpu, so the map view uses the GPU world.
+/// Marks in egui's memory that the GPU world can be drawn, so the map view uses it.
 #[derive(Clone)]
 pub struct GpuReady;
 
@@ -93,12 +101,20 @@ pub fn install(cc: &eframe::CreationContext) {
         eprintln!("GPU error (frame skipped): {e}");
         crate::crash_note(&t!("gpu_world.gpu_error_frame_skipped", e = e));
     }));
-    let res = Res::new(&rs.device, rs.target_format);
+    let indirect = rs.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
+    // (Developer builds: MCTK_DEV_DIRECT draws as on an OpenGL driver that has no indirect drawing.)
+    let indirect = indirect && !(cfg!(debug_assertions) && std::env::var_os("MCTK_DEV_DIRECT").is_some());
+    let res = Res::new(&rs.device, rs.target_format, indirect);
     rs.renderer.write().callback_resources.insert(res);
-    cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("gpu-world"), GpuReady));
+    set_ready(&cc.egui_ctx);
 }
 
-/// Whether the app draws with wgpu (and the GPU world can be used).
+/// Says that what draws the window draws the GPU world too.
+fn set_ready(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("gpu-world"), GpuReady));
+}
+
+/// Whether the GPU world can be used.
 pub fn ready(ctx: &egui::Context) -> Option<GpuReady> {
     ctx.data(|d| d.get_temp::<GpuReady>(egui::Id::new("gpu-world")))
 }
@@ -1729,9 +1745,12 @@ fn index_count(corners: usize) -> u32 {
 }
 
 /// The indices that draw up to `faces` faces of four corners each: every face's two triangles.
-fn quad_indices(device: &wgpu::Device, faces: u32) -> wgpu::Buffer {
-    let indices: Vec<u32> = (0..faces).flat_map(|f| [0, 1, 2, 0, 2, 3].map(|k| f * 4 + k)).collect();
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-indices"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX })
+fn quad_indices(faces: u32) -> Vec<u32> {
+    (0..faces).flat_map(|f| [0, 1, 2, 0, 2, 3].map(|k| f * 4 + k)).collect()
+}
+
+fn quad_buffer(device: &wgpu::Device, faces: u32) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-indices"), contents: bytemuck::cast_slice(&quad_indices(faces)), usage: wgpu::BufferUsages::INDEX })
 }
 
 /// Light on each face, as the game shades them.
@@ -3524,7 +3543,7 @@ impl World {
     /// With `full_bright` everything is evenly lit (to see into dark places), else lit by the
     /// sky and the glowing blocks.
     pub fn paint(&self, cam: &Camera, time: f64, full_bright: bool, daylight: f32) -> egui::PaintCallback {
-        egui_wgpu::Callback::new_paint_callback(
+        paint_callback(
             cam.rect,
             Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: self.near_center, lines: self.lines.clone(), full_bright, daylight, only: None },
         )
@@ -3535,12 +3554,21 @@ impl World {
     /// The Prune tab's blocks: only the chunks in `only`, evenly lit as the map is, with no
     /// low-detail land or lines. (With none it draws nothing, and still takes on new chunks.)
     pub fn paint_only(&self, cam: &Camera, time: f64, only: std::collections::HashSet<Key>) -> egui::PaintCallback {
-        egui_wgpu::Callback::new_paint_callback(
+        paint_callback(
             cam.rect,
             // (A reach past everything leaves the low-detail land out.)
             Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: (0.0, 0.0, 1.0e7), lines: Default::default(), full_bright: true, daylight: 1.0, only: Some(only) },
         )
     }
+}
+
+/// The world's drawing as what draws the window takes it.
+fn paint_callback(rect: Rect, paint: Paint) -> egui::PaintCallback {
+    #[cfg(windows)]
+    if dx11::in_use() {
+        return egui::PaintCallback { rect, callback: Arc::new(paint) };
+    }
+    egui_wgpu::Callback::new_paint_callback(rect, paint)
 }
 
 impl Drop for World {
@@ -3739,17 +3767,138 @@ impl Drop for Placed {
     }
 }
 
+/// The meshes on the GPU: where each is in the pages.
+#[derive(Default)]
+struct Held {
+    spaces: Spaces,
+    chunks: HashMap<Key, Placed>,
+    lods: HashMap<Key, Placed>,
+    /// Which world's chunks and pictures these are (see `World::id`): one set is kept for all
+    /// open worlds, so another world drawing here takes it over.
+    owner: u64,
+}
+
+/// What a graphics API does for the world: keeps its meshes and pictures (`Paint::take_on` says which).
+trait Gpu {
+    fn held(&mut self) -> &mut Held;
+    /// Adds a page with room for this many corners.
+    fn new_page(&mut self, corners: u32);
+    fn write_page(&mut self, page: usize, at: u32, corners: &[Vert]);
+    /// Makes sure the shared indices reach a mesh of `corners` corners.
+    fn index_room(&mut self, corners: usize);
+    /// Puts pixels in one mip level of the block texture.
+    #[allow(clippy::too_many_arguments)]
+    fn write_level(&mut self, mip: u32, x: usize, y: usize, w: usize, h: usize, px: &[u8]);
+    /// The paste preview's meshes, in place of those before.
+    fn set_ghost(&mut self, meshes: Vec<(Key, MeshData)>);
+    /// This frame's lines (none when empty), or those drawn inverted.
+    fn set_lines(&mut self, inverted: bool, corners: &[Vert]);
+
+    /// Sends a mesh (its solid faces' corners, then its water's) into a page with room for it, making a page when
+    /// none has.
+    fn place(&mut self, m: &MeshData) -> Placed {
+        self.index_room(m.solid.len().max(m.water.len()));
+        let vlen = (m.solid.len() + m.water.len()) as u32;
+        let spaces = self.held().spaces.clone();
+        let (page, vbase) = {
+            let mut spaces = spaces.lock().unwrap_or_else(|e| e.into_inner());
+            let found = spaces.iter_mut().enumerate().find_map(|(page, p)| p.verts.take(vlen).map(|vbase| (page, vbase)));
+            found.unwrap_or_else(|| {
+                // (A mesh bigger than a page gets a page of its own size.)
+                let nv = PAGE_VERTS.max(vlen);
+                let mut space = PageSpace { verts: Free::new(nv) };
+                let vbase = space.verts.take(vlen).unwrap_or(0);
+                self.new_page(nv);
+                spaces.push(space);
+                (spaces.len() - 1, vbase)
+            })
+        };
+        self.write_page(page, vbase, &m.solid);
+        self.write_page(page, vbase + m.solid.len() as u32, &m.water);
+        Placed { spaces, page, vbase, vlen, solid: index_count(m.solid.len()), water: index_count(m.water.len()), lo: m.lo, hi: m.hi }
+    }
+
+    /// Puts pixels in the block texture at (x, y), and the smaller copies of them in its mip
+    /// levels (see [`mip_levels`]; the pictures sit in cells of 16, so no level mixes two).
+    fn write_pixels(&mut self, x: usize, y: usize, w: usize, h: usize, px: &[u8]) {
+        let (mut x, mut y) = (x, y);
+        for (mip, (w, h, level)) in mip_levels(px, w, h).into_iter().enumerate() {
+            self.write_level(mip as u32, x, y, w, h, &level);
+            (x, y) = (x / 2, y / 2);
+        }
+    }
+}
+
+/// wgpu's side of it, for a frame.
+struct ByWgpu<'a> {
+    res: &'a mut Res,
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+}
+
+impl ByWgpu<'_> {
+    fn buffer(&self, label: &str, corners: &[Vert]) -> wgpu::Buffer {
+        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(corners), usage: wgpu::BufferUsages::VERTEX })
+    }
+}
+
+impl Gpu for ByWgpu<'_> {
+    fn held(&mut self) -> &mut Held {
+        &mut self.res.held
+    }
+
+    fn new_page(&mut self, corners: u32) {
+        self.res.pages.push(Page { vb: self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-vertices"), size: u64::from(corners) * VERT_SIZE, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }) });
+    }
+
+    fn write_page(&mut self, page: usize, at: u32, corners: &[Vert]) {
+        self.queue.write_buffer(&self.res.pages[page].vb, u64::from(at) * VERT_SIZE, bytemuck::cast_slice(corners));
+    }
+
+    fn index_room(&mut self, corners: usize) {
+        let faces = (corners / 4) as u32;
+        if faces > self.res.quads_room {
+            self.res.quads_room = faces.next_power_of_two();
+            self.res.quads = quad_buffer(self.device, self.res.quads_room);
+        }
+    }
+
+    fn write_level(&mut self, mip: u32, x: usize, y: usize, w: usize, h: usize, px: &[u8]) {
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.res.texture, mip_level: mip, origin: wgpu::Origin3d { x: x as u32, y: y as u32, z: 0 }, aspect: wgpu::TextureAspect::All },
+            px,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w as u32 * 4), rows_per_image: Some(h as u32) },
+            wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
+        );
+    }
+
+    fn set_ghost(&mut self, meshes: Vec<(Key, MeshData)>) {
+        self.res.ghost = meshes.into_iter().map(|(_, m)| GpuChunk { vb: self.buffer("gpu-world-ghost", &m.water), water: index_count(m.water.len()) }).collect();
+    }
+
+    fn set_lines(&mut self, inverted: bool, corners: &[Vert]) {
+        let made = (!corners.is_empty()).then(|| (self.buffer("gpu-world-lines", corners), corners.len() as u32));
+        if inverted {
+            self.res.inverted = made;
+        } else {
+            self.res.lines = made;
+        }
+    }
+}
+
 /// The GPU world's pipelines, block texture and chunk meshes, kept with egui's renderer.
 struct Res {
+    held: Held,
     pages: Vec<Page>,
     /// The indices every mesh is drawn with (see [quad_indices]), and how many faces they reach.
     quads: wgpu::Buffer,
     quads_room: u32,
-    spaces: Spaces,
     /// This frame's draws of the chunks in view, as indirect arguments (the solid ones, then the water's), and
     /// the runs of them in one page (page, first, how many): one command draws a whole run.
     args: Option<wgpu::Buffer>,
     args_room: u32,
+    /// The same, for a driver that has no indirect drawing (older OpenGL; else empty).
+    direct: Option<Vec<[u32; 5]>>,
     /// Whether one command can draw a run (else each chunk of it is drawn by its own).
     multi: bool,
     solid_runs: Vec<(usize, u32, u32)>,
@@ -3758,10 +3907,9 @@ struct Res {
     water: wgpu::RenderPipeline,
     lod: wgpu::RenderPipeline,
     lod_water: wgpu::RenderPipeline,
-    lods: HashMap<Key, Placed>,
     /// The paste preview: see-through blocks.
     ghost_pipe: wgpu::RenderPipeline,
-    ghost: Vec<(Key, GpuChunk)>,
+    ghost: Vec<GpuChunk>,
     line: wgpu::RenderPipeline,
     line_mark: wgpu::RenderPipeline,
     line_invert: wgpu::RenderPipeline,
@@ -3771,16 +3919,16 @@ struct Res {
     uniform: wgpu::Buffer,
     texture: wgpu::Texture,
     bind: wgpu::BindGroup,
-    chunks: HashMap<Key, Placed>,
-    /// Which world's chunks and pictures these are (see `World::id`): one set is kept for all
-    /// open worlds, so another world drawing here takes it over.
-    owner: u64,
 }
 
 impl Res {
     /// Draws `count` chunks from `first` in the indirect arguments.
     fn draw_run(&self, pass: &mut wgpu::RenderPass<'static>, args: &wgpu::Buffer, first: u32, count: u32) {
-        if self.multi {
+        if let Some(direct) = &self.direct {
+            for &[count, _, _, base, _] in &direct[first as usize..(first + count) as usize] {
+                pass.draw_indexed(0..count, base as i32, 0..1);
+            }
+        } else if self.multi {
             pass.multi_draw_indexed_indirect(args, u64::from(first) * 20, count);
         } else {
             for k in first..first + count {
@@ -3789,39 +3937,7 @@ impl Res {
         }
     }
 
-    /// Makes sure the shared indices reach a mesh of `corners` corners.
-    fn index_room(&mut self, device: &wgpu::Device, corners: usize) {
-        let faces = (corners / 4) as u32;
-        if faces > self.quads_room {
-            self.quads_room = faces.next_power_of_two();
-            self.quads = quad_indices(device, self.quads_room);
-        }
-    }
-
-    /// Sends a mesh (its solid faces' corners, then its water's) into a page with room for it, making a page when
-    /// none has.
-    fn place(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, m: &MeshData) -> Placed {
-        self.index_room(device, m.solid.len().max(m.water.len()));
-        let vlen = (m.solid.len() + m.water.len()) as u32;
-        let (page, vbase) = {
-            let mut spaces = self.spaces.lock().unwrap_or_else(|e| e.into_inner());
-            let found = spaces.iter_mut().enumerate().find_map(|(page, p)| p.verts.take(vlen).map(|vbase| (page, vbase)));
-            found.unwrap_or_else(|| {
-                // (A mesh bigger than a page gets a page of its own size.)
-                let nv = PAGE_VERTS.max(vlen);
-                let mut space = PageSpace { verts: Free::new(nv) };
-                let vbase = space.verts.take(vlen).unwrap_or(0);
-                self.pages.push(Page { vb: device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-vertices"), size: u64::from(nv) * VERT_SIZE, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }) });
-                spaces.push(space);
-                (spaces.len() - 1, vbase)
-            })
-        };
-        queue.write_buffer(&self.pages[page].vb, u64::from(vbase) * VERT_SIZE, bytemuck::cast_slice(&m.solid));
-        queue.write_buffer(&self.pages[page].vb, (u64::from(vbase) + m.solid.len() as u64) * VERT_SIZE, bytemuck::cast_slice(&m.water));
-        Placed { spaces: self.spaces.clone(), page, vbase, vlen, solid: index_count(m.solid.len()), water: index_count(m.water.len()), lo: m.lo, hi: m.hi }
-    }
-
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, indirect: bool) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu-world"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("gpu-world"),
@@ -3931,17 +4047,7 @@ impl Res {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        Res { pages: Vec::new(), quads: quad_indices(device, PAGE_VERTS / 4), quads_room: PAGE_VERTS / 4, spaces: Default::default(), args: None, args_room: 0, multi: device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT), solid_runs: Vec::new(), water_runs: Vec::new(), solid, water, lod, lod_water, lods: HashMap::new(), ghost_pipe, ghost: Vec::new(), line, line_mark, line_invert, lines: None, inverted: None, uniform, texture, bind, chunks: HashMap::new(), owner: 0 }
-    }
-
-    /// Puts pixels in the block texture at (x, y), and the smaller copies of them in its mip
-    /// levels (see [`mip_levels`]; the pictures sit in cells of 16, so no level mixes two).
-    fn write_pixels(&self, queue: &wgpu::Queue, x: usize, y: usize, w: usize, h: usize, px: &[u8]) {
-        let (mut x, mut y) = (x, y);
-        for (mip, (w, h, level)) in mip_levels(px, w, h).into_iter().enumerate() {
-            self.write_level(queue, mip as u32, x, y, w, h, &level);
-            (x, y) = (x / 2, y / 2);
-        }
+        Res { held: Held::default(), pages: Vec::new(), quads: quad_buffer(device, PAGE_VERTS / 4), quads_room: PAGE_VERTS / 4, args: None, args_room: 0, direct: (!indirect).then(Vec::new), multi: device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT), solid_runs: Vec::new(), water_runs: Vec::new(), solid, water, lod, lod_water, ghost_pipe, ghost: Vec::new(), line, line_mark, line_invert, lines: None, inverted: None, uniform, texture, bind }
     }
 }
 
@@ -4002,18 +4108,6 @@ fn mip_levels(px: &[u8], w: usize, h: usize) -> Vec<(usize, usize, Vec<u8>)> {
         }
     }
     out
-}
-
-impl Res {
-    #[allow(clippy::too_many_arguments)]
-    fn write_level(&self, queue: &wgpu::Queue, mip: u32, x: usize, y: usize, w: usize, h: usize, px: &[u8]) {
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: mip, origin: wgpu::Origin3d { x: x as u32, y: y as u32, z: 0 }, aspect: wgpu::TextureAspect::All },
-            px,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w as u32 * 4), rows_per_image: Some(h as u32) },
-            wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
-        );
-    }
 }
 
 /// What the last frame's drawing did, for the timing readout (F3 in the 3D view of a developer build).
@@ -4166,60 +4260,56 @@ fn in_view(m: &[[f32; 4]; 4], lo: [f32; 3], hi: [f32; 3]) -> bool {
     })
 }
 
-impl egui_wgpu::CallbackTrait for Paint {
-    fn prepare(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        _screen: &egui_wgpu::ScreenDescriptor,
-        _encoder: &mut wgpu::CommandEncoder,
-        resources: &mut egui_wgpu::CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
+/// This frame's draws of the chunks in view, as indirect arguments (index count, 1, 0, first corner, 0): the solid
+/// ones, then the water's, and the runs of them in one page (page, first, how many).
+struct Draws {
+    args: Vec<[u32; 5]>,
+    solid_runs: Vec<(usize, u32, u32)>,
+    water_runs: Vec<(usize, u32, u32)>,
+}
+
+impl Paint {
+    /// Sends the GPU what is new in the world, its pictures and lines, and works out what is in view.
+    fn take_on(&self, gpu: &mut impl Gpu) -> Draws {
         let began = std::time::Instant::now();
         let mut uploaded = 0u32;
-        let Some(res) = resources.get_mut::<Res>() else { return Vec::new() };
         // Another world drew here last (an other open world's view): what is on the GPU is its,
         // so it goes, and this world sends its chunks and pictures again.
-        if res.owner != self.owner {
-            res.chunks.clear();
-            res.lods.clear();
-            res.owner = self.owner;
+        let held = gpu.held();
+        if held.owner != self.owner {
+            held.chunks.clear();
+            held.lods.clear();
+            held.owner = self.owner;
             self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if let Ok(mut up) = self.uploads.lock() {
             if up.clear {
-                res.chunks.clear();
-                res.lods.clear();
+                held.chunks.clear();
+                held.lods.clear();
                 up.clear = false;
             }
             let gone: Vec<Key> = std::mem::take(&mut up.remove);
             for k in gone {
-                res.chunks.remove(&k);
+                held.chunks.remove(&k);
                 // (One still waiting to be sent must not come back.)
                 up.add.retain(|(a, _)| *a != k);
             }
             if let Some(ghost) = up.ghost.take() {
-                res.ghost = ghost
-                    .into_iter()
-                    .filter(|(_, m)| !m.water.is_empty())
-                    .map(|(k, m)| {
-                        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-ghost"), contents: bytemuck::cast_slice(&m.water), usage: wgpu::BufferUsages::VERTEX });
-                        res.index_room(device, m.water.len());
-                        (k, GpuChunk { vb, water: index_count(m.water.len()) })
-                    })
-                    .collect();
+                let mut most = 0;
+                gpu.set_ghost(ghost.into_iter().filter(|(_, m)| !m.water.is_empty()).inspect(|(_, m)| most = most.max(m.water.len())).collect());
+                gpu.index_room(most);
             }
             for k in up.lod_remove.drain(..) {
-                res.lods.remove(&k);
+                gpu.held().lods.remove(&k);
             }
             for (k, m) in up.lod_add.drain(..) {
                 uploaded += 1;
                 if m.is_empty() {
-                    res.lods.remove(&k);
+                    gpu.held().lods.remove(&k);
                     continue;
                 }
-                let placed = res.place(device, queue, &m);
-                res.lods.insert(k, placed);
+                let placed = gpu.place(&m);
+                gpu.held().lods.insert(k, placed);
             }
             // Only as many as fit in a share of a frame: a crowd of new chunks is sent over a few frames, not in one
             // that stalls (the rest wait in up.add, and World::update asks for another frame).
@@ -4228,10 +4318,10 @@ impl egui_wgpu::CallbackTrait for Paint {
             for (k, m) in rest.by_ref() {
                 uploaded += 1;
                 if m.is_empty() {
-                    res.chunks.remove(&k);
+                    gpu.held().chunks.remove(&k);
                 } else {
-                    let placed = res.place(device, queue, &m);
-                    res.chunks.insert(k, placed);
+                    let placed = gpu.place(&m);
+                    gpu.held().chunks.insert(k, placed);
                 }
                 if began.elapsed() > UPLOAD_BUDGET {
                     break;
@@ -4243,16 +4333,14 @@ impl egui_wgpu::CallbackTrait for Paint {
         // up next frame. Waiting here froze the window.)
         if let Ok(mut atlas) = self.atlas.try_lock() {
             for (x, y, w, h, px) in atlas.take_uploads() {
-                res.write_pixels(queue, x, y, w, h, &px);
+                gpu.write_pixels(x, y, w, h, &px);
             }
             let (cells, _) = atlas.due_frames(self.time);
             for (x, y, px) in cells {
-                res.write_pixels(queue, x, y, crate::street_view::CELL, crate::street_view::CELL, &px);
+                gpu.write_pixels(x, y, crate::street_view::CELL, crate::street_view::CELL, &px);
             }
         }
         // This frame's lines in the world.
-        res.lines = None;
-        res.inverted = None;
         if let Ok(lines) = self.lines.lock() {
             let uv = { let c = Atlas::white().center(); uv16(c.x, c.y) };
             // The plain lines, and those drawn inverted (marked by their color).
@@ -4265,25 +4353,17 @@ impl egui_wgpu::CallbackTrait for Paint {
                         [Vert { pos: *a, uv, color, light: LIT }, Vert { pos: *b, uv, color, light: LIT }]
                     })
                     .collect();
-                if verts.is_empty() {
-                    continue;
-                }
-                let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu-world-lines"), contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
-                let n = verts.len() as u32;
-                if invert {
-                    res.inverted = Some((vb, n));
-                } else {
-                    res.lines = Some((vb, n));
-                }
+                gpu.set_lines(invert, &verts);
             }
         }
         // What is in view, nearest first: what is in front hides what is behind it from the GPU before it is
         // shaded, and the water, drawn farthest first, blends in the right order. Drawn by indirect arguments,
         // a command for each run of chunks in one page (a command for each chunk cost most of a frame).
         let (mut args, mut solid_runs, mut water_runs, mut indices) = (Vec::<[u32; 5]>::new(), Vec::new(), Vec::new(), 0u64);
+        let held = gpu.held();
         let seen_n;
         {
-            let mut seen: Vec<(f32, &Placed)> = res
+            let mut seen: Vec<(f32, &Placed)> = held
                 .chunks
                 .iter()
                 .filter(|(k, _)| self.only.as_ref().is_none_or(|o| o.contains(*k)))
@@ -4313,26 +4393,59 @@ impl egui_wgpu::CallbackTrait for Paint {
                 }
             }
         }
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            STATS.chunks.store(held.chunks.len() as u32, Relaxed);
+            STATS.seen.store(seen_n, Relaxed);
+            STATS.lods.store(held.lods.len() as u32, Relaxed);
+            STATS.draws.store(args.len() as u32, Relaxed);
+            STATS.indices.store(indices, Relaxed);
+        }
+        STATS.uploaded.store(uploaded, std::sync::atomic::Ordering::Relaxed);
+        STATS.prepare_us.store(began.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
+        Draws { args, solid_runs, water_runs }
+    }
+
+    fn uniform(&self) -> Uniform {
+        Uniform { view_proj: self.view_proj, near: [self.near.0, self.near.1, self.near.2, 0.0], look: [if self.full_bright { 1.0 } else { 0.0 }, self.daylight, 0.0, 0.0] }
+    }
+
+    /// The low-detail tiles in view.
+    fn lods_in_view<'a>(&'a self, held: &'a Held) -> impl Iterator<Item = &'a Placed> {
+        let span = (LOD_TILE * 16) as f32;
+        held.lods.iter().filter_map(move |((tx, tz), g)| {
+            let (x0, z0) = (*tx as f32 * span, *tz as f32 * span);
+            in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]).then_some(g)
+        })
+    }
+}
+
+impl egui_wgpu::CallbackTrait for Paint {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen: &egui_wgpu::ScreenDescriptor,
+        _encoder: &mut wgpu::CommandEncoder,
+        resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let Some(res) = resources.get_mut::<Res>() else { return Vec::new() };
+        let Draws { args, solid_runs, water_runs } = self.take_on(&mut ByWgpu { res, device, queue });
         if args.len() as u32 > res.args_room {
             res.args_room = (args.len() as u32 + 512).next_power_of_two();
-            res.args = Some(device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-draws"), size: u64::from(res.args_room) * 20, usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
+            // (Asked for as indirect arguments only where there are such things.)
+            let usage = if res.direct.is_none() { wgpu::BufferUsages::INDIRECT } else { wgpu::BufferUsages::empty() };
+            res.args = Some(device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-draws"), size: u64::from(res.args_room) * 20, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
         }
         if let (Some(buf), false) = (&res.args, args.is_empty()) {
             queue.write_buffer(buf, 0, bytemuck::cast_slice(&args));
         }
+        if let Some(direct) = &mut res.direct {
+            *direct = args;
+        }
         res.solid_runs = solid_runs;
         res.water_runs = water_runs;
-        {
-            use std::sync::atomic::Ordering::Relaxed;
-            STATS.chunks.store(res.chunks.len() as u32, Relaxed);
-            STATS.seen.store(seen_n, Relaxed);
-            STATS.lods.store(res.lods.len() as u32, Relaxed);
-            STATS.draws.store(args.len() as u32, Relaxed);
-            STATS.indices.store(indices, Relaxed);
-        }
-        queue.write_buffer(&res.uniform, 0, bytemuck::bytes_of(&Uniform { view_proj: self.view_proj, near: [self.near.0, self.near.1, self.near.2, 0.0], look: [if self.full_bright { 1.0 } else { 0.0 }, self.daylight, 0.0, 0.0] }));
-        STATS.uploaded.store(uploaded, std::sync::atomic::Ordering::Relaxed);
-        STATS.prepare_us.store(began.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
+        queue.write_buffer(&res.uniform, 0, bytemuck::bytes_of(&self.uniform()));
         Vec::new()
     }
 
@@ -4358,24 +4471,17 @@ impl egui_wgpu::CallbackTrait for Paint {
             }
         }        // The low-detail land further out (left out where the blocks are).
         pass.set_pipeline(&res.lod);
-        let span = (LOD_TILE * 16) as f32;
-        for ((tx, tz), g) in &res.lods {
-            let (x0, z0) = (*tx as f32 * span, *tz as f32 * span);
-            if g.solid > 0 && in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]) {
-                lod_indices += u64::from(g.solid);
-                bind(pass, g.page);
-                pass.draw_indexed(0..g.solid, g.vbase as i32, 0..1);
-            }
+        for g in self.lods_in_view(&res.held).filter(|g| g.solid > 0) {
+            lod_indices += u64::from(g.solid);
+            bind(pass, g.page);
+            pass.draw_indexed(0..g.solid, g.vbase as i32, 0..1);
         }
         // See-through water: the low-detail land's further out first, then the blocks'.
         pass.set_pipeline(&res.lod_water);
-        for ((tx, tz), g) in &res.lods {
-            let (x0, z0) = (*tx as f32 * span, *tz as f32 * span);
-            if g.water > 0 && in_view(&self.view_proj, [x0, g.lo, z0], [x0 + span, g.hi, z0 + span]) {
-                lod_indices += u64::from(g.water);
-                bind(pass, g.page);
-                pass.draw_indexed(0..g.water, g.water_base() as i32, 0..1);
-            }
+        for g in self.lods_in_view(&res.held).filter(|g| g.water > 0) {
+            lod_indices += u64::from(g.water);
+            bind(pass, g.page);
+            pass.draw_indexed(0..g.water, g.water_base() as i32, 0..1);
         }
         pass.set_pipeline(&res.water);
         if let Some(args) = &res.args {
@@ -4387,7 +4493,7 @@ impl egui_wgpu::CallbackTrait for Paint {
         // The paste preview, see-through, over the world.
         if !res.ghost.is_empty() {
             pass.set_pipeline(&res.ghost_pipe);
-            for (_, g) in &res.ghost {
+            for g in &res.ghost {
                 pass.set_vertex_buffer(0, g.vb.slice(..));
                 pass.draw_indexed(0..g.water, 0, 0..1);
             }

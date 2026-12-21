@@ -595,7 +595,7 @@ pub fn change_setting(s: &mut Settings, args: &Value) -> Result<(), String> {
         "theme" => s.theme = value.as_u64().filter(|&v| v <= 2).ok_or("theme takes 0, 1 or 2")? as usize,
         "reduce_motion" => s.reduce_motion = flag()?,
         "discord_presence" => s.discord_presence = flag()?,
-        "renderer" => s.renderer = crate::renderer::parse(&string()?).ok_or("renderer takes auto, vulkan, dx12 or gl")?.to_string(),
+        "renderer" => s.renderer = crate::renderer::parse(&string()?).ok_or("renderer takes auto, vulkan, dx12, dx11 or gl")?.to_string(),
         "show_log" => s.show_log = flag()?,
         "check_updates" => s.check_updates = flag()?,
         "key_binding" => {

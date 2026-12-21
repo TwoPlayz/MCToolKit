@@ -2,18 +2,20 @@
 //!
 //! The choice comes from (first found wins) `--renderer <name>` on the command line, the
 //! `MCTK_RENDERER` environment variable, then the Graphics setting. The names are `auto`,
-//! `dx12`, `vulkan`, `metal` and `gl` (OpenGL, drawn without wgpu). Whatever is chosen, the
-//! others follow as fallbacks when it cannot start, ending with OpenGL.
+//! `dx12`, `dx11` (drawn without wgpu, see `dx11`), `vulkan`, `metal` and `gl` (OpenGL: through
+//! wgpu, or without it on older drivers). Whatever is chosen, the others follow as fallbacks when it cannot start.
 
 use eframe::egui_wgpu::wgpu;
 
 /// The values the setting and the switches take, in the order the Settings page lists them.
-pub const NAMES: [&str; 4] = ["auto", "vulkan", "dx12", "gl"];
+pub const NAMES: [&str; 5] = ["auto", "vulkan", "dx12", "dx11", "gl"];
 
-/// One thing to try: wgpu over these APIs, or the OpenGL drawing (no wgpu).
+/// One thing to try: wgpu over these APIs, or the Direct3D 11 or plain OpenGL drawing (no wgpu).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Attempt {
     Wgpu(wgpu::Backends),
+    /// On a graphics card, or with Windows' software renderer (Windows only).
+    Dx11 { software: bool },
     OpenGl,
 }
 
@@ -24,6 +26,7 @@ pub fn parse(name: &str) -> Option<&'static str> {
         "" | "auto" | "default" => Some("auto"),
         "vulkan" | "vk" => Some("vulkan"),
         "dx12" | "d3d12" | "directx" | "directx12" => Some("dx12"),
+        "dx11" | "d3d11" | "directx11" => Some("dx11"),
         "metal" => Some("metal"),
         "gl" | "opengl" | "gles" | "mesa" => Some("gl"),
         _ => None,
@@ -50,7 +53,7 @@ pub fn wanted(setting: &str) -> &'static str {
     let given = from_args(std::env::args().skip(1)).or_else(|| std::env::var("MCTK_RENDERER").ok());
     match given {
         Some(g) => parse(&g).unwrap_or_else(|| {
-            eprintln!("Unknown renderer '{g}' (use auto, vulkan, dx12, metal or gl); choosing automatically");
+            eprintln!("Unknown renderer '{g}' (use auto, vulkan, dx12, dx11, metal or gl); choosing automatically");
             "auto"
         }),
         None => parse(setting).unwrap_or("auto"),
@@ -70,29 +73,56 @@ pub fn attempts(choice: &str, real_dx12: impl FnOnce() -> bool) -> Vec<Attempt> 
     let natively = if cfg!(windows) {
         // Vulkan first: it runs on more cards and drivers than Direct3D 12 (it reaches back to cards
         // that have no Direct3D 12 driver). Direct3D 12 follows where it has a real card (not just
-        // Windows' software WARP); the software renderer comes last.
+        // Windows' software WARP), then Direct3D 11 on cards too old for both. Without any card it is
+        // the software renderers: Direct3D 12's, which Windows 8 and older lack, then Direct3D 11's.
+        let mut list = vec![Attempt::Wgpu(B::VULKAN)];
         if real_dx12() {
-            vec![Attempt::Wgpu(B::VULKAN), Attempt::Wgpu(B::DX12), Attempt::Wgpu(B::VULKAN | B::DX12)]
-        } else {
-            vec![Attempt::Wgpu(B::VULKAN), Attempt::Wgpu(B::VULKAN | B::DX12)]
+            list.push(Attempt::Wgpu(B::DX12));
         }
+        list.extend([Attempt::Dx11 { software: false }, Attempt::Wgpu(B::VULKAN | B::DX12), Attempt::Dx11 { software: true }]);
+        list
     } else if cfg!(target_os = "macos") {
         vec![Attempt::Wgpu(B::METAL)]
     } else {
         vec![Attempt::Wgpu(B::VULKAN)]
     };
     match choice {
-        "gl" => {}
+        "gl" => {
+            push(Attempt::Wgpu(B::GL));
+            push(Attempt::OpenGl);
+        }
+        "dx11" if cfg!(windows) => {
+            push(Attempt::Dx11 { software: false });
+            push(Attempt::Dx11 { software: true });
+        }
         "vulkan" => push(Attempt::Wgpu(B::VULKAN)),
         "dx12" => push(Attempt::Wgpu(B::DX12)),
         "metal" => push(Attempt::Wgpu(B::METAL)),
         _ => {}
     }
-    if choice != "gl" {
-        natively.into_iter().for_each(&mut push);
-    }
+    natively.into_iter().for_each(&mut push);
+    // OpenGL through wgpu has the 3D world on the graphics card; the plain one runs on older drivers too.
+    push(Attempt::Wgpu(B::GL));
     push(Attempt::OpenGl);
     list
+}
+
+/// Where in the list this run starts (`--renderer-from n`): the app starts itself again with it to try the
+/// next one, as a program can have only one window loop, and what failed may have left the old one unusable.
+const FROM: &str = "--renderer-from";
+
+pub fn first_attempt(args: impl IntoIterator<Item = String>) -> usize {
+    let mut args = args.into_iter().skip_while(|a| a != FROM).skip(1);
+    args.next().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// Starts the app again, as it was started, to try the renderers from this one on.
+pub fn start_again(from: usize) -> std::io::Result<()> {
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == FROM) {
+        args.drain(i..(i + 2).min(args.len()));
+    }
+    std::process::Command::new(std::env::current_exe()?).args(args).arg(FROM).arg(from.to_string()).spawn().map(|_| ())
 }
 
 #[cfg(test)]
@@ -110,6 +140,15 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_says_where_to_go_on() {
+        let a = |s: &[&str]| first_attempt(s.iter().map(|s| s.to_string()));
+        assert_eq!(a(&["--renderer", "gl", "--renderer-from", "2"]), 2);
+        assert_eq!(a(&["--renderer", "gl"]), 0);
+        assert_eq!(a(&["--renderer-from"]), 0);
+        assert_eq!(from_args(["--renderer-from", "2"].map(String::from)), None);
+    }
+
+    #[test]
     fn switch_is_found() {
         let a = |s: &[&str]| from_args(s.iter().map(|s| s.to_string()));
         assert_eq!(a(&["--renderer", "gl"]), Some("gl".into()));
@@ -118,16 +157,22 @@ mod tests {
     }
 
     #[test]
-    fn every_choice_ends_in_opengl_and_forced_comes_first() {
-        for c in ["auto", "vulkan", "dx12", "gl"] {
-            assert_eq!(attempts(c, || true).last(), Some(&Attempt::OpenGl), "{c}");
+    fn every_choice_has_fallbacks_and_forced_comes_first() {
+        for c in NAMES {
+            let l = attempts(c, || true);
+            assert!(l.len() > 1 && l.contains(&Attempt::OpenGl), "{c}");
+            // On Windows there is always the renderer that needs no graphics card or driver.
+            assert_eq!(l.contains(&Attempt::Dx11 { software: true }), cfg!(windows), "{c}");
         }
-        assert_eq!(attempts("gl", || true), vec![Attempt::OpenGl]);
+        assert_eq!(attempts("gl", || true)[..2], [Attempt::Wgpu(B::GL), Attempt::OpenGl]);
         assert_eq!(attempts("vulkan", || true)[0], Attempt::Wgpu(B::VULKAN));
         assert_eq!(attempts("dx12", || false)[0], Attempt::Wgpu(B::DX12));
         // Automatic on Windows tries Vulkan before Direct3D 12.
         if cfg!(windows) {
             assert_eq!(attempts("auto", || true)[..2], [Attempt::Wgpu(B::VULKAN), Attempt::Wgpu(B::DX12)]);
+            // A card with neither is used through Direct3D 11, before any software drawing.
+            assert_eq!(attempts("auto", || false)[..2], [Attempt::Wgpu(B::VULKAN), Attempt::Dx11 { software: false }]);
+            assert_eq!(attempts("dx11", || true)[0], Attempt::Dx11 { software: false });
         }
         // No duplicates.
         let l = attempts("vulkan", || true);

@@ -161,7 +161,7 @@ Console saves: a PlayStation 3 world is saved as a save folder signed for your a
 Account ID, PSID, User ID), unencrypted for emulators such as RPCS3, or as its `GAMEDATA` alone. An
 Xbox 360 world is saved as a `savegame.dat` or a `.bin` package for your profile and console; a
 `.bin` that could not be signed is rejected by a retail console. None of it has been tried on a real
-console. Wii U saves are untested (no sample). Java to console conversion runs on all cores.
+console. Wii U saves are untested (no sample). Every conversion, in every direction, runs on all cores through one shared scheduler.
 
 ## Mapping updates
 
@@ -193,14 +193,15 @@ Updates on Linux and macOS are manual: the app opens the release page.
 
 ### Graphics
 
-The window is drawn with the GPU through wgpu. By default (*Settings → Graphics → Automatic*) the app uses
-Vulkan on Windows (then Direct3D 12), Metal on macOS and Vulkan on Linux, and tries the next one (finally
-OpenGL) when one cannot start. If the window does not open, flickers, or you have an old graphics card (or a PC from before
-about 2012) choose another one: *Settings → Graphics*, the `--renderer vulkan|dx12|gl` switch, or the
+The window and the 3D map view are drawn with the graphics card. By default (*Settings → Graphics → Automatic*) the app uses
+Vulkan on Windows (then Direct3D 12, then Direct3D 11), Metal on macOS and Vulkan on Linux, and tries the next one
+(finally OpenGL) when one cannot start. A Windows PC without a usable graphics card or driver is drawn in
+software. If the window does not open, flickers, or you have an old graphics card (or a PC from before about
+2012) choose another one: *Settings → Graphics*, the `--renderer vulkan|dx12|dx11|gl` switch, or the
 `MCTK_RENDERER` environment variable (the switch wins over the variable, the variable over the setting).
-OpenGL is the most widely supported choice; on a PC whose driver lacks it, Windows can use
-[Mesa](https://github.com/pal1000/mesa-dist-win) (put its `opengl32.dll` beside `MCToolKit.exe`). With OpenGL the
-3D map view uses the app's own, slower drawing.
+On Windows, Direct3D 11 is the choice for old graphics cards and needs nothing installed. The 3D map view looks
+the same with every choice; only an OpenGL driver too old for it (before OpenGL 3.3) gets the app's own, slower
+drawing of it.
 
 ## Building from source
 
@@ -388,7 +389,8 @@ The command line, and messages and report lines from the conversion libraries, a
 | `mctk-bedrock` | Bedrock worlds: folders and `.mcworld`, chunk keys, subchunks, biomes |
 | `mctk-console` | Legacy Console saves: Xbox 360 and PS3 archives, chunk formats |
 | `mctk-mapping` | Block, biome, item and entity tables, including the pre-1.13 id tables |
-| `mctk-convert` | Edition conversion on a multi-threaded staged pipeline |
+| `mctk-convert` | Edition conversion, every path on the shared multi-core scheduler |
+| `mctk-par` | The one scheduler every converter, the database writer and the scans use to spread work over the cores |
 | `mctk-prune` | The pruner |
 | `mctk-registry` | The block and state registries of every Java and Bedrock version |
 | `mctk-replace` | Finding and replacing blocks across editions (the converter's replace step) |

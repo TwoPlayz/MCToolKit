@@ -19,7 +19,7 @@ pub struct Settings {
     pub reduce_motion: bool,
     /// Show what the app is being used for on the user's Discord profile (see `presence`).
     pub discord_presence: bool,
-    /// The graphics API: "auto", "vulkan", "dx12" or "gl" (see renderer). Used from the next start.
+    /// The graphics API: "auto", "vulkan", "dx12", "dx11" or "gl" (see renderer). Used from the next start.
     pub renderer: String,
     /// The code of the language the app is shown in (`i18n::LANGUAGES`), or `i18n::AUTOMATIC`.
     pub language: String,
@@ -526,7 +526,7 @@ pub fn page(ui: &mut Ui, settings: &mut Settings, updates: &mut crate::update_ui
             titled(ui, t!("settings.graphics"), t!("settings.graphics_description"));
             ui.add_space(-12.0);
             let mut api = crate::renderer::NAMES.iter().position(|n| *n == settings.renderer).unwrap_or(0);
-            if widgets::segmented(ui, &mut api, &[t!("settings.graphics_auto"), "Vulkan", "DirectX 12", "OpenGL"], 0.0, true) {
+            if widgets::segmented(ui, &mut api, &[t!("settings.graphics_auto"), "Vulkan", "DirectX 12", "DirectX 11", "OpenGL"], 0.0, true) {
                 settings.renderer = crate::renderer::NAMES[api].to_string();
             }
             ui.add_space(26.0);

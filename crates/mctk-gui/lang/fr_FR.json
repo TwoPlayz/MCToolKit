@@ -1441,7 +1441,7 @@
   "settings.how_the_application_looks_as_windows_is": "Apparence de l'application : selon le réglage de Windows (clair ou sombre), ou toujours sombre ou claire.",
   "settings.reduce_motion": "Réduire les animations",
   "settings.graphics": "Graphismes",
-  "settings.graphics_description": "L’API graphique utilisée pour dessiner la fenêtre, à partir du prochain démarrage. Automatique choisit la meilleure et passe à la suivante si elle ne démarre pas. Choisissez OpenGL pour une ancienne carte graphique ou si la fenêtre ne s’ouvre pas. Aussi : --renderer vulkan|dx12|gl, ou la variable d’environnement MCTK_RENDERER.",
+  "settings.graphics_description": "L’API graphique utilisée pour dessiner la fenêtre, à partir du prochain démarrage. Automatique choisit la meilleure et passe à la suivante si elle ne démarre pas. Choisissez DirectX 11 pour une ancienne carte graphique ou si la fenêtre ne s’ouvre pas. Aussi : --renderer vulkan|dx12|dx11|gl, ou la variable d’environnement MCTK_RENDERER.",
   "settings.graphics_auto": "Automatique",
   "settings.turn_off_animations": "Désactive les animations : les pages, les boîtes de dialogue et les messages apparaissent immédiatement, et la carte se déplace sans glisser.",
   "settings.system": "Système",

@@ -318,7 +318,7 @@ fn definitions() -> Vec<Value> {
     add("list_entities", "Entity names.", search(), &[]);
     add("list_biomes", "Biome names.", search(), &[]);
     add("get_settings", "The app's settings an AI may see.", json!({}), &[]);
-    add("set_setting", "Change one app setting (renderer: auto, vulkan, dx12 or gl, used from the next start). Key bindings: name key_binding, value {\"command\": \"tool_fill\", \"key\": \"G\"} (commands are in get_settings; \"default\" resets).", json!({"name": text("see get_settings"), "value": {"description": "the new value"}}), &["name", "value"]);
+    add("set_setting", "Change one app setting (renderer: auto, vulkan, dx12, dx11 or gl, used from the next start). Key bindings: name key_binding, value {\"command\": \"tool_fill\", \"key\": \"G\"} (commands are in get_settings; \"default\" resets).", json!({"name": text("see get_settings"), "value": {"description": "the new value"}}), &["name", "value"]);
     add("check_for_updates", "Whether a newer MCToolKit release exists.", json!({}), &[]);
     add("install_update", "Download the newest release and replace the program. Only when the user asked for it.", json!({"confirm": flag("must be true")}), &["confirm"]);
     add("update_mappings", "Fetch newer block, item and entity mappings (what the app does at startup).", json!({}), &[]);

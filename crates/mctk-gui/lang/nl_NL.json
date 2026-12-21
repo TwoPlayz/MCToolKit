@@ -1441,7 +1441,7 @@
   "settings.how_the_application_looks_as_windows_is": "Hoe de app eruitziet: zoals Windows is ingesteld (licht of donker), of altijd donker of licht.",
   "settings.reduce_motion": "Beweging verminderen",
   "settings.graphics": "Graphics",
-  "settings.graphics_description": "De grafische API waarmee het venster wordt getekend, vanaf de volgende start. Automatisch kiest de beste en valt terug op de volgende als die niet start. Kies OpenGL voor oude videokaarten of als het venster niet opent. Ook: --renderer vulkan|dx12|gl, of de omgevingsvariabele MCTK_RENDERER.",
+  "settings.graphics_description": "De grafische API waarmee het venster wordt getekend, vanaf de volgende start. Automatisch kiest de beste en valt terug op de volgende als die niet start. Kies DirectX 11 voor oude videokaarten of als het venster niet opent. Ook: --renderer vulkan|dx12|dx11|gl, of de omgevingsvariabele MCTK_RENDERER.",
   "settings.graphics_auto": "Automatisch",
   "settings.turn_off_animations": "Zet animaties uit: pagina's, dialoogvensters en meldingen verschijnen meteen en de kaart beweegt zonder na te glijden.",
   "settings.system": "Systeem",

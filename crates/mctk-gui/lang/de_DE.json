@@ -1441,7 +1441,7 @@
   "settings.how_the_application_looks_as_windows_is": "Erscheinungsbild der Anwendung: wie in Windows eingestellt (hell oder dunkel) oder immer dunkel bzw. hell.",
   "settings.reduce_motion": "Bewegung reduzieren",
   "settings.graphics": "Grafik",
-  "settings.graphics_description": "Die Grafik-API, mit der das Fenster gezeichnet wird, ab dem nächsten Start. „Automatisch“ wählt die beste und weicht auf die nächste aus, wenn sie nicht startet. Wähle OpenGL für alte Grafikkarten oder wenn sich das Fenster nicht öffnet. Auch: --renderer vulkan|dx12|gl oder die Umgebungsvariable MCTK_RENDERER.",
+  "settings.graphics_description": "Die Grafik-API, mit der das Fenster gezeichnet wird, ab dem nächsten Start. „Automatisch“ wählt die beste und weicht auf die nächste aus, wenn sie nicht startet. Wähle DirectX 11 für alte Grafikkarten oder wenn sich das Fenster nicht öffnet. Auch: --renderer vulkan|dx12|dx11|gl oder die Umgebungsvariable MCTK_RENDERER.",
   "settings.graphics_auto": "Automatisch",
   "settings.turn_off_animations": "Schaltet Animationen aus: Seiten, Dialoge und Meldungen erscheinen sofort, und die Karte bewegt sich ohne Nachgleiten.",
   "settings.system": "System",
