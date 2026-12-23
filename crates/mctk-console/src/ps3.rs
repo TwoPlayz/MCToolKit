@@ -10,8 +10,8 @@
 //! | `METADATA` | 256 bytes: sizes and CRC-32s of `GAMEDATA`/`THUMB`, encrypted with a per-save key |
 //! | `PARAM.PFD` | version-4 protected-file database signing `PARAM.SFO` and `METADATA` |
 //!
-//! The layouts and algorithms here were reproduced byte for byte against saves written by a
-//! real converter (see the integration test `ps3_resign`). The fixed constants are the standard
+//! The layouts and algorithms here were reproduced byte for byte against sample
+//! saves (see the integration test `ps3_resign`). The fixed constants are the standard
 //! PFD v4 values published in community PS3 save-tool documentation.
 //!
 //! This is integrity metadata so a console accepts the save, not secrecy: none of the code is

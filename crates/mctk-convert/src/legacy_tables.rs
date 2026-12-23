@@ -22,9 +22,10 @@ pub struct ItemInfo {
     pub map: bool,
 }
 
-/// Block ids the newer console games have that the source of the legacy game does not define: a converter
-/// for those games writes them (seen in a save it made: grass path 208, magma block 213, bone block 216,
-/// glazed terracotta 236-249, concrete 251). The converter writes every id from 198 to 252 that its Java-1.12 table\n/// defines, the end blocks (198-209), frosted ice, nether wart and red nether bricks, observer, shulker boxes\n/// (219-234), glazed terracotta, concrete and concrete powder (252), as a save it made from every block state shows.
+/// Block ids the newer console games have that the legacy game does not define, as a converted save of a world
+/// holding every block state shows: the end blocks (198-209, grass path 208 among them), frosted ice, magma block
+/// 213, nether wart and red nether bricks, bone block 216, observer, shulker boxes (219-234), glazed terracotta
+/// (235-250), concrete 251 and concrete powder 252.
 pub const NEWER_BLOCKS: [u8; 54] = [34, 138, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 212, 213, 214, 215, 216, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252];
 
 pub struct LegacyTables {

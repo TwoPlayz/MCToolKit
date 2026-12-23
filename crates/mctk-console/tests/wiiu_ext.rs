@@ -1,4 +1,4 @@
-//! The Wii U companion file, against the one a real converter wrote (`tests/fixtures/wiiu/dev.ext`).
+//! The Wii U companion file, against a sample (`tests/fixtures/wiiu/dev.ext`).
 
 use mctk_console::{EXT_NAME_BYTES, build_wiiu_ext, parse_wiiu_ext, read_wiiu_ext, write_wiiu_ext};
 
@@ -42,7 +42,7 @@ fn picking_the_companion_opens_the_save_beside_it() {
     std::fs::create_dir_all(&dir).unwrap();
     let archive = SaveArchive::new(10, vec![ArchiveEntry::new("level.dat", vec![1u8; 64], 0)], false);
     let thumb = parse_wiiu_ext(&real()).unwrap().thumbnail;
-    // The converter's naming (suffix-less save + .ext) and the game's (savegame.wii + savegame.ext).
+    // A converted save's naming (suffix-less save + .ext) and the game's (savegame.wii + savegame.ext).
     for file in ["wiiu_save", "savegame.wii", "world.wii"] {
         let save = dir.join(file);
         std::fs::write(&save, compress_wiiu(&archive.encode().unwrap()).unwrap()).unwrap();

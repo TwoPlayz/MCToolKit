@@ -1,5 +1,5 @@
-# Read off a console save the original converter made from a probe world (one stack of every item / one of every mob)
-# java item<TAB>id as the converter writes it (a number for block items, a name otherwise)<TAB>damage
+# Read off a converted console save of a probe world (one stack of every item / one of every mob)
+# java item<TAB>id as the save holds it (a number for block items, a name otherwise)<TAB>damage
 acacia_boat	minecraft:acacia_boat	0
 acacia_button	306	0
 acacia_door	196	3

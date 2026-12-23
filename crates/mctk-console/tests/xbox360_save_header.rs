@@ -1,7 +1,7 @@
 //! The header word of an Xbox 360 `savegame.dat` and the terminator behind the XMem frames.
 //!
 //! Two real files were measured (frame bytes counted by walking the 32 KiB frames):
-//! * a converter's output: 9,258,551 frame bytes, word 9,258,564, no padding after the terminator;
+//! * a converted save: 9,258,551 frame bytes, word 9,258,564, no padding after the terminator;
 //! * a genuine console save: 9,429,715 frame bytes, word 9,429,728, 284 bytes of padding after it
 //!   (9,430,016 bytes in all). A second genuine save, 1,302,016 bytes, had 88. Both files are a whole
 //!   number of 512-byte sectors, so the writer pads to that.
@@ -12,11 +12,11 @@ use mctk_console::{Xbox360SaveHeader, compress_xbox360, decompress_xbox360};
 
 #[test]
 fn header_word_matches_both_measured_files() {
-    let converter = Xbox360SaveHeader::for_stream(9_258_551, 13_477_318);
-    assert_eq!(converter.compressed_len, 9_258_564);
-    assert_eq!(converter.reserved, 0);
-    assert_eq!(converter.decompressed_len, 13_477_318);
-    assert_eq!(converter.end_offset(), 9_258_568); // the converter's file size
+    let converted = Xbox360SaveHeader::for_stream(9_258_551, 13_477_318);
+    assert_eq!(converted.compressed_len, 9_258_564);
+    assert_eq!(converted.reserved, 0);
+    assert_eq!(converted.decompressed_len, 13_477_318);
+    assert_eq!(converted.end_offset(), 9_258_568); // the converted save's file size
 
     let console = Xbox360SaveHeader::for_stream(9_429_715, 52_256_226);
     assert_eq!(console.compressed_len, 9_429_728);

@@ -11,7 +11,7 @@ pub enum ConsoleFormat {
     /// layout, and a world of 320 chunks.
     #[default]
     Legacy,
-    /// What the original converter writes for the current game versions: archive version 10, chunks in the
+    /// The layout of the current game versions: archive version 10, chunks in the
     /// Version 12 layout (record bit 30 set), a `level.dat` with `DataVersion`
     /// 922, and the smallest world size class (54, 64, 192 or 320 chunks) that holds the converted chunks.
     Current,
@@ -44,7 +44,7 @@ pub struct ConvertOptions {
     /// The generation of console save written when the target is a console (ignored otherwise).
     pub console_format: ConsoleFormat,
     /// With [`ConsoleFormat::Current`]: write the classic 54-chunk world (Nether 18) and leave out the
-    /// chunks beyond it, as the original converter does, instead of the smallest class that holds them all.
+    /// chunks beyond it, instead of the smallest class that holds them all.
     pub classic_world_size: bool,
     /// Bedrock to Java: the UUID of the Java account that will play the world, so the Bedrock
     /// player's inventory and pets are that account's.

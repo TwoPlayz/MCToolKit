@@ -40,7 +40,7 @@ fn region(data: &[u8], platform: Platform, progress: &Progress) -> Result<(Vec<u
                             let chunk = old
                                 .raw_chunk(x, z)?
                                 .map(|c| {
-                                    // UMT writes the Version 12 layout on all three consoles (seen in a capture of it), so a
+                                    // All three consoles get the Version 12 layout, so a
                                     // chunk of the older layout is re-encoded. The layout is told from the bytes: most
                                     // Version 12 chunks in genuine saves do not have the record's bit 30 set.
                                     if !c.v12_layout && !mctk_console::is_v12(&c.decompress()?) {
@@ -220,7 +220,7 @@ pub fn console_to_console(save: &ConsoleSave, file: &Path, platform: Platform, a
         entries.push(ArchiveEntry::new(entry.name.clone(), data, entry.timestamp));
     }
 
-    // Archive version 10 on every console, as UMT writes it (its Wii U, PS3 and Xbox 360 saves all say 10).
+    // Archive version 10 on every console.
     let version = 10;
     let mut archive = SaveArchive::new(version, entries, false);
     archive.original_version = save.archive.original_version.min(version);

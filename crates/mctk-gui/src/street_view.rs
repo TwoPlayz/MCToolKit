@@ -1556,7 +1556,7 @@ impl Street {
     }
 
     /// A selection box from `lo` to `hi` (block corners): faces that face the eye tinted, the
-    /// edges in front drawn strongly and the ones behind faintly (as MCEdit shows it).
+    /// edges in front drawn strongly and the ones behind faintly.
     pub fn selection(painter: &egui::Painter, cam: &Camera, lo: V3, hi: V3, color: Color32) {
         let strong = egui::Stroke::new(2.0_f32, color);
         let faint = egui::Stroke::new(1.0_f32, color.gamma_multiply(0.45));

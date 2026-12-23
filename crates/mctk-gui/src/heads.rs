@@ -1,4 +1,4 @@
-//! Player names and heads from a UUID, as the original tool shows them: the UUID is looked up
+//! Player names and heads from a UUID: the UUID is looked up
 //! on Mojang's public profile service for the player's name and skin, and the face of the skin
 //! becomes the player's icon. Nothing is read from the Minecraft launcher.
 

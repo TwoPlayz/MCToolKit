@@ -61,5 +61,5 @@ perf.data*
 /tmp
 /scratch
 
-# Local script that retakes the README's screenshots
-/tools/screenshots.ps1
+# Local development tools
+/tools/
