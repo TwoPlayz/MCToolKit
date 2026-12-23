@@ -158,7 +158,7 @@ mod tests {
         todo: Color32::from_rgb(0x2A, 0x2E, 0x36),
     };
 
-    /// Chunks of a console-sized world as a converter writes them: region by region, row by row.
+    /// Chunks of a console-sized world in the order they are written: region by region, row by row.
     fn world(extent: i32) -> Vec<(i32, i32)> {
         let mut out = Vec::new();
         let half = extent / 2;

@@ -2,7 +2,7 @@
 //!
 //! A Wii U save is `savegame.wii` (see [`compress_wiiu`](crate::compress_wiiu)) plus a small companion
 //! with the extension `.ext`: a 256-byte name field followed by a PNG thumbnail. This was measured on a
-//! file written by a real converter (7,349 bytes: the name "dev" in the field, a 64x64 RGB PNG of 7,093
+//! sample file (7,349 bytes: the name "dev" in the field, a 64x64 RGB PNG of 7,093
 //! bytes at offset 256). The field holds up to 128 UTF-16BE code units, zero-padded; the converter
 //! reads it back by taking every second byte up to the first zero, which is the same for ASCII names.
 

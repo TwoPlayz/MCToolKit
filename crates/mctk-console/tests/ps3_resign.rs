@@ -1,4 +1,4 @@
-//! Golden tests for PS3 save signing, against files written by a real converter.
+//! Golden tests for PS3 save signing, against sample files.
 //! See `tests/fixtures/ps3/README.txt` for where the fixtures come from.
 
 use mctk_console::{
@@ -25,7 +25,7 @@ fn random_from_fixture() -> Ps3Random {
 #[test]
 fn param_sfo_matches_the_real_file() {
     let built = build_param_sfo("NPUB31419--261121141221", "ps3").unwrap();
-    // The fixture is another converter's file. Ours follows a save a PS3 wrote instead in exactly three
+    // The fixture is from a converted save. Ours follows a save a PS3 wrote instead in exactly three
     // places: PARAMS is 1,024 bytes (the entry's used length, at 88), its bytes 3 and 4 are 2 and 2 (not 3
     // and 3), and byte 12 is 1. Everything else, the field table and all the text, must match.
     let mut expected = fixture("a_param.sfo");
@@ -54,7 +54,7 @@ fn param_pfd_matches_the_real_file() {
     let built = build_param_pfd(&sfo, &metadata, &random_from_fixture());
     let real = fixture("a_param.pfd");
     assert_eq!(built.len(), real.len());
-    assert_eq!(built, real, "rebuilt PARAM.PFD differs from the converter's");
+    assert_eq!(built, real, "rebuilt PARAM.PFD differs from the sample's");
 }
 
 #[test]

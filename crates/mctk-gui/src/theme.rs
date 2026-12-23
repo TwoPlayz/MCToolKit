@@ -380,7 +380,7 @@ pub fn set_light(ctx: &egui::Context, light: bool) {
         v.selection.bg_fill = BLUE;
         v.selection.stroke = Stroke::new(1.0_f32, text());
         v.hyperlink_color = BLUE;
-        // Anything that can be clicked shows the pointing hand, as in the original tool.
+        // Anything that can be clicked shows the pointing hand.
         v.interact_cursor = Some(egui::CursorIcon::PointingHand);
         v.window_corner_radius = radius(6);
         v.menu_corner_radius = radius(4);

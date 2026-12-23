@@ -266,7 +266,7 @@ pub struct MapView {
     /// Whether the flat map and Top-down may be turned (right-drag); the World Explorer's and the
     /// Pruner's stay north-up (only 3D turns).
     pub can_rotate: bool,
-    /// Box Select (as MCEdit's select tool): clicks pick blocks, the first click one corner and
+    /// Box Select: clicks pick blocks, the first click one corner and
     /// the second the other; the box (lowest and highest corner blocks, inclusive) picks the
     /// chunks it covers. `box_anchor` is the first corner while the second is being chosen.
     pub box_mode: bool,
@@ -4347,7 +4347,7 @@ impl MapView {
                 if !Rect::from_points(&pts).intersects(frame.rect) {
                     continue;
                 }
-                // As in the original tool: a green tint with a green border split by a black line.
+                // A green tint with a green border split by a black line.
                 inside.add(egui::Shape::convex_polygon(pts.clone(), Color32::from_rgba_premultiplied(0, 83, 16, 84), Stroke::NONE));
                 inside.add(egui::Shape::closed_line(pts.clone(), Stroke::new(3.0_f32, green)));
                 inside.add(egui::Shape::closed_line(pts, Stroke::new(1.0_f32, Color32::BLACK)));
@@ -4375,7 +4375,7 @@ impl MapView {
                 inside.add(egui::Shape::closed_line(pts, Stroke::new(1.0_f32, green)));
             }
         }
-        // Rulers as in the original tool: a tick every eighth of a labelled step (16 blocks at
+        // Rulers: a tick every eighth of a labelled step (16 blocks at
         // the usual zoom); the labelled ticks run the ruler's full width with the number beside.
         let top = Rect::from_min_max(
             pos2(frame.rect.left(), outer.top()),
@@ -4872,8 +4872,8 @@ impl MapView {
             }
         }
         }
-        // The Slicer: a button that opens a panel with a track and two handles, as in the
-        // original tool. Only blocks between the handles are drawn.
+        // The Slicer: a button that opens a panel with a track and two handles.
+        // Only blocks between the handles are drawn.
         let border = theme::border();
         let open = self.slicer_open;
         // As tall as fits: down to the bottom of the map, or above the compass when it shows.

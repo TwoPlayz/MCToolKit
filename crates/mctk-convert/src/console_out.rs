@@ -186,14 +186,14 @@ fn potion_damage(name: &str, splash: bool) -> i64 {
 /// (below 256) and the 1.12 name for any other item the converter knows by name. Used by the editors to write
 /// the stacks they add the way the converter does.
 pub fn current_item_text(id: i16) -> String {
-    match umt().item_names.get(&id) {
+    match console_names().item_names.get(&id) {
         Some(n) if id >= 256 => n.clone(),
         _ => id.to_string(),
     }
 }
 
-/// The item ids of the door items: the original converter writes the door's block id (64, 71, 193-197), which is
-/// no item and which the game drops from a chest (checked in RPCS3).
+/// The item ids of the door items. The door's block id (64, 71, 193-197) is no item, and the game drops it from
+/// a chest (checked in RPCS3).
 fn door_item(name: &str) -> Option<i16> {
     Some(match name.trim_start_matches("minecraft:") {
         "oak_door" => 324,
@@ -209,7 +209,7 @@ fn door_item(name: &str) -> Option<i16> {
 
 thread_local! {
     /// Set while a chunk of the current console games is converted: their items, entities and block entities
-    /// are written the way the original converter does (ids as text, the 1.12 names, the fuller entity fields),
+    /// are written the way those games hold them (ids as text, the 1.12 names, the fuller entity fields),
     /// where the legacy format keeps numeric item ids and the old entity names.
     static CURRENT_DIALECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -227,23 +227,24 @@ fn current_dialect() -> bool {
     CURRENT_DIALECT.with(std::cell::Cell::get)
 }
 
-/// What the original converter writes for items and entities (`data/umt_items.tsv`, `data/umt_entities.tsv`,
-/// read off a save it made from a probe world), keyed by the Java name without `minecraft:`.
-struct Umt {
+/// What the current console games hold items and entities under (`data/console_items.tsv`,
+/// `data/console_entities.tsv`, read off a converted save of a probe world), keyed by the Java name without
+/// `minecraft:`.
+struct ConsoleNames {
     items: HashMap<String, (String, i16)>,
     entities: HashMap<String, String>,
-    /// The name it writes for an item the legacy table gives a number above 255 (apple 260 is `minecraft:apple`).
+    /// The name of an item the legacy table gives a number above 255 (apple 260 is `minecraft:apple`).
     item_names: HashMap<i16, String>,
 }
 
-fn umt() -> &'static Umt {
-    static UMT: std::sync::OnceLock<Umt> = std::sync::OnceLock::new();
-    UMT.get_or_init(|| {
+fn console_names() -> &'static ConsoleNames {
+    static NAMES: std::sync::OnceLock<ConsoleNames> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
         let rows = |text: &'static str| text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).map(|l| l.trim_end().split('\t').collect::<Vec<_>>()).collect::<Vec<_>>();
         let t = LegacyTables::get();
         let mut items = HashMap::new();
         let mut item_names = HashMap::new();
-        for r in rows(mctk_registry::updates::text("crates/mctk-convert/data/umt_items.tsv", include_str!("../data/umt_items.tsv"))) {
+        for r in rows(mctk_registry::updates::text("crates/mctk-convert/data/console_items.tsv", include_str!("../data/console_items.tsv"))) {
             if r.len() < 3 {
                 continue;
             }
@@ -255,8 +256,8 @@ fn umt() -> &'static Umt {
             }
             items.insert(r[0].to_string(), (r[1].to_string(), damage));
         }
-        let entities = rows(mctk_registry::updates::text("crates/mctk-convert/data/umt_entities.tsv", include_str!("../data/umt_entities.tsv"))).into_iter().filter(|r| r.len() >= 2).map(|r| (r[0].to_string(), r[1].to_string())).collect();
-        Umt { items, entities, item_names }
+        let entities = rows(mctk_registry::updates::text("crates/mctk-convert/data/console_entities.tsv", include_str!("../data/console_entities.tsv"))).into_iter().filter(|r| r.len() >= 2).map(|r| (r[0].to_string(), r[1].to_string())).collect();
+        ConsoleNames { items, entities, item_names }
     })
 }
 
@@ -288,8 +289,8 @@ fn extended_item(name: &str) -> Option<(String, i16)> {
     Some((format!("minecraft:{game}"), damage))
 }
 
-/// The entity numbers of spawn eggs the original converter writes as 0 (a blank egg): the game's mobs keep
-/// their Java 1.12 numbers.
+/// The entity numbers of the spawn eggs the item table has as 0 (a blank egg): the game's mobs keep their Java
+/// 1.12 numbers.
 const EGG_IDS: &[(&str, i16)] = &[
     ("elder_guardian", 4),
     ("wither_skeleton", 5),
@@ -315,7 +316,7 @@ pub(crate) fn item_to_legacy(it: &Compound, notes: &mut Notes) -> Option<Compoun
     let t = LegacyTables::get();
     let name = it.get("id")?.as_str()?;
     let tag = it.get("tag").and_then(Tag::as_compound).cloned().unwrap_or_default();
-    // The id the original converter writes for an item the legacy table lacks (current dialect only).
+    // The text id of an item the legacy table lacks (current dialect only).
     let mut named: Option<String> = None;
     let (id, mut damage, keeps) = if matches!(name, "minecraft:potion" | "minecraft:splash_potion") {
         let potion = tag.get("Potion").and_then(Tag::as_str).unwrap_or("minecraft:water");
@@ -335,23 +336,23 @@ pub(crate) fn item_to_legacy(it: &Compound, notes: &mut Notes) -> Option<Compoun
         named = Some(sid);
         (0, dmg, false)
     } else if let Some((sid, dmg)) = current_dialect()
-        .then(|| umt().items.get(name.trim_start_matches("minecraft:")))
+        .then(|| console_names().items.get(name.trim_start_matches("minecraft:")))
         .flatten()
         .filter(|(sid, _)| !name.ends_with("_spawn_egg") && (sid.chars().all(|c| c.is_ascii_digit()) || sid.starts_with("minecraft:")))
         .filter(|_| !t.console_item(name).is_some_and(|(_, _, keeps)| keeps))
-        // The original converter writes a door as its block id (64, 71), which is no item: the game drops such a
+        // The item table has a door as its block id (64, 71), which is no item: the game drops such a
         // stack (seen in RPCS3). Where the table has a real item above 255 for the name, that wins.
         .filter(|(sid, _)| match (t.console_item(name), sid.parse::<i16>()) {
-            (Some((legacy, _, _)), Ok(umt_id)) => !(legacy >= 256 && umt_id < 256),
+            (Some((legacy, _, _)), Ok(named_id)) => !(legacy >= 256 && named_id < 256),
             _ => true,
         })
     {
-        // What the original converter writes for the item, where the damage is no wear.
+        // The item table's own id, where the damage is no wear.
         named = Some(sid.clone());
         (0, *dmg, false)
     } else if let Some(found) = t.console_item(name) {
         found
-    } else if let Some((sid, dmg)) = current_dialect().then(|| umt().items.get(name.trim_start_matches("minecraft:"))).flatten() {
+    } else if let Some((sid, dmg)) = current_dialect().then(|| console_names().items.get(name.trim_start_matches("minecraft:"))).flatten() {
         named = Some(sid.clone());
         let mob = name.trim_start_matches("minecraft:").strip_suffix("_spawn_egg");
         let dmg = mob.and_then(|m| EGG_IDS.iter().find(|(n, _)| *n == m)).map_or(*dmg, |(_, id)| *id);
@@ -415,7 +416,7 @@ pub(crate) fn item_to_legacy(it: &Compound, notes: &mut Notes) -> Option<Compoun
     }
     if current_dialect() {
         // The current games hold an item's id as text: the number for a block, the name for any other item.
-        let text = named.unwrap_or_else(|| match umt().item_names.get(&id) {
+        let text = named.unwrap_or_else(|| match console_names().item_names.get(&id) {
             Some(n) if id >= 256 => n.clone(),
             _ => id.to_string(),
         });
@@ -489,8 +490,8 @@ const ENTITIES: &[(&str, &str)] = &[
     ("end_crystal", "EnderCrystal"),
 ];
 
-/// Entity names in the PS3 game's own table that differ from the Java ones (or from what the original
-/// converter wrote, where the game has no such name: it has ocelots, not cats).
+/// Entity names in the PS3 game's own table that differ from the Java ones (or from the entity table's, where
+/// the game has no such name: it has ocelots, not cats).
 const GAME_RENAMED: &[(&str, &str)] = &[
     ("cat", "ocelot"),
     ("snow_golem", "snowman"),
@@ -503,7 +504,7 @@ const GAME_RENAMED: &[(&str, &str)] = &[
     ("tropical_fish", "tropicalfish"),
 ];
 
-/// Entities the game's table holds under their Java names that the original converter's list lacks.
+/// Entities the game's table holds under their Java names that `data/console_entities.tsv` lacks.
 const GAME_SAME: &[&str] = &[
     "area_effect_cloud", "dragon_fireball", "egg", "leash_knot", "llama_spit", "potion", "shulker_bullet", "spawner_minecart",
     "spectral_arrow", "stray", "tnt_minecart", "trident", "turtle", "vex", "wither_skull",
@@ -517,7 +518,7 @@ fn game_entity_name(id: &str) -> Option<String> {
     if GAME_SAME.contains(&id) {
         return Some(format!("minecraft:{id}"));
     }
-    umt().entities.get(id).cloned()
+    console_names().entities.get(id).cloned()
 }
 
 /// Renames Java entities to the ones the console game can hold, before anything else looks at them: the boats
@@ -893,7 +894,7 @@ pub(crate) fn stand_pose(e: &Compound) -> i32 {
     (0..13).min_by(|&a, &b| off(&STAND_POSES[a]).total_cmp(&off(&STAND_POSES[b]))).unwrap_or(0) as i32
 }
 
-/// The fields the original converter gives every entity of the current games (a text UUID, the flags, and for
+/// The fields every entity of the current games gets (a text UUID, the flags, and for
 /// the living the armour and hand slots and the health as a float), added to what the legacy form has.
 fn current_entity_fields(out: &mut Compound, living: bool, e: &Compound, notes: &mut Notes) {
     if let (Some(Tag::Long(most)), Some(Tag::Long(least))) = (out.shift_remove("UUIDMost"), out.shift_remove("UUIDLeast")) {
@@ -1658,8 +1659,8 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
 const IN_WATER_KEY: &str = mctk_console::V12_IN_WATER_KEY;
 const EXTENDED_KEY: &str = mctk_console::V12_EXTENDED_KEY;
 
-/// The data value the original converter writes for the newer console games where it differs from the table's
-/// (found by comparing its saves of two Java worlds cell by cell; `state` is the state as the chunk holds it,
+/// The data value for the newer console games where it differs from the table's
+/// (found by comparing converted saves of two Java worlds cell by cell; `state` is the state as the chunk holds it,
 /// `full` with its default properties filled in):
 /// * the upper half of a double plant is 10 whatever the plant;
 /// * chests, furnaces and ladders facing north are 2 (the table also has 0 for them), and a torch on a wall
@@ -1764,7 +1765,7 @@ fn lever_data(state: &BlockState) -> Option<u8> {
     Some(base | if prop("powered") == Some("true") { 8 } else { 0 })
 }
 
-/// Flowing water and lava (8, 10) as the still blocks the original converter writes (9, 11) for every level.
+/// Flowing water and lava (8, 10) as the still blocks (9, 11), whatever the level.
 fn still(id: u8) -> u8 {
     match id {
         8 => 9,
@@ -1776,8 +1777,8 @@ fn still(id: u8) -> u8 {
 /// Value (id << 4 | data) of a plain pumpkin: the console's id 257, which is no one-byte block.
 const PUMPKIN: u16 = 0x1010;
 
-/// The blocks the console games hold under an id above 255, as the original converter writes them
-/// (read off a save it made from a Java world, cell by cell): a plain pumpkin is id 257, and the water
+/// The blocks the console games hold under an id above 255
+/// (read off a converted save of a Java world, cell by cell): a plain pumpkin is id 257, and the water
 /// plants and the bubble column sit in water, so they carry bit 15 as well (seagrass 270, tall seagrass 270
 /// with data 1 for the upper half and 2 for the lower, bubble column 272).
 #[allow(clippy::precedence)] // id << 4 | data reads as the value's layout
@@ -1812,9 +1813,9 @@ fn extended_value(state: &BlockState) -> Option<u16> {
     Some(if prop("waterlogged") == Some("true") { value | 0x8000 } else { value })
 }
 
-/// Biome ids of the newer console games. The original converter's ocean variants (read off a save it made from
+/// Biome ids of the newer console games. The ocean variants (read off a converted save of
 /// a world with every biome) are warm 40, lukewarm 42, deep lukewarm 43, cold 44, deep cold 45, frozen 46 and deep
-/// frozen 47; every biome the games lack it writes as 0 (ocean). Here those get the nearest biome the games have.
+/// frozen 47; a biome the games lack gets the nearest one they have.
 fn current_biome(name: &str) -> Option<u8> {
     let n = name.strip_prefix("minecraft:").unwrap_or(name);
     let fixed = match n {
@@ -1840,7 +1841,7 @@ fn current_biome(name: &str) -> Option<u8> {
     Some(fixed)
 }
 
-/// The families of blocks the original converter writes under ids above 255 (read off a save it made from a
+/// The families of blocks with ids above 255 (read off a converted save of a
 /// probe world holding every block state): the wooden buttons, pressure plates and trapdoors of the woods the
 /// 1.8-era game lacks, the stripped logs, the corals, the prismarine stairs and slabs.
 #[allow(clippy::precedence)] // id << 4 | data reads as the value's layout
@@ -1902,8 +1903,8 @@ fn extended_family(name: &str, state: &BlockState) -> Option<u16> {
         return Some(low);
     }
     // Corals: kind (tube 0, brain 1, bubble 2, fire 3, horn 4) and dead (8 for the plants, in the low bits for the
-    // others). The dead tube coral block is written with data 1 by the original converter, which collides with the
-    // brain coral block; this writes the data 8 the other dead blocks follow.
+    // others). The dead tube coral block gets the data 8 the other dead blocks follow: data 1 would collide
+    // with the brain coral block.
     let (dead, rest) = match name.strip_prefix("dead_") {
         Some(r) => (true, r),
         None => (false, name),
@@ -2081,7 +2082,7 @@ fn level_dat(level: &LevelData, size: i32, current: Option<CurrentLevel>) -> Res
     d.insert("HellScale".into(), Tag::Int(current.as_ref().map_or(8, |c| c.hell_scale)));
     if let Some(c) = &current {
         // What the current game versions' own level.dat holds beyond the legacy fields (DataVersion 922
-        // is the value of both title updates the original converter targets).
+        // is the value of both title updates written for).
         d.insert("DataVersion".into(), Tag::Int(922));
         d.insert("ModernEnd".into(), Tag::Byte(1));
         d.insert("Difficulty".into(), Tag::Byte(c.difficulty));
@@ -2591,9 +2592,9 @@ mod tests {
         assert_eq!(extended_value(&wet), Some(0x9121));
     }
 
-    /// Values read off the original converter's save of a world holding every block state.
+    /// Values read off a converted save of a world holding every block state.
     #[test]
-    fn the_blocks_above_255_match_the_original_converters_values() {
+    fn the_blocks_above_255_have_the_known_values() {
         let st = |name: &str, props: &[(&str, &str)]| {
             let mut s = BlockState::new(name);
             for (k, v) in props {
@@ -2830,7 +2831,7 @@ mod tests {
         assert_eq!(t.console_block(&BlockState::new("minecraft:crimson_stem")), None);
     }
 
-    /// The current games' dialect, read off the original converter's save of probe worlds.
+    /// The current games' dialect, read off converted saves of probe worlds.
     #[test]
     fn the_current_dialect_writes_text_ids_and_the_1_12_names() {
         CURRENT_DIALECT.with(|c| c.set(true));
@@ -2838,7 +2839,7 @@ mod tests {
         let stack = |id: &str| Compound::from([("id".to_string(), s(id)), ("Count".to_string(), Tag::Byte(1))]);
         let id = |c: Compound| c.get("id").and_then(Tag::as_str).unwrap_or("").to_string();
         assert_eq!(id(item_to_legacy(&stack("minecraft:apple"), &mut notes).unwrap()), "minecraft:apple");
-        // Not the original converter's 306, which the game reads as an iron helmet.
+        // Not 306, which the game reads as an iron helmet.
         assert_eq!(id(item_to_legacy(&stack("minecraft:acacia_button"), &mut notes).unwrap()), "minecraft:acacia_button");
         assert_eq!(id(item_to_legacy(&stack("minecraft:stone"), &mut notes).unwrap()), "1");
         assert_eq!(id(item_to_legacy(&stack("minecraft:oak_leaves"), &mut notes).unwrap()), "minecraft:leaves");

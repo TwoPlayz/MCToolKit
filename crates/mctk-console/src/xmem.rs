@@ -98,7 +98,7 @@ pub(crate) fn terminated(mut frames: Vec<u8>) -> Vec<u8> {
 /// `compressed_len` is **not** the length of the stream. It counts everything after the word itself:
 /// the other 8 header bytes, the frames and the 5-byte zero terminator, so
 /// `compressed_len = 8 + frames + 5` and the meaningful part of the file ends at
-/// `4 + compressed_len`. This was measured on a genuine console save and on a converter's output (both
+/// `4 + compressed_len`. This was measured on a genuine console save and on a converted one (both
 /// have `compressed_len = frames + 13`); the console's file carries further padding after that point, up to a whole 512-byte sector (the writer does the same).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Xbox360SaveHeader {

@@ -1,4 +1,4 @@
-//! Version 12 chunks, against four written by a real converter (`tests/fixtures/v12`).
+//! Version 12 chunks, against four from a converted save (`tests/fixtures/v12`).
 
 use mctk_console::{ChunkCodec, ChunkV12, RawConsoleChunk, is_v12, v12_cell};
 use mctk_nbt::Tag;

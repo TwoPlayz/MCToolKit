@@ -1,5 +1,5 @@
-# Read off a console save the original converter made from a probe world (one stack of every item / one of every mob)
-# java entity<TAB>id as the converter writes it
+# Read off a converted console save of a probe world (one stack of every item / one of every mob)
+# java entity<TAB>id as the save holds it
 armor_stand	minecraft:armor_stand
 bat	minecraft:bat
 blaze	minecraft:blaze

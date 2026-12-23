@@ -156,7 +156,7 @@ fn adler32(data: &[u8]) -> u32 {
 /// A compressed `GAMEDATA` (not seen in a save the game wrote): `u32 0`, the archive length as a `u32`
 /// big-endian twice, a raw deflate stream (zlib level 6) and the Adler-32 of the archive. Returns
 /// `None` when `bytes` is not in this layout (an uncompressed archive starts with its index offset,
-/// never with a zero word). Measured on a save written by a real converter.
+/// never with a zero word). Measured on a converted save.
 pub fn decompress_ps3_gamedata(bytes: &[u8]) -> Result<Option<Vec<u8>>, Error> {
     use std::io::Read;
     if bytes.len() < 16 || bytes[..4] != [0; 4] || bytes[4..8] != bytes[8..12] {

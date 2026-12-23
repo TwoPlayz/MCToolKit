@@ -384,8 +384,7 @@ impl ChunkV12 {
                 }
             }
         }
-        // Blocks flagged as in water get bit 15 and flowing water in the liquid layer, as the original
-        // converter writes them.
+        // Blocks flagged as in water get bit 15 and flowing water in the liquid layer.
         let mut liquid = vec![0u16; CELLS];
         if let Some(Tag::ByteArray(w)) = level.get(IN_WATER_KEY) {
             if w.len() == CELLS {

@@ -1,6 +1,6 @@
 //! Xbox 360 chunk payloads end with a 5-byte zero terminator after the last XMem frame, and the
 //! chunk record's length includes it. Measured on every chunk (3,564 + 2,588) of a genuine console
-//! save and of a converter's output: all had exactly these 5 zero bytes.
+//! save and of a converted one: all had exactly these 5 zero bytes.
 
 use mctk_console::{ChunkCodec, ConsoleRegion, ConsoleRegionBuilder, RawConsoleChunk};
 use mctk_nbt::{Compound, NamedTag, Tag};
@@ -41,7 +41,7 @@ fn the_record_length_in_a_region_includes_the_terminator() {
 #[test]
 fn a_chunk_whose_first_frame_is_a_full_frame_is_still_recognised_as_xmem() {
     // After run-length encoding, large or noisy chunks exceed one 32 KiB frame, so the stream starts
-    // with a plain 2-byte block size, not 0xFF. 4 of 2,592 chunks of a real converter save were
+    // with a plain 2-byte block size, not 0xFF. 4 of 2,592 chunks of a converted save were
     // misread as deflate before the frame chain was checked.
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
     let noise: Vec<i8> = (0..120_000)
