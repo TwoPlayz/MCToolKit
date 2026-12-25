@@ -434,10 +434,16 @@ pub fn context(ui: &Ui, resp: &Response, content: impl FnOnce(&mut Ui, &mut Cx))
     menu_from(ui, resp, at, content);
 }
 
-/// Like [`context`], opened by a click on `resp` (a button), below it.
 /// Whether any menu is open.
 pub fn any_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<(Id, Pos2)>(Id::new("mctk-ctx-menu"))).is_some()
+    ctx.data(|d| d.get_temp::<(Id, Pos2)>(Id::new("mctk-ctx-menu"))).is_some() && !left_behind(ctx)
+}
+
+/// Whether the menu's button is not drawn any more (its page, its tool or its last step went away while it was open). Nothing
+/// of it shows then and nothing could close it: it would count as open for ever.
+fn left_behind(ctx: &egui::Context) -> bool {
+    let now = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(Id::new("mctk-ctx-drawn"))).is_some_and(|drawn| drawn + 1 < now)
 }
 
 /// Whether the menu opened from `resp` is open.
@@ -445,6 +451,7 @@ pub fn is_open_for(ctx: &egui::Context, resp: &Response) -> bool {
     ctx.data(|d| d.get_temp::<(Id, Pos2)>(Id::new("mctk-ctx-menu"))).is_some_and(|(owner, _)| owner == resp.id)
 }
 
+/// Like [`context`], opened by a click on `resp` (a button), below it.
 pub fn dropdown(ui: &Ui, resp: &Response, content: impl FnOnce(&mut Ui, &mut Cx)) {
     let at = resp.clicked().then(|| resp.rect.left_bottom() + vec2(0.0, 4.0));
     menu_from(ui, resp, at, content);
@@ -467,6 +474,9 @@ fn menu_from(ui: &Ui, resp: &Response, open_at: Option<Pos2>, content: impl FnOn
                 d.insert_temp(state, (resp.id, p));
             });
         }
+    } else if left_behind(&ctx) {
+        // (It does not come back when its button does.)
+        ctx.data_mut(|d| d.remove::<(Id, Pos2)>(state));
     }
     let Some((owner, pos)) = ctx.data(|d| d.get_temp::<(Id, Pos2)>(state)) else {
         return;
@@ -475,7 +485,9 @@ fn menu_from(ui: &Ui, resp: &Response, open_at: Option<Pos2>, content: impl FnOn
         return;
     }
     let mut cx = Cx::default();
+    let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| {
+        d.insert_temp(Id::new("mctk-ctx-drawn"), pass);
         let now: Vec<Rect> = d.get_temp(Id::new("mctk-ctx-subs")).unwrap_or_default();
         d.insert_temp(Id::new("mctk-ctx-subs-prev"), now);
         d.insert_temp(Id::new("mctk-ctx-subs"), Vec::<Rect>::new());
@@ -536,6 +548,37 @@ mod tests {
             width = ctx.memory(|m| m.area_rect(Id::new("mctk-ctx-menu").with("area"))).map_or(0.0, |r| r.width());
         }
         width
+    }
+
+    /// A menu whose button goes away while it is open (the last step taken back by its key) is not open any more, and does not
+    /// come back with the button.
+    #[test]
+    fn a_menu_goes_with_its_button() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let at = pos2(20.0, 20.0);
+        let frame = |there: bool, events: Vec<egui::Event>| {
+            let mut open = false;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0))), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if there {
+                        let resp = ui.interact(Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 40.0)), Id::new("owner"), Sense::click());
+                        context(ui, &resp, |ui, _| {
+                            let _ = item(ui, Icon::Copy, "Copy", "", true);
+                        });
+                    }
+                    open = any_open(ui.ctx());
+                });
+            });
+            open
+        };
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+        assert!(!frame(true, vec![egui::Event::PointerMoved(at)]));
+        frame(true, vec![button(true)]);
+        assert!(frame(true, vec![button(false)]) && frame(true, Vec::new()), "opened");
+        frame(false, Vec::new());
+        assert!(!frame(false, Vec::new()) && !frame(true, Vec::new()));
     }
 
     #[test]

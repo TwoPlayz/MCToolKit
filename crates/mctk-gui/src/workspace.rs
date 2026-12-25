@@ -307,6 +307,8 @@ pub(crate) struct PlayerTurn {
     /// Who it is, and where they stand.
     pub who: String,
     pub at: [f64; 3],
+    /// How many turns of theirs there were one after another, each a step of that tab.
+    pub steps: usize,
 }
 
 /// Which way the player of a player's file faces (a world's `level.dat` keeps its player under Data).
@@ -1072,7 +1074,7 @@ impl Workspace {
     }
 
     /// In the World Explorer: the tab of the player just turned, while nothing was done since.
-    fn turned_player(&self) -> Option<usize> {
+    pub(crate) fn turned_player(&self) -> Option<usize> {
         let t = self.player_turn.as_ref().filter(|_| self.show_explorer && self.grf_boxes.tool.is_none())?;
         let tools = self.map.edits.read().map_or(0, |l| l.generation);
         self.docs.iter().position(|d| tools == t.tools && d.uid == t.doc && d.tree.generation == t.tree && d.tree.can_undo())
@@ -1093,6 +1095,10 @@ impl Workspace {
             if let (Some(t), Some(yaw)) = (turn, player_yaw(&self.docs[i].tree.root.tag)) {
                 crate::gpu_world::set_player_turn(&t.who, yaw);
                 self.map.player_turned(t.at);
+                // (Turned more than once: the next Undo is for the turn before.)
+                if t.steps > 1 {
+                    self.player_turn = Some(PlayerTurn { tree: self.docs[i].tree.generation, steps: t.steps - 1, ..t });
+                }
             }
             return Ok(std::mem::take(&mut self.docs[i].tree.status));
         }

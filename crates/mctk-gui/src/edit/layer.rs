@@ -131,7 +131,8 @@ impl EditLayer {
         match e {
             Entry::Java(id, _) => Entry::Java(id.clone(), self.java.get(id).cloned()),
             Entry::Console(id, _) => Entry::Console(id.clone(), self.console.get(id).cloned()),
-            Entry::Bedrock(k, c, _) => Entry::Bedrock(k.clone(), c.clone(), self.bedrock.get(k).cloned()),
+            // (A mob taken to another chunk is that one's from then on.)
+            Entry::Bedrock(k, c, _) => Entry::Bedrock(k.clone(), self.bedrock_chunk.get(k).unwrap_or(c).clone(), self.bedrock.get(k).cloned()),
         }
     }
 
@@ -353,6 +354,23 @@ mod tests {
         l.set_console(a.clone(), Some(tag(4)));
         l.commit();
         assert_eq!(l.history().0, ["Turn", "Brush"], "the last one first");
+    }
+
+    /// A Bedrock mob keeps its record in another chunk. Undone and done again, the record is still that chunk's.
+    #[test]
+    fn a_record_goes_along_to_another_chunk() {
+        let mut l = EditLayer::default();
+        let (a, b): (ChunkId, ChunkId) = (("minecraft:overworld".into(), 0, 0), ("minecraft:overworld".into(), 1, 0));
+        l.begin("Move");
+        l.set_bedrock(a.clone(), vec![1], None);
+        l.set_bedrock(b.clone(), vec![1], Some(vec![9]));
+        l.commit();
+        for _ in 0..2 {
+            assert_eq!(l.records_of(&b).collect::<Vec<_>>(), [(&vec![1], &Some(vec![9]))]);
+            assert_eq!(l.records_of(&a).count(), 0);
+            l.undo();
+            l.redo();
+        }
     }
 
     /// A chunk saved from its own tab is as that had it: no step brings the old one back, one already undone neither.

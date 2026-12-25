@@ -601,19 +601,19 @@ fn biomes(ui: &mut Ui, ws: &mut Workspace, low: bool) {
     let here = biome_here(ws, Some(ui.ctx()));
     let mut picked: Option<String> = None;
     let id = ws.map.biome.id.clone();
+    let (key, list) = held(ws.edition);
     ui.horizontal(|ui| {
         let (r, resp) = ui.allocate_exact_size(vec2(TILE, TILE), if low { Sense::click() } else { Sense::hover() });
         ui.painter().rect_filled(r, theme::radius(4), if low && resp.hovered() { theme::button_hover() } else { theme::button() });
         swatch(ui, r.shrink(6.0), &id);
         if low {
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("explorer_ui.the_biome_to_paint_click_to_choose_search"));
-            ctx_menu::dropdown(ui, &resp, |ui, _| picked = item_picker::show_biomes(ui, Some(&id)));
+            ctx_menu::dropdown(ui, &resp, |ui, _| picked = item_picker::show_biomes(ui, key, list, Some(&id)));
         }
         beside_biome(ui, &id, here.as_deref(), &mut picked);
     });
     if !low {
         let (query, entered) = search(ui, "biomes", t!("tool_picker.search_biomes"));
-        let (key, list) = held(ws.edition);
         picked = picked.or(rows(ui, key, list, &query, entered, &id, |ui, r, c| swatch(ui, r.shrink(1.0), &c.0)));
     }
     if let Some(id) = picked {

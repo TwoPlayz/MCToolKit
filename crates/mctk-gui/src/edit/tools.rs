@@ -1440,6 +1440,10 @@ pub fn add_entities(ed: &mut Editor, list: Vec<Compound>) -> usize {
             }
             Base::Bedrock { dim, .. } => {
                 let dim = *dim;
+                // (Where no chunk is stored the game makes a new one, without what was put there.)
+                if ChunkEdit::load(ed, cx, cz).is_none() {
+                    continue;
+                }
                 let old_key = ed.bedrock_key(cx, cz, ChunkTag::Entity, None);
                 if let Some(raw) = ed.bedrock(&old_key) {
                     // A chunk from before 1.18.30 keeps them all in one record.
@@ -1542,6 +1546,35 @@ mod entity_tests {
         assert_eq!(whole_cells([0, 0, 0], [0, 0, 0]), ([0, 0, 0], [3, 3, 3]));
         assert_eq!(whole_cells([-1, -64, 3], [4, 319, 4]), ([-4, -64, 0], [7, 319, 7]));
         assert_eq!(whole_cells([-4, -5, -8], [-1, -4, -5]), ([-4, -8, -8], [-1, -1, -5]), "and one that is whole stays");
+    }
+
+    /// Where no chunk is stored the game makes a new one, without what was put there: a mob is not taken over the edge of
+    /// a Bedrock world, and a rider taken off its mount there stands where that does.
+    #[test]
+    fn a_bedrock_mob_stays_on_the_stored_land() {
+        let level = mctk_bedrock::LevelDat { storage_version: 10, root: NamedTag { name: String::new(), tag: Tag::Compound(Compound::new()) } };
+        let world = mctk_bedrock::BedrockWorld { source: Default::default(), level, level_name_txt: None, db: Default::default(), other_files: Default::default() };
+        let mut layer = super::super::layer::EditLayer::default();
+        let base = Base::Bedrock { world: &world, dim: mctk_bedrock::Dimension::Overworld };
+        let mut ed = Editor { layer: &mut layer, base, dim: "minecraft:overworld".into(), notes: Vec::new() };
+        // (One chunk, at 0, 0.)
+        let (id, key) = (ed.id(0, 0), ed.bedrock_key(0, 0, ChunkTag::Version, None));
+        ed.layer.set_bedrock(id, key, Some(vec![40]));
+        let mob = |n: i64, x: f32| {
+            let at = [x, 64.0, 4.0].map(Tag::Float).to_vec();
+            Compound::from([("UniqueID".to_string(), Tag::Long(n)), ("Pos".to_string(), Tag::List(List::from_tags(TagType::Float, at).unwrap()))])
+        };
+        let (pig, cow) = ([15.0, 64.0, 4.0], [12.0, 64.0, 4.0]);
+        assert_eq!(add_entities(&mut ed, vec![mob(1, 15.0), mob(2, 12.0), mob(3, 17.0)]), 2, "no chunk for the last one");
+        assert!(!edit_entity_at(&mut ed, pig, &|e| set_entity_pos(e, [17.0, 64.0, 4.0])));
+        assert!(standing_at(&ed, pig).is_some(), "it stays where it was");
+        crate::mcp::riders::mount(&mut ed, pig, &[], cow).unwrap();
+        assert!(standing_at(&ed, cow).is_none());
+        assert_eq!(crate::mcp::riders::unmount(&mut ed, pig, &[], None, false), Ok(1));
+        let mut left = entities_in(&ed, ([0, 0, 0], [15, 100, 15]));
+        left.sort_by_key(|c| c.get("UniqueID").and_then(Tag::as_i64));
+        assert_eq!(left.iter().map(entity_pos).collect::<Vec<_>>(), [Some(pig), Some(pig)], "both are there");
+        assert!(left.iter().all(|c| c.get("LinksTag").and_then(Tag::as_list).is_none_or(|l| l.is_empty())), "and nothing rides");
     }
 
     /// Land is not air, water or lava.
@@ -1898,7 +1931,12 @@ mod console_tests {
         c.x = 0;
         for (y, block) in (100..).zip(THEM) {
             c.blocks[v12_cell(4, y, 5)] = block;
-            c.liquid[v12_cell(4, y, 5)] = if block & 0x8000 != 0 { 0x80 } else { 0 };
+            // (The kelp in still water, which the tree shows as another block than the plain water one gets when it is put in.)
+            c.liquid[v12_cell(4, y, 5)] = match block {
+                0x9020 => 0x90,
+                b if b & 0x8000 != 0 => 0x80,
+                _ => 0,
+            };
         }
         region.set(0, 0, Some(RawConsoleChunk::from_v12(&c, codec, 0).unwrap()));
         let entries = vec![ArchiveEntry::new("r.0.0.mcr", region.build().unwrap(), 0)];
@@ -2002,5 +2040,122 @@ mod console_tests {
         let done = paste(&mut ed, &clip, [20, 110, 5], Placement::default(), true);
         assert_eq!((done.blocks, done.unmapped), (1, 3));
         assert_eq!(at(&ed, [20, 111, 5]).name, "minecraft:oak_stairs");
+    }
+
+    #[test]
+    fn moved_away_and_back_they_are_still_there() {
+        let save = world();
+        let mut layer = crate::edit::EditLayer::default();
+        let mut ed = editor(&mut layer, &save);
+        for y in 100..=103 {
+            assert_eq!(move_block(&mut ed, [4, y, 5], [6, y, 5]).blocks, 1);
+            assert_eq!(move_block(&mut ed, [6, y, 5], [4, y, 5]).blocks, 1);
+        }
+        // (And all of them pasted over themselves.)
+        let clip = copy(&ed, COLUMN);
+        assert_eq!(paste(&mut ed, &clip, COLUMN.0, Placement::default(), true).unmapped, 0);
+        // The kelp has the water of a block put in now, and is still kelp; the rest is as it was to the last bit.
+        assert_eq!(changed(&saved(&ed, &save, 0)), [(v12_cell(4, 102, 5), 0x9020, true)]);
+    }
+
+    #[test]
+    fn undone_they_are_back_and_redone_they_are_gone() {
+        let save = world();
+        let mut layer = crate::edit::EditLayer::default();
+        // (An edit before them, so that an undo goes back to a chunk that was edited and not to the world's own.)
+        let stone = [BlockState::new("minecraft:stone")];
+        layer.begin("one");
+        fill(&mut editor(&mut layer, &save), ([9, 120, 9], [9, 120, 9]), &stone);
+        layer.commit();
+        let first = vec![(v12_cell(9, 120, 9), 0x10, false)];
+        let edits: [fn(&mut Editor); 5] = [
+            |ed| {
+                delete_blocks(ed, COLUMN);
+            },
+            |ed| {
+                fill(ed, ([3, 99, 4], [5, 104, 6]), &[BlockState::new("minecraft:glass")]);
+            },
+            |ed| {
+                turn_box(ed, ([4, 100, 5], [7, 103, 8]), 1);
+            },
+            |ed| {
+                move_block(ed, [4, 101, 5], [40, 101, 5]);
+            },
+            |ed| {
+                set_block_props(ed, [4, 101, 5], &[("waterlogged".into(), "false".into())]);
+            },
+        ];
+        for (n, edit) in edits.into_iter().enumerate() {
+            layer.begin("two");
+            edit(&mut editor(&mut layer, &save));
+            assert!(!layer.commit().is_empty(), "{n}");
+            let after = changed(&saved(&editor(&mut layer, &save), &save, 0));
+            assert_ne!(after, first, "{n}");
+            layer.undo().unwrap();
+            assert_eq!(changed(&saved(&editor(&mut layer, &save), &save, 0)), first, "{n}: undone");
+            layer.redo().unwrap();
+            assert_eq!(changed(&saved(&editor(&mut layer, &save), &save, 0)), after, "{n}: done again");
+            layer.undo().unwrap();
+        }
+    }
+
+    /// A block that every console world can have is never taken for one that only the newest can (a move of it into an older
+    /// chunk would be refused), and is the same block in water as out of it.
+    #[test]
+    fn plain_blocks_are_not_taken_for_newer_ones() {
+        let maps = mctk_mapping::mappings();
+        let legacy = mctk_mapping::legacy::legacy();
+        for (id, d) in (1..=255u16).flat_map(|id| (0..16u8).map(move |d| (id, d))) {
+            let dry = crate::world::legacy_java_state(id, d);
+            assert_eq!(mctk_convert::view::console_extended_value(&dry), None, "{id}:{d} is {dry:?}");
+            if maps.complete_java(&dry).properties.contains_key("waterlogged") {
+                let wet = dry.clone().with("waterlogged", "true");
+                assert_eq!(mctk_convert::view::console_extended_value(&wet), None, "{id}:{d} is {dry:?}");
+                assert_eq!(legacy.numeric_state(&wet), legacy.numeric_state(&dry), "{id}:{d} is {dry:?}");
+            }
+        }
+    }
+
+    /// The same through a world on the disk: a turn that would put blocks where they cannot be says so, and changes neither
+    /// the world nor what can be undone. Saved and opened again, the world has every block that was not edited as it was.
+    #[test]
+    fn a_world_on_the_disk_is_edited_saved_and_opened_again() {
+        use crate::workspace::{EditTool, Workspace};
+        let dir = std::env::temp_dir().join(format!("mctk-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("GAMEDATA");
+        std::fs::write(&path, world().encode().unwrap()).unwrap();
+        let mut ws = Workspace::open(&path, crate::world_picker::UiEdition::Ps3, &crate::settings::Settings::default(), false, false).expect("opens");
+        let from = ([4, 100, 5], [22, 103, 15]);
+        ws.run_edit(EditTool::SetBlock([9, 120, 9], BlockState::new("minecraft:stone"))).unwrap();
+        for stroke in [false, true] {
+            assert!(ws.run_edit(EditTool::TurnBox { from, turns: 1, stroke }).is_err());
+            assert_eq!(ws.map.edits.read().unwrap().history().0.len(), 1);
+        }
+        // (What was done before it is there still, and is all there is to undo.)
+        assert_eq!(crate::gpu_world::read_box(&ws.path, crate::world::Edition::Console, &ws.map.edits.read().unwrap(), [9, 120, 9], [9, 120, 9]).0, 1);
+        assert!(ws.map.edits.write().unwrap().undo().is_some());
+        assert!(!ws.dirty());
+        assert!(ws.map.edits.write().unwrap().redo().is_some());
+        ws.run_edit(EditTool::MoveBlock([4, 100, 5], [6, 100, 5])).unwrap();
+        ws.save().expect("saves");
+        let chunk = |save: &ConsoleSave, x: usize| {
+            let region = ConsoleRegion::parse(save.archive.regions()[0].3.data.clone()).unwrap();
+            region.raw_chunk(x, 0).unwrap().unwrap()
+        };
+        let (now, was) = (ConsoleSave::open(&path).unwrap(), world());
+        let v12 = |save: &ConsoleSave| chunk(save, 0).v12().unwrap().unwrap();
+        assert_eq!(changed(&(v12(&now), v12(&was))), [(v12_cell(4, 100, 5), 0, false), (v12_cell(6, 100, 5), 0x1110, false), (v12_cell(9, 120, 9), 0x10, false)]);
+        // The chunks beside it too, but for their light: that is worked out again round an edit.
+        let unlit = |save: &ConsoleSave, x: usize| {
+            let mut tree = chunk(save, x).nbt().unwrap();
+            let level = tree.tag.as_compound_mut().unwrap().get_mut("Level").unwrap().as_compound_mut().unwrap();
+            assert!(["SkyLight", "BlockLight"].iter().all(|k| level.shift_remove(*k).is_some()));
+            tree
+        };
+        for x in [1, 2] {
+            assert!(unlit(&now, x) == unlit(&was, x), "the chunk at {x}, 0 is another one");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

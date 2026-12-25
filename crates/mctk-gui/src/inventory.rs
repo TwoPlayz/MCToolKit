@@ -442,7 +442,7 @@ pub fn show(
                 if (state.dragging.is_none() && resp.hovered()) || (state.dragging.is_some() && over) {
                     ui.painter().rect_filled(r.shrink(2.0), 0.0, Color32::from_white_alpha(46));
                     // A hint with what the stack is; not while carrying one or with a menu open.
-                    let menu_open = ui.ctx().data(|d| d.get_temp::<(Id, Pos2)>(Id::new("mctk-ctx-menu"))).is_some();
+                    let menu_open = crate::ctx_menu::any_open(ui.ctx());
                     if state.dragging.is_none() && !menu_open {
                         resp.clone().on_hover_ui(|ui| {
                             ui.set_max_width(260.0);

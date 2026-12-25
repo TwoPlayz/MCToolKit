@@ -1493,7 +1493,22 @@ impl MapView {
     /// when that is put down.)
     pub fn take_over(&mut self, own: ([i32; 3], [i32; 3])) {
         self.set_box(own);
-        self.box_grown = self.sel_box.filter(|b| self.biome_tool() && *b != own).map(|grown| (own, grown));
+        self.box_grown = self.sel_box.filter(|_| self.biome_tool()).map(|grown| (own, grown));
+    }
+
+    /// Switches whether the Biome tool works on every height. A selection it took over is still the one that is given back.
+    pub fn switch_full_height(&mut self) {
+        let own = self.box_grown.filter(|(_, grown)| self.sel_box == Some(*grown)).map(|(own, _)| own);
+        self.biome.full = !self.biome.full;
+        if let Some(own) = own {
+            self.take_over(own);
+        } else if let Some((mut lo, mut hi)) = self.sel_box {
+            // (Off again: as high as the land there, not the whole world.)
+            if !self.biome.full {
+                (lo[1], hi[1]) = self.land_between((lo[0], lo[2]), (hi[0], hi[2])).unwrap_or((lo[1], hi[1]));
+            }
+            self.sel_box = Some(self.fitted((lo, hi)));
+        }
     }
 
     /// Selects a box, as the tool in hand takes it (see [`MapView::fitted`]).
@@ -1510,6 +1525,8 @@ impl MapView {
         if self.paste.as_ref().is_some_and(|p| p.move_from.is_some()) {
             self.paste = None;
         }
+        // (And of what the Biome tool would give back: a box made after this is meant as it is.)
+        self.box_grown = None;
         self.sel_box = None;
         self.sel_entity = None;
         self.cloud_edit = None;
@@ -1877,7 +1894,7 @@ impl MapView {
             None => {
                 let p = [f.pos[0] as i32, f.pos[1] as i32, f.pos[2] as i32];
                 self.sel_entity = None;
-                self.sel_box = Some(self.fitted((p, p)));
+                self.take_over((p, p));
             }
         }
         self.box_changed();
@@ -3512,12 +3529,16 @@ impl MapView {
                     Turnable::Group { .. } => 0.0,
                 };
                 let who = self.sel_entity.clone().filter(|_| matches!(t, Turnable::Entity { .. }));
-                self.turn_drag = Some(TurnDrag { yaw, sent: None, value: None, applied: false, who });
+                self.turn_drag = Some(TurnDrag { yaw, sent: None, value: None, applied: false, who, refused: false });
             }
         }
         let Some(mut drag) = self.turn_drag.take() else { return false };
         if !response.dragged() {
             return false;
+        }
+        if drag.refused {
+            self.turn_drag = Some(drag);
+            return true;
         }
         if let (Some(cam), Some(p), Some(t)) = (self.camera, response.interact_pointer_pos(), self.turnable()) {
             // Where the pointer's ray meets the level of the thing's feet: the way from it to there.
@@ -3601,6 +3622,17 @@ impl MapView {
         }
         if !done && self.sel_entity.as_ref().is_some_and(|e| crate::gpu_world::same_one(e, who)) {
             self.sel_entity = Some(who.clone());
+        }
+    }
+
+    /// A box was turned (`done`), or could not be: it is selected where it is now, so that the next tool takes the blocks that
+    /// were turned and no others. After a turn that could not be made, the rest of the handle's drag turns nothing.
+    pub fn box_turned(&mut self, from: ([i32; 3], [i32; 3]), turns: u8, done: bool) {
+        self.sel_box = Some(if done { crate::edit::tools::turned_box(from.0, from.1, turns) } else { from });
+        self.turn_for = self.turn_key();
+        self.box_changed();
+        if let (Some(drag), false) = (&mut self.turn_drag, done) {
+            drag.refused = true;
         }
     }
 
@@ -5896,6 +5928,8 @@ struct TurnDrag {
     applied: bool,
     /// The mob being turned, as it was before.
     who: Option<Arc<mctk_nbt::Tag>>,
+    /// The box could not be turned (see `MapView::box_turned`).
+    refused: bool,
 }
 
 /// Which way yaw 0 faces: south (+Z); a positive yaw turns toward the west.
@@ -6508,6 +6542,24 @@ mod tool_tests {
         m.set_box(([0, 0, 0], [9, 9, 9]));
         m.put_tools_down();
         assert_eq!(m.sel_box, Some(([0, 0, 0], [11, 127, 11])));
+    }
+
+    /// A box that could not be turned is still the one selected (the handle selects it where it would be as it asks for the
+    /// turn), or the next turn would take other blocks than those chosen; and that drag turns nothing more.
+    #[test]
+    fn a_box_that_was_not_turned_stays_selected() {
+        let mut m = view();
+        let from = ([4, 100, 5], [22, 103, 15]);
+        let there = crate::edit::tools::turned_box(from.0, from.1, 1);
+        m.sel_box = Some(there);
+        m.turn_drag = Some(TurnDrag { yaw: 90.0, sent: Some(1), value: None, applied: true, who: None, refused: false });
+        m.box_turned(from, 1, false);
+        assert_eq!((m.sel_box, m.selected.as_slice()), (Some(from), [(0, 0), (1, 0)].as_slice()));
+        assert!(m.turn_drag.as_ref().is_some_and(|d| d.refused) && m.turn_for == m.turn_key());
+        // One that was is where it went.
+        m.turn_drag = None;
+        m.box_turned(from, 1, true);
+        assert_eq!(m.sel_box, Some(there));
     }
 
     /// A box half made is let go with its tool: the one there was before comes back.

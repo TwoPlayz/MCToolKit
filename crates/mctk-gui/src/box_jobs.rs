@@ -93,7 +93,7 @@ impl Workspace {
         let start = Instant::now();
         while job.at < job.chunks.len() {
             if self.edits_generation() != job.generation {
-                return Some(Ok(t!("workspace.the_biome_was_stopped_the_world_changed").into()));
+                return Some(Err(t!("workspace.the_biome_was_stopped_the_world_changed").into()));
             }
             let lot = job.chunks[job.at..(job.at + LOT).min(job.chunks.len())].to_vec();
             let mut done = BiomeDone::default();

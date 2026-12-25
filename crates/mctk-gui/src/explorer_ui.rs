@@ -474,7 +474,14 @@ fn run_view_requests(ws: &mut Workspace, status: &mut String) {
         };
     }
     if let Some(t) = tool {
+        let group = match &t {
+            EditTool::TurnBox { from, turns, .. } => Some((*from, *turns)),
+            _ => None,
+        };
         let result = ws.run_edit(t);
+        if let Some((from, turns)) = group {
+            ws.map.box_turned(from, turns, result.is_ok());
+        }
         if let Some(who) = &turned {
             // (Not found there is an answer too: then it is as it was, and that is said.)
             quiet = result.as_ref().is_ok_and(|m| m.as_str() != t!("workspace.it_was_not_found_there"));
@@ -733,6 +740,14 @@ pub(crate) fn edit_entity(ws: &mut Workspace, e: &mctk_nbt::Tag, status: &mut St
     }
 }
 
+/// Whether something stands at a place of the dimension shown, as the tools see it.
+fn someone_at(ws: &crate::workspace::Workspace, at: [f64; 3]) -> bool {
+    let dim = ws.map.dimension.clone();
+    let (Ok(base), Ok(mut layer)) = (ws.edit_base(&dim), ws.map.edits.write()) else { return false };
+    let ed = crate::edit::chunks::Editor { layer: &mut layer, base, dim, notes: Vec::new() };
+    crate::edit::tools::standing_at(&ed, at).is_some()
+}
+
 /// Turns a player to face `yaw`: in the document of their own file (opened behind the Explorer
 /// if it is not open), where it can be undone and saved, and on the map at once.
 fn turn_player(ws: &mut crate::workspace::Workspace, e: &mctk_nbt::Tag, yaw: f32, stroke: bool) -> Result<(), String> {
@@ -758,6 +773,9 @@ fn turn_player(ws: &mut crate::workspace::Workspace, e: &mctk_nbt::Tag, yaw: f32
     let (before, pitch) = (look(0), look(1));
     let list = List::from_tags(TagType::Float, vec![Tag::Float(yaw), Tag::Float(pitch)]).map_err(|e| e.to_string())?;
     p.insert("Rotation".into(), Tag::List(list));
+    // (Turned again with nothing done in between: one more step for Undo. A turn that goes on is the same one.)
+    let had = ws.player_turn.as_ref().filter(|_| ws.turned_player() == Some(i)).map_or(0, |t| t.steps);
+    let steps = if stroke { had.max(1) } else { had + 1 };
     ws.docs[i].tree.replace_tag(root, stroke);
     if let Some(from) = e.get("MctkPlayer").and_then(Tag::as_str) {
         crate::gpu_world::set_player_turn(from, yaw);
@@ -769,7 +787,7 @@ fn turn_player(ws: &mut crate::workspace::Workspace, e: &mctk_nbt::Tag, yaw: f32
         if let Some(who) = e.get("MctkPlayer").and_then(Tag::as_str).filter(|_| before != yaw) {
             let tools = ws.map.edits.read().map_or(0, |l| l.generation);
             let doc = &ws.docs[i];
-            ws.player_turn = Some(crate::workspace::PlayerTurn { doc: doc.uid, tree: doc.tree.generation, tools, who: who.to_string(), at });
+            ws.player_turn = Some(crate::workspace::PlayerTurn { doc: doc.uid, tree: doc.tree.generation, tools, who: who.to_string(), at, steps });
         }
     }
     Ok(())
@@ -1060,14 +1078,20 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
         }
     }
     if let Some(t) = tool {
-        if matches!(t, EditTool::DeleteEntity(_)) {
+        // (What is deleted is not selected any more: Bedrock's item frame, which goes as the block it is, and a rider, too.)
+        let gone = match &t {
+            EditTool::DeleteEntity(_) | EditTool::Unmount { delete: true, .. } => true,
+            EditTool::SetBlock(..) => ws.map.sel_entity.is_some(),
+            _ => false,
+        };
+        if gone {
             ws.map.sel_entity = None;
         }
-        // A group that was turned from the menu is where it ended up, selected.
-        if let (EditTool::TurnBox { from, turns, .. }, true) = (&t, true) {
-            ws.map.sel_box = Some(crate::edit::tools::turned_box(from.0, from.1, *turns));
-            ws.map.box_changed();
-        }
+        // A group that was turned from the menu is where it ended up, selected (or where it was, if it could not be).
+        let group = match &t {
+            EditTool::TurnBox { from, turns, .. } => Some((*from, *turns)),
+            _ => None,
+        };
         // A rider taken off its mount stands beside it, and is picked up to be put somewhere.
         let freed = match &t {
             EditTool::Unmount { mount, delete: false, seat: Some(_), .. } => ws.map.sel_entity.as_ref().and_then(|s| s.as_compound().cloned()).map(|mut c| {
@@ -1080,7 +1104,14 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
             _ => None,
         };
         let said = ws.run_edit(t);
-        if let (Some(c), Ok(_)) = (freed, &said) {
+        if let Some((from, turns)) = group {
+            ws.map.box_turned(from, turns, said.is_ok());
+        }
+        if let (Some(mut c), true) = (freed, said.as_ref().is_ok_and(|m| m.as_str() != t!("workspace.no_rider_was_found_there"))) {
+            // (With no chunk stored beside its mount it was set down where that stands.)
+            if let Some(p) = crate::edit::tools::entity_pos(&c).filter(|p| !someone_at(ws, *p)) {
+                crate::edit::tools::set_entity_pos(&mut c, [p[0] - 1.5, p[1], p[2]]);
+            }
             let tag = std::sync::Arc::new(mctk_nbt::Tag::Compound(c));
             ws.map.sel_entity = Some(tag.clone());
             ws.map.start_move(crate::map_view::MoveWhat::Entity(tag));
@@ -1293,7 +1324,11 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     // Esc pressed to leave a text field, a menu, a list or a dialog is not for the tool in hand. (The field has let go
     // of the keyboard by now, so what matters is whether one had it as the last frame ended.)
     let typing_id = egui::Id::new("explorer-was-typing");
-    let open = ctx_menu::any_open(ui.ctx()) || ui.ctx().memory(|m| m.any_popup_open());
+    drop_lost_popup(ui.ctx());
+    // (So with a menu: one of the panel on the left is closed there, before this is drawn.)
+    let menu_id = egui::Id::new("explorer-menu-was-open");
+    let any_menu = |ctx: &egui::Context| ctx_menu::any_open(ctx) || ctx.memory(|m| m.any_popup_open());
+    let open = any_menu(ui.ctx()) || ui.ctx().data(|d| d.get_temp(menu_id)).unwrap_or(false);
     ws.map.esc_taken = ui.ctx().data(|d| d.get_temp(typing_id)).unwrap_or(false) || open || dialog_open(ui.ctx());
     // Nor is a press that closes one, with the click it ends in.
     let press_id = egui::Id::new("explorer-press-closes-menu");
@@ -1383,6 +1418,10 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
         if ws.grf_boxes.tool.is_none() && !ui.ctx().wants_keyboard_input() && !crate::keys::capturing(ui.ctx()) && !dialog_open(ui.ctx()) && crate::keys::pressed(ui.ctx(), Cmd::ToolPick) {
             ws.map.pick_request = true;
         }
+    }
+    // (An open list or colour picker of the tool put down goes with it.)
+    if !acts.is_empty() {
+        ui.ctx().memory_mut(|m| m.close_popup());
     }
     for a in acts {
         run(ws, a, status);
@@ -1476,8 +1515,20 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
         crate::lap!("status bar");
         status_bar(ui, ws, foot);
     }
-    let typing = ui.ctx().wants_keyboard_input();
-    ui.ctx().data_mut(|d| d.insert_temp(typing_id, typing));
+    let (typing, menu) = (ui.ctx().wants_keyboard_input(), any_menu(ui.ctx()));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(typing_id, typing);
+        d.insert_temp(menu_id, menu);
+    });
+}
+
+/// Lets go of a list or colour picker that is not drawn any more. egui closes one only while it draws it: one whose page or
+/// tool was left by the very click that should have closed it would count as open for ever, and every click and key on the
+/// map would be taken for closing it.
+fn drop_lost_popup(ctx: &egui::Context) {
+    if !ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|l| l.order == egui::Order::Foreground)) {
+        ctx.memory_mut(|m| m.close_popup());
+    }
 }
 
 /// For development (MCTK_DEV_TOOL): takes up a tool as its button does, and sets it up, as in
@@ -1587,10 +1638,7 @@ mod tests {
 
     /// Whether something stands at a place, as the tools see it.
     fn stands(ws: &Workspace, at: [f64; 3]) -> bool {
-        let base = ws.edit_base(OVERWORLD).unwrap();
-        let mut layer = ws.map.edits.write().unwrap();
-        let ed = crate::edit::chunks::Editor { layer: &mut layer, base, dim: OVERWORLD.into(), notes: Vec::new() };
-        crate::edit::tools::standing_at(&ed, at).is_some()
+        someone_at(ws, at)
     }
 
     /// The Biome tool grows a selection to the game's cells; the tool taken up after it has the box as it was selected.
@@ -1611,7 +1659,48 @@ mod tests {
         ws.map.set_box(([0, 0, 0], [3, 3, 3]));
         run(&mut ws, Act::Fill, &mut said);
         assert_eq!(ws.map.sel_box, Some(([0, 0, 0], [3, 3, 3])));
+        // On every height and off it again with the tool in hand: still the box as it was selected.
+        ws.map.sel_box = own;
+        run(&mut ws, Act::Biome, &mut said);
+        ws.map.switch_full_height();
+        let (lo, hi) = ws.map.sel_box.unwrap();
+        assert!(ws.map.biome.full && hi[1] - lo[1] > 100 && (lo[0], lo[2], hi[0], hi[2]) == (0, 4, 7, 7));
+        ws.map.switch_full_height();
+        assert_eq!(ws.map.sel_box, Some(([0, 0, 4], [7, 7, 7])));
+        ws.map.switch_full_height();
+        run(&mut ws, Act::Fill, &mut said);
+        assert_eq!(ws.map.sel_box, own);
+        ws.map.biome.full = false;
+        // Cleared, it is forgotten: a box made in the same place after that is meant as it is.
+        run(&mut ws, Act::Biome, &mut said);
+        let grown = ws.map.sel_box.unwrap();
+        ws.map.clear_selection();
+        ws.map.set_box(grown);
+        run(&mut ws, Act::Fill, &mut said);
+        assert_eq!(ws.map.sel_box, Some(grown));
         done(&ws);
+    }
+
+    /// A list (or colour picker) whose page or tool was left while it was open is let go of; one that shows is not.
+    #[test]
+    fn a_list_that_is_not_drawn_any_more_is_not_open() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("a list");
+        let frame = |drawn: bool| {
+            let mut open = false;
+            let _ = ctx.run(Default::default(), |ctx| {
+                if drawn {
+                    egui::Area::new(id).order(egui::Order::Foreground).show(ctx, |ui| ui.label("a row"));
+                }
+                drop_lost_popup(ctx);
+                open = ctx.memory(|m| m.any_popup_open());
+            });
+            open
+        };
+        ctx.memory_mut(|m| m.open_popup(id));
+        assert!(frame(true) && frame(true));
+        frame(false);
+        assert!(!frame(false));
     }
 
     /// A box taken up to be moved belongs to its dimension: with the selection the move ends (another dimension shown, or
@@ -1673,6 +1762,12 @@ mod tests {
         assert_eq!(ws.biome_at([1, 1, 1]).as_deref(), Some("minecraft:plains"));
         ws.map.dimension = OVERWORLD.into();
         assert_eq!(ws.biome_at([1, 1, 1]).as_deref(), Some("minecraft:desert"));
+        // One that something else came in between is not said to be done.
+        ws.map.biome.id = "minecraft:savanna".into();
+        run(&mut ws, Act::Go, &mut said);
+        assert!(ws.run_biome_job(Duration::ZERO).is_none(), "there is more to do");
+        ws.map.edits.write().unwrap().generation += 1;
+        assert_eq!(ws.finish_biome_job(), Err(t!("workspace.the_biome_was_stopped_the_world_changed").into()));
         done(&ws);
     }
 
@@ -1750,8 +1845,13 @@ mod tests {
         let shown = Tag::Compound(shown);
         turn_player(&mut ws, &shown, 40.0, false).unwrap();
         turn_player(&mut ws, &shown, 90.0, true).unwrap();
+        // (Let go, and turned once more.)
+        turn_player(&mut ws, &shown, 120.0, false).unwrap();
+        turn_player(&mut ws, &shown, 130.0, true).unwrap();
         let yaw = |ws: &Workspace| ws.docs[0].tree.root.tag.get("Rotation").and_then(Tag::as_list).and_then(|l| l.get(0)).and_then(Tag::as_f64);
-        assert_eq!(yaw(&ws), Some(90.0));
+        assert_eq!(yaw(&ws), Some(130.0));
+        ws.undo_any().unwrap();
+        assert_eq!((yaw(&ws), steps(&ws)), (Some(90.0), 1), "the last turn only");
         assert!(ws.can_undo_any());
         ws.undo_any().unwrap();
         assert_eq!((yaw(&ws), steps(&ws)), (Some(10.0), 1), "the player only");

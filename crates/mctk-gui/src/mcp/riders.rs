@@ -184,13 +184,18 @@ pub(crate) fn unmount(ed: &mut Editor, at: [f64; 3], path: &[usize], seat: Optio
             let riders = linked_riders(ed, &m, at);
             let gone: Vec<Compound> = riders.iter().enumerate().filter(|(i, _)| seat.is_none_or(|s| s == *i)).map(|p| p.1.clone()).collect();
             let kept: Vec<i64> = riders.iter().filter_map(unique).filter(|id| !gone.iter().any(|g| unique(g) == Some(*id))).collect();
+            let mut off = Vec::new();
             for (i, r) in gone.clone().into_iter().enumerate() {
                 let Some(p) = tools::entity_pos(&r) else { continue };
                 if tools::delete_entity_at(ed, p) && !delete {
-                    set_down(ed, r, at, i);
+                    off.push((i, r));
                 }
             }
+            // (Before they are set down: one put in the mount's very place would be found there instead of it.)
             tools::edit_entity_at(ed, at, &|e| put_list(e, "LinksTag", links(&kept)));
+            for (i, r) in off {
+                set_down(ed, r, at, i);
+            }
             Ok(gone.len())
         }
         Riding::Reversed => {
@@ -220,6 +225,10 @@ pub fn ride(ws: &mut Workspace, args: &Value) -> Result<Value, String> {
     let chunk = |p: [f64; 3]| (cell(p)[0].div_euclid(16), cell(p)[2].div_euclid(16));
     let mut chunks = vec![chunk(at)];
     chunks.extend(rider.map(chunk));
+    if action == "unmount" {
+        // (A rider taken off stands beside its mount, maybe in the next chunk.)
+        chunks.push(chunk([at[0] + 3.0, at[1], at[2]]));
+    }
     chunks.sort_unstable();
     chunks.dedup();
     let mut out: Result<Value, String> = Err("action is mount, unmount or remove".into());

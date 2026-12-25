@@ -293,14 +293,7 @@ fn biome_rows(ui: &mut Ui, map: &mut MapView) {
         let w = if whole { half(ui) } else { ui.available_width() };
         let tip = if columns { t!("tool_panel.this_world_has_one_biome_a_column") } else { t!("explorer_ui.every_height_from_the_bottom_of_the_world") };
         if option(ui, Icon::ShapeBox, t!("explorer_ui.full_height"), w, map.biome.every_height(), !columns, tip) {
-            map.biome.full = !map.biome.full;
-            if let Some((mut lo, mut hi)) = map.sel_box {
-                // (Off again: as high as the land there, not the whole world.)
-                if !map.biome.full {
-                    (lo[1], hi[1]) = map.land_between((lo[0], lo[2]), (hi[0], hi[2])).unwrap_or((lo[1], hi[1]));
-                }
-                map.sel_box = Some(map.fitted((lo, hi)));
-            }
+            map.switch_full_height();
         }
         if whole && option(ui, Icon::Close, t!("common.clear"), w, false, true, t!("explorer_ui.esc")) {
             map.clear_selection();

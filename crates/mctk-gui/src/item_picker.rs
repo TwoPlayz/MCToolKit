@@ -450,10 +450,10 @@ pub fn biomes() -> &'static [Choice] {
     })
 }
 
-/// A search box over every biome (see [`biomes`]). Gives the one picked, once, and closes the menu.
-pub fn show_biomes(ui: &mut Ui, current: Option<&str>) -> Option<String> {
-    let entries: Vec<(&str, &str, &str, &str)> = biomes().iter().map(|(a, b, c, d)| (a.as_str(), b.as_str(), c.as_str(), d.as_str())).collect();
-    show_choices(ui, "biomes", current, &entries, None).flatten()
+/// A search box over a list of biomes (see [`biomes`]), called `key`. Gives the one picked, once, and closes the menu.
+pub fn show_biomes(ui: &mut Ui, key: &str, list: &[Choice], current: Option<&str>) -> Option<String> {
+    let entries: Vec<(&str, &str, &str, &str)> = list.iter().map(|(a, b, c, d)| (a.as_str(), b.as_str(), c.as_str(), d.as_str())).collect();
+    show_choices(ui, key, current, &entries, None).flatten()
 }
 
 /// Whether an item is put down as an entity of its own, not a block: an armor stand, an item
