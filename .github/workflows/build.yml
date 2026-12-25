@@ -65,14 +65,16 @@ jobs:
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
             optional: true
+          # Both macOS builds are made on Intel runners. GitHub has too few Apple silicon ones: a job that gets none
+          # within 15 minutes is cancelled, which fails the whole run, `optional` or not, and holds the release back.
+          # (`macos-latest` is an Apple silicon one, and the way back when the Intel ones are retired.)
           - name: macos-arm64
-            os: macos-latest
+            os: macos-26-intel
             target: aarch64-apple-darwin
             ext: tar.gz
             optional: true
-          # Built on the Apple silicon runner (Intel ones are being retired).
           - name: macos-x64
-            os: macos-latest
+            os: macos-26-intel
             target: x86_64-apple-darwin
             ext: tar.gz
             optional: true
@@ -102,14 +104,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libx11-dev
 
       # The tests run where the build can run: Windows x64 (all of them), the 32-bit build (which
-      # also shows what a 32-bit address space does to the converter) and Linux. The libraries
-      # only: the app's own tests read sample worlds that only exist on the developer's PC.
+      # also shows what a 32-bit address space does to the converter), Linux and macOS on Intel. The
+      # libraries only: the app's own tests read sample worlds that only exist on the developer's PC.
       - name: Test
         if: matrix.name == 'windows-x64'
         run: cargo test --workspace --release --target ${{ matrix.target }}
 
       - name: Test the libraries
-        if: matrix.name != 'windows-x64' && matrix.name != 'macos-x64'
+        if: matrix.name != 'windows-x64' && matrix.name != 'macos-arm64'
         run: cargo test --release --workspace --exclude mctk-gui --target ${{ matrix.target }} ${{ matrix.flags }}
 
       - name: Build
