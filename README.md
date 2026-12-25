@@ -25,8 +25,8 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 | ![The converter's Replace step listing blocks an older version cannot hold](docs/screenshots/converter.png) | ![The GRF Editor showing a PlayStation 3 world's game rules](docs/screenshots/grf-editor.png) |
 | **Saving for Xbox 360** | **Saving for PlayStation 3** |
 | ![The Xbox 360 save window with a .bin package's details](docs/screenshots/xbox-save.png) | ![The PlayStation 3 save window](docs/screenshots/ps3-save.png) |
-| **Saving for Bedrock** | |
-| ![The Bedrock save window: world folder, .mcworld file or both](docs/screenshots/bedrock-save.png) | |
+| **Saving for Bedrock** | **Saving for Wii U** |
+| ![The Bedrock save window: world folder, .mcworld file or both](docs/screenshots/bedrock-save.png) | ![The Wii U save window: a save folder, or sent to the console](docs/screenshots/wiiu-save.png) |
 
 > **Early release.** Converted Java and Bedrock worlds were opened in Minecraft on a PC, and converted
 > console saves were loaded in the RPCS3, Cemu and Xenia emulators. **No real Xbox 360 or Wii U console
