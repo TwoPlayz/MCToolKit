@@ -6,7 +6,7 @@
 //! - Bedrock: database records by key (`None`: the record deleted), each noted with its chunk.
 //! - Console: a chunk's NBT (`None`: deleted).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mctk_nbt::NamedTag;
 
@@ -53,25 +53,29 @@ pub struct EditLayer {
     redo: Vec<Step>,
     /// The step being made (between [`EditLayer::begin`] and [`EditLayer::commit`]).
     open: Option<Step>,
+    /// The step made last changed nothing, and so is not among those to undo.
+    empty: bool,
     /// Bumped on every change, for views to notice.
     pub generation: u64,
+    /// The chunks a biome was painted in (kept when that is undone): the ones whose biomes on the flat map are to be looked at
+    /// again after a change to them.
+    pub biomes: HashSet<ChunkId>,
 }
 
 impl EditLayer {
-    /// Starts a step; the changes until [`EditLayer::commit`] are undone together.
     /// Goes on with the last step (a brush stroke painting as the pointer moves): what follows
-    /// is undone with what it already did. A new step when there is none to go on with.
+    /// is undone with what it already did. A new step when there is none to go on with: the stroke
+    /// may have changed nothing yet, and the last step be another tool's.
     pub fn resume(&mut self, label: impl Into<String>) {
-        match self.undo.pop() {
-            Some(step) if self.redo.is_empty() => self.open = Some(Step { after: Vec::new(), ..step }),
-            Some(step) => {
-                self.undo.push(step);
-                self.begin(label);
-            }
-            None => self.begin(label),
+        let label = label.into();
+        if !self.empty && self.redo.is_empty() && self.undo.last().is_some_and(|s| s.label == label) {
+            self.open = self.undo.pop().map(|step| Step { after: Vec::new(), ..step });
+        } else {
+            self.begin(label);
         }
     }
 
+    /// Starts a step; the changes until [`EditLayer::commit`] are undone together.
     pub fn begin(&mut self, label: impl Into<String>) {
         self.open = Some(Step { label: label.into(), before: Vec::new(), after: Vec::new() });
     }
@@ -107,7 +111,8 @@ impl EditLayer {
     /// Ends the step; gives the chunks it changed (empty when it changed nothing).
     pub fn commit(&mut self) -> Vec<ChunkId> {
         let Some(mut step) = self.open.take() else { return Vec::new() };
-        if step.before.is_empty() {
+        self.empty = step.before.is_empty();
+        if self.empty {
             return Vec::new();
         }
         step.after = step.before.iter().map(|e| self.current(e)).collect();
@@ -231,7 +236,7 @@ impl EditLayer {
     /// A chunk was saved from a tab that showed it with these changes: the layer lets go of it (what can be
     /// undone goes with it, when there was anything of the chunk).
     pub fn forget(&mut self, id: &ChunkId) {
-        let had = self.has_chunk(id);
+        let had = self.knows(id);
         self.java.remove(id);
         self.console.remove(id);
         let keys: Vec<Vec<u8>> = self.bedrock_chunk.iter().filter(|(_, c)| *c == id).map(|(k, _)| k.clone()).collect();
@@ -244,6 +249,29 @@ impl EditLayer {
             self.redo.clear();
             self.generation += 1;
         }
+    }
+
+    /// The same for a chunk whose entities were saved from a tab of their own: its blocks stay as they were changed here.
+    pub fn forget_entities(&mut self, id: &ChunkId) {
+        if self.knows(id) {
+            if let Some(jc) = self.java.get_mut(id) {
+                jc.entities = None;
+            }
+            self.undo.clear();
+            self.redo.clear();
+            self.generation += 1;
+        }
+    }
+
+    /// Whether the layer has anything of a chunk, in a step to undo or redo too: those hold the whole chunk, and redone one
+    /// would put the old chunk back over what was saved since.
+    fn knows(&self, id: &ChunkId) -> bool {
+        self.has_chunk(id) || self.undo.iter().chain(&self.redo).any(|s| chunks_of(&s.before).contains(id))
+    }
+
+    /// What the layer holds of a Bedrock chunk, record by record.
+    pub fn records_of<'a>(&'a self, id: &'a ChunkId) -> impl Iterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)> + 'a {
+        self.bedrock.iter().filter(move |(k, _)| self.bedrock_chunk.get(*k) == Some(id))
     }
 
     /// After saving: nothing waits any more, and nothing can be undone.
@@ -299,5 +327,48 @@ mod tests {
         l.commit();
         assert!(!l.can_redo());
         assert!(l.is_deleted(&a));
+    }
+
+    /// A stroke whose first touch changed nothing is a step of its own: undone, what was done before it stays.
+    #[test]
+    fn a_stroke_goes_on_with_its_own_step_only() {
+        let mut l = EditLayer::default();
+        let a: ChunkId = ("minecraft:overworld".into(), 0, 0);
+        l.begin("Brush");
+        l.set_console(a.clone(), Some(tag(1)));
+        l.commit();
+        // (The next stroke, by the same tool, begins where there is nothing to change.)
+        l.begin("Brush");
+        assert!(l.commit().is_empty());
+        for n in [2, 3] {
+            l.resume("Brush");
+            l.set_console(a.clone(), Some(tag(n)));
+            l.commit();
+        }
+        assert_eq!(l.history().0.len(), 2);
+        l.undo();
+        assert_eq!(l.console.get(&a), Some(&Some(tag(1))), "the first stroke stays");
+        // Another tool's step is never gone on with.
+        l.resume("Turn");
+        l.set_console(a.clone(), Some(tag(4)));
+        l.commit();
+        assert_eq!(l.history().0, ["Turn", "Brush"], "the last one first");
+    }
+
+    /// A chunk saved from its own tab is as that had it: no step brings the old one back, one already undone neither.
+    #[test]
+    fn a_chunk_saved_from_its_tab_leaves_nothing_to_redo() {
+        let mut l = EditLayer::default();
+        let (a, b): (ChunkId, ChunkId) = (("minecraft:overworld".into(), 0, 0), ("minecraft:overworld".into(), 1, 0));
+        l.begin("one");
+        l.set_bedrock(a.clone(), vec![1], Some(vec![9]));
+        l.set_bedrock(b.clone(), vec![2], None);
+        l.commit();
+        assert_eq!(l.records_of(&a).collect::<Vec<_>>(), [(&vec![1], &Some(vec![9]))], "a chunk's own records");
+        l.undo();
+        l.forget(&("minecraft:overworld".into(), 5, 5));
+        assert!(l.can_redo(), "another chunk's save has nothing to do with it");
+        l.forget(&a);
+        assert!(!l.can_redo());
     }
 }

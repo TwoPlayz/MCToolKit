@@ -30,6 +30,8 @@ fn known_parameters(rule: &str) -> &'static [&'static str] {
         "CollectItem" => &["itemId", "quantity", "dataTag"],
         "NamedArea" => &["name", "x0", "y0", "z0", "x1", "y1", "z1", "dataTag"],
         "Killbox" => &["name", "x0", "y0", "z0", "x1", "y1", "z1", "descriptionName"],
+        // (The boosts and updrafts of the Glide mini game: see `grf_boxes`.)
+        "ThermalArea" => &["name", "x0", "y0", "z0", "x1", "y1", "z1", "speedBoost", "boostDirection", "staticLift", "targetHeight", "liftForceModifier", "condition_type", "condition_value_0", "condition_value_1", "dataTag", "descriptionName", "promptName"],
         "StartFeature" => &["chunkX", "chunkZ", "feature"],
         "BlockDef" => &["blockId", "blockAux"],
         "LayerAsset" => &["filename", "name", "size"],
@@ -179,11 +181,13 @@ pub(crate) fn set(rule: &mut Compound, key: &str, value: Option<String>) {
     }
 }
 
-fn number(rule: &Compound, key: &str, or: f64) -> f64 {
+/// A parameter as a number, or `or` where it is missing or is none.
+pub(crate) fn number(rule: &Compound, key: &str, or: f64) -> f64 {
     get(rule, key).and_then(|v| v.parse().ok()).unwrap_or(or)
 }
 
-fn written(v: f64) -> String {
+/// A number as the game writes it: a whole one without a point.
+pub(crate) fn written(v: f64) -> String {
     if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") }
 }
 
@@ -1599,7 +1603,7 @@ struct Preset {
 
 const BOX: [(&str, &str); 6] = [("x0", "-10"), ("x1", "10"), ("y0", "0"), ("y1", "10"), ("z0", "-10"), ("z1", "10")];
 
-fn presets() -> [Preset; 10] {
+fn presets() -> [Preset; 12] {
     [
     Preset { group: t!("grf_view.world"), label: t!("grf_view.world_settings"), rule: "MapOptions", inside: &[], with: &[("spawnX", "0"), ("spawnY", "64"), ("spawnZ", "0"), ("flatworld", "false")] },
     Preset { group: t!("grf_view.world"), label: t!("grf_view.structure_at_a_chunk"), rule: "StartFeature", inside: &["MapOptions"], with: &[("chunkX", "0"), ("chunkZ", "0"), ("feature", "1")] },
@@ -1611,6 +1615,8 @@ fn presets() -> [Preset; 10] {
     Preset { group: t!("grf_view.areas"), label: t!("grf_view.keep_players_inside_used_by_the_lobby"), rule: "PlayerBoundsVolume", inside: &["LevelRules"], with: &[BOX[0], BOX[1], BOX[2], BOX[3], BOX[4], BOX[5]] },
     Preset { group: t!("grf_view.areas"), label: t!("common.kill_zone"), rule: "Killbox", inside: &["LevelRules"], with: &[("name", "Killbox"), BOX[0], BOX[1], BOX[2], BOX[3], BOX[4], BOX[5]] },
     Preset { group: t!("grf_view.areas"), label: t!("grf_view.named_area"), rule: "NamedArea", inside: &["LevelRules"], with: &[("name", "Area"), BOX[0], BOX[1], BOX[2], BOX[3], BOX[4], BOX[5]] },
+    Preset { group: t!("grf_view.areas"), label: t!("grf_view.glide_boost"), rule: "ThermalArea", inside: &["LevelRules"], with: &[BOX[0], BOX[1], BOX[2], BOX[3], BOX[4], BOX[5], ("speedBoost", "1.5"), ("boostDirection", "omni_plus_x")] },
+    Preset { group: t!("grf_view.areas"), label: t!("grf_view.glide_updraft"), rule: "ThermalArea", inside: &["LevelRules"], with: &[BOX[0], BOX[1], BOX[2], BOX[3], BOX[4], BOX[5], ("staticLift", "0.5"), ("targetHeight", "10")] },
 ]
 }
 
@@ -1677,6 +1683,11 @@ fn about(key: &str) -> (&str, &'static str) {
         "y1" => (t!("grf_view.to_y"), t!("grf_view.the_other_corner")),
         "z1" => (t!("grf_view.to_z"), t!("grf_view.the_other_corner")),
         "name" => (t!("common.name"), t!("grf_view.what_the_area_or_layer_is_called")),
+        "speedBoost" => (t!("grf_boxes.speed"), t!("grf_boxes.speed_tip")),
+        "boostDirection" => (t!("grf_boxes.direction"), t!("grf_view.boost_direction_words")),
+        "staticLift" => (t!("grf_boxes.lift"), t!("grf_boxes.lift_tip")),
+        "targetHeight" => (t!("grf_boxes.stops_at"), t!("grf_view.the_height_where_the_lift_ends")),
+        "liftForceModifier" => (t!("grf_boxes.wing_lift"), t!("grf_boxes.wing_lift_tip")),
         "chunkX" => (t!("grf_view.chunk_x"), t!("grf_view.the_chunk_the_structure_starts_in")),
         "chunkZ" => (t!("grf_view.chunk_z"), t!("grf_view.the_chunk_the_structure_starts_in")),
         "feature" => (t!("grf_view.structure"), t!("grf_view.the_structures_number")),

@@ -217,6 +217,9 @@ pub fn create_chunks(ws: &mut Workspace, args: &Value) -> Result<Value, String> 
                         Base::Console { .. } => emptied_console(ed, from, x, z)?,
                     }
                     fill(ed, x, z, &layers)?;
+                    // (Its biome is new as well: the flat map and the sky look at it.)
+                    let id = ed.id(x, z);
+                    ed.layer.biomes.insert(id);
                     made += 1;
                 }
                 Ok((made, there))

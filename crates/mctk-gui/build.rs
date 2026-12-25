@@ -27,13 +27,12 @@ fn main() {
     std::fs::write(out, code).unwrap();
 
     // The exe's icon (Explorer, taskbar, Alt-Tab), from the same mark used for the
-    // in-app title bar and the runtime window icon (see `examples/gen_logo.rs`).
-    let icon_rc = manifest_dir.join("assets/icon.rc");
-    println!("cargo:rerun-if-changed={}", icon_rc.display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest_dir.join("assets/logo.ico").display()
-    );
+    // in-app title bar and the runtime window icon (see `examples/gen_logo.rs`), its manifest
+    // and the version its file's properties show.
+    let assets = manifest_dir.join("assets");
+    for file in ["icon.rc", "logo.ico", "app.manifest"] {
+        println!("cargo:rerun-if-changed={}", assets.join(file).display());
+    }
     // Direct3D 12's shader compiler is loaded when it is first used: a Windows 7 that was never updated lacks it,
     // and would not start the program at all.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -41,6 +40,15 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let part = |name: &str| std::env::var(format!("CARGO_PKG_VERSION_{name}")).unwrap();
+        let numbers = format!("{},{},{},0", part("MAJOR"), part("MINOR"), part("PATCH"));
+        let rc = std::fs::read_to_string(assets.join("icon.rc"))
+            .expect("assets/icon.rc")
+            .replace("@ASSETS@", &assets.display().to_string().replace('\\', "/"))
+            .replace("@VERSION_NUMBERS@", &numbers)
+            .replace("@VERSION@", &std::env::var("CARGO_PKG_VERSION").unwrap());
+        let icon_rc = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("icon.rc");
+        std::fs::write(&icon_rc, rc).unwrap();
         if let Err(e) = embed_resource::compile(&icon_rc, embed_resource::NONE).manifest_optional()
         {
             println!("cargo:warning=could not embed the exe icon: {e}");

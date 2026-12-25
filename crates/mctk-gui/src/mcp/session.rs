@@ -400,7 +400,7 @@ impl Session {
         json!({
             "java_worlds": s.java_worlds, "bedrock_worlds": s.bedrock_worlds, "xbox_worlds": s.xbox_worlds,
             "ps3_worlds": s.ps3_worlds, "wiiu_worlds": s.wiiu_worlds, "wiiu_ip": s.wiiu_ip, "working_dir": s.working_dir,
-            "language": s.language, "theme": s.theme, "reduce_motion": s.reduce_motion, "discord_presence": s.discord_presence, "renderer": s.renderer, "show_log": s.show_log, "check_updates": s.check_updates,
+            "language": s.language, "theme": s.theme, "seasonal": s.seasonal, "reduce_motion": s.reduce_motion, "discord_presence": s.discord_presence, "renderer": s.renderer, "show_log": s.show_log, "check_updates": s.check_updates,
             "key_bindings": crate::keys::list(&s.keys).into_iter().map(|(command, key, group)| json!({"command": command, "key": key, "group": group})).collect::<Vec<_>>(),
         })
     }
@@ -534,7 +534,20 @@ fn copy_world(from: &Path, to: &Path) -> Result<PathBuf, String> {
 
 pub fn undo_steps(ws: &mut Workspace, args: &Value, redo: bool) -> Result<Value, String> {
     let steps = args["steps"].as_u64().unwrap_or(1).clamp(1, 100);
-    let done: Vec<String> = (0..steps).map_while(|_| ws.undo_edit(redo)).collect();
+    let behind = |ws: &Workspace| ws.map.edits.read().map_or(0, |l| l.history().0.len());
+    let mut done = Vec::new();
+    for _ in 0..steps {
+        let before = behind(ws);
+        let Some(said) = ws.undo_edit(redo) else { break };
+        // (A chunk's tab with changes of its own is in the way: that was said, and nothing undone.)
+        if behind(ws) == before {
+            if done.is_empty() {
+                return Err(said);
+            }
+            break;
+        }
+        done.push(said);
+    }
     if done.is_empty() {
         return Err(if redo { "there is nothing to redo" } else { "there is nothing to undo (undo covers world edits not yet saved and earlier this session; NBT changes are dropped with nbt_revert)" }.into());
     }
@@ -593,6 +606,7 @@ pub fn change_setting(s: &mut Settings, args: &Value) -> Result<(), String> {
         "working_dir" => s.working_dir = string()?,
         "language" => s.language = string()?,
         "theme" => s.theme = value.as_u64().filter(|&v| v <= 2).ok_or("theme takes 0, 1 or 2")? as usize,
+        "seasonal" => s.seasonal = flag()?,
         "reduce_motion" => s.reduce_motion = flag()?,
         "discord_presence" => s.discord_presence = flag()?,
         "renderer" => s.renderer = crate::renderer::parse(&string()?).ok_or("renderer takes auto, vulkan, dx12, dx11 or gl")?.to_string(),
@@ -602,7 +616,7 @@ pub fn change_setting(s: &mut Settings, args: &Value) -> Result<(), String> {
             let command = value["command"].as_str().ok_or("`value` is {\"command\": \"tool_fill\", \"key\": \"G\"} (see get_settings)")?;
             crate::keys::rebind(&mut s.keys, command, value["key"].as_str())?;
         }
-        _ => return Err(format!("'{name}' cannot be changed by an AI (java_worlds, bedrock_worlds, xbox_worlds, ps3_worlds, wiiu_worlds, wiiu_ip, working_dir, language, theme, reduce_motion, discord_presence, renderer, show_log, check_updates, key_binding)")),
+        _ => return Err(format!("'{name}' cannot be changed by an AI (java_worlds, bedrock_worlds, xbox_worlds, ps3_worlds, wiiu_worlds, wiiu_ip, working_dir, language, theme, seasonal, reduce_motion, discord_presence, renderer, show_log, check_updates, key_binding)")),
     }
     Ok(())
 }

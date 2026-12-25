@@ -62,10 +62,31 @@ pub const IN_WATER_KEY: &str = "MctkInWater";
 /// is written as it is (with its liquid layer when it has bit 15 set).
 pub const EXTENDED_KEY: &str = "MctkExtended";
 
-/// Optional `Level` key [`ChunkV12::to_level_tree`] adds: an `IntArray` of (tree index, value) pairs for the
-/// blocks the one-byte tree cannot hold (ids above 255, and blocks in water, bit 15 set), with the value as
-/// the file has it. For the viewer; writing a tree back ignores it.
+/// `Level` key [`ChunkV12::to_level_tree`] adds (empty when there are none, so it also says that a tree is of this
+/// layout): an `IntArray` of (tree index, value) pairs for the blocks the one-byte tree cannot hold (ids above 255, and
+/// blocks in water, bit 15 set), with the value as the file has it. The viewer draws from it, and an edit takes a block
+/// it changes off it (or puts one on it, see [`ConsoleChunk`](crate::ConsoleChunk)): that is how
+/// [`ChunkV12::from_level_tree_over`] tells a block that was deleted from one the tree only shows as air.
+/// [`ChunkV12::from_level_tree`] ignores it.
 pub const VIEW_KEY: &str = "MctkView";
+
+/// What a block has on the list of [`VIEW_KEY`]: its value, or 0 when it is not on it (the tree says it by itself).
+fn listed(block: u16) -> u16 {
+    let base = block & !IN_WATER;
+    if base != 0 && (base >> 4 > 255 || block & IN_WATER != 0) { block } else { 0 }
+}
+
+/// The liquid layer of a block that is put in: water where bit 15 says it sits in it.
+pub(crate) fn water_of(block: u16) -> u16 {
+    if block & IN_WATER != 0 { 0x80 } else { 0 }
+}
+
+/// The cell a place in the tree's block arrays is (the inverse of [`console_block_index`]).
+fn cell_of(t: usize) -> Option<usize> {
+    let (half, r) = (t / 32768, t % 32768);
+    let (x, z, y) = (r / 2048, (r % 2048) / 128, r % 128);
+    (half < 2).then(|| cell(x, half * 128 + y, z))
+}
 
 /// What a cell becomes in the one-byte-id `Level` tree: its own block if the id is 1..=255; a block in
 /// water keeps the block (the water cannot be kept as well: the tree has one layer); otherwise its
@@ -316,16 +337,14 @@ impl ChunkV12 {
             }
         }
         let signed = |v: Vec<u8>| Tag::ByteArray(v.into_iter().map(|b| b as i8).collect());
-        // What the tree cannot hold, for a reader that wants it (the viewer): (tree index, value) pairs of the
-        // blocks that have an id above 255 or sit in water. The writer ignores this key.
+        // What the tree cannot hold (see `VIEW_KEY`): (tree index, value) pairs of the blocks that have an id
+        // above 255 or sit in water.
         let mut view = Vec::new();
         for x in 0..16 {
             for z in 0..16 {
                 for y in 0..256 {
-                    let c = cell(x, y, z);
-                    let b = self.blocks[c];
-                    let base = b & !IN_WATER;
-                    if base != 0 && (base >> 4 > 255 || base >> 4 == 257 || b & IN_WATER != 0) {
+                    let b = listed(self.blocks[cell(x, y, z)]);
+                    if b != 0 {
                         view.push(console_block_index(x, y, z) as i32);
                         view.push(i32::from(b));
                     }
@@ -333,9 +352,7 @@ impl ChunkV12 {
             }
         }
         let mut level = Compound::new();
-        if !view.is_empty() {
-            level.insert(VIEW_KEY.into(), Tag::IntArray(view));
-        }
+        level.insert(VIEW_KEY.into(), Tag::IntArray(view));
         level.insert("xPos".into(), Tag::Int(self.x));
         level.insert("zPos".into(), Tag::Int(self.z));
         level.insert("LastUpdate".into(), Tag::Long(self.last_update));
@@ -403,14 +420,9 @@ impl ChunkV12 {
         }
         if let Some(Tag::IntArray(pairs)) = level.get(EXTENDED_KEY) {
             for p in pairs.chunks_exact(2) {
-                // the inverse of `console_block_index`
-                let (t, value) = (p[0] as usize, p[1] as u16);
-                let (half, r) = (t / 32768, t % 32768);
-                let (x, z, y) = (r / 2048, (r % 2048) / 128, half * 128 + r % 128);
-                if x < 16 && y < 256 {
-                    let c = cell(x, y, z);
-                    blocks[c] = value;
-                    liquid[c] = if value & IN_WATER != 0 { 0x80 } else { 0 };
+                if let Some(c) = cell_of(p[0] as usize) {
+                    blocks[c] = p[1] as u16;
+                    liquid[c] = water_of(p[1] as u16);
                 }
             }
         }
@@ -440,14 +452,36 @@ impl ChunkV12 {
     /// [`from_level_tree`](Self::from_level_tree) for a tree read from `original` (with
     /// [`to_level_tree`](Self::to_level_tree)) and then edited: every block the tree still shows as it was
     /// keeps the original's block and liquid layer (ids above 255 and water included), the stored cell
-    /// encodings are kept, and the tail NBT bytes are kept while the entities are unchanged.
+    /// encodings are kept, and the tail NBT bytes are kept while the entities are unchanged. A block that was
+    /// taken off the tree's list (see [`VIEW_KEY`]) is what the tree shows there, one that was put on it what the list says.
     pub fn from_level_tree_over(tree: &NamedTag, original: &ChunkV12) -> Result<Self, Error> {
         let mut c = Self::from_level_tree(tree)?;
+        // (A tree without the list, one that somebody took it out of, says nothing of those blocks: they stay.)
+        let list = tree.tag.get("Level").and_then(|l| l.get(VIEW_KEY)).and_then(|t| match t {
+            Tag::IntArray(pairs) => {
+                let mut by_cell = vec![0u16; CELLS];
+                for p in pairs.chunks_exact(2) {
+                    if let Some(c) = cell_of(p[0] as usize) {
+                        by_cell[c] = p[1] as u16;
+                    }
+                }
+                Some(by_cell)
+            }
+            _ => None,
+        });
         if original.blocks.len() == CELLS && original.liquid.len() == CELLS {
             for i in 0..CELLS {
-                if c.liquid[i] == 0 && c.blocks[i] == tree_value(original.blocks[i], original.liquid[i]) {
-                    c.blocks[i] = original.blocks[i];
-                    c.liquid[i] = original.liquid[i];
+                let was = (original.blocks[i], original.liquid[i]);
+                let now = list.as_ref().map(|l| l[i]);
+                // Not touched as far as the list goes: the original's own, liquid and all. Else what was put there. (That is
+                // tried for the same block too: put in again, or moved away and back, it has the plain water of a block put
+                // in, which the tree shows as other water than the original's may have been, and it was lost.)
+                let own = Some(was).filter(|_| now.is_none_or(|n| n == listed(was.0)));
+                let put = now.filter(|n| *n != 0).map(|n| (n, water_of(n)));
+                let shown = c.blocks[i];
+                if let Some((block, liquid)) = own.into_iter().chain(put).find(|(b, l)| c.liquid[i] == 0 && shown == tree_value(*b, *l)) {
+                    c.blocks[i] = block;
+                    c.liquid[i] = liquid;
                 }
             }
         }
@@ -459,6 +493,18 @@ impl ChunkV12 {
         }
         c.extra_raw = original.extra_raw.clone();
         Ok(c)
+    }
+
+    /// [`from_level_tree`](Self::from_level_tree) for a chunk the save did not have, with the blocks on the tree's list
+    /// (see [`VIEW_KEY`]). `None` for a tree without one: it is not of this layout.
+    pub(crate) fn from_new_tree(tree: &NamedTag) -> Result<Option<Self>, Error> {
+        if tree.tag.get("Level").and_then(|l| l.get(VIEW_KEY)).is_none() {
+            return Ok(None);
+        }
+        let mut empty = Self::from_level_tree(tree)?;
+        empty.blocks.fill(0);
+        empty.liquid.fill(0);
+        Self::from_level_tree_over(tree, &empty).map(Some)
     }
 }
 

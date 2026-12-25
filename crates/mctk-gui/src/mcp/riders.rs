@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::tools::{current_console, dimension, position, scoped, text};
 use crate::edit::chunks::{Base, Editor};
+pub use crate::edit::tools::standing_at;
 use crate::edit::tools::{self, Bounds};
 use crate::workspace::Workspace;
 
@@ -31,14 +32,6 @@ pub fn style(ed: &Editor, at: [f64; 3]) -> Riding {
 
 fn cell(p: [f64; 3]) -> [i32; 3] {
     p.map(|v| v.floor() as i32)
-}
-
-fn near(c: &Compound, at: [f64; 3]) -> bool {
-    tools::entity_pos(c).is_some_and(|p| (0..3).all(|i| (p[i] - at[i]).abs() < 0.01))
-}
-
-pub fn standing_at(ed: &Editor, at: [f64; 3]) -> Option<Compound> {
-    tools::entities_in(ed, (cell(at), cell(at))).into_iter().find(|c| near(c, at))
 }
 
 fn set_pos(c: &mut Compound, p: [f64; 3]) {
@@ -97,12 +90,17 @@ fn seat_pos(mount: [f64; 3], seat: usize) -> [f64; 3] {
 pub(crate) fn mount(ed: &mut Editor, at: [f64; 3], path: &[usize], rider: [f64; 3]) -> Result<Value, String> {
     let r = standing_at(ed, rider).ok_or("no entity stands at rider_pos")?;
     let m = standing_at(ed, at).ok_or("no entity stands at pos")?;
-    if path.is_empty() && at == rider {
+    // (Nor what rides it already: the whole stack would leave the world with it.)
+    if at == rider {
         return Err("a mob cannot ride itself".into());
     }
     let failed = || "it could not be moved there".to_string();
     match style(ed, at) {
         Riding::Nested => {
+            // (The seat must be there before the rider leaves the world.)
+            if tools::rider_at(&mut m.clone(), path).is_none() {
+                return Err("there is no rider in that seat".into());
+            }
             if !tools::delete_entity_at(ed, rider) {
                 return Err(failed());
             }
@@ -153,9 +151,18 @@ pub(crate) fn mount(ed: &mut Editor, at: [f64; 3], path: &[usize], rider: [f64; 
     Ok(json!({"mounted": true}))
 }
 
+/// Puts a rider taken off beside its mount (which stands at `at`), the `n`th of them; where no chunk is stored there, where
+/// the mount is.
+fn set_down(ed: &mut Editor, mut r: Compound, at: [f64; 3], n: usize) {
+    set_pos(&mut r, [at[0] + 1.5 + n as f64 * 0.25, at[1], at[2]]);
+    if tools::add_entities(ed, vec![r.clone()]) == 0 {
+        set_pos(&mut r, at);
+        tools::add_entities(ed, vec![r]);
+    }
+}
+
 /// Takes riders off (`delete`: out of the world too); how many.
 pub(crate) fn unmount(ed: &mut Editor, at: [f64; 3], path: &[usize], seat: Option<usize>, delete: bool) -> Result<usize, String> {
-    let beside = |p: [f64; 3], n: usize| [p[0] + 1.5 + n as f64 * 0.25, p[1], p[2]];
     let m = standing_at(ed, at).ok_or("no entity stands at pos")?;
     match style(ed, at) {
         Riding::Nested => {
@@ -166,13 +173,10 @@ pub(crate) fn unmount(ed: &mut Editor, at: [f64; 3], path: &[usize], seat: Optio
                 put_list(t, "Passengers", stay.into_iter().map(|p| p.1).collect());
                 off.borrow_mut().extend(go.into_iter().map(|p| p.1));
             });
-            let mut off = off.into_inner();
+            let off = off.into_inner();
             let n = off.len();
-            if !delete {
-                for (i, r) in off.iter_mut().enumerate() {
-                    set_pos(r, beside(at, i));
-                }
-                tools::add_entities(ed, off);
+            for (i, r) in off.into_iter().enumerate().filter(|_| !delete) {
+                set_down(ed, r, at, i);
             }
             Ok(n)
         }
@@ -180,11 +184,10 @@ pub(crate) fn unmount(ed: &mut Editor, at: [f64; 3], path: &[usize], seat: Optio
             let riders = linked_riders(ed, &m, at);
             let gone: Vec<Compound> = riders.iter().enumerate().filter(|(i, _)| seat.is_none_or(|s| s == *i)).map(|p| p.1.clone()).collect();
             let kept: Vec<i64> = riders.iter().filter_map(unique).filter(|id| !gone.iter().any(|g| unique(g) == Some(*id))).collect();
-            for (i, mut r) in gone.clone().into_iter().enumerate() {
+            for (i, r) in gone.clone().into_iter().enumerate() {
                 let Some(p) = tools::entity_pos(&r) else { continue };
                 if tools::delete_entity_at(ed, p) && !delete {
-                    set_pos(&mut r, beside(at, i));
-                    tools::add_entities(ed, vec![r]);
+                    set_down(ed, r, at, i);
                 }
             }
             tools::edit_entity_at(ed, at, &|e| put_list(e, "LinksTag", links(&kept)));
@@ -195,15 +198,13 @@ pub(crate) fn unmount(ed: &mut Editor, at: [f64; 3], path: &[usize], seat: Optio
             let mut top = m.clone();
             let Some(Tag::Compound(mut under)) = top.shift_remove("Riding") else { return Ok(0) };
             set_pos(&mut under, [at[0], at[1] - 1.0, at[2]]);
-            set_pos(&mut top, beside(at, 0));
             if !tools::delete_entity_at(ed, at) {
                 return Err("it could not be changed".into());
             }
-            let mut back = vec![under];
+            tools::add_entities(ed, vec![under]);
             if !delete {
-                back.push(top);
+                set_down(ed, top, at, 0);
             }
-            tools::add_entities(ed, back);
             Ok(1)
         }
     }

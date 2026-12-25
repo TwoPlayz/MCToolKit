@@ -283,7 +283,8 @@ mod tests {
         let ctx = eframe::egui::Context::default();
         let centre = (at.0 as f32 * 16.0 + 8.0, at.1 as f32 * 16.0 + 8.0);
         let settle = |w: &mut crate::gpu_world::World| {
-            for _ in 0..400 {
+            // (The workers give way to everything else: on a busy computer this takes a while.)
+            for _ in 0..6000 {
                 w.update(&ctx, centre, 2);
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 if !w.unfinished() && w.test_state(at).1.is_some() {
@@ -299,7 +300,7 @@ mod tests {
         // (the view is told by the app after each edit; here by hand)
         let _ = &mut w;
         w.refresh_chunks(&[at]);
-        for _ in 0..400 {
+        for _ in 0..6000 {
             w.update(&ctx, centre, 2);
             std::thread::sleep(std::time::Duration::from_millis(5));
             if w.test_state(at).1 > v1 {
@@ -382,14 +383,16 @@ mod tests {
             let at = [near[0].floor() + 0.5, near[1], near[2].floor() + 0.5];
             let said = ws.run_edit(EditTool::PlaceMob { at, id: "minecraft:pig".into() }).unwrap();
             assert_eq!(count(&ws), before + 1, "{label}: the pig is there ({said})");
-            let said = ws.run_edit(EditTool::PlaceEntity { cell: [at[0].floor() as i32, near[1] as i32, at[2].floor() as i32], id: "minecraft:minecart".into(), facing: None }).unwrap();
-            // (The 3D view lists mobs, so the cart is looked for in the edit layer, as copying reads it.)
             let (x, y, z) = (at[0].floor() as i32, near[1].floor() as i32, at[2].floor() as i32);
+            // (Beside the pig, in its chunk: in the very same place the edits below would be the cart's.)
+            let beside = if x.rem_euclid(16) == 15 { x - 1 } else { x + 1 };
+            let said = ws.run_edit(EditTool::PlaceEntity { cell: [beside, near[1] as i32, z], id: "minecraft:minecart".into(), facing: None }).unwrap();
+            // (The 3D view lists mobs, so the cart is looked for in the edit layer, as copying reads it.)
             let held = states(&ws, ([x - 1, y - 1, z - 1], [x + 1, y + 2, z + 1]));
             let cart = |c: &crate::edit::tools::Clipboard| c.entities.iter().any(|(_, e)| e.values().any(|v| v.as_str().is_some_and(|s| s.to_lowercase().contains("minecart"))));
             assert!(cart(&held), "{label}: the minecart is there ({said})");
             // The pig becomes a creeper, by the name its edition gives one.
-            let said = ws.run_edit(EditTool::RetypeEntity(at, "minecraft:creeper".into())).unwrap();
+            let said = ws.run_edit(EditTool::Change { at, path: Vec::new(), change: crate::workspace::EntityChange::Retype("minecraft:creeper".into()) }).unwrap();
             let kinds = |c: &crate::edit::tools::Clipboard| -> String { c.entities.iter().flat_map(|(_, e)| e.values()).filter_map(|v| v.as_str()).map(|s| s.to_lowercase()).collect::<Vec<_>>().join(" ") };
             let held = states(&ws, ([x - 1, y - 1, z - 1], [x + 1, y + 2, z + 1]));
             assert!(kinds(&held).contains("creeper") && !kinds(&held).contains("pig"), "{label}: the pig is a creeper ({said}) in {}", kinds(&held));
@@ -567,7 +570,7 @@ mod tests {
             let p = q;
             if matches!(ed, UiEdition::Java | UiEdition::Bedrock) {
                 let creepers = find(&ws, "minecraft:creeper").len();
-                ws.run_edit(EditTool::RetypeEntity(p, "minecraft:creeper".into())).unwrap();
+                ws.run_edit(EditTool::Change { at: p, path: Vec::new(), change: crate::workspace::EntityChange::Retype("minecraft:creeper".into()) }).unwrap();
                 assert_eq!(find(&ws, "minecraft:creeper").len(), creepers + 1, "{label}: the zombie is a creeper");
                 assert!(find(&ws, "minecraft:zombie").is_empty(), "{label}: and no zombie is left");
             }

@@ -1,4 +1,4 @@
-﻿//! Top-down map rendering; edition detection and chunk lists come from `mctk-world`.
+//! Top-down map rendering; edition detection and chunk lists come from `mctk-world`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -864,6 +864,35 @@ impl MapProgress {
 /// each column shows.
 pub type Tile = (i32, i32, Painted);
 
+/// When the 3D view last said it was waiting for chunks (see [`blocks_loading`]).
+static BLOCKS_LOADING: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Said by the 3D view on every frame it still waits for chunks: drawing the flat map and filling the disk cache hold
+/// back for it. (They took every core, and the view zoomed into right after opening a world came in last of all.)
+pub fn blocks_loading() {
+    if let Ok(mut at) = BLOCKS_LOADING.lock() {
+        *at = Some(std::time::Instant::now());
+    }
+}
+
+/// Whether the 3D view is waiting for chunks. (Said again each frame, so a view that is closed or hidden stops counting
+/// by itself.)
+fn give_way() -> bool {
+    BLOCKS_LOADING.lock().is_ok_and(|at| at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(300)))
+}
+
+/// Has this thread go before the app's others: the one that draws the window, so that it stays smooth however many of them
+/// a world comes in on. (They run as any program's do. Set below that, they stood still whenever something else kept the
+/// processors busy, a render or a game's server, and the view took a minute to come in.)
+pub fn window_thread() {
+    #[cfg(windows)]
+    // SAFETY: sets the priority of this thread only.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
 /// Runs `f` over `items` on every available core; results come back in no fixed order.
 fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Vec<R> + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
@@ -981,6 +1010,11 @@ fn draw_chunks<T: Sync>(
             for _ in 0..threads {
                 s.spawn(|| {
                     while !progress.is_cancelled() {
+                        // (Nobody is waiting for the cache: it stands still while the 3D view comes in.)
+                        if give_way() {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            continue;
+                        }
                         let Some(c) = all.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                         let _ = draw(&c.2);
                         progress.done.fetch_add(1, Ordering::Relaxed);
@@ -1050,10 +1084,16 @@ fn draw_chunks<T: Sync>(
         }
         q.0.pop()
     };
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let drawn: Vec<(i32, i32, Option<Painted>, Option<Vec<Option<[u8; 3]>>>)> = par_map(&vec![(); cores], |_| {
+    let threads: Vec<usize> = (0..std::thread::available_parallelism().map_or(4, |n| n.get())).collect();
+    let drawn: Vec<(i32, i32, Option<Painted>, Option<Vec<Option<[u8; 3]>>>)> = par_map(&threads, |&thread| {
         let mut out = Vec::new();
         while !progress.is_cancelled() {
+            // While the 3D view waits for its chunks one thread goes on with the picture under it, the rest stand by
+            // (till there is nothing left to draw: the picture is done then, whatever the 3D view waits for).
+            if thread > 0 && progress.done.load(Ordering::Relaxed) < jobs.len() && give_way() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
             let Some(i) = take() else { break };
             let c = jobs[i];
             if let Some(p) = draw(&c.2) {

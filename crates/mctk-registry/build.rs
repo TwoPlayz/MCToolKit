@@ -53,7 +53,14 @@ fn main() {
     }
     built.push_str("];\n");
     // The commit's time, or now for a copy without git.
-    println!("cargo::rerun-if-changed={}", root.join(".git/logs/HEAD").display());
+    // (In a linked worktree `.git` is a file that says where its folder is. A path that is not there would have cargo
+    // build this, and all that uses it, again every time.)
+    let git = std::fs::read_to_string(root.join(".git")).ok();
+    let git = root.join(git.as_deref().and_then(|s| s.strip_prefix("gitdir:")).map_or(".git", str::trim));
+    let log = git.join("logs/HEAD");
+    if log.is_file() {
+        println!("cargo::rerun-if-changed={}", log.display());
+    }
     let commit = std::process::Command::new("git")
         .args(["log", "-1", "--format=%ct"])
         .current_dir(&root)

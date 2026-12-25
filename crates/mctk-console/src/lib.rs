@@ -8,7 +8,7 @@
 
 mod archive;
 mod backup;
-pub use backup::{PinnedStamp, back_up_file, backup_stamp, fresh_backup_path, pin_backup_stamp};
+pub use backup::{PinnedStamp, back_up_file, backup_stamp, fresh_backup_path, local_now, pin_backup_stamp};
 mod chunk;
 mod compressed;
 mod grf;

@@ -10,7 +10,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Pos2, Rect};
@@ -228,7 +229,7 @@ fn block_entities(root: &mctk_nbt::Tag) -> HashMap<(u8, i32, u8), Arc<mctk_nbt::
 /// One 16 x 16 x 16 section's block numbers, kept small: nearly every section has fewer than 256 kinds of block, so each
 /// block is a byte into the section's own list of them (a section of one kind is just that), half the memory of a
 /// number each (the viewer holds thousands of chunks).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Section {
     One(u16),
     Small { kinds: Box<[u16]>, at: Box<[u8]> },
@@ -270,7 +271,16 @@ impl Section {
         }
     }
 
-    /// All 4096 blocks as a list (made in uf when the section is packed).
+    /// The kinds of block in it (each once, unless it is a plain list).
+    fn kinds(&self) -> &[u16] {
+        match self {
+            Section::One(v) => std::slice::from_ref(v),
+            Section::Small { kinds, .. } => kinds,
+            Section::Wide(w) => w,
+        }
+    }
+
+    /// All 4096 blocks as a list (made in `buf` when the section is packed).
     fn unpack<'a>(&'a self, buf: &'a mut [u16; 4096]) -> &'a [u16] {
         match self {
             Section::One(v) => {
@@ -310,16 +320,66 @@ impl Blocks {
             None => 0,
         }
     }
+
+    /// The section at a height (counted in sections, not from the chunk's lowest), if anything is in it.
+    fn section(&self, sy: i32) -> Option<&Section> {
+        let s = usize::try_from(sy - self.min_section).ok()?;
+        self.sections.get(s)?.as_ref().filter(|s| **s != Section::One(0))
+    }
+
+    /// The height (in sections) just above its highest section with anything in it.
+    fn end_section(&self) -> i32 {
+        let used = self.sections.iter().rposition(|s| s.as_ref().is_some_and(|s| *s != Section::One(0)));
+        self.min_section + used.map_or(0, |s| s as i32 + 1)
+    }
+
+    /// Which of the chunks beside this one (west, east, north, south) may look different now that its blocks are not
+    /// `old`'s any more: those whose light (it reaches `LIGHT_PAD` blocks in) or faces a changed block can touch.
+    fn sides_changed(&self, old: &Blocks) -> [bool; 4] {
+        if self.min_section != old.min_section || self.sections.len() != old.sections.len() {
+            return [true; 4];
+        }
+        let mut sides = [false; 4];
+        let (mut a, mut b) = ([0u16; 4096], [0u16; 4096]);
+        for (new, old) in self.sections.iter().zip(&old.sections) {
+            if new == old {
+                continue;
+            }
+            let air = Section::One(0);
+            let new = new.as_ref().unwrap_or(&air).unpack(&mut a);
+            let old = old.as_ref().unwrap_or(&air).unpack(&mut b);
+            for (i, _) in new.iter().zip(old).enumerate().filter(|(_, (n, o))| n != o) {
+                let (x, z) = ((i % 16) as i32, ((i / 16) % 16) as i32);
+                sides[0] |= x < LIGHT_PAD;
+                sides[1] |= x >= 16 - LIGHT_PAD;
+                sides[2] |= z < LIGHT_PAD;
+                sides[3] |= z >= 16 - LIGHT_PAD;
+            }
+        }
+        sides
+    }
+}
+
+/// Region files by place, each read once (`None`: there is none). A worker reads one while the others go on with those
+/// they have: only those that want the same file wait for it.
+#[derive(Default)]
+struct Regions(Mutex<HashMap<(i32, i32), Arc<std::sync::OnceLock<Option<Arc<mctk_anvil::Region>>>>>>);
+
+impl Regions {
+    fn get(&self, dir: &std::path::Path, x: i32, z: i32) -> Option<Arc<mctk_anvil::Region>> {
+        let cell = self.0.lock().ok()?.entry((x, z)).or_default().clone();
+        cell.get_or_init(|| mctk_anvil::Region::open(dir.join(mctk_anvil::RegionPos { x, z }.file_name())).ok().map(Arc::new)).clone()
+    }
 }
 
 /// Where chunks are read from, opened once.
 enum Source {
     Java {
         dir: PathBuf,
-        regions: Mutex<HashMap<(i32, i32), Option<Arc<mctk_anvil::Region>>>>,
+        regions: Regions,
         /// The entities' own region files (1.17 and later keep them apart from the blocks).
         ent_dir: PathBuf,
-        ent_regions: Mutex<HashMap<(i32, i32), Option<Arc<mctk_anvil::Region>>>>,
+        ent_regions: Regions,
         /// The players that were in this dimension, as entities.
         players: Vec<Arc<mctk_nbt::Tag>>,
     },
@@ -426,7 +486,7 @@ fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Res
                 }
             }
             let players = players_in(roots, dimension, false);
-            Ok(Source::Java { dir: dim.region_dir(), regions: Mutex::new(HashMap::new()), ent_dir: dim.entities_dir(), ent_regions: Mutex::new(HashMap::new()), players })
+            Ok(Source::Java { dir: dim.region_dir(), regions: Regions::default(), ent_dir: dim.entities_dir(), ent_regions: Regions::default(), players })
         }
         Edition::Bedrock => {
             let world = mctk_bedrock::BedrockWorld::open(path).map_err(|e| e.to_string())?;
@@ -469,7 +529,8 @@ fn id_of_state(name: &str, props: &str) -> u16 {
     let n = name.trim_start_matches("minecraft:");
     // (Barriers are kept: never drawn as blocks, but shown by their icon and pickable.)
     if matches!(n, "air" | "cave_air" | "void_air" | "structure_void" | "light") {
-        return 0;
+        // (A light block standing in water is water to look at: as air it was a dry hole in it.)
+        return if n == "light" && props.split(',').any(|p| p == "waterlogged=true") { id_of_state("water", "") } else { 0 };
     }
     IDS.with(|c| {
         let key = if props.is_empty() { n.to_string() } else { format!("{n}[{props}]") };
@@ -482,12 +543,55 @@ fn id_of_state(name: &str, props: &str) -> u16 {
     })
 }
 
+thread_local! {
+    /// Block states already named on this thread (by name and properties as saved): their number with no biome, and
+    /// whether a biome colors them (see [`named`]).
+    static NAMED: std::cell::RefCell<HashMap<String, (u16, bool)>> = Default::default();
+    /// Blocks a biome colors, by their number with no biome and then the biome (see [`in_biome`]).
+    static IN_BIOME: std::cell::RefCell<HashMap<u16, HashMap<String, u16>>> = Default::default();
+}
+
+/// The map's number for a Java block state with no biome (0 for air), and whether a biome colors it. Worked out once a
+/// state: a chunk's sections list the same few hundred again and again, and naming them each time was most of what
+/// reading a chunk took.
+fn named(b: &mctk_java::BlockState) -> (u16, bool) {
+    if b.is_air() {
+        return (0, false);
+    }
+    let mut key = String::with_capacity(96);
+    key.push_str(&b.name);
+    for (k, v) in &b.properties {
+        for part in ["|", k, "=", v] {
+            key.push_str(part);
+        }
+    }
+    NAMED.with(|c| {
+        if let Some(&n) = c.borrow().get(&key) {
+            return n;
+        }
+        let n = (id_of_state(&world::java_map_name(b, None), &state_props(b)), world::java_map_name(b, Some("x")).contains('@'));
+        c.borrow_mut().insert(key, n);
+        n
+    })
+}
+
+/// The number of a block a biome colors (`plain` without one, see [`named`]) in that biome.
+fn in_biome(plain: u16, b: &mctk_java::BlockState, biome: &str) -> u16 {
+    if let Some(id) = IN_BIOME.with(|c| c.borrow().get(&plain)?.get(biome).copied()) {
+        return id;
+    }
+    let id = id_of_state(&world::java_map_name(b, Some(biome)), &state_props(b));
+    IN_BIOME.with(|c| c.borrow_mut().entry(plain).or_default().insert(biome.to_string(), id));
+    id
+}
+
 /// The map's number for a Java block state, with its biome for grass and leaves (0 for air).
 fn id_of_java(b: &mctk_java::BlockState, biome: Option<&str>) -> u16 {
-    if b.is_air() {
-        return 0;
+    let (plain, colored) = named(b);
+    match biome {
+        Some(biome) if colored => in_biome(plain, b, biome),
+        _ => plain,
     }
-    id_of_state(&world::java_map_name(b, biome), &state_props(b))
 }
 
 /// The map's number for a numeric block id and data value (console worlds, Java before 1.13).
@@ -517,34 +621,28 @@ fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk
                 if p.palette.iter().all(|b| b.is_air()) {
                     None
                 } else {
-                    // Each palette entry named once; grass and leaves take their biome,
-                    // so those are named per biome cell.
-                    let plain: Vec<u16> = p.palette.iter().map(|b| if b.is_air() { 0 } else { id_of_state(&world::java_map_name(b, None), &state_props(b)) }).collect();
-                    // Whether a biome colors it: once an entry, not once a block (naming every
-                    // block was most of the time a chunk took to read).
-                    let tinted: Vec<bool> = p.palette.iter().map(|b| world::java_map_name(b, Some("x")).contains('@')).collect();
-                    let mut by_biome: HashMap<(u16, usize), u16> = HashMap::new();
+                    // Each palette entry named once; grass and leaves take their biome, so those are named once for each
+                    // of the section's biomes as well.
+                    let kinds: Vec<(u16, bool)> = p.palette.iter().map(named).collect();
+                    let biomes = s.biomes.as_ref().filter(|_| kinds.iter().any(|k| k.1));
+                    let across = biomes.map_or(0, |bm| bm.palette.len());
+                    let mut colored = vec![None::<u16>; kinds.len() * across];
                     let mut out = vec![0u16; 4096];
-                    for (i, slot) in out.iter_mut().enumerate() {
-                        let k = p.indices[i] as usize;
-                        let id = plain[k];
-                        if id == 0 {
-                            continue;
-                        }
-                        let y = i / 256;
+                    for (y, layer) in out.chunks_exact_mut(256).enumerate() {
                         if !keep(sy * 16 + y as i32) {
                             continue;
                         }
-                        *slot = if tinted[k] {
-                            let (x, z) = (i % 16, (i / 16) % 16);
-                            let cell = (y / 4) * 16 + (z / 4) * 4 + x / 4;
-                            *by_biome.entry((k as u16, cell)).or_insert_with(|| {
-                                let biome = s.biomes.as_ref().map(|bm| bm.get(cell).as_str());
-                                id_of_state(&world::java_map_name(&p.palette[k], biome), &state_props(&p.palette[k]))
-                            })
-                        } else {
-                            id
-                        };
+                        for ((j, slot), &k) in layer.iter_mut().enumerate().zip(&p.indices[y * 256..]) {
+                            let k = k as usize;
+                            let (id, tinted) = kinds[k];
+                            *slot = match biomes {
+                                Some(bm) if tinted => {
+                                    let b = bm.indices[(y / 4) * 16 + (j / 64) * 4 + (j % 16) / 4] as usize;
+                                    *colored[k * across + b].get_or_insert_with(|| in_biome(id, &p.palette[k], &bm.palette[b]))
+                                }
+                                _ => id,
+                            };
+                        }
                     }
                     Some(Section::pack(&out))
                 }
@@ -746,7 +844,7 @@ fn bedrock_blocks<'a>(get: &dyn Fn(&[u8]) -> Option<&'a [u8]>, dim: mctk_bedrock
         let sy = lo + si as i32;
         let mut ids: HashMap<(u16, bool, Option<&str>), u16> = HashMap::new();
         // Whether a biome colors each palette entry (once an entry, not once a block).
-        let tinted: Vec<bool> = sec.states.iter().map(|s| world::java_map_name(s, Some("x")).contains('@')).collect();
+        let tinted: Vec<bool> = sec.states.iter().map(|s| named(s).1).collect();
         let mut out = vec![0u16; 4096];
         for (i, slot) in out.iter_mut().enumerate() {
             let (x, y, z) = (i % 16, (i / 256) as i32, (i / 16) % 16);
@@ -761,8 +859,16 @@ fn bedrock_blocks<'a>(get: &dyn Fn(&[u8]) -> Option<&'a [u8]>, dim: mctk_bedrock
                 entities.push(Arc::new(Tag::Compound(frame)));
                 continue;
             }
+            let soaked = sec.wet.get(i).copied().unwrap_or(false)
+                && sec.states.get(k as usize).is_some_and(|s| s.properties.get("waterlogged").is_some_and(|v| v == "false"));
             if let Some(s) = changed.get(&(x, wy, z)) {
-                *slot = id_of_java(s, None);
+                *slot = if soaked {
+                    let mut s = s.clone();
+                    s.properties.insert("waterlogged".into(), "true".into());
+                    id_of_java(&s, None)
+                } else {
+                    id_of_java(s, None)
+                };
                 continue;
             }
             let Some(state) = sec.states.get(k as usize) else { continue };
@@ -773,7 +879,6 @@ fn bedrock_blocks<'a>(get: &dyn Fn(&[u8]) -> Option<&'a [u8]>, dim: mctk_bedrock
                 *slot = id_of_java(&s, None);
                 continue;
             }
-            let soaked = sec.wet.get(i).copied().unwrap_or(false) && state.properties.get("waterlogged").is_some_and(|v| v == "false");
             let biome = if tinted[k as usize] {
                 d3.as_ref().and_then(|d| world::bedrock_biome_name(d, biome_floor, x, z, wy))
             } else {
@@ -838,16 +943,17 @@ pub fn ghost_chunks(clip: &crate::edit::tools::Clipboard, origin: [i32; 3], plac
 
 /// The paste preview's chunks made into meshes (each with its neighbors in the preview, so the
 /// faces between them are left out), all drawn see-through.
-fn ghost_meshes(chunks: &[(Key, Arc<Blocks>)], atlas: &Mutex<Atlas>) -> Vec<(Key, MeshData)> {
+fn ghost_meshes(chunks: &[(Key, Arc<Blocks>)], atlas: &Mutex<Atlas>, known: &mut Known) -> Vec<(Key, MeshData)> {
     let by: HashMap<Key, Arc<Blocks>> = chunks.iter().cloned().collect();
     chunks
         .iter()
         .map(|(k, b)| {
             let near = [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|(dx, dz)| by.get(&(k.0 + dx, k.1 + dz)).cloned());
-            let mut m = mesh(k.0, k.1, b, &near, atlas);
+            let mut m = mesh(k.0, k.1, b, &near, atlas, known);
             let mut all = std::mem::take(&mut m.solid);
             all.append(&mut m.water);
             m.water = all;
+            m.spots.clear();
             (*k, m)
         })
         .collect()
@@ -1126,7 +1232,7 @@ fn load(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits: &c
     let mut b = load_raw(source, cx, cz, slicer, edits, dim)?;
     // Where its barriers are, found once here (they are drawn by their icon, not meshed).
     for (si, sec) in b.sections.iter().enumerate() {
-        let Some(sec) = sec else { continue };
+        let Some(sec) = sec.as_ref().filter(|s| s.kinds().iter().any(|&id| id != 0 && is_barrier(id))) else { continue };
         let sy = (b.min_section + si as i32) * 16;
         let mut buf = [0u16; 4096];
         for (i, &id) in sec.unpack(&mut buf).iter().enumerate() {
@@ -1173,7 +1279,7 @@ fn turned(p: &Arc<mctk_nbt::Tag>) -> Arc<mctk_nbt::Tag> {
 
 /// A chunk's blocks and entities, with the players that stood in it.
 fn load_raw(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits: &crate::edit::EditLayer, dim: &str) -> Option<Blocks> {
-    let mut b = load_chunk(source, cx, cz, slicer, edits, dim)?;
+    let mut b = load_chunk(source, cx, cz, slicer, edits, dim, false)?;
     let (Source::Java { players, .. } | Source::Bedrock { players, .. } | Source::Console { players, .. }) = source;
     for p in players {
         if let Some(at) = entity_pos(p) {
@@ -1186,7 +1292,9 @@ fn load_raw(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits
     Some(b)
 }
 
-fn load_chunk(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits: &crate::edit::EditLayer, dim: &str) -> Option<Blocks> {
+/// A chunk's blocks with its block entities and entities (`land`: for the land further out, where neither is drawn, the
+/// blocks alone).
+fn load_chunk(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits: &crate::edit::EditLayer, dim: &str, land: bool) -> Option<Blocks> {
     let keep = |y: i32| slicer.is_none_or(|(lo, hi)| y >= lo && y <= hi);
     let id = (dim.to_string(), cx, cz);
     match source {
@@ -1195,19 +1303,11 @@ fn load_chunk(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edi
             let edited = edits.java.get(&id);
             let root = match edited {
                 Some(e) => e.root.clone()?,
-                None => {
-                    let region = {
-                        let mut r = regions.lock().ok()?;
-                        r.entry((rx, rz))
-                            .or_insert_with(|| {
-                                let pos = mctk_anvil::RegionPos { x: rx, z: rz };
-                                mctk_anvil::Region::open(dir.join(pos.file_name())).ok().map(Arc::new)
-                            })
-                            .clone()?
-                    };
-                    region.read_chunk(cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize).ok()??
-                }
+                None => regions.get(dir, rx, rz)?.read_chunk(cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize).ok()??,
             };
+            if land {
+                return java_blocks(root, HashMap::new(), Vec::new(), &keep);
+            }
             let extras = block_entities(&root.tag);
             // Entities: in the chunk itself (before 1.17), else in their own region file (or as
             // edited).
@@ -1215,16 +1315,7 @@ fn load_chunk(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edi
             if let Some(Some(record)) = edited.and_then(|e| e.entities.as_ref()).filter(|_| entities.is_empty()) {
                 entities = entity_list(record.tag.get("Entities"), &keep);
             } else if entities.is_empty() && edited.is_none_or(|e| e.entities.is_none()) {
-                let ent_region = {
-                    let mut r = ent_regions.lock().ok()?;
-                    r.entry((rx, rz))
-                        .or_insert_with(|| {
-                            let pos = mctk_anvil::RegionPos { x: rx, z: rz };
-                            mctk_anvil::Region::open(ent_dir.join(pos.file_name())).ok().map(Arc::new)
-                        })
-                        .clone()
-                };
-                if let Some(er) = ent_region {
+                if let Some(er) = ent_regions.get(ent_dir, rx, rz) {
                     if let Ok(Some(e)) = er.read_chunk(cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize) {
                         entities = entity_list(e.tag.get("Entities"), &keep);
                     }
@@ -1309,9 +1400,15 @@ struct Info {
     wet: bool,
     /// Drawn in code, as the game draws it (chests, banners, heads...; see `entities`).
     entity: bool,
-    /// Per side (up, down, north, south, west, east) a face of its own covers the whole side on the
-    /// block's edge (a door's, a slab's top): water beside it leaves its own face out there.
-    covers: [bool; 6],
+    /// Per side (up, down, north, south, west, east) how high its own faces on the block's edge cover it, in sixteenths
+    /// (a door's, the back of stairs, a path's side): water beside it no higher than that leaves its own face out.
+    fills: [u8; 6],
+    /// Its picture has gaps (leaves, a trapdoor): the water in it is seen through its own faces.
+    gaps: bool,
+    /// A liquid's height in its block with none of it above (see [`liquid_height`]).
+    level: f32,
+    /// Tall seagrass: two blocks high, its top's picture not its bottom's.
+    tall: bool,
 }
 
 /// The game's models for a block's state, by map number (once worked out).
@@ -1354,7 +1451,8 @@ fn info_of(id: u16) -> Info {
         } else {
             i.solid &= b.full;
         }
-        i.covers = b.sides;
+        i.fills = b.fills;
+        i.gaps = base.ends_with("_leaves") || base.ends_with("trapdoor") || base == "scaffolding";
         let props = world::block_props(id);
         let has = |kv: &str| props.as_deref().is_some_and(|p| p.split(',').any(|x| x == kv));
         // Corals are waterlogged unless they say otherwise (a default a saved state leaves out).
@@ -1379,15 +1477,42 @@ fn info_of(id: u16) -> Info {
 /// Blocks' [`Info`] by map number, worked out once each (a list by number: looked up a dozen
 /// times a face, a hash map was a good part of meshing).
 #[derive(Default)]
-struct Infos(Vec<Option<Info>>);
+struct Infos(Vec<Option<(Info, u8)>>);
+
+/// What meshing asks of nearly every block and its six neighbors, as bits: it is solid; it is water and nothing else
+/// (no plant stands in it); it is lava; water beside it shows no face there; lava beside it shows none.
+const SOLID: u8 = 1;
+const PLAIN_WATER: u8 = 2;
+const LAVA: u8 = 4;
+const JOINS_WATER: u8 = 8;
+const JOINS_LAVA: u8 = 16;
 
 impl Infos {
-    fn get(&mut self, id: u16) -> Info {
+    fn both(&mut self, id: u16) -> (Info, u8) {
         let i = id as usize;
         if i >= self.0.len() {
             self.0.resize(i + 1, None);
         }
-        *self.0[i].get_or_insert_with(|| info_of(id))
+        *self.0[i].get_or_insert_with(|| {
+            let info = info_of(id);
+            // (Whole see-through blocks of another kind, ice and glass, have the face between them and a liquid.)
+            let clear = info.group > 1 && !info.solid;
+            let mut bits = 0;
+            for (bit, on) in [
+                (SOLID, info.solid),
+                (PLAIN_WATER, info.group == 1 && !info.sea_plant),
+                (LAVA, info.group == 2),
+                (JOINS_WATER, info.group == 1 || info.wet || clear),
+                (JOINS_LAVA, clear),
+            ] {
+                bits |= if on { bit } else { 0 };
+            }
+            (info, bits)
+        })
+    }
+
+    fn get(&mut self, id: u16) -> Info {
+        self.both(id).0
     }
 }
 
@@ -1429,14 +1554,14 @@ fn glow_of(base: &str) -> u8 {
 }
 
 fn info_guess(id: u16) -> Info {
-    let air = Info { shape: Shape::Air, solid: false, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: 0, drip: false, sea_plant: false, model: false, wet: false, entity: false, covers: [false; 6] };
+    let air = Info { shape: Shape::Air, solid: false, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: 0, drip: false, sea_plant: false, model: false, wet: false, entity: false, fills: [0; 6], gaps: false, level: 0.875, tall: false };
     if id == 0 {
         return air;
     }
     let Some(name) = world::block_name(id) else { return air };
     let plain = name.split('@').next().unwrap_or(&name).to_string();
     let (base, suffix) = plain.split_once('#').map_or((plain.as_str(), None), |(b, s)| (b, Some(s)));
-    let mut info = Info { shape: Shape::Cube(1.0), solid: true, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: glow_of(base), drip: false, sea_plant: false, model: false, wet: false, entity: false, covers: [false; 6] };
+    let mut info = Info { shape: Shape::Cube(1.0), solid: true, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: glow_of(base), drip: false, sea_plant: false, model: false, wet: false, entity: false, fills: [0; 6], gaps: false, level: liquid_height(&name).unwrap_or(0.875), tall: base == "tall_seagrass" };
     if base == "pointed_dripstone" {
         return Info { shape: Shape::Cross, solid: false, drip: true, ..info };
     }
@@ -1493,8 +1618,10 @@ fn info_guess(id: u16) -> Info {
 /// into an overhang) is right where faces meet the next chunk.
 struct LightGrid {
     min_y: i32,
+    /// How high it goes: above that there is only open sky.
     h: i32,
-    /// The sky's light and the glowing blocks' (kept apart: the time of day dims only the sky).
+    /// The sky's light and the glowing blocks' (kept apart: the time of day dims only the sky), with a layer of
+    /// closed cells all around (see [`light_grid`]).
     sky: Vec<u8>,
     lamp: Vec<u8>,
 }
@@ -1503,6 +1630,9 @@ struct LightGrid {
 const LIGHT_PAD: i32 = 6;
 /// The light grid's width: the chunk and its border.
 const LIGHT_W: i32 = 16 + 2 * LIGHT_PAD;
+/// The cells in a row and in a layer of the light grid, the closed ones around it included.
+const LIGHT_ROW: usize = LIGHT_W as usize + 2;
+const LIGHT_LAYER: usize = LIGHT_ROW * LIGHT_ROW;
 
 impl LightGrid {
     /// The sky's light and the glowing blocks' in a cell.
@@ -1514,120 +1644,185 @@ impl LightGrid {
             return (0, 0);
         }
         let (gx, gz) = ((x + LIGHT_PAD).clamp(0, LIGHT_W - 1), (z + LIGHT_PAD).clamp(0, LIGHT_W - 1));
-        let i = ((y - self.min_y) * LIGHT_W * LIGHT_W + gz * LIGHT_W + gx) as usize;
+        let i = (y - self.min_y + 1) as usize * LIGHT_LAYER + (gz + 1) as usize * LIGHT_ROW + (gx + 1) as usize;
         (self.sky[i], self.lamp[i])
     }
 }
 
+/// Spreads light from the cells in `queue` (emptied) through those that let it by.
+fn spread_light(pass: &[u8], light: &mut [u8], queue: &mut Vec<u32>, sky: bool) {
+    let mut next = 0;
+    while let Some(&c) = queue.get(next) {
+        next += 1;
+        let c = c as usize;
+        let l = light[c];
+        if l <= 1 {
+            continue;
+        }
+        // The sky comes straight down undimmed through clear air; every other step fades
+        // it by one (through water and leaves too, as in the game: they only stop the
+        // sky's full light coming straight down).
+        let below = c - LIGHT_LAYER;
+        let v = if sky && l == 15 && pass[below] == 1 { 15 } else { l - 1 };
+        if pass[below] != 0 && v > light[below] {
+            light[below] = v;
+            queue.push(below as u32);
+        }
+        for j in [c + LIGHT_LAYER, c - 1, c + 1, c - LIGHT_ROW, c + LIGHT_ROW] {
+            if pass[j] != 0 && l - 1 > light[j] {
+                light[j] = l - 1;
+                queue.push(j as u32);
+            }
+        }
+    }
+    queue.clear();
+}
 
 fn light_grid(me: &Blocks, near: &[Option<Arc<Blocks>>; 4], info: &dyn Fn(u16) -> Info) -> LightGrid {
+    const PAD: usize = LIGHT_PAD as usize;
+    const W: usize = LIGHT_W as usize;
     let min_y = me.min_section * 16;
-    let h = me.sections.len() as i32 * 16;
-    let (w, layer) = (LIGHT_W, LIGHT_W * LIGHT_W);
-    let n = (h * layer) as usize;
-    // Grid cells are numbered from the border's corner (chunk x, z from -LIGHT_PAD).
-    let idx = |x: i32, y: i32, z: i32| ((y - min_y) * layer + (z + LIGHT_PAD) * w + x + LIGHT_PAD) as usize;
-    // The column of blocks at a spot in the grid: this chunk's, or the one beside it on that
-    // side (taken as this chunk's own edge where there is none: missing, or a corner).
-    let column = |x: i32, z: i32| -> (&Blocks, usize, usize) {
-        let own = (me, x.clamp(0, 15) as usize, z.clamp(0, 15) as usize);
-        let side = match (x, z) {
-            (0..=15, 0..=15) => return own,
-            (..0, 0..=15) => near[0].as_deref().map(|b| (b, (x + 16) as usize, z as usize)),
-            (16.., 0..=15) => near[1].as_deref().map(|b| (b, (x - 16) as usize, z as usize)),
-            (0..=15, ..0) => near[2].as_deref().map(|b| (b, x as usize, (z + 16) as usize)),
-            (0..=15, 16..) => near[3].as_deref().map(|b| (b, x as usize, (z - 16) as usize)),
-            _ => None,
-        };
-        side.unwrap_or(own)
+    let parts: [Option<&Blocks>; 5] = [Some(me), near[0].as_deref(), near[1].as_deref(), near[2].as_deref(), near[3].as_deref()];
+    // Up to the highest block of them all and a section more (as far up as a glowing block's light goes): above that is
+    // only open sky.
+    let end = parts.iter().flatten().map(|b| b.end_section()).max().unwrap_or(me.min_section);
+    let sections = (end + 1 - me.min_section).clamp(0, me.sections.len() as i32) as usize;
+    let h = sections * 16;
+    let n = (h + 2) * LIGHT_LAYER;
+    let layer_at = |y: usize| (y + 1) * LIGHT_LAYER;
+
+    // Where each row of the grid comes from: its two borders and its middle, each a part of the chunks (0 this one, then
+    // those beside it) and a place in the section's layer; `true`: that one block all along. Beside the chunk are the
+    // blocks of the chunk there; its own edge goes on where there is none (missing, or a corner).
+    let rows: [[(usize, usize, bool); 3]; W] = std::array::from_fn(|gz| {
+        let z = gz as i32 - LIGHT_PAD;
+        if (0..16).contains(&z) {
+            let row = z as usize * 16;
+            [
+                if parts[1].is_some() { (1, row + 16 - PAD, false) } else { (0, row, true) },
+                (0, row, false),
+                if parts[2].is_some() { (2, row, false) } else { (0, row + 15, true) },
+            ]
+        } else {
+            let (side, there, edge) = if z < 0 { (3, (z + 16) as usize * 16, 0) } else { (4, (z - 16) as usize * 16, 15 * 16) };
+            [(0, edge, true), if parts[side].is_some() { (side, there, false) } else { (0, edge, false) }, (0, edge + 15, true)]
+        }
+    });
+
+    // What each cell lets through: 0 stops light, 1 passes it, 2 dims it a step more. (The cells all around are closed,
+    // so spreading light never has to look where the grid ends.)
+    let mut pass = vec![0u8; n];
+    let mut glow: Vec<(u32, u8)> = Vec::new();
+    let code = |id: u16| -> u8 {
+        if id == 0 {
+            return 1;
+        }
+        let i = info(id);
+        (if i.solid { 0 } else if i.dims { 2 } else { 1 }) | (i.glow << 2)
     };
-    // What each cell lets through: 0 stops light, 1 passes it, 2 dims it a step more.
-    let mut pass = vec![1u8; n];
-    let mut glow: Vec<(usize, u8)> = Vec::new();
-    // The sky: full above the land in each column.
-    let mut sky = vec![0u8; n];
-    let mut queue = std::collections::VecDeque::new();
-    // Each column's highest block that stops the sky (below the grid where none does).
-    let mut tops = vec![min_y - 1; (w * w) as usize];
-    for z in -LIGHT_PAD..16 + LIGHT_PAD {
-        for x in -LIGHT_PAD..16 + LIGHT_PAD {
-            let (b, bx, bz) = column(x, z);
-            let mut lit = true;
-            for y in (min_y..min_y + h).rev() {
-                let id = b.get(bx, y, bz);
-                let j = idx(x, y, z);
-                if id != 0 {
-                    let inf = info(id);
-                    pass[j] = if inf.solid { 0 } else if inf.dims { 2 } else { 1 };
-                    if lit && (inf.solid || inf.dims) {
-                        lit = false;
-                        tops[((z + LIGHT_PAD) * w + x + LIGHT_PAD) as usize] = y;
-                    }
-                    if inf.glow > 0 {
-                        glow.push((j, inf.glow));
-                    }
+    let mut codes = [[0u8; 4096]; 5];
+    for s in 0..sections {
+        // Each part's blocks in this section as what they let through (and the light they give, four times): one code
+        // where they are all the same, else in `codes`.
+        let mut one = [Some(1u8); 5];
+        let mut glows = false;
+        for (k, part) in parts.iter().enumerate() {
+            let Some(sec) = part.and_then(|b| b.section(me.min_section + s as i32)) else { continue };
+            match sec {
+                Section::One(id) => {
+                    one[k] = Some(code(*id));
+                    glows |= code(*id) > 3;
                 }
-                if lit {
-                    sky[j] = 15;
+                Section::Small { kinds, at } => {
+                    let mut table = [0u8; 256];
+                    for (t, &id) in table.iter_mut().zip(kinds.iter()) {
+                        *t = code(id);
+                        glows |= *t > 3;
+                    }
+                    for (c, &k) in codes[k].iter_mut().zip(at.iter()) {
+                        *c = table[k as usize];
+                    }
+                    one[k] = None;
+                }
+                Section::Wide(ids) => {
+                    let mut last = (0u16, 1u8);
+                    for (c, &id) in codes[k].iter_mut().zip(ids.iter()) {
+                        if id != last.0 {
+                            last = (id, code(id));
+                            glows |= last.1 > 3;
+                        }
+                        *c = last.1;
+                    }
+                    one[k] = None;
                 }
             }
         }
+        for ly in 0..16 {
+            for (gz, row) in rows.iter().enumerate() {
+                let mut at = layer_at(s * 16 + ly) + (gz + 1) * LIGHT_ROW + 1;
+                for (&(k, from, same), len) in row.iter().zip([PAD, 16, PAD]) {
+                    let to = &mut pass[at..at + len];
+                    let from = ly * 256 + from;
+                    match one[k] {
+                        Some(v) => to.fill(v),
+                        None if same => to.fill(codes[k][from]),
+                        None => to.copy_from_slice(&codes[k][from..from + len]),
+                    }
+                    at += len;
+                }
+            }
+        }
+        if glows {
+            let first = layer_at(s * 16);
+            for (i, c) in pass[first..first + 16 * LIGHT_LAYER].iter_mut().enumerate().filter(|(_, c)| **c > 3) {
+                glow.push(((first + i) as u32, *c >> 2));
+                *c &= 3;
+            }
+        }
+    }
+
+    // The sky: full above the land in each column, down to its highest block that stops it (`tops`; -1 where none does).
+    let mut sky = vec![0u8; n];
+    let mut tops = [i32::MIN; LIGHT_LAYER];
+    let columns = || (1..=W).flat_map(|gz| (gz * LIGHT_ROW + 1)..=(gz * LIGHT_ROW + W));
+    let mut open: Vec<usize> = columns().collect();
+    for y in (0..h).rev() {
+        if open.is_empty() {
+            break;
+        }
+        let first = layer_at(y);
+        open.retain(|&c| {
+            let lit = pass[first + c] == 1;
+            if lit {
+                sky[first + c] = 15;
+            } else {
+                tops[c] = y as i32;
+            }
+            lit
+        });
+    }
+    for c in open {
+        tops[c] = -1;
     }
     // Only open sky that can spread sideways into shade needs spreading: at most as high as a
     // neighboring column's top (open sky above every neighbor only meets more open sky).
     // (Spreading every open cell made lighting most of the time a chunk took.)
-    for z in -LIGHT_PAD..16 + LIGHT_PAD {
-        for x in -LIGHT_PAD..16 + LIGHT_PAD {
-            let top = tops[((z + LIGHT_PAD) * w + x + LIGHT_PAD) as usize];
-            let mut reach = top;
-            for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                let (nx, nz) = (x + dx, z + dz);
-                if (-LIGHT_PAD..16 + LIGHT_PAD).contains(&nx) && (-LIGHT_PAD..16 + LIGHT_PAD).contains(&nz) {
-                    reach = reach.max(tops[((nz + LIGHT_PAD) * w + nx + LIGHT_PAD) as usize]);
-                }
-            }
-            for y in (top + 1).max(min_y)..(reach + 2).min(min_y + h) {
-                queue.push_back(idx(x, y, z));
-            }
+    let mut queue: Vec<u32> = Vec::with_capacity(16 * 1024);
+    for c in columns() {
+        let reach = [c - 1, c + 1, c - LIGHT_ROW, c + LIGHT_ROW].iter().fold(tops[c], |r, &j| r.max(tops[j]));
+        for y in (tops[c] + 1)..(reach + 2).min(h as i32) {
+            queue.push((layer_at(y as usize) + c) as u32);
         }
     }
-    let spread = |light: &mut Vec<u8>, queue: &mut std::collections::VecDeque<usize>, sky: bool| {
-        while let Some(c) = queue.pop_front() {
-            let l = light[c];
-            if l <= 1 {
-                continue;
-            }
-            let (x, y, z) = ((c as i32 % w) - LIGHT_PAD, c as i32 / layer + min_y, ((c as i32 / w) % w) - LIGHT_PAD);
-            for (dx, dy, dz) in [(0, -1, 0), (0, 1, 0), (-1, 0, 0), (1, 0, 0), (0, 0, -1), (0, 0, 1)] {
-                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                let span = -LIGHT_PAD..16 + LIGHT_PAD;
-                if !span.contains(&nx) || !span.contains(&nz) || ny < min_y || ny >= min_y + h {
-                    continue;
-                }
-                let j = idx(nx, ny, nz);
-                if pass[j] == 0 {
-                    continue;
-                }
-                // The sky comes straight down undimmed through clear air; every other step fades
-                // it by one (through water and leaves too, as in the game: they only stop the
-                // sky's full light coming straight down).
-                let v = if sky && dy == -1 && l == 15 && pass[j] == 1 { 15 } else { l - 1 };
-                if v > light[j] {
-                    light[j] = v;
-                    queue.push_back(j);
-                }
-            }
-        }
-    };
-    spread(&mut sky, &mut queue, true);
+    spread_light(&pass, &mut sky, &mut queue, true);
     // Glowing blocks.
     let mut lamp = vec![0u8; n];
-    for (k, g) in glow {
-        lamp[k] = g;
-        queue.push_back(k);
+    for (c, g) in glow {
+        lamp[c as usize] = g;
+        queue.push(c);
     }
-    spread(&mut lamp, &mut queue, false);
-    LightGrid { min_y, h, sky, lamp }
+    spread_light(&pass, &mut lamp, &mut queue, false);
+    LightGrid { min_y, h: h as i32, sky, lamp }
 }
 
 /// For saving console chunks the editing tools changed: each one's light worked out again (the
@@ -1731,9 +1926,78 @@ pub struct MeshData {
     water: Vec<Vert>,
     lo: f32,
     hi: f32,
+    /// The block each see-through face belongs to, for drawing them farthest first (see [`Clear`]). Empty where their
+    /// order cannot matter: nothing but the tops of water, one beside the other.
+    spots: Vec<Spot>,
+    /// Where the faces of its mobs are, for turning one without making the mesh again (see [`World::pose`]).
+    parts: Vec<EntPart>,
+}
+
+/// A block of a chunk: x and z in the chunk, and its height.
+type Spot = [i16; 3];
+
+/// A mob in its chunk's mesh: its saved data as drawn, where its faces are among the solid and the see-through ones (the
+/// first corner and how many), the light on it, and the place of each face's picture (and whether it is see-through).
+struct EntPart {
+    e: Arc<mctk_nbt::Tag>,
+    solid: (usize, usize),
+    clear: (usize, usize),
+    light: [u8; 3],
+    slots: Vec<Option<(Slot, bool)>>,
+}
+
+impl EntPart {
+    /// The corners of its faces, solid and see-through, with the mob as `e` says: only when they fit where they are.
+    fn corners(&self, chunk: Key, e: &mctk_nbt::Tag) -> Option<(Vec<Vert>, Vec<Vert>)> {
+        let origin = corner_of(chunk);
+        let (quads, _) = crate::entities::entity(e, origin)?;
+        let made = entity_corners(&quads, &self.slots, origin, self.light);
+        (quads.len() == self.slots.len() && made.0.len() == self.solid.1 && made.1.len() == self.clear.1).then_some(made)
+    }
+}
+
+/// A chunk's lowest corner in the world.
+fn corner_of(chunk: Key) -> [f32; 3] {
+    [(chunk.0 * 16) as f32, 0.0, (chunk.1 * 16) as f32]
+}
+
+/// The corners of an entity's faces, the solid ones' and the see-through ones', by where each one's picture is.
+fn entity_corners(quads: &[crate::entities::EQuad], slots: &[Option<(Slot, bool)>], origin: [f32; 3], light: [u8; 3]) -> (Vec<Vert>, Vec<Vert>) {
+    let (mut solid, mut clear) = (Vec::with_capacity(quads.len() * 4), Vec::new());
+    for (q, slot) in quads.iter().zip(slots) {
+        let Some((s, see_through)) = *slot else { continue };
+        let uvs = q.uv.map(|[u, v]| egui::pos2(s.uv.min.x + u * s.uv.width(), s.uv.min.y + v * s.uv.height()));
+        let p = q.pos.map(|c| [c[0] + origin[0], c[1], c[2] + origin[2]]);
+        if see_through { &mut clear } else { &mut solid }.extend(face(p, uvs, q.tint.map(|c| c * q.shade), 1.0, [light; 4]));
+    }
+    (solid, clear)
+}
+
+/// The block the middle of each of these faces is in (for a mob's, which stand in no block).
+fn spots_of(faces: &[Vert], origin: [f32; 3]) -> Vec<Spot> {
+    faces.chunks_exact(4).map(middle).map(|m| [0, 1, 2].map(|k| (m[k] - origin[k]).floor() as i16)).collect()
+}
+
+/// The middle of a face.
+fn middle(corners: &[Vert]) -> [f32; 3] {
+    [0, 1, 2].map(|k| corners.iter().map(|v| v.pos[k]).sum::<f32>() / corners.len() as f32)
+}
+
+/// A face's corners as the GPU takes them: their places, their places in the picture, the color over it and their light.
+fn face(p: [[f32; 3]; 4], uvs: [egui::Pos2; 4], rgb: [f32; 3], alpha: f32, light: [[u8; 3]; 4]) -> [Vert; 4] {
+    let color = [rgb[0], rgb[1], rgb[2], alpha].map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8);
+    // Split along the brighter diagonal, so the shading of a corner does not streak: the shared indices split
+    // from the first corner, so the corners are started one on for the other diagonal.
+    let sum = |a: usize, b: usize| (0..3).map(|q| light[a][q] as u32 + light[b][q] as u32).sum::<u32>();
+    let order = if sum(0, 2) < sum(1, 3) { [1, 2, 3, 0] } else { [0, 1, 2, 3] };
+    order.map(|k| Vert { pos: p[k], uv: uv16(uvs[k].x, uvs[k].y), color, light: [light[k][0], light[k][1], light[k][2], 0] })
 }
 
 impl MeshData {
+    fn new() -> Self {
+        MeshData { solid: Vec::new(), water: Vec::new(), lo: f32::MAX, hi: f32::MIN, spots: Vec::new(), parts: Vec::new() }
+    }
+
     fn is_empty(&self) -> bool {
         self.solid.is_empty() && self.water.is_empty()
     }
@@ -1761,22 +2025,133 @@ const SHADE: [f32; 6] = [1.0, 0.5, 0.8, 0.8, 0.6, 0.6];
 const NORMALS: [[i32; 3]; 6] = [[0, 1, 0], [0, -1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
 const ACROSS: [[usize; 2]; 6] = [[0, 2], [0, 2], [0, 1], [0, 1], [2, 1], [2, 1]];
 
+/// What a worker keeps from one chunk to the next: how each block is drawn and where its pictures are in the block
+/// texture. (Worked out afresh for every chunk, out of tables all the workers share, this was most of what meshing took.)
+#[derive(Default)]
+struct Known {
+    infos: std::cell::RefCell<Infos>,
+    slots: HashMap<(u16, u8), Option<Slot>>,
+    files: HashMap<Arc<str>, Option<(Slot, bool)>>,
+    models: Vec<Option<Option<Rc<ChunkModel>>>>,
+    /// Some picture could not be had (a download that failed): it is asked for again with the next chunk.
+    missed: bool,
+    cells: Cells,
+}
+
+impl Known {
+    /// Before a chunk: what could not be had for the last one is forgotten, to be asked for again.
+    fn next_chunk(&mut self) {
+        if !std::mem::take(&mut self.missed) {
+            return;
+        }
+        self.files.retain(|_, s| s.is_some());
+        for m in &mut self.models {
+            if m.as_ref().is_some_and(|m| m.as_ref().is_some_and(|m| m.slots.iter().flatten().any(Option::is_none))) {
+                *m = None;
+            }
+        }
+    }
+}
+
+/// A chunk's blocks with one more all around them (the edges of the chunks beside it; air at the four corners), and for
+/// each what meshing asks of it most (see [`SOLID`]).
+#[derive(Default)]
+struct Cells {
+    /// The lowest height held, one under the chunk's, and how many are.
+    low: i32,
+    h: i32,
+    ids: Vec<u16>,
+    bits: Vec<u8>,
+}
+
+/// The cells in a row and in a layer of [`Cells`].
+const CELL_ROW: usize = 18;
+const CELL_LAYER: usize = CELL_ROW * CELL_ROW;
+
+impl Cells {
+    /// The place of a cell in the lists (x and z from -1 to 16, at a height held).
+    fn place(&self, x: i32, y: i32, z: i32) -> usize {
+        (y - self.low) as usize * CELL_LAYER + (z + 1) as usize * CELL_ROW + (x + 1) as usize
+    }
+
+    fn id(&self, x: i32, y: i32, z: i32) -> u16 {
+        if y < self.low || y >= self.low + self.h { 0 } else { self.ids[self.place(x, y, z)] }
+    }
+
+    fn solid(&self, x: i32, y: i32, z: i32) -> bool {
+        y >= self.low && y < self.low + self.h && self.bits[self.place(x, y, z)] & SOLID != 0
+    }
+
+    fn fill(&mut self, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], infos: &mut Infos) {
+        let end = me.end_section();
+        self.low = me.min_section * 16 - 1;
+        self.h = (end - me.min_section) * 16 + 2;
+        self.ids.clear();
+        self.ids.resize(self.h as usize * CELL_LAYER, 0);
+        let mut buf = [0u16; 4096];
+        for sy in me.min_section..end {
+            let Some(sec) = me.section(sy) else { continue };
+            let ids = sec.unpack(&mut buf);
+            let first = self.place(0, sy * 16, 0);
+            for (y, layer) in ids.chunks_exact(256).enumerate() {
+                for (z, row) in layer.chunks_exact(16).enumerate() {
+                    let to = first + y * CELL_LAYER + z * CELL_ROW;
+                    self.ids[to..to + 16].copy_from_slice(row);
+                }
+            }
+        }
+        // The chunks beside it, one block deep: where that is in a layer of theirs, and here.
+        let sides: [(usize, usize, i32, i32, usize); 4] = [(15, 16, -1, 0, CELL_ROW), (0, 16, 16, 0, CELL_ROW), (15 * 16, 1, 0, -1, 1), (0, 1, 0, 16, 1)];
+        for (b, (from, step, x, z, along)) in near.iter().zip(sides) {
+            let Some(b) = b else { continue };
+            for sy in me.min_section - 1..=end {
+                let Some(sec) = b.section(sy) else { continue };
+                for y in (0..16).filter(|y| (self.low..self.low + self.h).contains(&(sy * 16 + y))) {
+                    let to = self.place(x, sy * 16 + y, z);
+                    for k in 0..16 {
+                        self.ids[to + k * along] = sec.get(y as usize * 256 + from + k * step);
+                    }
+                }
+            }
+        }
+        self.bits.clear();
+        let mut last = (0u16, 0u8);
+        self.bits.extend(self.ids.iter().map(|&id| {
+            if id != last.0 {
+                last = (id, infos.both(id).1);
+            }
+            last.1
+        }));
+    }
+}
+
+/// The map's number for still water.
+fn water_id() -> u16 {
+    static ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| world::intern("water"))
+}
+
 struct Mesher<'a> {
     atlas: &'a Mutex<Atlas>,
     infos: &'a std::cell::RefCell<Infos>,
-    slots: HashMap<(u16, u8), Option<Slot>>,
-    files: HashMap<Arc<str>, Option<(Slot, bool)>>,
-    models: HashMap<u16, Option<ChunkModel>>,
+    slots: &'a mut HashMap<(u16, u8), Option<Slot>>,
+    files: &'a mut HashMap<Arc<str>, Option<(Slot, bool)>>,
+    models: &'a mut Vec<Option<Option<Rc<ChunkModel>>>>,
+    missed: &'a mut bool,
     out: MeshData,
+    /// The block being meshed; whether what it adds is the top of a liquid; and whether any see-through face so far was
+    /// something else (their order matters then, see [`MeshData::spots`]).
+    spot: Spot,
+    surface: bool,
+    mixed: bool,
 }
 
-/// A block's models as a chunk's mesher uses them: the models, the tint of their tinted faces,
+/// A block's models as the mesher uses them: the models, the tint of their tinted faces,
 /// and each face's place in the block texture (by model, by face).
-#[derive(Clone)]
 struct ChunkModel {
     baked: Arc<crate::models::Baked>,
     tint: [f32; 3],
-    slots: Arc<Vec<Vec<Option<(Slot, bool)>>>>,
+    slots: Vec<Vec<Option<(Slot, bool)>>>,
 }
 
 impl Mesher<'_> {
@@ -1795,34 +2170,40 @@ impl Mesher<'_> {
         *self.slots.entry((id, k)).or_insert_with(|| atlas.lock().ok().and_then(|mut a| a.slot(id, face)))
     }
 
-    /// A block's models and the tint of its tinted faces (once a chunk: the shared tables are
+    /// A block's models and the tint of its tinted faces (once a worker: the shared tables are
     /// locked once per kind of block, not once per block).
-    fn model_of(&mut self, id: u16) -> Option<ChunkModel> {
-        if let Some(m) = self.models.get(&id) {
+    fn model_of(&mut self, id: u16) -> Option<Rc<ChunkModel>> {
+        if let Some(m) = self.models.get(id as usize).and_then(Option::as_ref) {
             return m.clone();
         }
         let made = baked_of(id).map(|b| {
             let name = world::block_name(id).unwrap_or_default();
             let tint = world::block_tint(&name, world::block_props(id).as_deref().unwrap_or(""));
-            // Each face's place in the block texture, worked out here once for the chunk.
+            // Each face's place in the block texture, worked out here once.
             let slots = b.alts.iter().map(|(m, _)| m.quads.iter().map(|q| self.file_slot(&q.tex)).collect()).collect();
-            ChunkModel { baked: b, tint, slots: Arc::new(slots) }
+            Rc::new(ChunkModel { baked: b, tint, slots })
         });
-        self.models.insert(id, made.clone());
+        if self.models.len() <= id as usize {
+            self.models.resize(id as usize + 1, None);
+        }
+        self.models[id as usize] = Some(made.clone());
         made
     }
 
     /// A texture file's place in the block texture, and whether it is partly see-through (once
     /// looked up).
-    fn file_slot(&mut self, file: &Arc<str>) -> Option<(Slot, bool)> {
-        let atlas = self.atlas;
-        *self.files.entry(file.clone()).or_insert_with(|| {
-            // Fetched (if need be) before the shared texture is locked, so no one waits on the
-            // download.
-            crate::icons::pack_texture(file)?;
-            let s = atlas.lock().ok().and_then(|mut a| a.file_slot(file))?;
-            Some((s, crate::models::translucent(file)))
-        })
+    fn file_slot(&mut self, file: &str) -> Option<(Slot, bool)> {
+        if let Some(s) = self.files.get(file) {
+            return *s;
+        }
+        // Fetched (if need be) before the shared texture is locked, so no one waits on the
+        // download.
+        let found = crate::icons::pack_texture(file)
+            .and_then(|_| self.atlas.lock().ok().and_then(|mut a| a.file_slot(file)))
+            .map(|s| (s, crate::models::translucent(file)));
+        *self.missed |= found.is_none();
+        self.files.insert(file.into(), found);
+        found
     }
 
     /// A four-cornered face (corners top-left, top-right, bottom-right, bottom-left as seen),
@@ -1833,23 +2214,35 @@ impl Mesher<'_> {
 
     /// As [`Mesher::quad`], with each corner's place in the picture given.
     fn quad_uvs(&mut self, p: [[f32; 3]; 4], uvs: [egui::Pos2; 4], rgb: [f32; 3], alpha: f32, water: bool, light: [[u8; 3]; 4]) {
-        let c = [
-            (rgb[0].clamp(0.0, 1.0) * 255.0) as u8,
-            (rgb[1].clamp(0.0, 1.0) * 255.0) as u8,
-            (rgb[2].clamp(0.0, 1.0) * 255.0) as u8,
-            (alpha.clamp(0.0, 1.0) * 255.0) as u8,
-        ];
-        // Split along the brighter diagonal, so the shading of a corner does not streak: the shared indices split
-        // from the first corner, so the corners are started one on for the other diagonal.
-        let sum = |a: usize, b: usize| (0..3).map(|q| light[a][q] as u32 + light[b][q] as u32).sum::<u32>();
-        let order = if sum(0, 2) < sum(1, 3) { [1, 2, 3, 0] } else { [0, 1, 2, 3] };
-        let out = &mut self.out;
-        let list = if water { &mut out.water } else { &mut out.solid };
-        for k in order {
-            list.push(Vert { pos: p[k], uv: uv16(uvs[k].x, uvs[k].y), color: c, light: [light[k][0], light[k][1], light[k][2], 0] });
-            out.lo = out.lo.min(p[k][1]);
-            out.hi = out.hi.max(p[k][1]);
+        let corners = face(p, uvs, rgb, alpha, light);
+        for v in &corners {
+            self.out.lo = self.out.lo.min(v.pos[1]);
+            self.out.hi = self.out.hi.max(v.pos[1]);
         }
+        if water {
+            self.out.water.extend(corners);
+            self.out.spots.push(self.spot);
+            self.mixed |= !self.surface;
+        } else {
+            self.out.solid.extend(corners);
+        }
+    }
+
+    /// The water a waterlogged block stands in: a box of it, without its sides against water, whole blocks or whole
+    /// see-through ones, or behind a face that covers them (the block's own, as the back of stairs, or the one beside's).
+    fn water_box(&mut self, at: [f32; 3], own: &Info, beside: [Info; 6], light: &dyn Fn(usize, [f32; 3]) -> [u8; 3]) {
+        let Some(s) = self.slot(water_id(), Face::Top) else { return };
+        let top = if beside[0].group == 1 || beside[0].wet { 1.0 } else { 0.875 };
+        let show = [0, 1, 2, 3, 4, 5].map(|k: usize| {
+            let n = &beside[k];
+            let high = if k < 2 { 16.0 } else { top * 16.0 };
+            let covered = (!own.gaps && f32::from(own.fills[k]) >= high) || (k > 0 && f32::from(n.fills[k ^ 1]) >= high);
+            !(n.solid || n.wet || n.group != 0 || covered)
+        });
+        // A hair inside the block, so its own faces at its sides never fight the water's.
+        let e = 0.002;
+        let [x, y, z] = at;
+        self.boxed([x + e, y + e, z + e], [x + 1.0 - e, y + top - e, z + 1.0 - e], show, [Some(s); 6], 1.0, true, light);
     }
 
     /// The faces of a box from `lo` to `hi`, those in `show` (top, bottom, north, south, west,
@@ -1902,10 +2295,6 @@ impl Mesher<'_> {
     }
 }
 
-/// Makes a chunk's mesh: the faces of its blocks that touch air (or see-through blocks of
-/// another kind), each corner with its light and how tucked in among blocks it is. `near` are
-/// the chunks to the west, east, north and south, for the faces at its edges (a chunk not read
-/// yet counts as air there).
 /// Whether a block is a whole cube you can see through (ice, glass, slime...): water does not fill it.
 fn whole_clear(id: u16) -> bool {
     let Some(name) = world::block_name(id) else { return false };
@@ -1914,30 +2303,38 @@ fn whole_clear(id: u16) -> bool {
     matches!(base, "ice" | "frosted_ice" | "glass" | "tinted_glass" | "slime_block" | "honey_block") || base.ends_with("_stained_glass")
 }
 
-fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &Mutex<Atlas>) -> MeshData {
-    let infos = std::cell::RefCell::new(Infos::default());
+/// Makes a chunk's mesh: the faces of its blocks that touch air (or see-through blocks of
+/// another kind), each corner with its light and how tucked in among blocks it is. `near` are
+/// the chunks to the west, east, north and south, for the faces at its edges (a chunk not read
+/// yet counts as air there).
+fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &Mutex<Atlas>, known: &mut Known) -> MeshData {
+    known.next_chunk();
+    let Known { infos, slots, files, models, missed, cells } = known;
+    cells.fill(me, near, infos.get_mut());
+    let (infos, cells) = (&*infos, &*cells);
     let info = |id: u16| infos.borrow_mut().get(id);
-    let at = |x: i32, y: i32, z: i32| -> u16 {
-        match (x, z) {
-            (0..=15, 0..=15) => me.get(x as usize, y, z as usize),
-            (..0, 0..=15) => near[0].as_ref().map_or(0, |b| b.get((x + 16) as usize, y, z as usize)),
-            (16.., 0..=15) => near[1].as_ref().map_or(0, |b| b.get((x - 16) as usize, y, z as usize)),
-            (0..=15, ..0) => near[2].as_ref().map_or(0, |b| b.get(x as usize, y, (z + 16) as usize)),
-            (0..=15, 16..) => near[3].as_ref().map_or(0, |b| b.get(x as usize, y, (z - 16) as usize)),
-            _ => 0,
-        }
-    };
+    let at = |x: i32, y: i32, z: i32| cells.id(x, y, z);
     let lit_at = std::time::Instant::now();
     let grid = light_grid(me, near, &info);
     profile(2, lit_at);
-    let solid =|x: i32, y: i32, z: i32| info(at(x, y, z)).solid;
-    let mut m = Mesher { atlas, infos: &infos, slots: HashMap::new(), files: HashMap::new(), models: HashMap::new(), out: MeshData { solid: Vec::new(), water: Vec::new(), lo: f32::MAX, hi: f32::MIN } };
-    for (s, sec) in me.sections.iter().enumerate() {
-        let Some(sec) = sec else { continue };
-        let sy = (me.min_section + s as i32) * 16;
-        let mut buf = [0u16; 4096];
-        for (i, &id) in sec.unpack(&mut buf).iter().enumerate() {
+    let solid = |x: i32, y: i32, z: i32| cells.solid(x, y, z);
+    let extras = Some(&me.extras).filter(|e| !e.is_empty());
+    let mut m = Mesher { atlas, infos, slots, files, models, missed, out: MeshData::new(), spot: [0; 3], surface: false, mixed: false };
+    for sy in me.min_section..me.end_section() {
+        if me.section(sy).is_none() {
+            continue;
+        }
+        let first = cells.place(0, sy * 16, 0);
+        for i in 0..4096usize {
+            let c = first + (i / 256) * CELL_LAYER + ((i / 16) % 16) * CELL_ROW + i % 16;
+            let id = cells.ids[c];
             if id == 0 {
+                continue;
+            }
+            // Most blocks have nothing to show: whole ones shut in by whole ones, and water in water.
+            let bits = cells.bits[c];
+            let around = [c - 1, c + 1, c - CELL_ROW, c + CELL_ROW, c - CELL_LAYER, c + CELL_LAYER].iter().fold(u8::MAX, |a, &j| a & cells.bits[j]);
+            if bits & around & SOLID != 0 || (bits & PLAIN_WATER != 0 && around & JOINS_WATER != 0) || (bits & LAVA != 0 && around & JOINS_LAVA != 0) {
                 continue;
             }
             let inf = m.info(id);
@@ -1945,9 +2342,10 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                 continue;
             }
             let (lx, ly, lz) = ((i % 16) as i32, (i / 256) as i32, ((i / 16) % 16) as i32);
-            let y = sy + ly;
+            let y = sy * 16 + ly;
             let (wx, wy, wz) = ((cx * 16 + lx) as f32, y as f32, (cz * 16 + lz) as f32);
             let b = [lx, y, lz];
+            m.spot = b.map(|v| v as i16);
             // The light a face gets is that of the cell it faces; each corner is darkened the
             // more it is tucked in among the blocks around it (the game's smooth shading).
             let corner_light = |k: usize, c: [f32; 3]| -> [u8; 3] {
@@ -1969,8 +2367,16 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
             };
             let (sky, lamp) = grid.at(lx, y, lz);
             let own = [sky * 17, lamp.max(inf.glow) * 17, 255];
+            // A liquid's faces take the brighter light of its own cell and the one above it (its underside: of the one
+            // below and its own), not shaded in the corners: as the game lights them.
+            let liquid_light = |k: usize, _: [f32; 3]| -> [u8; 3] {
+                let low = if k == 1 { y - 1 } else { y };
+                let (a, b) = (grid.at(lx, low, lz), grid.at(lx, low + 1, lz));
+                [a.0.max(b.0) * 17, a.1.max(b.1).max(inf.glow) * 17, 255]
+            };
+            let beside = || NORMALS.map(|d| info(at(lx + d[0], y + d[1], lz + d[2])));
             // The words on a sign (the board comes from its model below).
-            if let Some(extra) = me.extras.get(&(lx as u8, y, lz as u8)) {
+            if let Some(extra) = extras.and_then(|e| e.get(&(lx as u8, y, lz as u8))) {
                 if extra.as_compound().is_some_and(crate::rich_text::is_sign) {
                     let name = world::block_name(id).unwrap_or_default();
                     let base = name.split(['#', '@']).next().unwrap_or(&name);
@@ -1999,17 +2405,7 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                     }
                 }
                 if inf.wet {
-                    if let Some(ws) = m.slot(world::intern("water"), Face::Top) {
-                        let mut show = [false; 6];
-                        for (k, d) in NORMALS.iter().enumerate() {
-                            let n = info(at(lx + d[0], y + d[1], lz + d[2]));
-                            show[k] = !(n.solid || n.group == 1 || n.wet);
-                        }
-                        let top = if info(at(lx, y + 1, lz)).group == 1 || info(at(lx, y + 1, lz)).wet { 1.0 } else { 0.875 };
-                        // A hair inside the block, so its own faces at its sides never fight the water's.
-                        let e = 0.002;
-                        m.boxed([wx + e, wy + e, wz + e], [wx + 1.0 - e, wy + top - e, wz + 1.0 - e], show, [Some(ws); 6], 0.72, true, &corner_light);
-                    }
+                    m.water_box([wx, wy, wz], &inf, beside(), &liquid_light);
                 }
                 continue;
             }
@@ -2051,18 +2447,7 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                     // see-through block, ice or glass: it cannot hold water, and a water box in it would lie on the
                     // same planes as its own faces, two see-through layers blending in whatever order.)
                     if inf.wet && !whole_clear(id) {
-                        let water_id = world::intern("water");
-                        if let Some(ws) = m.slot(water_id, Face::Top) {
-                            let mut show = [false; 6];
-                            for (k, d) in NORMALS.iter().enumerate() {
-                                let n = info(at(lx + d[0], y + d[1], lz + d[2]));
-                                show[k] = !(n.solid || n.group == 1 || n.wet);
-                            }
-                            let top = if info(at(lx, y + 1, lz)).group == 1 || info(at(lx, y + 1, lz)).wet { 1.0 } else { 0.875 };
-                            // A hair inside the block, so its own faces at its sides never fight the water's.
-                        let e = 0.002;
-                        m.boxed([wx + e, wy + e, wz + e], [wx + 1.0 - e, wy + top - e, wz + 1.0 - e], show, [Some(ws); 6], 0.72, true, &corner_light);
-                        }
+                        m.water_box([wx, wy, wz], &inf, beside(), &liquid_light);
                     }
                     continue;
                 }
@@ -2082,7 +2467,7 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                         if info(at(x, y + 1, z)).group == inf.group {
                             return Some(1.0);
                         }
-                        Some(world::block_name(n).and_then(|s| liquid_height(&s)).unwrap_or(0.875))
+                        Some(info(n).level)
                     };
                     let full = info(at(lx, y + 1, lz)).group == inf.group;
                     // Each top corner: the mean height of the liquid in the four cells meeting
@@ -2110,22 +2495,24 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                     if inf.sea_plant {
                         // Tall seagrass is two blocks: its bottom picture over anything else, its
                         // top over its own bottom.
-                        let tall = world::block_name(id).is_some_and(|n| n.starts_with("tall_seagrass"));
-                        let half = tall.then(|| if at(lx, y - 1, lz) == id { "block/tall_seagrass_top.png" } else { "block/tall_seagrass_bottom.png" });
-                        let pic = half.and_then(|f| m.atlas.lock().ok().and_then(|mut a| a.file_slot(f))).or_else(|| m.slot(id, Face::Side));
+                        let half = inf.tall.then(|| if at(lx, y - 1, lz) == id { "block/tall_seagrass_top.png" } else { "block/tall_seagrass_bottom.png" });
+                        let pic = half.and_then(|f| m.file_slot(f)).map(|(s, _)| s).or_else(|| m.slot(id, Face::Side));
                         if let Some(p) = pic {
                             m.cross(wx, wy, wz, 1.0, p, own);
                         }
                     }
-                    let id = if inf.sea_plant { world::intern("water") } else { id };
+                    let id = if inf.sea_plant { water_id() } else { id };
                     let mut show = [false; 6];
                     for (k, d) in NORMALS.iter().enumerate() {
                         let n = info(at(lx + d[0], y + d[1], lz + d[2]));
                         // (Against see-through blocks of another kind, ice and glass, it is left to them: two see-through layers on one plane blend in whatever order they were made.)
                         let same = n.group == inf.group || (water && n.wet) || (n.group > 1 && !n.solid);
-                        // (A neighbor with its own face on the shared edge, as a door has, would fight the water's.)
-                        let flush = n.covers[k ^ 1];
-                        show[k] = !same && !flush && (!n.solid || (k == 0 && hs.iter().any(|&h| h < 1.0)));
+                        // Behind a whole block, or a face of the neighbor's own on the shared edge as high as the liquid (a
+                        // door's, the back of stairs, a path's side): it would fight that face, or lie over it as a darker
+                        // patch seen through the surface.
+                        let high = [1.0, 1.0, hs[0].max(hs[1]), hs[2].max(hs[3]), hs[0].max(hs[3]), hs[1].max(hs[2])][k];
+                        let hidden = n.solid || f32::from(n.fills[k ^ 1]) >= high * 16.0 - 0.01;
+                        show[k] = !same && (!hidden || (k == 0 && hs.iter().any(|&h| h < 1.0)));
                     }
                     if show == [false; 6] {
                         continue;
@@ -2173,14 +2560,15 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                                 }
                             }
                         }
+                        let lights = [liquid_light(k, p[0]); 4];
+                        m.surface = k == 0;
                         if let (0, Some(uvs)) = (k, top_uvs) {
-                            let lights = p.map(|c| corner_light(k, c));
                             m.quad_uvs(p, uvs, s.tint.map(|c| c * SHADE[k]), alpha, water, lights);
-                            continue;
+                        } else {
+                            let uv = if k < 2 { s.uv } else { s.part(0.0, 1.0, 1.0 - tall.min(1.0), 1.0) };
+                            m.quad(p, uv, s.tint.map(|c| c * SHADE[k]), alpha, water, lights);
                         }
-                        let uv = if k < 2 { s.uv } else { s.part(0.0, 1.0, 1.0 - tall.min(1.0), 1.0) };
-                        let lights = p.map(|c| corner_light(k, c));
-                        m.quad(p, uv, s.tint.map(|c| c * SHADE[k]), alpha, water, lights);
+                        m.surface = false;
                     }
                 }
                 Shape::Cube(_) => {
@@ -2191,7 +2579,7 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                     let h = match inf.shape {
                         Shape::Cube(h) => h,
                         _ if m.info(at(lx, y + 1, lz)).group == inf.group => 1.0,
-                        _ => world::block_name(id).and_then(|n| liquid_height(&n)).unwrap_or(0.875),
+                        _ => inf.level,
                     };
                     let mut show = [false; 6];
                     for (k, d) in NORMALS.iter().enumerate() {
@@ -2254,7 +2642,7 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                         _ => "middle",
                     };
                     let file = format!("block/pointed_dripstone_{}_{part}.png", if down { "down" } else { "up" });
-                    let s = m.atlas.lock().ok().and_then(|mut a| a.file_slot(&file)).or_else(|| m.slot(id, Face::Side));
+                    let s = m.file_slot(&file).map(|(s, _)| s).or_else(|| m.slot(id, Face::Side));
                     if let Some(s) = s {
                         m.cross(wx, wy, wz, 1.0, s, own);
                     }
@@ -2280,21 +2668,51 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
     }
     // Its entities (item frames, armor stands, items on the ground, paintings), lit by the
     // light where each is.
-    let origin = [(cx * 16) as f32, 0.0, (cz * 16) as f32];
+    let origin = corner_of((cx, cz));
     // (With the riders, which are saved inside their mounts, each drawn standing on its own.)
     for e in with_riders(&me.entities).iter() {
         let Some((quads, at)) = crate::entities::entity(e, origin) else { continue };
         let (lx, ly, lz) = (at[0].floor() as i32 - cx * 16, at[1].floor() as i32, at[2].floor() as i32 - cz * 16);
         let (sky, lamp) = grid.at(lx, ly, lz);
         let light = [sky * 17, lamp * 17, 255];
-        for q in quads {
-            let Some((s, see_through)) = m.file_slot(&q.tex) else { continue };
-            let uvs = q.uv.map(|[u, v]| egui::pos2(s.uv.min.x + u * s.uv.width(), s.uv.min.y + v * s.uv.height()));
-            let p = q.pos.map(|c| [c[0] + origin[0], c[1], c[2] + origin[2]]);
-            m.quad_uvs(p, uvs, q.tint.map(|c| c * q.shade), 1.0, see_through, [light; 4]);
+        let slots: Vec<_> = quads.iter().map(|q| m.file_slot(&q.tex)).collect();
+        let (solid, clear) = entity_corners(&quads, &slots, origin, light);
+        for v in solid.iter().chain(&clear) {
+            m.out.lo = m.out.lo.min(v.pos[1]);
+            m.out.hi = m.out.hi.max(v.pos[1]);
         }
+        if turns(e) {
+            m.out.parts.push(EntPart { e: e.clone(), solid: (m.out.solid.len(), solid.len()), clear: (m.out.water.len(), clear.len()), light, slots });
+        }
+        m.mixed |= !clear.is_empty();
+        m.out.spots.extend(spots_of(&clear, origin));
+        m.out.solid.extend(solid);
+        m.out.water.extend(clear);
+    }
+    if !m.mixed {
+        m.out.spots = Vec::new();
     }
     m.out
+}
+
+/// Whether an entity faces the way its saved `Rotation` says (a mob, a player, an armor stand...), so it can be turned:
+/// not what hangs on a wall, lies on the ground or looks the same from every side.
+pub fn turns(e: &mctk_nbt::Tag) -> bool {
+    has_front(e.get("id").and_then(mctk_nbt::Tag::as_str).unwrap_or(""))
+}
+
+/// [`turns`] for a kind of entity (its Java id).
+pub fn has_front(id: &str) -> bool {
+    !matches!(
+        id.trim_start_matches("minecraft:"),
+        "item" | "item_frame" | "glow_item_frame" | "painting" | "leash_knot" | "experience_orb" | "area_effect_cloud" | "falling_block" | "tnt" | "end_crystal" | "marker" | "interaction" | "text_display" | "item_display" | "block_display"
+    )
+}
+
+/// Whether two of these are the same entity, whatever way it faces or was changed: its kind, its place and its own number.
+/// (A chunk read again gives every entity in it anew.)
+pub fn same_one(a: &mctk_nbt::Tag, b: &mctk_nbt::Tag) -> bool {
+    ["id", "Pos", "UUID", "UUIDMost", "UUIDLeast", "UniqueID", "MctkPlayer", "MctkPath"].iter().all(|k| a.get(k) == b.get(k))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2357,14 +2775,18 @@ impl LodChunk {
 /// How a block shows in the low-detail land: `None` where it is left out (air, plants, rails,
 /// thin posts and the like, too small to see from afar), else its color and whether it is water.
 fn lod_kind(id: u16) -> Option<([u8; 3], bool)> {
-    static KINDS: std::sync::LazyLock<Mutex<HashMap<u16, Option<([u8; 3], bool)>>>> = std::sync::LazyLock::new(Default::default);
-    if let Some(k) = KINDS.lock().ok().and_then(|m| m.get(&id).copied()) {
+    // (Air is most of what is asked about, and each worker keeps its own list: one shared under a lock had them all
+    // waiting for each other.)
+    if id == 0 {
+        return None;
+    }
+    thread_local! {
+        static KINDS: std::cell::RefCell<Vec<Option<Option<([u8; 3], bool)>>>> = Default::default();
+    }
+    if let Some(k) = KINDS.with(|k| k.borrow().get(id as usize).copied().flatten()) {
         return k;
     }
     let made = (|| {
-        if id == 0 {
-            return None;
-        }
         let info = info_of(id);
         let name = world::block_name(id)?;
         let water = name.starts_with("water") || name.contains("bubble_column");
@@ -2376,15 +2798,19 @@ fn lod_kind(id: u16) -> Option<([u8; 3], bool)> {
             _ => Some((world::surface_color(&name), false)),
         }
     })();
-    if let Ok(mut m) = KINDS.lock() {
-        m.insert(id, made);
-    }
+    KINDS.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.len() <= id as usize {
+            k.resize(id as usize + 1, None);
+        }
+        k[id as usize] = Some(made);
+    });
     made
 }
 
 /// Reduces a chunk read from the save to its low-detail columns, `cell` blocks across.
 fn lod_chunk(b: &Blocks, cell: usize) -> LodChunk {
-    let top_y = (b.min_section + b.sections.len() as i32) * 16 - 1;
+    let top_y = b.end_section() * 16 - 1;
     let bottom_y = b.min_section * 16;
     // Each column's surface (its highest block that shows).
     let mut surface = [bottom_y - 1; 256];
@@ -2465,7 +2891,7 @@ fn lod_chunk(b: &Blocks, cell: usize) -> LodChunk {
 /// cover them), in each block's color, shaded by face as the game shades blocks, with a little
 /// variation from block to block so wide land does not look painted. Water goes in see-through.
 fn lod_mesh(tile: Key, cell: usize, chunks: &[Option<Arc<LodChunk>>]) -> MeshData {
-    let mut out = MeshData { solid: Vec::new(), water: Vec::new(), lo: f32::MAX, hi: f32::MIN };
+    let mut out = MeshData::new();
     let white = { let c = Atlas::white().center(); uv16(c.x, c.y) };
     let per = 16 / cell;
     let n = LOD_TILE as usize * per;
@@ -2556,20 +2982,114 @@ fn lod_mesh(tile: Key, cell: usize, chunks: &[Option<Arc<LodChunk>>]) -> MeshDat
 
 type Key = (i32, i32);
 
+/// The chunks beside one, in the order they are always listed: west, east, north, south.
+const BESIDE: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+
 enum Job {
     Load(Key),
     Mesh { key: Key, version: u32, me: Arc<Blocks>, near: [Option<Arc<Blocks>>; 4] },
-    /// A chunk read and boiled down for the low-detail land, `usize` blocks a cell.
-    LodRead(Key, usize),
+    /// A chunk already here that an edit changed: read again and made into its mesh in one go, so the edit shows a frame
+    /// or two sooner.
+    Again { key: Key, version: u32, near: [Option<Arc<Blocks>>; 4] },
+    /// A chunk boiled down for the low-detail land, `usize` blocks a cell: from its blocks where they are here already,
+    /// else read.
+    LodRead(Key, usize, Option<Arc<Blocks>>),
     /// A low-detail tile made into a mesh from its chunks.
     Lod(Key, usize, Vec<Option<Arc<LodChunk>>>),
     /// The blocks a paste would put down, made into see-through meshes (by its version).
     Ghost(u64, Vec<(Key, Arc<Blocks>)>),
 }
 
+impl Job {
+    /// How soon it is wanted, lowest first: what the user is changing, the meshes of chunks already read, chunks to read,
+    /// and last the land further out.
+    fn rank(&self) -> u8 {
+        match self {
+            Job::Again { .. } | Job::Ghost(..) => 0,
+            Job::Mesh { .. } => 1,
+            Job::Load(_) => 2,
+            Job::Lod(..) => 3,
+            Job::LodRead(..) => 4,
+        }
+    }
+
+    /// How far it is from the chunk `at` (squared, in chunks).
+    fn far(&self, at: Key) -> i64 {
+        let (x, z) = match self {
+            Job::Load(k) | Job::Mesh { key: k, .. } | Job::Again { key: k, .. } | Job::LodRead(k, ..) => *k,
+            Job::Lod(t, ..) => (t.0 * LOD_TILE + LOD_TILE / 2, t.1 * LOD_TILE + LOD_TILE / 2),
+            Job::Ghost(..) => at,
+        };
+        (i64::from(x) - i64::from(at.0)).pow(2) + (i64::from(z) - i64::from(at.1)).pow(2)
+    }
+
+    /// Whether it makes `older` pointless: a newer mesh of the same chunk, or a newer paste preview.
+    fn replaces(&self, older: &Job) -> bool {
+        match (self, older) {
+            (Job::Mesh { key: a, .. } | Job::Again { key: a, .. }, Job::Mesh { key: b, .. }) => a == b,
+            (Job::Ghost(..), Job::Ghost(..)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The jobs waiting for a worker, which takes the one wanted soonest and then the nearest to the view, wherever that is by
+/// then. (Taken in the order they were asked for, an edit, or the chunks under a view just moved, waited behind everything
+/// still coming in.)
+#[derive(Default)]
+struct Jobs {
+    waiting: Mutex<Waiting>,
+    more: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    list: Vec<Job>,
+    /// The chunk the view is at.
+    at: Key,
+    /// The world is closed: the workers end.
+    closed: bool,
+}
+
+impl Jobs {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds a job; true when it took the place of one it makes pointless.
+    fn add(&self, job: Job) -> bool {
+        let mut w = self.waiting();
+        let older = w.list.iter().position(|j| job.replaces(j));
+        match older {
+            Some(i) => w.list[i] = job,
+            None => w.list.push(job),
+        }
+        drop(w);
+        self.more.notify_one();
+        older.is_some()
+    }
+
+    /// The next job, once there is one; `None` when the world is closed.
+    fn take(&self) -> Option<Job> {
+        let mut w = self.waiting();
+        loop {
+            if w.closed {
+                return None;
+            }
+            let at = w.at;
+            if let Some((i, _)) = w.list.iter().enumerate().min_by_key(|(_, j)| (j.rank(), j.far(at))) {
+                return Some(w.list.swap_remove(i));
+            }
+            w = self.more.wait(w).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 enum Done {
     Loaded(Key, Option<Blocks>),
     Meshed(Key, u32, MeshData),
+    /// A chunk read again after an edit, with its new mesh.
+    Again(Key, u32, Arc<Blocks>, MeshData),
     LodRead(Key, usize, Option<LodChunk>),
     Lod(Key, usize, MeshData),
     Ghost(u64, Vec<(Key, MeshData)>),
@@ -2589,6 +3109,35 @@ pub struct Uploads {
     ghost: Option<Vec<(Key, MeshData)>>,
 }
 
+impl Uploads {
+    /// A chunk's new mesh, in place of an older one still waiting. (What is said last about a chunk counts: while nothing
+    /// is drawn both lists fill up, and a chunk gone and back again was taken away for good.)
+    /// With `soon` it goes before the others waiting.
+    fn put(&mut self, key: Key, mesh: MeshData, soon: bool) {
+        self.remove.retain(|k| *k != key);
+        self.add.retain(|(k, _)| *k != key);
+        self.add.insert(if soon { 0 } else { self.add.len() }, (key, mesh));
+    }
+
+    /// A chunk to be drawn no more.
+    fn drop_chunk(&mut self, key: Key) {
+        self.add.retain(|(k, _)| *k != key);
+        self.remove.push(key);
+    }
+
+    /// As [`Uploads::put`] and [`Uploads::drop_chunk`], for a tile of the land further out.
+    fn put_tile(&mut self, key: Key, mesh: MeshData) {
+        self.lod_remove.retain(|k| *k != key);
+        self.lod_add.retain(|(k, _)| *k != key);
+        self.lod_add.push((key, mesh));
+    }
+
+    fn drop_tile(&mut self, key: Key) {
+        self.lod_add.retain(|(k, _)| *k != key);
+        self.lod_remove.push(key);
+    }
+}
+
 struct Shared {
     path: PathBuf,
     edition: Edition,
@@ -2602,25 +3151,60 @@ struct Shared {
 }
 
 impl Shared {
-    /// One chunk, as edited when the World Explorer changed it.
-    fn load(&self, source: &Source, key: Key) -> Option<Blocks> {
-        let edits = self.edits.read().unwrap_or_else(|e| e.into_inner());
-        load(source, key.0, key.1, self.slicer, &edits, &self.dimension)
+    /// One chunk, as edited when the World Explorer changed it (`land`: its blocks alone, for the land further out).
+    fn load(&self, key: Key, land: bool) -> Option<Blocks> {
+        let source = self.source();
+        let source = source.as_ref().as_ref().ok()?;
+        let read = |edits: &crate::edit::EditLayer| {
+            if land {
+                load_chunk(source, key.0, key.1, self.slicer, edits, &self.dimension, true)
+            } else {
+                load(source, key.0, key.1, self.slicer, edits, &self.dimension)
+            }
+        };
+        // Only what was changed in this chunk is taken from the edits, and they are let go before it is read: held all
+        // the while, the next stroke of a brush had to wait for every chunk being read.
+        let mut own = crate::edit::EditLayer::default();
+        {
+            let edits = self.edits.read().unwrap_or_else(|e| e.into_inner());
+            let id = (self.dimension.clone(), key.0, key.1);
+            match source {
+                Source::Java { .. } => {
+                    if let Some(c) = edits.java.get(&id) {
+                        own.java.insert(id, c.clone());
+                    }
+                }
+                Source::Console { .. } => {
+                    if let Some(c) = edits.console.get(&id) {
+                        own.console.insert(id, c.clone());
+                    }
+                }
+                // (A Bedrock chunk is many records, looked up as it is read.)
+                Source::Bedrock { .. } if !edits.bedrock.is_empty() => return read(&edits),
+                Source::Bedrock { .. } => {}
+            }
+        }
+        read(&own)
     }
 
     fn source(&self) -> Arc<Result<Source, String>> {
         let mut s = self.source.lock().unwrap_or_else(|e| e.into_inner());
-        s.get_or_insert_with(|| Arc::new(open_source(&self.path, self.edition, &self.dimension))).clone()
+        s.get_or_insert_with(|| {
+            // (The players' names are taken once, here.)
+            crate::heads::settle();
+            Arc::new(open_source(&self.path, self.edition, &self.dimension))
+        })
+        .clone()
     }
 }
 
 /// The chunks around the camera: read and made into meshes on worker threads, nearest first,
 /// and handed to the GPU; those that fall out of range dropped again.
 /// With `MCTK_PROFILE` set: how long reading (0), meshing (1) and lighting (2) chunks take on
-/// average, printed every 50 of each.
+/// average, and reading those of the land further out (3), printed every 50 of each.
 fn profile(kind: usize, started: std::time::Instant) {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("MCTK_PROFILE").is_some());
-    static SUMS: Mutex<[(u32, f64); 3]> = Mutex::new([(0, 0.0); 3]);
+    static SUMS: Mutex<[(u32, f64); 4]> = Mutex::new([(0, 0.0); 4]);
     if !*ON {
         return;
     }
@@ -2629,14 +3213,14 @@ fn profile(kind: usize, started: std::time::Instant) {
         e.0 += 1;
         e.1 += started.elapsed().as_secs_f64() * 1000.0;
         if e.0 % 50 == 0 {
-            eprintln!("profile: {} x{} avg {:.1} ms", ["read", "mesh", "light"][kind], e.0, e.1 / e.0 as f64);
+            eprintln!("profile: {} x{} avg {:.1} ms", ["read", "mesh", "light", "far read"][kind], e.0, e.1 / e.0 as f64);
         }
     }
 }
 
 pub struct World {
     shared: Arc<Shared>,
-    tx: Option<Sender<Job>>,
+    jobs: Arc<Jobs>,
     rx: Receiver<Done>,
     loaded: HashMap<Key, Arc<Blocks>>,
     /// Counts every change to the chunks loaded (so what was worked out from them can be kept
@@ -2651,7 +3235,9 @@ pub struct World {
     /// Chunks waiting to be meshed (until their neighbors are read).
     pending: HashSet<Key>,
     gens: HashMap<Key, u32>,
+    /// How many jobs the workers have in hand, and how many of those are for the land further out.
     busy: usize,
+    far_busy: usize,
     workers: usize,
     infos: HashMap<u16, Info>,
     /// Barriers shown (by their icon) and pointed at; else passed through as air.
@@ -2664,6 +3250,8 @@ pub struct World {
     /// (`None`: nothing saved there); and those being read.
     lod_chunks: HashMap<Key, (usize, Option<Arc<LodChunk>>)>,
     lod_reading: HashSet<Key>,
+    /// How many low-detail tiles are still to come (as of the last `update_lod`).
+    far_left: usize,
     /// The chunk the real blocks are centerd on and how far they reach (chunks), for the GPU to
     /// leave the low-detail land out of those chunks.
     near_center: (f32, f32, f32),
@@ -2687,6 +3275,16 @@ pub struct World {
     shown_src: HashMap<Key, Arc<Blocks>>,
     /// The mesh version on the GPU for each chunk (a newer one is taken as it comes).
     shown: HashMap<Key, u32>,
+    /// The mob being turned (see [`World::pose`]).
+    posed: Option<Posed>,
+}
+
+/// A mob shown another way than its chunk's mesh has it: the mob as it is shown, the chunk it is saved in, and, once the
+/// turn was made in the save, the version of that chunk's mesh that has it so.
+struct Posed {
+    e: Arc<mctk_nbt::Tag>,
+    key: Key,
+    until: Option<u32>,
 }
 
 impl World {
@@ -2699,32 +3297,22 @@ impl World {
             a
         }));
         let shared = Arc::new(Shared { path, edition, dimension: dimension.to_string(), slicer, source: Mutex::new(None), atlas: atlas.clone(), edits });
-        let (tx, jobs) = channel::<Job>();
+        let jobs = Arc::new(Jobs::default());
         let (done, rx) = channel::<Done>();
-        let jobs = Arc::new(Mutex::new(jobs));
-        // Half the logical processors (the other threads of each core are the drawing's and the driver's), and
-        // below the drawing in priority: meshing a crowd of chunks must not slow the frames it is for.
-        let workers = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).clamp(1, 8);
+        // Three quarters of the logical processors: the rest are the drawing's (which goes before them, see
+        // `world::window_thread`) and the driver's.
+        let workers = (std::thread::available_parallelism().map_or(4, |n| n.get()) * 3 / 4).clamp(1, 12);
+        #[cfg(debug_assertions)]
+        let workers = std::env::var("MCTK_DEV_WORKERS").ok().and_then(|n| n.parse().ok()).unwrap_or(workers);
         for _ in 0..workers {
             let (jobs, done, shared) = (jobs.clone(), done.clone(), shared.clone());
             std::thread::spawn(move || {
-                #[cfg(windows)]
-                // SAFETY: sets the priority of this thread only.
-                unsafe {
-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
-                loop {
-                    let job = match jobs.lock() {
-                        Ok(j) => j.recv(),
-                        Err(_) => return,
-                    };
-                    let Ok(job) = job else { return };
+                let mut known = Known::default();
+                while let Some(job) = jobs.take() {
                     let started = std::time::Instant::now();
                     let result = match job {
                         Job::Load(key) => {
-                            let source = shared.source();
-                            let blocks = source.as_ref().as_ref().ok().and_then(|s| shared.load(s, key));
+                            let blocks = shared.load(key, false);
                             // The entities' summary the view asks for every frame is made here, off the
                             // interface's thread (else the first frame to ask makes it, for every new chunk).
                             if let Some(b) = &blocks {
@@ -2734,17 +3322,28 @@ impl World {
                             Done::Loaded(key, blocks)
                         }
                         Job::Mesh { key, version, me, near } => {
-                            let m = mesh(key.0, key.1, &me, &near, &shared.atlas);
+                            let m = mesh(key.0, key.1, &me, &near, &shared.atlas, &mut known);
                             profile(1, started);
                             Done::Meshed(key, version, m)
                         }
-                        Job::LodRead(key, cell) => {
-                            let source = shared.source();
-                            let blocks = source.as_ref().as_ref().ok().and_then(|s| shared.load(s, key));
-                            Done::LodRead(key, cell, blocks.map(|b| lod_chunk(&b, cell)))
+                        Job::Again { key, version, near } => match shared.load(key, false).map(Arc::new) {
+                            Some(me) => {
+                                me.seen();
+                                let m = mesh(key.0, key.1, &me, &near, &shared.atlas, &mut known);
+                                Done::Again(key, version, me, m)
+                            }
+                            None => Done::Loaded(key, None),
+                        },
+                        Job::LodRead(key, cell, blocks) => {
+                            let made = match blocks {
+                                Some(b) => Some(lod_chunk(&b, cell)),
+                                None => shared.load(key, true).map(|b| lod_chunk(&b, cell)),
+                            };
+                            profile(3, started);
+                            Done::LodRead(key, cell, made)
                         }
                         Job::Lod(key, cell, chunks) => Done::Lod(key, cell, lod_mesh(key, cell, &chunks)),
-                        Job::Ghost(version, chunks) => Done::Ghost(version, ghost_meshes(&chunks, &shared.atlas)),
+                        Job::Ghost(version, chunks) => Done::Ghost(version, ghost_meshes(&chunks, &shared.atlas, &mut known)),
                     };
                     if done.send(result).is_err() {
                         return;
@@ -2755,7 +3354,7 @@ impl World {
         let uploads = Arc::new(Mutex::new(Uploads { clear: true, ..Default::default() }));
         World {
             shared,
-            tx: Some(tx),
+            jobs,
             rx,
             loaded: HashMap::new(),
             rev: 0,
@@ -2766,6 +3365,7 @@ impl World {
             pending: HashSet::new(),
             gens: HashMap::new(),
             busy: 0,
+            far_busy: 0,
             workers,
             infos: HashMap::new(),
             show_barriers: true,
@@ -2773,6 +3373,7 @@ impl World {
             lods: HashMap::new(),
             lod_chunks: HashMap::new(),
             lod_reading: HashSet::new(),
+            far_left: 0,
             near_center: (0.0, 0.0, 0.0),
             lines: Arc::new(Mutex::new(Vec::new())),
             uploads,
@@ -2788,6 +3389,7 @@ impl World {
             mesh_src: HashMap::new(),
             shown_src: HashMap::new(),
             shown: HashMap::new(),
+            posed: None,
         }
     }
 
@@ -2814,14 +3416,42 @@ impl World {
         self.lods.clear();
     }
 
-    /// Whether this was made for the same world, dimension and Slicer.
-    /// The entity standing at `pos` as the meshes drawn now have it (a mob just turned still shows its old
-    /// way till the new mesh arrives: its outline follows what is drawn).
+    /// The entity standing at `pos` as it is drawn now (one changed a moment ago is drawn as it was till its chunk's new
+    /// mesh arrives: its outline follows what is drawn).
     pub fn drawn_entity(&self, pos: [f64; 3]) -> Option<Arc<mctk_nbt::Tag>> {
+        let here = |e: &Arc<mctk_nbt::Tag>| entity_pos(e).is_some_and(|p| (0..3).all(|i| (p[i] as f64 - pos[i]).abs() < 0.01));
+        if let Some(p) = self.posed.as_ref().filter(|p| here(&p.e)) {
+            return Some(p.e.clone());
+        }
         let key = ((pos[0] / 16.0).floor() as i32, (pos[2] / 16.0).floor() as i32);
-        let b = self.shown_src.get(&key)?;
-        b.entities.iter().find(|e| entity_pos(e).is_some_and(|p| (0..3).all(|i| (p[i] as f64 - pos[i]).abs() < 0.01))).cloned()
+        // (Of several in the very same place the one an edit changes: see `standing_at` in edit/tools.rs.)
+        self.shown_src.get(&key)?.seen().all.iter().map(|(e, ..)| e).rfind(|e| here(e)).cloned()
     }
+
+    /// Shows a mob as `e` has it, turned, from the next frame on: its faces are put over those in its chunk's mesh, with
+    /// nothing read or meshed. (Changing the save and making the chunk's mesh again for every degree of a turn, the mob
+    /// came round well after the pointer.) Till [`World::pose_end`].
+    pub fn pose(&mut self, e: Arc<mctk_nbt::Tag>) {
+        // (A rider is saved in the mob at the bottom of its stack.)
+        let root = e.get("MctkRoot").or_else(|| e.get("Pos")).and_then(mctk_nbt::Tag::as_list);
+        let at = |i: usize| root.and_then(|l| l.get(i)).and_then(mctk_nbt::Tag::as_f64).map(|v| (v / 16.0).floor() as i32);
+        let (Some(x), Some(z)) = (at(0), at(2)) else { return };
+        self.posed = Some(Posed { e, key: (x, z), until: None });
+    }
+
+    /// The mob shown turned was turned in the save (`kept`), or is not to be: it is shown as its chunk has it, once the
+    /// chunk's next mesh is here when that is on its way.
+    pub fn pose_end(&mut self, kept: bool) {
+        let Some(p) = &mut self.posed else { return };
+        let again = self.reread.contains(&p.key);
+        if kept && (again || self.loading.contains(&p.key)) {
+            p.until = Some(self.gens.get(&p.key).copied().unwrap_or(0) + u32::from(again));
+        } else {
+            self.posed = None;
+        }
+    }
+
+    /// Whether this was made for the same world, dimension and Slicer.
     /// For tests: the yaws of the entities of a chunk as the world holds it now, and the version of its mesh
     /// that was last handed on.
     #[cfg(test)]
@@ -2834,9 +3464,70 @@ impl World {
     }
 
     fn send(&mut self, job: Job) {
-        if let Some(tx) = &self.tx {
-            if tx.send(job).is_ok() {
-                self.busy += 1;
+        let far = matches!(job, Job::Lod(..) | Job::LodRead(..));
+        if !self.jobs.add(job) {
+            self.busy += 1;
+            self.far_busy += usize::from(far);
+        }
+    }
+
+    /// The chunks beside one, those that are here.
+    fn beside(&self, key: Key) -> [Option<Arc<Blocks>>; 4] {
+        BESIDE.map(|(dx, dz)| self.loaded.get(&(key.0 + dx, key.1 + dz)).cloned())
+    }
+
+    /// A number for a chunk's next mesh, higher than those before.
+    fn next_version(&mut self, key: Key) -> u32 {
+        let version = self.gens.entry(key).or_insert(0);
+        *version += 1;
+        *version
+    }
+
+    /// Takes in a chunk that was read. Those beside it are to be meshed again where it may change how they look (their
+    /// faces toward it, and the light that comes in from it).
+    fn take_in(&mut self, key: Key, blocks: Arc<Blocks>) {
+        let old = self.loaded.insert(key, blocks.clone());
+        self.rev += 1;
+        let changed = old.map_or([true; 4], |old| blocks.sides_changed(&old));
+        for ((dx, dz), changed) in BESIDE.into_iter().zip(changed) {
+            let k = (key.0 + dx, key.1 + dz);
+            if changed && self.loaded.contains_key(&k) {
+                self.pending.insert(k);
+            }
+        }
+    }
+
+    /// A chunk's new mesh, made from `src`, on to the GPU (unless a newer one went before it).
+    /// `soon`: one an edit is waited for on.
+    fn hand_on(&mut self, key: Key, version: u32, data: MeshData, src: Option<Arc<Blocks>>, soon: bool) {
+        if !self.loaded.contains_key(&key) || self.shown.get(&key).is_some_and(|v| version <= *v) {
+            return;
+        }
+        self.shown.insert(key, version);
+        // (Its mob turned is as it is shown now: the two change places in one frame.)
+        self.posed = self.posed.take().filter(|p| p.key != key || p.until.is_none_or(|until| version < until));
+        if let Some(src) = src {
+            self.shown_src.insert(key, src);
+        }
+        if let Ok(mut up) = self.uploads.lock() {
+            up.put(key, data, soon);
+        }
+    }
+
+    /// Has the chunks the editing tools changed read again (each once a read of it already going on is back).
+    fn read_again(&mut self) {
+        let again: Vec<Key> = self.reread.iter().copied().filter(|k| !self.loading.contains(k)).collect();
+        for key in again {
+            self.reread.remove(&key);
+            // (A read from before the edit may have found none there: it is looked for again.)
+            self.absent.remove(&key);
+            // (One that is not here is read as any other, once it is in range.)
+            if self.loaded.contains_key(&key) {
+                self.loading.insert(key);
+                self.pending.remove(&key);
+                let version = self.next_version(key);
+                let near = self.beside(key);
+                self.send(Job::Again { key, version, near });
             }
         }
     }
@@ -2882,6 +3573,14 @@ impl World {
             self.reread.insert(*k);
             self.lod_chunks.remove(k);
         }
+        for job in &mut self.jobs.waiting().list {
+            if let Job::LodRead(k, _, here) = job {
+                if keys.contains(k) {
+                    *here = None;
+                }
+            }
+        }
+        self.read_again();
         self.unfinished = true;
         // (Nothing else may draw a frame after an edit, and the chunks are read again in one.)
         if let Some(c) = &self.wake {
@@ -2893,11 +3592,9 @@ impl World {
 
     fn remesh(&mut self, key: Key) {
         let Some(me) = self.loaded.get(&key).cloned() else { return };
-        let version = self.gens.entry(key).or_insert(0);
-        *version += 1;
-        let version = *version;
+        let version = self.next_version(key);
         self.mesh_src.insert((key, version), me.clone());
-        let near = [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|(dx, dz)| self.loaded.get(&(key.0 + dx, key.1 + dz)).cloned());
+        let near = self.beside(key);
         self.send(Job::Mesh { key, version, me, near });
     }
 
@@ -2911,6 +3608,12 @@ impl World {
     /// when a whole view is coming in).
     pub fn todo(&self) -> usize {
         self.todo
+    }
+
+    /// How many tiles of the low-detail land are still to come (developer builds time the loading by it).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pub fn far_left(&self) -> usize {
+        self.far_left
     }
 
     /// The chunks whose blocks are meshed and on the GPU already (not waiting to be sent).
@@ -2931,16 +3634,19 @@ impl World {
             match done {
                 Done::Loaded(key, Some(blocks)) => {
                     self.loading.remove(&key);
-                    self.loaded.insert(key, Arc::new(blocks));
-                    self.rev += 1;
+                    self.take_in(key, Arc::new(blocks));
                     self.pending.insert(key);
-                    // Its neighbors' faces toward it may now be hidden (and their light changes).
-                    for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                        let k = (key.0 + dx, key.1 + dz);
-                        if self.loaded.contains_key(&k) {
-                            self.pending.insert(k);
-                        }
+                }
+                Done::Again(key, version, blocks, mesh) => {
+                    self.loading.remove(&key);
+                    // (Gone out of range and wanted again meanwhile: the chunks beside it may have changed unseen.)
+                    let dropped = !self.loaded.contains_key(&key);
+                    self.take_in(key, blocks.clone());
+                    // (A mesh asked for meanwhile is of the chunk as it was.)
+                    if dropped || self.gens.get(&key) != Some(&version) {
+                        self.pending.insert(key);
                     }
+                    self.hand_on(key, version, mesh, Some(blocks), true);
                 }
                 Done::Loaded(key, None) => {
                     self.loading.remove(&key);
@@ -2948,9 +3654,11 @@ impl World {
                     // A chunk that was drawn and is gone now (deleted): its mesh goes, and its
                     // neighbors' faces toward it show again.
                     self.rev += 1;
-                    if self.shown.remove(&key).is_some() || self.loaded.remove(&key).is_some() {
+                    let (shown, here) = (self.shown.remove(&key), self.loaded.remove(&key));
+                    self.shown_src.remove(&key);
+                    if shown.is_some() || here.is_some() {
                         if let Ok(mut up) = self.uploads.lock() {
-                            up.remove.push(key);
+                            up.drop_chunk(key);
                         }
                         for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
                             let k = (key.0 + dx, key.1 + dz);
@@ -2961,6 +3669,7 @@ impl World {
                     }
                 }
                 Done::LodRead(key, cell, data) => {
+                    self.far_busy = self.far_busy.saturating_sub(1);
                     self.lod_reading.remove(&key);
                     self.lod_chunks.insert(key, (cell, data.map(Arc::new)));
                 }
@@ -2972,46 +3681,35 @@ impl World {
                     }
                 }
                 Done::Lod(key, cell, data) => {
+                    self.far_busy = self.far_busy.saturating_sub(1);
                     if self.lods.get(&key) == Some(&cell) {
                         if let Ok(mut up) = self.uploads.lock() {
-                            up.lod_add.push((key, data));
+                            up.put_tile(key, data);
                         }
                     }
                 }
                 Done::Meshed(key, version, data) => {
                     let src = self.mesh_src.remove(&(key, version));
                     self.mesh_src.retain(|(k, v), _| *k != key || *v > version);
-                    if self.loaded.contains_key(&key) && self.shown.get(&key).is_none_or(|v| version > *v) {
-                        self.shown.insert(key, version);
-                        if let Some(src) = src {
-                            self.shown_src.insert(key, src);
-                        }
-                        if let Ok(mut up) = self.uploads.lock() {
-                            up.add.push((key, data));
-                        }
-                    }
+                    self.hand_on(key, version, data, src, false);
                 }
             }
         }
         let (ccx, ccz) = ((at.0 / 16.0).floor() as i32, (at.1 / 16.0).floor() as i32);
+        self.jobs.waiting().at = (ccx, ccz);
+        // Chunks the editing tools changed: read again.
+        self.read_again();
         // Chunks to mesh (again): each once all its neighbors that will be read have been
         // (read, found empty, or out of range), so a chunk is meshed about once rather than
-        // again as each neighbor comes in.
+        // again as each neighbor comes in. (One being read again gets its new mesh with that.)
         if !self.pending.is_empty() {
             let settled = |k: Key| self.loaded.contains_key(&k) || self.absent.contains(&k) || (k.0 - ccx).pow(2) + (k.1 - ccz).pow(2) > radius * radius;
-            let ready: Vec<Key> = self.pending.iter().copied().filter(|k| [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().all(|(dx, dz)| settled((k.0 + dx, k.1 + dz)))).collect();
+            let ready: Vec<Key> = self.pending.iter().copied().filter(|k| !self.loading.contains(k) && BESIDE.iter().all(|(dx, dz)| settled((k.0 + dx, k.1 + dz)))).collect();
             for k in ready {
                 self.pending.remove(&k);
                 self.remesh(k);
             }
             self.pending.retain(|k| self.loaded.contains_key(k));
-        }
-        // Chunks the editing tools changed: read again (once each read in flight is back).
-        let again: Vec<Key> = self.reread.iter().copied().filter(|k| !self.loading.contains(k)).collect();
-        for k in again {
-            self.reread.remove(&k);
-            self.loading.insert(k);
-            self.send(Job::Load(k));
         }
         let mut wanted: Vec<(i32, Key)> = Vec::new();
         for dz in -radius..=radius {
@@ -3032,8 +3730,9 @@ impl World {
             || !self.loading.is_empty()
             || !self.pending.is_empty()
             || self.loaded.keys().any(|k| !self.shown.contains_key(k));
-        // Enough in hand that no worker runs dry before the next frame hands out more.
-        let room = (self.workers * 6).saturating_sub(self.busy);
+        // Enough in hand that no worker runs dry before the next frame hands out more, a slow one too (they take the
+        // nearest first, wherever the view has gone meanwhile).
+        let room = (self.workers * 32).saturating_sub(self.busy - self.far_busy.min(self.busy));
         for (_, key) in wanted.into_iter().take(room) {
             self.loading.insert(key);
             self.send(Job::Load(key));
@@ -3044,19 +3743,21 @@ impl World {
         if !far.is_empty() {
             if let Ok(mut up) = self.uploads.lock() {
                 for k in &far {
-                    up.remove.push(*k);
+                    up.drop_chunk(*k);
                 }
             }
             for k in far {
+                // (The count of its meshes goes on: one still on its way must not pass for newer than those after it.)
                 self.loaded.remove(&k);
                 self.rev += 1;
-                self.gens.remove(&k);
                 self.shown.remove(&k);
+                self.shown_src.remove(&k);
+                self.posed = self.posed.take().filter(|p| p.key != k);
             }
         }
         self.absent.retain(|k| (k.0 - ccx).pow(2) + (k.1 - ccz).pow(2) <= keep);
         // (Chunks still waiting to be sent to the GPU, see UPLOAD_BUDGET, need frames too.)
-        let unsent = self.uploads.lock().is_ok_and(|up| !up.add.is_empty());
+        let unsent = self.uploads.lock().is_ok_and(|up| !up.add.is_empty() || !up.lod_add.is_empty());
         if self.busy > 0 || !self.pending.is_empty() || unsent {
             ctx.request_repaint();
         }
@@ -3099,9 +3800,12 @@ impl World {
             }
         }
         tiles.sort_unstable();
-        // Reads only with the workers' room to spare (the real blocks come first), and meshes
-        // for the tiles whose chunks are all in.
-        let mut room = (self.workers * 2).saturating_sub(self.busy + self.loading.len());
+        self.far_left = tiles.len();
+        // Reads (the workers take them up only when no real blocks are left to do: a few in hand till those are in,
+        // plenty after), and meshes for the tiles whose chunks are all in.
+        let settled = self.todo == 0;
+        let mut room = (self.workers * if settled { 8 } else { 2 }).saturating_sub(self.far_busy);
+        let most = if settled { 24 } else { 4 };
         let mut meshes = 0;
         // Once a tile that has nothing drawn yet has to wait, none further out that has nothing
         // drawn is shown before it: the coarse far tiles read quickest, and shown first they
@@ -3120,21 +3824,24 @@ impl World {
                             ready = false;
                             if room > 0 && !self.lod_reading.contains(&ck) {
                                 self.lod_reading.insert(ck);
-                                self.send(Job::LodRead(ck, cell));
+                                // (One being read again after an edit has its old blocks here still: it is read through
+                                // the edits.)
+                                let here = self.loaded.get(&ck).filter(|_| !self.loading.contains(&ck)).cloned();
+                                self.send(Job::LodRead(ck, cell, here));
                                 room -= 1;
                             }
                         }
                     }
                 }
             }
-            if !(ready && meshes < 4) && !had {
+            if !(ready && meshes < most) && !had {
                 gap = true;
             }
-            if ready && meshes < 4 && (had || !gap) {
+            if ready && meshes < most && (had || !gap) {
                 self.lods.insert(key, cell);
                 if chunks.iter().all(Option::is_none) {
                     if let Ok(mut up) = self.uploads.lock() {
-                        up.lod_remove.push(key);
+                        up.drop_tile(key);
                     }
                 } else {
                     self.send(Job::Lod(key, cell, chunks));
@@ -3150,7 +3857,7 @@ impl World {
         let far: Vec<Key> = self.lods.keys().copied().filter(|k| far_tile(k)).collect();
         if !far.is_empty() {
             if let Ok(mut up) = self.uploads.lock() {
-                up.lod_remove.extend(far.iter().copied());
+                far.iter().for_each(|k| up.drop_tile(*k));
             }
             for k in far {
                 self.lods.remove(&k);
@@ -3295,8 +4002,17 @@ impl World {
                 }
             }
         }
-        best.map(|(_, e)| e.clone())
+        // (Of several in the very same place the one an edit changes: see `standing_at` in edit/tools.rs. Riders go by their
+        // seat, players by their file.)
+        let (_, e) = best?;
+        let own = |e: &mctk_nbt::Tag| !is_rider(e) && e.get("MctkPlayer").is_none();
+        let last = entity_pos(e).filter(|_| own(e)).and_then(|at| {
+            let b = self.loaded.get(&((at[0] / 16.0).floor() as i32, (at[2] / 16.0).floor() as i32))?;
+            b.seen().all.iter().map(|(o, ..)| o).rfind(|o| own(o) && entity_pos(o) == Some(at))
+        });
+        Some(last.unwrap_or(e).clone())
     }
+
     /// The barriers within `reach` blocks of `at` that can be seen from `eye` (nothing but air,
     /// see-through blocks and other barriers between: a barrier shows through a barrier, as
     /// glass does), nearest last (so the nearest is drawn on top). At most `most`.
@@ -3545,7 +4261,7 @@ impl World {
     pub fn paint(&self, cam: &Camera, time: f64, full_bright: bool, daylight: f32) -> egui::PaintCallback {
         paint_callback(
             cam.rect,
-            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: self.near_center, lines: self.lines.clone(), full_bright, daylight, only: None },
+            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: self.near_center, lines: self.lines.clone(), full_bright, daylight, only: None, eye: cam.eye(), posed: self.posed.as_ref().map(|p| p.e.clone()) },
         )
     }
 }
@@ -3557,7 +4273,7 @@ impl World {
         paint_callback(
             cam.rect,
             // (A reach past everything leaves the low-detail land out.)
-            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: (0.0, 0.0, 1.0e7), lines: Default::default(), full_bright: true, daylight: 1.0, only: Some(only) },
+            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: (0.0, 0.0, 1.0e7), lines: Default::default(), full_bright: true, daylight: 1.0, only: Some(only), eye: cam.eye(), posed: None },
         )
     }
 }
@@ -3573,8 +4289,12 @@ fn paint_callback(rect: Rect, paint: Paint) -> egui::PaintCallback {
 
 impl Drop for World {
     fn drop(&mut self) {
-        // Closing the job channel lets the workers end.
-        self.tx = None;
+        // What still waits is not wanted any more, and the workers end.
+        let mut w = self.jobs.waiting();
+        w.closed = true;
+        w.list.clear();
+        drop(w);
+        self.jobs.more.notify_all();
     }
 }
 
@@ -3686,8 +4406,12 @@ struct GpuChunk {
 /// Chunk meshes share a few big buffers (pages) instead of one pair each: binding a pair of buffers
 /// for every chunk was most of the time a frame took (about a thousand draws), so a page is bound
 /// once and each chunk is a range of it.
-/// How long a frame may spend sending new chunks to the GPU.
+/// How long a frame may spend sending new chunks to the GPU: a little while a few come in, more while a whole view does
+/// (`UPLOAD_CROWD` of them waiting; the sending would be what the view waits for), and then a share of the time between
+/// frames where these come slowly.
 const UPLOAD_BUDGET: std::time::Duration = std::time::Duration::from_micros(1500);
+const UPLOAD_BUDGET_CROWD: std::time::Duration = std::time::Duration::from_micros(5000);
+const UPLOAD_CROWD: usize = 24;
 const VERT_SIZE: u64 = std::mem::size_of::<Vert>() as u64;
 const PAGE_VERTS: u32 = 1 << 20;
 
@@ -3747,8 +4471,50 @@ struct Placed {
     water: u32,
     lo: f32,
     hi: f32,
+    clear: Option<Clear>,
+    parts: Vec<EntPart>,
 }
 
+/// A chunk's see-through faces, kept here as well where one may be seen through another (glass, slime, water in front of
+/// other water): they are sent again farthest first as the eye moves from block to block, as the game does it. In the
+/// order they were made, water below or behind was painted over what was in front of it.
+struct Clear {
+    corners: Vec<Vert>,
+    spots: Vec<Spot>,
+    /// The block of the eye they were last put in order for, no more than one outside the chunk (further off, the order
+    /// is the same).
+    eye: Option<Spot>,
+}
+
+/// How long a frame may spend putting see-through faces in order (the nearest chunks first, the rest in the next frames).
+const SORT_BUDGET: std::time::Duration = std::time::Duration::from_micros(800);
+
+impl Clear {
+    /// Its corners with the farthest faces' first, for an eye at `eye` in the world, unless they were sent so already.
+    /// The chunk's lowest corner is `origin`, and its faces reach from the height `lo` to `hi`.
+    fn in_order(&mut self, eye: [f32; 3], origin: [f32; 3], (lo, hi): (f32, f32)) -> Option<Vec<Vert>> {
+        let held = |v: f32, lo: f32, hi: f32| v.floor().clamp(lo, hi) as i16;
+        let near = [held(eye[0] - origin[0], -1.0, 16.0), held(eye[1], lo.floor() - 1.0, hi.ceil() + 1.0), held(eye[2] - origin[2], -1.0, 16.0)];
+        if self.eye.replace(near) == Some(near) {
+            return None;
+        }
+        // By how many blocks each one's block is away, step by step along the sides: whatever a look passes through first
+        // is fewer steps away. In a block by how far off the middles of its faces are.
+        let mut order: Vec<(u32, f32, usize)> = self
+            .corners
+            .chunks_exact(4)
+            .zip(&self.spots)
+            .enumerate()
+            .map(|(i, (f, s))| {
+                let steps = (0..3).map(|k| u32::from(s[k].abs_diff(near[k]))).sum();
+                let mid = middle(f);
+                (steps, (0..3).map(|k| (mid[k] - eye[k]).powi(2)).sum(), i)
+            })
+            .collect();
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
+        Some(order.into_iter().flat_map(|(_, _, i)| self.corners[i * 4..i * 4 + 4].iter().copied()).collect())
+    }
+}
 
 impl Placed {
     /// Where the water's corners start.
@@ -3776,6 +4542,23 @@ struct Held {
     /// Which world's chunks and pictures these are (see `World::id`): one set is kept for all
     /// open worlds, so another world drawing here takes it over.
     owner: u64,
+    /// The mob shown otherwise than its chunk was made with: its chunk, and which of [`Placed::parts`] it is.
+    posed: Option<(Key, usize)>,
+    /// When the last frame began.
+    last: Option<std::time::Instant>,
+}
+
+impl Held {
+    /// Where a mob is among the meshes: its chunk, and which of its parts.
+    fn find(&self, e: &mctk_nbt::Tag) -> Option<(Key, usize)> {
+        let at = entity_pos(e)?;
+        let (cx, cz) = ((at[0] / 16.0).floor() as i32, (at[2] / 16.0).floor() as i32);
+        // (A rider is saved with its mount, which may stand in the chunk beside.)
+        [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)].into_iter().find_map(|(dx, dz)| {
+            let key = (cx + dx, cz + dz);
+            Some((key, self.chunks.get(&key)?.parts.iter().position(|p| same_one(&p.e, e))?))
+        })
+    }
 }
 
 /// What a graphics API does for the world: keeps its meshes and pictures (`Paint::take_on` says which).
@@ -3796,9 +4579,10 @@ trait Gpu {
 
     /// Sends a mesh (its solid faces' corners, then its water's) into a page with room for it, making a page when
     /// none has.
-    fn place(&mut self, m: &MeshData) -> Placed {
-        self.index_room(m.solid.len().max(m.water.len()));
-        let vlen = (m.solid.len() + m.water.len()) as u32;
+    fn place(&mut self, m: MeshData) -> Placed {
+        let (solid, water) = (m.solid.len(), m.water.len());
+        self.index_room(solid.max(water));
+        let vlen = (solid + water) as u32;
         let spaces = self.held().spaces.clone();
         let (page, vbase) = {
             let mut spaces = spaces.lock().unwrap_or_else(|e| e.into_inner());
@@ -3814,8 +4598,9 @@ trait Gpu {
             })
         };
         self.write_page(page, vbase, &m.solid);
-        self.write_page(page, vbase + m.solid.len() as u32, &m.water);
-        Placed { spaces, page, vbase, vlen, solid: index_count(m.solid.len()), water: index_count(m.water.len()), lo: m.lo, hi: m.hi }
+        self.write_page(page, vbase + solid as u32, &m.water);
+        let clear = (!m.spots.is_empty()).then(|| Clear { corners: m.water, spots: m.spots, eye: None });
+        Placed { spaces, page, vbase, vlen, solid: index_count(solid), water: index_count(water), lo: m.lo, hi: m.hi, clear, parts: m.parts }
     }
 
     /// Puts pixels in the block texture at (x, y), and the smaller copies of them in its mip
@@ -4237,6 +5022,10 @@ struct Paint {
     daylight: f32,
     /// Draw only these chunks (all there are with `None`).
     only: Option<std::collections::HashSet<Key>>,
+    /// Where it is all seen from.
+    eye: [f32; 3],
+    /// The mob being turned, as it is turned now (see [`World::pose`]).
+    posed: Option<Arc<mctk_nbt::Tag>>,
 }
 
 /// Whether a box is at least partly inside the view (tested against the six sides of the view
@@ -4276,6 +5065,7 @@ impl Paint {
         // Another world drew here last (an other open world's view): what is on the GPU is its,
         // so it goes, and this world sends its chunks and pictures again.
         let held = gpu.held();
+        let frame = held.last.replace(began).map_or(std::time::Duration::ZERO, |t| began - t);
         if held.owner != self.owner {
             held.chunks.clear();
             held.lods.clear();
@@ -4288,11 +5078,8 @@ impl Paint {
                 held.lods.clear();
                 up.clear = false;
             }
-            let gone: Vec<Key> = std::mem::take(&mut up.remove);
-            for k in gone {
+            for k in up.remove.drain(..) {
                 held.chunks.remove(&k);
-                // (One still waiting to be sent must not come back.)
-                up.add.retain(|(a, _)| *a != k);
             }
             if let Some(ghost) = up.ghost.take() {
                 let mut most = 0;
@@ -4302,33 +5089,29 @@ impl Paint {
             for k in up.lod_remove.drain(..) {
                 gpu.held().lods.remove(&k);
             }
-            for (k, m) in up.lod_add.drain(..) {
-                uploaded += 1;
-                if m.is_empty() {
-                    gpu.held().lods.remove(&k);
-                    continue;
-                }
-                let placed = gpu.place(&m);
-                gpu.held().lods.insert(k, placed);
-            }
             // Only as many as fit in a share of a frame: a crowd of new chunks is sent over a few frames, not in one
-            // that stalls (the rest wait in up.add, and World::update asks for another frame).
-            let pending = std::mem::take(&mut up.add);
-            let mut rest = pending.into_iter();
-            for (k, m) in rest.by_ref() {
-                uploaded += 1;
-                if m.is_empty() {
-                    gpu.held().chunks.remove(&k);
-                } else {
-                    let placed = gpu.place(&m);
-                    gpu.held().chunks.insert(k, placed);
+            // that stalls (the rest wait in up.add, and World::update asks for another frame). The real blocks first.
+            let crowd = up.add.len() + up.lod_add.len() > UPLOAD_CROWD;
+            let budget = if crowd { UPLOAD_BUDGET_CROWD.max(frame / 6).min(UPLOAD_BUDGET_CROWD * 10) } else { UPLOAD_BUDGET };
+            for near in [true, false] {
+                let pending = std::mem::take(if near { &mut up.add } else { &mut up.lod_add });
+                let mut rest = pending.into_iter();
+                while uploaded == 0 || began.elapsed() < budget {
+                    let Some((k, m)) = rest.next() else { break };
+                    uploaded += 1;
+                    let placed = (!m.is_empty()).then(|| gpu.place(m));
+                    let held = gpu.held();
+                    let list = if near { &mut held.chunks } else { &mut held.lods };
+                    match placed {
+                        Some(placed) => list.insert(k, placed),
+                        None => list.remove(&k),
+                    };
                 }
-                if began.elapsed() > UPLOAD_BUDGET {
-                    break;
-                }
+                if near { &mut up.add } else { &mut up.lod_add }.extend(rest);
             }
-            up.add.extend(rest);
         }
+        self.turn(gpu);
+        self.put_in_order(gpu);
         // (Never waited for: a worker may hold it while it reads a picture; what is new then goes
         // up next frame. Waiting here froze the window.)
         if let Ok(mut atlas) = self.atlas.try_lock() {
@@ -4363,14 +5146,13 @@ impl Paint {
         let held = gpu.held();
         let seen_n;
         {
-            let mut seen: Vec<(f32, &Placed)> = held
+            let mut seen: Vec<(i64, &Placed)> = held
                 .chunks
                 .iter()
-                .filter(|(k, _)| self.only.as_ref().is_none_or(|o| o.contains(*k)))
-                .filter(|((cx, cz), g)| in_view(&self.view_proj, [(*cx * 16) as f32, g.lo, (*cz * 16) as f32], [(*cx * 16 + 16) as f32, g.hi, (*cz * 16 + 16) as f32]))
-                .map(|((cx, cz), g)| ((*cx as f32 - self.near.0).powi(2) + (*cz as f32 - self.near.1).powi(2), g))
+                .filter(|(k, g)| self.chunk_in_view(**k, g))
+                .map(|(k, g)| (self.chunks_off(*k), g))
                 .collect();
-            seen.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            seen.sort_unstable_by_key(|s| s.0);
             seen_n = seen.len() as u32;
             let add = |args: &mut Vec<[u32; 5]>, runs: &mut Vec<(usize, u32, u32)>, g: &Placed, base: u32, count: u32| {
                 let at = args.len() as u32;
@@ -4404,6 +5186,67 @@ impl Paint {
         STATS.uploaded.store(uploaded, std::sync::atomic::Ordering::Relaxed);
         STATS.prepare_us.store(began.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
         Draws { args, solid_runs, water_runs }
+    }
+
+    /// How far a chunk is from the one the eye is in (squared, in chunks). In this order, one in front of another as seen
+    /// from the eye always comes before it. (From the chunk looked at, as it was, one behind could come first: the sea
+    /// far off was painted over what stood in front of it.)
+    fn chunks_off(&self, (cx, cz): Key) -> i64 {
+        let from = |v: f32, c: i32| ((v / 16.0).floor() as i64 - i64::from(c)).pow(2);
+        from(self.eye[0], cx) + from(self.eye[2], cz)
+    }
+
+    /// Shows the mob being turned the way it is turned now, its faces put over those of its chunk's mesh; one no longer
+    /// turned is shown as its chunk was made with again.
+    fn turn(&self, gpu: &mut impl Gpu) {
+        let held = gpu.held();
+        let now = self.posed.as_ref().and_then(|e| held.find(e));
+        let was = std::mem::replace(&mut held.posed, now).filter(|w| Some(*w) != now);
+        for (at, e) in [(was, None), (now, self.posed.as_ref())] {
+            let Some((key, i)) = at else { continue };
+            let Some(p) = gpu.held().chunks.get_mut(&key) else { continue };
+            let Some(part) = p.parts.get(i) else { continue };
+            let Some((solid, clear)) = part.corners(key, e.unwrap_or(&part.e)) else { continue };
+            let (page, to) = (p.page, p.vbase + part.solid.0 as u32);
+            if let (Some(c), false) = (&mut p.clear, clear.is_empty()) {
+                let at = part.clear.0;
+                c.spots[at / 4..(at + clear.len()) / 4].copy_from_slice(&spots_of(&clear, corner_of(key)));
+                c.corners[at..at + clear.len()].copy_from_slice(&clear);
+                c.eye = None;
+            }
+            gpu.write_page(page, to, &solid);
+        }
+    }
+
+    /// Sends the see-through faces of the chunks in view farthest first (see [`Clear`]), the nearest chunks' before the
+    /// others', as many as fit in a share of the frame.
+    fn put_in_order(&self, gpu: &mut impl Gpu) {
+        let mut there: Vec<(i64, Key)> = gpu
+            .held()
+            .chunks
+            .iter()
+            .filter(|(k, p)| p.clear.is_some() && self.chunk_in_view(**k, p))
+            .map(|(k, _)| (self.chunks_off(*k), *k))
+            .collect();
+        there.sort_unstable();
+        // (From here: finding them all may take that long by itself on a slow computer, and none would ever be sorted.)
+        let began = std::time::Instant::now();
+        for (_, key) in there {
+            if began.elapsed() > SORT_BUDGET {
+                break;
+            }
+            let Some(p) = gpu.held().chunks.get_mut(&key) else { continue };
+            let (page, to, reach) = (p.page, p.water_base(), (p.lo, p.hi));
+            if let Some(corners) = p.clear.as_mut().and_then(|c| c.in_order(self.eye, corner_of(key), reach)) {
+                gpu.write_page(page, to, &corners);
+            }
+        }
+    }
+
+    /// Whether a chunk is among those to draw, and in view.
+    fn chunk_in_view(&self, k: Key, g: &Placed) -> bool {
+        let [x, _, z] = corner_of(k);
+        self.only.as_ref().is_none_or(|o| o.contains(&k)) && in_view(&self.view_proj, [x, g.lo, z], [x + 16.0, g.hi, z + 16.0])
     }
 
     fn uniform(&self) -> Uniform {
@@ -4741,6 +5584,298 @@ mod tests {
         assert!(head.1[1] - head.0[1] < 0.6 && head.0[2] > 0.4, "a head on a wall is small and against the wall");
         let chest = shape("chest", "facing=north,type=single,waterlogged=false");
         assert!(chest.0[0] > 0.0 && chest.1[1] < 1.0, "a chest is a little smaller than the block");
+    }
+
+    /// A GPU on paper: only what was written to each page.
+    #[derive(Default)]
+    struct Paper {
+        held: Held,
+        pages: Vec<Vec<Vert>>,
+    }
+
+    impl Gpu for Paper {
+        fn held(&mut self) -> &mut Held {
+            &mut self.held
+        }
+        fn new_page(&mut self, corners: u32) {
+            self.pages.push(vec![bytemuck::Zeroable::zeroed(); corners as usize]);
+        }
+        fn write_page(&mut self, page: usize, at: u32, corners: &[Vert]) {
+            self.pages[page][at as usize..at as usize + corners.len()].copy_from_slice(corners);
+        }
+        fn index_room(&mut self, _: usize) {}
+        fn write_level(&mut self, _: u32, _: usize, _: usize, _: usize, _: usize, _: &[u8]) {}
+        fn set_ghost(&mut self, _: Vec<(Key, MeshData)>) {}
+        fn set_lines(&mut self, _: bool, _: &[Vert]) {}
+    }
+
+    impl Paper {
+        /// The solid and the see-through corners of a chunk as they are on the pages now.
+        fn chunk(&self, key: Key) -> (&[Vert], &[Vert]) {
+            let p = &self.held.chunks[&key];
+            let part = |at: u32, indices: u32| &self.pages[p.page][at as usize..][..indices as usize / 6 * 4];
+            (part(p.vbase, p.solid), part(p.water_base(), p.water))
+        }
+    }
+
+    /// A frame drawn on paper: everything in view, seen from `eye`.
+    fn frame(uploads: &Arc<Mutex<Uploads>>, eye: [f32; 3], posed: Option<Arc<mctk_nbt::Tag>>) -> Paint {
+        let all = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0e9]];
+        Paint { owner: 0, lost: Default::default(), view_proj: all, uploads: uploads.clone(), atlas: Arc::new(Mutex::new(Atlas::new())), time: 0.0, near: (0.0, 0.0, 32.0), lines: Default::default(), full_bright: false, daylight: 1.0, only: None, eye, posed }
+    }
+
+    fn bytes(corners: &[Vert]) -> &[u8] {
+        bytemuck::cast_slice(corners)
+    }
+
+    /// The mesh of one chunk with nothing beside it.
+    fn alone(b: &Blocks) -> MeshData {
+        mesh(0, 0, b, &[None, None, None, None], &Mutex::new(Atlas::new()), &mut Known::default())
+    }
+
+    /// Being turned, a mob is redrawn in its chunk's mesh just as a new mesh of the chunk would have it, and put back when
+    /// the turn is given up. (A turn made the chunk's mesh anew for every degree: the mob lagged behind the pointer.)
+    #[test]
+    fn a_mob_turned_is_drawn_as_its_new_mesh_would_be() {
+        use mctk_nbt::{Compound, List, Tag, TagType};
+        let mob = |id: &str, x: f64, yaw: f32| {
+            let mut c = Compound::new();
+            c.insert("id".into(), Tag::String(id.into()));
+            c.insert("Pos".into(), Tag::List(List::from_tags(TagType::Double, vec![Tag::Double(x), Tag::Double(1.0), Tag::Double(8.5)]).unwrap()));
+            c.insert("Rotation".into(), Tag::List(List::from_tags(TagType::Float, vec![Tag::Float(yaw), Tag::Float(0.0)]).unwrap()));
+            c.insert("Health".into(), Tag::Float(10.0));
+            Arc::new(Tag::Compound(c))
+        };
+        let stone = id_of_state("minecraft:stone", "");
+        // (A slime has see-through faces, an armor stand has not.)
+        let of = |stand: f32, slime: f32| {
+            let mut b = chunk(0, 1, |_, y, _| if y == 0 { stone } else { 0 });
+            b.entities = vec![mob("minecraft:cow", 3.5, 0.0), mob("minecraft:armor_stand", 6.5, stand), mob("minecraft:slime", 11.5, slime)];
+            alone(&b)
+        };
+        let (was, stand, slime) = (of(0.0, 0.0), of(77.0, 0.0), of(0.0, 140.0));
+        assert_eq!(was.parts.len(), 3);
+        assert!(was.parts[1].solid.1 > 0 && was.parts[2].clear.1 > 0, "nothing of them was drawn");
+        assert_ne!(bytes(&was.solid), bytes(&stand.solid));
+        let uploads = Arc::new(Mutex::new(Uploads::default()));
+        let mut paper = Paper::default();
+        let eye = [8.0, 30.0, 8.0];
+        let (first, first_clear) = (was.solid.clone(), was.water.clone());
+        uploads.lock().unwrap().put((0, 0), was, false);
+        frame(&uploads, eye, None).take_on(&mut paper);
+        assert_eq!(bytes(paper.chunk((0, 0)).0), bytes(&first));
+        frame(&uploads, eye, Some(mob("minecraft:armor_stand", 6.5, 77.0))).take_on(&mut paper);
+        assert_eq!(bytes(paper.chunk((0, 0)).0), bytes(&stand.solid), "the armor stand is not turned");
+        // Another one turned: the first is as it was.
+        frame(&uploads, eye, Some(mob("minecraft:slime", 11.5, 140.0))).take_on(&mut paper);
+        assert_eq!(bytes(paper.chunk((0, 0)).0), bytes(&slime.solid));
+        let sorted = |v: &[Vert]| {
+            let mut faces: Vec<Vec<u8>> = v.chunks(4).map(|f| bytes(f).to_vec()).collect();
+            faces.sort();
+            faces
+        };
+        assert_eq!(sorted(paper.chunk((0, 0)).1), sorted(&slime.water), "the slime's see-through faces are not turned");
+        // Given up: all as it was.
+        frame(&uploads, eye, None).take_on(&mut paper);
+        assert_eq!(bytes(paper.chunk((0, 0)).0), bytes(&first));
+        assert_eq!(sorted(paper.chunk((0, 0)).1), sorted(&first_clear));
+        // Kept: the new mesh is there in the frame the turn ends.
+        frame(&uploads, eye, Some(mob("minecraft:armor_stand", 6.5, 77.0))).take_on(&mut paper);
+        let new = stand.solid.clone();
+        uploads.lock().unwrap().put((0, 0), stand, true);
+        frame(&uploads, eye, None).take_on(&mut paper);
+        assert_eq!(bytes(paper.chunk((0, 0)).0), bytes(&new));
+    }
+
+    /// Whatever see-through faces a look from the eye passes through, the farther is drawn before the nearer, wherever the
+    /// eye is. (Water was painted over slime in front of it.)
+    #[test]
+    fn see_through_faces_are_drawn_farthest_first() {
+        let id = |name: &str| id_of_state(&format!("minecraft:{name}"), "");
+        let (stone, water, slime, glass, ice) = (id("stone"), id("water"), id("slime_block"), id("red_stained_glass"), id("ice"));
+        // A sea with a raft of slime on it, a glass wall and some ice, over two chunks.
+        let of = |cx: usize| {
+            chunk(0, 2, move |x, y, z| {
+                let x = x + cx * 16;
+                match y {
+                    0 => stone,
+                    1..=5 if (10..14).contains(&x) && z == 4 => 0,
+                    1..=5 => water,
+                    6 if (3..20).contains(&x) && (5..11).contains(&z) => slime,
+                    6..=9 if x == 22 => glass,
+                    6 if z == 14 => ice,
+                    _ => 0,
+                }
+            })
+        };
+        let blocks = [Arc::new(of(0)), Arc::new(of(1))];
+        let uploads = Arc::new(Mutex::new(Uploads::default()));
+        let (atlas, mut known) = (Mutex::new(Atlas::new()), Known::default());
+        for cx in 0..2usize {
+            let mut near = [None, None, None, None];
+            near[1 - cx] = Some(blocks[1 - cx].clone());
+            let m = mesh(cx as i32, 0, &blocks[cx], &if cx == 0 { [None, near[1].take(), None, None] } else { [near[0].take(), None, None, None] }, &atlas, &mut known);
+            assert!(!m.spots.is_empty() && m.spots.len() * 4 == m.water.len());
+            uploads.lock().unwrap().put((cx as i32, 0), m, false);
+        }
+        let mut paper = Paper::default();
+        let mut crossed = 0;
+        for eye in [[-9.0, 14.0, -7.0], [16.2, 20.0, 8.3], [40.0, 7.5, 9.0], [12.4, 3.3, 4.6], [25.0, 9.0, -20.0], [5.5, 7.9, 30.0]] {
+            let paint = frame(&uploads, eye, None);
+            // (Sorting has a share of each frame: a few frames for all of it.)
+            let mut draws = paint.take_on(&mut paper);
+            for _ in 0..20 {
+                draws = paint.take_on(&mut paper);
+            }
+            // The see-through faces in the order they are drawn.
+            let mut faces: Vec<[[f32; 3]; 4]> = Vec::new();
+            for &(page, first, count) in &draws.water_runs {
+                for &[n, _, _, base, _] in &draws.args[first as usize..(first + count) as usize] {
+                    faces.extend(paper.pages[page][base as usize..][..n as usize / 6 * 4].chunks(4).map(|f| [0, 1, 2, 3].map(|k| f[k].pos)));
+                }
+            }
+            for step in 0..4000 {
+                // Looks spread all round.
+                let (a, h) = (step as f32 * 2.399_963, 1.0 - 2.0 * (step as f32 + 0.5) / 4000.0);
+                let flat = (1.0 - h * h).sqrt();
+                let dir = [a.cos() * flat, h, a.sin() * flat];
+                let mut last = f32::INFINITY;
+                for f in &faces {
+                    let span = |k: usize| f.iter().fold((f32::MAX, f32::MIN), |(lo, hi), c| (lo.min(c[k]), hi.max(c[k])));
+                    let sides = [span(0), span(1), span(2)];
+                    let Some(k) = (0..3).find(|k| sides[*k].1 - sides[*k].0 < 1e-4) else { continue };
+                    let t = (sides[k].0 - eye[k]) / dir[k];
+                    let inside = |j: usize| (sides[j].0 + 1e-3..sides[j].1 - 1e-3).contains(&(eye[j] + dir[j] * t));
+                    if t > 1e-3 && (0..3).all(|j| j == k || inside(j)) {
+                        assert!(t <= last + 0.02, "from {eye:?} along {dir:?}: a face {t} off is drawn over one {last} off");
+                        crossed += usize::from(last.is_finite());
+                        last = t;
+                    }
+                }
+            }
+        }
+        assert!(crossed > 2000, "{crossed}");
+    }
+
+    /// Water beside or behind a part of a block that covers it has no face of its own there: seen through the surface it was
+    /// a dark patch on the bank.
+    #[test]
+    fn water_has_no_faces_behind_stairs_and_paths() {
+        let state = |name: &str, props: &str| id_of_state(&format!("minecraft:{name}"), props);
+        let (stone, water, path) = (state("stone", ""), state("water", ""), state("dirt_path", ""));
+        let upright = |m: &MeshData| m.water.chunks(4).filter(|f| (f[0].pos[1] - f[2].pos[1]).abs() > 0.1 || (f[1].pos[1] - f[3].pos[1]).abs() > 0.1).count();
+        let tops = |m: &MeshData| m.water.chunks(4).filter(|f| f.iter().all(|v| (v.pos[1] - f[0].pos[1]).abs() < 0.2)).count();
+        // A canal four wide in stone, with whatever is on its banks at the water's height, and in it.
+        let canal = |bank: [u16; 2], bed: u16| {
+            chunk(0, 1, move |x, y, z| match y {
+                0 => stone,
+                1 if z == 5 => bank[0],
+                1 if z == 10 => bank[1],
+                1 if x == 0 || x == 15 || !(5..=10).contains(&z) => stone,
+                1 if (6..10).contains(&z) && x == 8 => bed,
+                1 => water,
+                _ => 0,
+            })
+        };
+        // (Closed at its ends by stone, so nothing of it faces the chunks beside.)
+        let stairs = |facing: &str, wet: bool| state("stone_brick_stairs", &format!("facing={facing},half=bottom,shape=straight,waterlogged={wet}"));
+        for (what, b) in [
+            ("stone banks", canal([stone, stone], water)),
+            ("paths", canal([path, path], water)),
+            ("the backs of stairs", canal([stairs("south", false), stairs("north", false)], water)),
+            ("waterlogged stairs in it", canal([stone, stone], stairs("north", true))),
+            ("waterlogged leaves in it", canal([stone, stone], state("mangrove_leaves", "distance=1,persistent=true,waterlogged=true"))),
+        ] {
+            let m = alone(&b);
+            assert_eq!(upright(&m), 0, "{what}");
+            assert!(tops(&m) >= 14 * 4, "{what}: the surface has {} faces", tops(&m));
+            // One look all over: the same light and the same clearness on every top.
+            assert!(m.water.chunks(4).all(|f| f.iter().all(|v| v.color[3] == 255 && v.light == m.water[0].light)), "{what}: the surface is not even");
+        }
+        // The steps' side is open: there the water does show its face.
+        assert!(upright(&alone(&canal([stairs("north", false), stone], water))) > 0);
+        // A light block in the water is not a hole in it.
+        assert_eq!(state("light", "level=15,waterlogged=true"), water);
+        assert_eq!(state("light", "level=15,waterlogged=false"), 0);
+    }
+
+    /// What waits for a worker is taken by how soon it is wanted (an edit, meshes, chunks to read, the land far off), then by
+    /// how near the view it is, wherever that is by then; a newer mesh of a chunk takes the older one's place.
+    #[test]
+    fn jobs_are_taken_by_how_soon_they_are_wanted_then_by_distance() {
+        let jobs = Jobs::default();
+        let blocks = Arc::new(chunk(0, 1, |_, _, _| 0));
+        let none = || [None, None, None, None];
+        let mesh = |key: Key, version: u32| Job::Mesh { key, version, me: blocks.clone(), near: none() };
+        jobs.add(Job::LodRead((0, 0), 2, None));
+        jobs.add(Job::Load((9, 9)));
+        jobs.add(Job::Load((1, 0)));
+        jobs.add(Job::Load((-4, 0)));
+        assert!(!jobs.add(mesh((6, 6), 1)));
+        assert!(!jobs.add(mesh((-3, 0), 1)));
+        assert!(jobs.add(mesh((6, 6), 2)), "both meshes of one chunk would be made");
+        jobs.add(Job::Again { key: (20, 20), version: 1, near: none() });
+        let next = || match jobs.take() {
+            Some(Job::Again { key, .. }) => format!("edit {key:?}"),
+            Some(Job::Mesh { key, version, .. }) => format!("mesh {key:?} {version}"),
+            Some(Job::Load(key)) => format!("read {key:?}"),
+            Some(Job::LodRead(key, ..)) => format!("far {key:?}"),
+            _ => String::new(),
+        };
+        assert_eq!([next(), next(), next(), next()], ["edit (20, 20)", "mesh (-3, 0) 1", "mesh (6, 6) 2", "read (1, 0)"]);
+        // The view moves on: what is nearest there comes first.
+        jobs.waiting().at = (9, 8);
+        assert_eq!([next(), next(), next()], ["read (9, 9)", "read (-4, 0)", "far (0, 0)"]);
+        jobs.waiting().closed = true;
+        assert!(jobs.take().is_none());
+    }
+
+    /// A chunk read again draws those beside it again only where it can look different to them: not for a mob in it, and only
+    /// on the side a block was changed near. (Every turn of a mob made five meshes.)
+    #[test]
+    fn only_a_changed_side_has_the_chunk_beside_it_drawn_again() {
+        let mut w = World::new(PathBuf::from("no such world"), Edition::Java, "minecraft:overworld", None, Default::default());
+        let stone = world::intern("stone");
+        let plain = || chunk(0, 1, |_, _, _| stone);
+        w.take_in((0, 0), Arc::new(plain()));
+        assert!(w.pending.is_empty());
+        for key in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            w.take_in(key, Arc::new(plain()));
+            assert!(w.pending.remove(&(0, 0)), "not drawn again when {key:?} came in");
+        }
+        assert!(w.pending.is_empty());
+        let mut mob = plain();
+        mob.entities.push(Arc::new(mctk_nbt::Tag::Compound(Default::default())));
+        w.take_in((0, 0), Arc::new(mob));
+        assert!(w.pending.is_empty(), "{:?} drawn again for a mob", w.pending);
+        w.take_in((0, 0), Arc::new(chunk(0, 1, |x, y, z| if (x, y, z) == (15, 3, 15) { 0 } else { stone })));
+        assert_eq!(w.pending, HashSet::from([(1, 0), (0, 1)]));
+    }
+
+    /// A chunk deleted and put back while it is still being read is read once more, and one that went out of range and came
+    /// back goes on counting its meshes, so a new one is never taken for an old one.
+    #[test]
+    fn a_chunk_put_back_or_come_back_is_read_and_drawn_again() {
+        let mut w = World::new(PathBuf::from("no such world"), Edition::Java, "minecraft:overworld", None, Default::default());
+        let (ctx, key) = (egui::Context::default(), (0, 0));
+        w.take_in(key, Arc::new(chunk(0, 1, |_, _, _| 0)));
+        let first = w.next_version(key);
+        // (There is no such world: what is read again is found gone, as a deleted chunk is.)
+        w.refresh_chunks(&[key]);
+        w.refresh_chunks(&[key]);
+        for _ in 0..6000 {
+            w.update(&ctx, (8.0, 8.0), 1);
+            if !w.loaded.contains_key(&key) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!w.loaded.contains_key(&key), "never read again");
+        assert!(w.loading.contains(&key), "put back, and not looked for");
+        w.take_in(key, Arc::new(chunk(0, 1, |_, _, _| 0)));
+        w.update(&ctx, (4000.0, 4000.0), 1);
+        assert!(!w.loaded.contains_key(&key), "kept though far out of range");
+        assert!(w.next_version(key) > first + 1);
     }
 
     #[test]

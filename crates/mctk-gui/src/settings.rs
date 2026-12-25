@@ -15,6 +15,8 @@ pub struct Settings {
     pub default_app: usize,
     /// The look: 0 as Windows is set (light or dark), 1 dark, 2 light.
     pub theme: usize,
+    /// Falling leaves in the fall, snow in the winter and lights in December (see `season`).
+    pub seasonal: bool,
     /// No animations: pages, dialogs, messages and the map's glide all change at once.
     pub reduce_motion: bool,
     /// Show what the app is being used for on the user's Discord profile (see `presence`).
@@ -108,6 +110,7 @@ impl Default for Settings {
         Settings {
             default_app: 0,
             theme: 0,
+            seasonal: true,
             reduce_motion: false,
             discord_presence: true,
             renderer: "auto".into(),
@@ -146,13 +149,17 @@ impl Settings {
     }
 
     pub fn load() -> Self {
+        let Some(v) = std::fs::read_to_string(Self::file()).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
+            return Settings::default();
+        };
+        let s = Self::read(&v);
+        crate::keys::apply(&s.keys);
+        s
+    }
+
+    /// The settings a file holds: what it does not have (one from an older version) is as it starts out.
+    fn read(v: &Value) -> Self {
         let mut s = Settings::default();
-        let Ok(text) = std::fs::read_to_string(Self::file()) else {
-            return s;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&text) else {
-            return s;
-        };
         let b = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
         let st = |k: &str, d: &str| v.get(k).and_then(Value::as_str).unwrap_or(d).to_string();
         s.default_app = v
@@ -165,6 +172,7 @@ impl Settings {
             s.default_app = 1;
         }
         s.theme = v.get("theme").and_then(Value::as_u64).unwrap_or(0).min(2) as usize;
+        s.seasonal = b("seasonal", s.seasonal);
         s.reduce_motion = b("reduce_motion", s.reduce_motion);
         s.discord_presence = b("discord_presence", s.discord_presence);
         s.renderer = crate::renderer::parse(&st("renderer", "auto")).unwrap_or("auto").to_string();
@@ -199,7 +207,6 @@ impl Settings {
         if let Some(o) = v.get("keys").and_then(Value::as_object) {
             s.keys = o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect();
         }
-        crate::keys::apply(&s.keys);
         if let Some(o) = v.get("view").and_then(Value::as_object) {
             s.view = o.iter().filter_map(|(k, v)| v.as_i64().map(|v| (k.clone(), v))).collect();
         }
@@ -217,10 +224,12 @@ impl Settings {
         s
     }
 
-    pub fn save(&self) {
-        let v = json!({
+    /// What is written to the file: what `read` reads.
+    fn json(&self) -> Value {
+        json!({
             "default_app": self.default_app,
             "theme": self.theme,
+            "seasonal": self.seasonal,
             "reduce_motion": self.reduce_motion,
             "discord_presence": self.discord_presence,
             "renderer": self.renderer,
@@ -249,7 +258,11 @@ impl Settings {
             "full_precision": self.full_precision,
             "remember_conversion_options": self.remember_conversion_options,
             "conversion": self.conversion,
-        });
+        })
+    }
+
+    pub fn save(&self) {
+        let v = self.json();
         let path = Self::file();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -491,13 +504,22 @@ fn ai_setup(ui: &mut Ui) {
     }
 }
 
+/// The space beside the page's texts, and how wide they are at most.
+const BESIDE: i8 = 20;
+const WIDE: f32 = 640.0;
+
+/// Where in the width of the Settings page its texts lie.
+pub fn texts(page: egui::Rect) -> egui::Rangef {
+    egui::Rangef::new(page.left(), page.left() + f32::from(BESIDE) + WIDE)
+}
+
 /// The Settings page. Returns true when something changed (and was saved).
 pub fn page(ui: &mut Ui, settings: &mut Settings, updates: &mut crate::update_ui::Updates) -> bool {
     let before = settings.clone();
     egui::ScrollArea::vertical().auto_shrink(false).drag_to_scroll(false).show(ui, |ui| {
         ui.add_space(6.0);
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 0)).show(ui, |ui| {
-            ui.set_max_width(640.0);
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(BESIDE, 0)).show(ui, |ui| {
+            ui.set_max_width(WIDE);
             heading(ui, t!("common.general"));
             titled(ui, t!("settings.language"), t!("settings.the_language_the_application_is_shown"));
             ui.add_space(-12.0);
@@ -519,6 +541,8 @@ pub fn page(ui: &mut Ui, settings: &mut Settings, updates: &mut crate::update_ui
             ui.add_space(-12.0);
             widgets::segmented(ui, &mut settings.theme, &[t!("settings.system"), t!("settings.dark"), t!("settings.light")], 0.0, true);
             ui.add_space(26.0);
+            widgets::toggle_bold(ui, &mut settings.seasonal, t!("settings.seasonal"));
+            describe(ui, t!("settings.seasonal_description"));
             widgets::toggle_bold(ui, &mut settings.reduce_motion, t!("settings.reduce_motion"));
             describe(ui, t!("settings.turn_off_animations"));
             widgets::toggle_bold(ui, &mut settings.discord_presence, t!("settings.discord_presence"));
@@ -606,4 +630,23 @@ pub fn page(ui: &mut Ui, settings: &mut Settings, updates: &mut crate::update_ui
         settings.save();
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seasonal_themes_are_on_until_turned_off_and_stay_as_set() {
+        assert!(Settings::default().seasonal);
+        // A file from before there were any, and one with nonsense in its place: on.
+        assert!(Settings::read(&json!({"theme": 1, "reduce_motion": true})).seasonal);
+        assert!(Settings::read(&json!({"seasonal": "no"})).seasonal);
+        assert!(!Settings::read(&json!({"seasonal": false})).seasonal);
+        // What is saved is read back as it was, this and the rest.
+        for seasonal in [false, true] {
+            let set = Settings { seasonal, theme: 2, reduce_motion: true, window: Some([1.0, 2.0, 900.0, 600.0]), keys: vec![("tool_fill".into(), "G".into())], ..Settings::default() };
+            assert_eq!(Settings::read(&set.json()), set);
+        }
+    }
 }

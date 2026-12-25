@@ -14,9 +14,11 @@ fn is_bedrock(c: &Compound) -> bool {
     matches!(c.get("Name"), Some(Tag::String(_))) && !c.contains_key("id")
 }
 
-/// A mob: something with a position and an id (Java `id`, Bedrock `identifier`).
+/// A mob, or another entity: something with a position and an id (Java `id`, Bedrock `identifier`). A rider can be
+/// saved without a position (the game seats it on its mount): it is known by other tags every entity has.
 pub fn is_mob(c: &Compound) -> bool {
-    matches!(c.get("Pos"), Some(Tag::List(_))) && (matches!(c.get("id"), Some(Tag::String(_))) || matches!(c.get("identifier"), Some(Tag::String(_))))
+    let placed = matches!(c.get("Pos"), Some(Tag::List(_))) || (c.contains_key("OnGround") && c.contains_key("Air"));
+    placed && (matches!(c.get("id"), Some(Tag::String(_))) || matches!(c.get("identifier"), Some(Tag::String(_))))
 }
 
 /// Gives an item a name (Name) where the stack keeps names, for set_item_name to fill in.

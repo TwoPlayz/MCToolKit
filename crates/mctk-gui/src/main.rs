@@ -16,6 +16,7 @@ mod text_edit;
 mod console_open;
 mod array_view;
 mod atlas;
+mod box_jobs;
 mod tile_cache;
 mod cleanup;
 mod heads;
@@ -62,12 +63,15 @@ mod pruner;
 mod ps3_save;
 mod resource_pack;
 mod rules_view;
+mod season;
 mod settings;
 #[cfg(test)]
 mod snapshot;
 mod street_view;
 mod theme;
 mod toasts;
+mod tool_panel;
+mod tool_picker;
 mod update;
 mod update_ui;
 mod widgets;
@@ -403,18 +407,16 @@ impl App {
         let drag = ui.interact(rect, egui::Id::new("title-bar"), Sense::click_and_drag());
         let p = ui.painter();
         p.rect_filled(rect, 0.0, theme::bg());
+        season::behind(p, rect, egui::Rangef::NOTHING, 0.8);
         // Inside the bar's last pixel row, so the page drawn after it does not cover half of it.
         p.line_segment(
             [rect.left_bottom() - vec2(0.0, 0.5), rect.right_bottom() - vec2(0.0, 0.5)],
             Stroke::new(1.0_f32, theme::separator()),
         );
-        icons::paint(
-            p,
-            Rect::from_center_size(rect.left_center() + vec2(22.0, 0.0), Vec2::splat(20.0)),
-            Icon::Logo,
-            Color32::WHITE,
-        );
-        p.text(
+        let logo = Rect::from_center_size(rect.left_center() + vec2(22.0, 0.0), Vec2::splat(20.0));
+        icons::paint(p, logo, Icon::Logo, Color32::WHITE);
+        season::on_logo(p, logo);
+        let name = p.text(
             rect.left_center() + vec2(42.0, 0.0),
             Align2::LEFT_CENTER,
             "MCToolKit",
@@ -476,7 +478,9 @@ impl App {
             if resp.clicked() {
                 self.updates.ask();
             }
+            x = r.left();
         }
+        season::lights(ui.painter(), egui::Rangef::new(name.right() + 14.0, x - 14.0), rect.top());
         if drag.double_clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
         } else if drag.drag_started_by(egui::PointerButton::Primary) {
@@ -523,6 +527,7 @@ impl App {
         let full = ui.max_rect();
         let rect = Rect::from_min_size(full.min, vec2(SIDEBAR, full.height()));
         ui.painter().rect_filled(rect, 0.0, theme::bg());
+        season::behind(ui.painter(), rect, rect.x_range(), 0.7);
         ui.painter().line_segment(
             [rect.right_top() - vec2(0.5, 0.0), rect.right_bottom() - vec2(0.5, 0.0)],
             Stroke::new(1.0_f32, theme::separator()),
@@ -684,6 +689,7 @@ impl App {
                 Stroke::new(1.0_f32, motion::mix(theme::border(), theme::chip(), hover)),
                 egui::StrokeKind::Inside,
             );
+            season::on_card(p, face, i as u32);
             // (The picture lifts a little under the pointer; not with Reduce Motion.)
             let lift = if motion::reduced() { 0.0 } else { 3.0 * hover };
             icons::paint(
@@ -804,6 +810,14 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Developer builds: the clicks made for a picture (see `dev_shot`).
+    #[cfg(debug_assertions)]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(shot) = &mut self.shot {
+            shot.click(input);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // (By now a frame has been drawn and shown: egui goes over one twice at most.)
         if ctx.cumulative_pass_nr() >= 2 {
@@ -861,7 +875,7 @@ impl eframe::App for App {
         let light = match self.settings.theme {
             1 => false,
             2 => true,
-            _ => ctx.system_theme() == Some(egui::Theme::Light),
+            _ => theme::system_is_light(ctx),
         };
         if light != theme::is_light() {
             theme::set_light(ctx, light);
@@ -959,6 +973,9 @@ impl eframe::App for App {
                 egui::UserAttentionType::Critical,
             ));
         }
+        // (Leaves and snow fall behind the pages that show no world, and behind the start-up screen.)
+        let plain = self.splash.is_some() || self.page != Some(Page::Editor) || self.editor.shows_no_world();
+        season::step(ctx, self.settings.seasonal, plain);
         Self::resize_edges(ctx);
         self.quit_dialog(ctx);
         // (Cancelled or failed: the app stays open.)
@@ -989,15 +1006,20 @@ impl eframe::App for App {
                 let mut body =
                     Rect::from_min_max(pos2(full.left(), full.top() + TITLE_BAR), full.max);
                 if let Some(sp) = &self.splash {
+                    season::behind(ui.painter(), body, egui::Rangef::NOTHING, 1.0);
                     sp.draw(ui, body);
                     return;
                 }
                 // Each page fades and rises into place as it is come to (from the splash screen too).
                 let arriving = motion::enter(ui.ctx(), egui::Id::new("page-enter"), self.page.map(|p| p as u8));
                 let Some(page) = self.page else {
+                    season::behind(ui.painter(), body, egui::Rangef::NOTHING, 1.0);
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body.translate(motion::rise(arriving))));
                     self.home(&mut child);
                     motion::veil(ui.painter(), body, arriving);
+                    if arriving < 1.0 {
+                        season::behind(ui.painter(), body, egui::Rangef::NOTHING, 1.0 - arriving);
+                    }
                     return;
                 };
                 let mut side = ui.new_child(egui::UiBuilder::new().max_rect(body));
@@ -1041,6 +1063,11 @@ impl eframe::App for App {
                 // (Each child needs its own id, or their scroll areas share one state.)
                 let mut child = ui.new_child(egui::UiBuilder::new().id_salt("page").max_rect(body.translate(motion::rise(arriving))));
                 child.set_clip_rect(body);
+                // (The texts of Settings lie right on the page; the other pages have theirs on cards.)
+                let texts = if page == Page::Settings { settings::texts(body) } else { egui::Rangef::NOTHING };
+                if plain {
+                    season::behind(ui.painter(), body, texts, 1.0);
+                }
                 match page {
                     Page::Editor => {
                         lap!("editor page");
@@ -1062,6 +1089,10 @@ impl eframe::App for App {
                     }
                 }
                 motion::veil(ui.painter(), body, arriving);
+                // (What falls goes on falling as the page changes: it is not the page's own, so the veil does not cover it.)
+                if plain && arriving < 1.0 {
+                    season::behind(ui.painter(), body, texts, 1.0 - arriving);
+                }
             });
         if let Some((picker, purpose)) = &mut self.picker {
             match picker.show(ctx, &mut self.settings) {
@@ -1264,6 +1295,7 @@ unsafe extern "system" fn renderer_crashed(info: *const windows_sys::Win32::Syst
 
 fn window() -> Result<(), String> {
     install_crash_log();
+    world::window_thread();
     let settings = Settings::load();
     i18n::set_language(&settings.language);
     let mut viewport = egui::ViewportBuilder::default()
