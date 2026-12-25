@@ -173,10 +173,8 @@ fn registry_of(ws: &Workspace) -> Option<mctk_registry::Registry> {
 /// Sets the map's dimension and box for one call, as the World Explorer's tools take them, and
 /// puts back what the user had.
 pub(super) fn scoped<T>(ws: &mut Workspace, dim: &str, sel: Option<([i32; 3], [i32; 3])>, f: impl FnOnce(&mut Workspace) -> T) -> T {
-    let old_dim = std::mem::replace(&mut ws.map.dimension, dim.to_string());
     let old_sel = std::mem::replace(&mut ws.map.sel_box, sel);
-    let out = f(ws);
-    ws.map.dimension = old_dim;
+    let out = ws.in_dimension(dim, f);
     ws.map.sel_box = old_sel;
     out
 }
@@ -762,7 +760,8 @@ fn delete_entities(ws: &mut Workspace, args: &Value) -> Result<Value, String> {
         chunks.dedup();
         let mut removed = 0;
         ws.edit_step("AI delete entities", &chunks, false, |ed| {
-            removed = found.iter().filter(|p| tools::delete_entity_at(ed, **p)).count();
+            // (By its kind, not its place: another kind may stand in the very same one.)
+            removed = tools::delete_entities_where(ed, b, &|c| is_kind(c, wanted));
             String::new()
         })
         .map(|_| removed)

@@ -12,12 +12,44 @@ use crate::java_bedrock::EditionReport;
 /// block entities and entities upgraded), with its entities. `dimension` is the console
 /// dimension number (0, -1 the Nether, 1 the End).
 pub fn console_chunk(chunk: &ConsoleChunk, dimension: i32) -> Option<(NamedTag, Vec<Tag>)> {
-    static REG: std::sync::OnceLock<Option<mctk_registry::Registry>> = std::sync::OnceLock::new();
-    let reg = REG.get_or_init(|| mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0])).as_ref()?;
+    let reg = newest_java()?;
     let dv = reg.data_version?;
     let mut notes = crate::java_items::Notes::default();
     let c = crate::legacy_up::chunk_with(chunk, dimension, dv, reg, &mut notes, true).ok()?;
     Some((c.chunk, c.entities))
+}
+
+fn newest_java() -> Option<&'static mctk_registry::Registry> {
+    static REG: std::sync::OnceLock<Option<mctk_registry::Registry>> = std::sync::OnceLock::new();
+    REG.get_or_init(|| mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0])).as_ref()
+}
+
+/// The name a console block without a Java one goes by, before its number.
+const NAMELESS: &str = "console:block_";
+
+/// A block the newest console games hold under an id above 255 (its value as the chunk has it, see
+/// [`ConsoleChunk::extended`]), as a Java state. One that no Java block is known for goes by its number: it is a block, not
+/// air, and [`console_extended_value`] makes the same value of it again.
+pub fn console_extended_state(value: u16) -> BlockState {
+    newest_java().and_then(|reg| crate::console_out::state_from_extended(value, reg)).unwrap_or_else(|| {
+        let state = BlockState::new(format!("{NAMELESS}{}", (value & !mctk_console::V12_IN_WATER) >> 4)).with("data", (value & 15).to_string());
+        if value & mctk_console::V12_IN_WATER != 0 { state.with("waterlogged", "true") } else { state }
+    })
+}
+
+/// Whether a state is one [`console_extended_state`] had no Java block for.
+pub fn is_nameless(state: &BlockState) -> bool {
+    state.name.starts_with(NAMELESS)
+}
+
+/// The value the newest console games hold a Java block under when its id there is above 255 (`None` for the blocks with a
+/// one-byte id, and those the games lack).
+pub fn console_extended_value(state: &BlockState) -> Option<u16> {
+    let Some(id) = state.name.strip_prefix(NAMELESS) else { return crate::console_out::extended_value(state) };
+    let number = |v: &str, top: u16| v.parse::<u16>().ok().filter(|n| *n <= top);
+    let value = (number(id, 0x7ff)? << 4) | number(state.properties.get("data")?, 15)?;
+    let wet = state.properties.get("waterlogged").is_some_and(|w| w == "true");
+    Some(if wet { value | mctk_console::V12_IN_WATER } else { value })
 }
 
 /// What a Bedrock block entity is in Java: its data (`None` for kinds Java keeps in the block,
@@ -141,4 +173,30 @@ pub fn bedrock_legacy_subchunk(body: &[u8]) -> PalettedContainer<BlockState> {
 /// A Bedrock chunk from before subchunks (`LegacyTerrain`, 128 high) as Java sections.
 pub fn bedrock_legacy_terrain(body: &[u8]) -> Vec<(i8, PalettedContainer<BlockState>)> {
     crate::legacy::bedrock_legacy_terrain(body, &mut EditionReport::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every value the games can hold, in water and out of it: read as a Java state, it is a block, and goes back as the same
+    /// value (a block that is moved is the one it was). All that goes is water around a block that Java's cannot stand in.
+    #[test]
+    fn a_console_block_above_255_goes_back_as_it_was() {
+        let mut other = Vec::new();
+        for value in 0x1000..0x8000u16 {
+            for value in [value, value | mctk_console::V12_IN_WATER] {
+                let state = console_extended_state(value);
+                assert!(!state.is_air(), "{value:#x}");
+                let back = console_extended_value(&state);
+                let never_wet = !mctk_mapping::mappings().complete_java(&state).properties.contains_key("waterlogged");
+                if back != Some(value) && !(never_wet && back == Some(value & !mctk_console::V12_IN_WATER)) {
+                    other.push(format!("{value:#x} {state:?} {back:x?}"));
+                }
+            }
+        }
+        assert!(other.is_empty(), "{} of them: {:#?}", other.len(), &other[..other.len().min(40)]);
+        assert_eq!(console_extended_state(0x1110).name, "minecraft:blue_ice");
+        assert_eq!(console_extended_value(&BlockState::new("minecraft:stone")), None);
+    }
 }

@@ -1,8 +1,7 @@
 //! Updates: asks GitHub for the latest release and, when it is newer than the running version and
 //! the user says so (see `update_ui`), downloads the Windows build from that release and puts it in the place
-//! of the running one (the old file is kept beside it until the next start, then removed), so the
-//! app restarts as the new version. Where that cannot be done (another system, a folder the
-//! user cannot write to) the release page is offered instead.
+//! of the running one, whatever that is called, so the app restarts as the new version. Where that cannot
+//! be done (another system, a folder the user cannot write to) the release page is offered instead.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -110,13 +109,21 @@ fn files() -> Result<(PathBuf, PathBuf, PathBuf), String> {
     Ok((exe, dir.join("update.zip"), staged))
 }
 
-/// Removes what an update left behind: its folder in the temp folder, and the files an older
-/// version's updater put beside the program (the replaced file, a half download).
+/// Removes what an update left behind: its folder in the temp folder, and the files beside the program (the
+/// replaced file when it was still in use, a half download of an older version's updater).
 pub fn clean_up() {
-    let _ = std::fs::remove_dir_all(staging_dir());
+    // Not while it is new, unless this start is the update's own: another window may be downloading into it.
+    let dir = staging_dir();
+    let fresh = std::fs::metadata(&dir).and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|e| e < Duration::from_secs(600)));
+    if !fresh || std::env::args_os().any(|a| a == "--updated") {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    // Only beside a program the updater made them for: `with_extension` would take a name without one apart at its last dot.
     if let Ok(exe) = std::env::current_exe() {
-        for ext in ["download", "new", "old"] {
-            let _ = std::fs::remove_file(exe.with_extension(ext));
+        if exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            for ext in ["download", "new", "old"] {
+                let _ = std::fs::remove_file(exe.with_extension(ext));
+            }
         }
     }
 }
@@ -153,7 +160,7 @@ pub fn install(u: &Update, progress: &Progress) -> Result<(), String> {
         progress.done.fetch_add(n as u64, Ordering::Relaxed);
     }
     drop(file);
-    let result = unpack(&exe, &zip_path, &staged);
+    let result = unpack(&zip_path, &staged);
     let _ = std::fs::remove_file(&zip_path);
     if result.is_err() {
         let _ = std::fs::remove_dir_all(staging_dir());
@@ -171,13 +178,17 @@ fn check_writable(exe: &std::path::Path) -> Result<(), String> {
     made.map_err(|e| t!("update.could_not_replace_the_program_is_it_in_a", e = e))
 }
 
-fn unpack(exe: &std::path::Path, zip_path: &std::path::Path, new_path: &std::path::Path) -> Result<(), String> {
-    let name = exe.file_name().and_then(|n| n.to_str()).ok_or(t!("update.no_program_name"))?.to_lowercase();
+/// The app's file in a release's zip (which has the command line's `mctk.exe` beside it). The running
+/// program may well be called something else: the user is free to rename it.
+const PROGRAM: &str = "MCToolKit.exe";
+
+/// Takes the app out of a release's zip, to `new_path`.
+fn unpack(zip_path: &std::path::Path, new_path: &std::path::Path) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path).map_err(|e| e.to_string())?).map_err(|e| t!("update.the_download_is_not_a_zip", e = e))?;
     let mut found = false;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let is_exe = entry.name().rsplit(['/', '\\']).next().is_some_and(|n| n.to_lowercase() == name);
+        let is_exe = entry.name().rsplit(['/', '\\']).next().is_some_and(|n| n.eq_ignore_ascii_case(PROGRAM));
         if !is_exe {
             continue;
         }
@@ -228,21 +239,59 @@ pub const FINISH: &str = "--finish-update";
 /// `start`, starts it from there. Its own folder in the temp folder is removed by that start.
 pub fn finish(target: &std::path::Path, start: bool) {
     let Ok(me) = std::env::current_exe() else { return };
-    let mut copied = false;
     // Up to two minutes: the old program may still be saving or closing.
-    for _ in 0..240 {
-        match std::fs::copy(&me, target) {
-            Ok(n) if std::fs::metadata(&me).is_ok_and(|m| m.len() == n) => {
-                copied = true;
-                break;
-            }
-            _ => std::thread::sleep(Duration::from_millis(500)),
+    let copied = put_in_place(&me, target, Duration::from_millis(500), 60, 240);
+    if start {
+        let mut program = std::process::Command::new(target);
+        if copied {
+            program.arg("--updated");
         }
-    }
-    if copied && start {
-        let _ = std::process::Command::new(target).arg("--updated").spawn();
+        // (Without the update the old program comes back: the user is not left with nothing.)
+        let _ = program.spawn();
     }
 }
+
+/// Puts a copy of `me` in the place of `target`, trying again every `pause` up to `tries` times while something runs from
+/// that. After `patience` tries it is not the program that was updated any more, but another window of the app, or its AI
+/// server: these go on running from the old file, which is moved aside (Windows allows that) for the next start to remove.
+fn put_in_place(me: &std::path::Path, target: &std::path::Path, pause: Duration, patience: u32, tries: u32) -> bool {
+    let Ok(size) = std::fs::metadata(me).map(|m| m.len()) else { return false };
+    let (fresh, aside) = (target.with_extension("new"), target.with_extension("old"));
+    let mut ready = false;
+    for n in 0..tries {
+        // Written whole beside the program first, then put in its place by a rename: a copy that fails half way (on a full
+        // disk, say) leaves the old program as it is.
+        ready = ready || std::fs::copy(me, &fresh).is_ok_and(|n| n == size);
+        let free = !target.exists() || std::fs::OpenOptions::new().write(true).open(target).is_ok();
+        if ready && (free || n >= patience) {
+            // (Nothing runs from it: put over it in one go, so there is a program in its place at every moment.)
+            if free && std::fs::rename(&fresh, target).is_ok() {
+                let _ = std::fs::remove_file(&aside);
+                return true;
+            }
+            // (Kept when the old program is only there, because it could not be put back the last time.)
+            if target.exists() {
+                let _ = std::fs::remove_file(&aside);
+            }
+            let moved = std::fs::rename(target, &aside).is_ok();
+            if std::fs::rename(&fresh, target).is_ok() {
+                let _ = std::fs::remove_file(&aside);
+                return true;
+            }
+            if moved {
+                let _ = std::fs::rename(&aside, target);
+            }
+            ready = fresh.is_file();
+        }
+        std::thread::sleep(pause);
+    }
+    if !target.exists() {
+        let _ = std::fs::rename(&aside, target);
+    }
+    let _ = std::fs::remove_file(&fresh);
+    false
+}
+
 /// Numeric `major.minor.patch` comparison; a pre-release suffix is ignored.
 fn parse(v: &str) -> Option<Vec<u64>> {
     let core = v.trim().trim_start_matches(['v', 'V']);
@@ -259,11 +308,37 @@ fn is_newer(latest: &str, current: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{finish, is_newer, pick_asset_for, staging_dir};
+    use super::{finish, is_newer, pick_asset_for, staging_dir, unpack};
 
     #[test]
     fn the_update_is_staged_in_the_temp_folder() {
         assert!(staging_dir().starts_with(std::env::temp_dir()));
+    }
+
+    /// The user may have renamed the app: the release still calls it `MCToolKit.exe`, and that is
+    /// what is unpacked (never the command line beside it), under the name the user gave it.
+    #[test]
+    fn a_renamed_program_still_updates() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("mctk-unpack-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("update.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        for (name, mark) in [("mctk.exe", 1u8), ("MCToolKit.exe", 2u8), ("README.md", 3u8)] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            let mut program = b"MZ".to_vec();
+            program.resize(1_500_000, mark);
+            zip.write_all(&program).unwrap();
+        }
+        zip.finish().unwrap();
+        for renamed in ["My World Tool 1.9.exe", "mctk.exe", "MCToolKit.exe", "ワールド.exe"] {
+            let staged = dir.join("new").join(renamed);
+            std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+            unpack(&zip_path, &staged).unwrap();
+            let program = std::fs::read(&staged).unwrap();
+            assert_eq!((program.len(), program[2]), (1_500_000, 2), "{renamed}: not the app");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -275,6 +350,51 @@ mod tests {
         finish(&target, false);
         let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), me);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another window of the app, or its AI server, still runs from the old file: Windows does not let that be written over,
+    /// but it can be moved aside. (A file that others may read and rename, but not write, is what a running program is.)
+    #[cfg(windows)]
+    #[test]
+    fn a_program_still_running_elsewhere_is_moved_aside() {
+        use super::put_in_place;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("mctk-aside-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new, target) = (dir.join("new build.exe"), dir.join("My World Tool 1.9.4.exe"));
+        std::fs::write(&new, b"the new program").unwrap();
+        std::fs::write(&target, b"old program").unwrap();
+        const READ_AND_DELETE: u32 = 1 | 4;
+        let running = std::fs::OpenOptions::new().read(true).share_mode(READ_AND_DELETE).open(&target).unwrap();
+        let pause = Duration::from_millis(1);
+        assert!(!put_in_place(&new, &target, pause, 10, 5), "written over while it runs");
+        assert_eq!(std::fs::read(&target).unwrap(), b"old program");
+        assert!(put_in_place(&new, &target, pause, 2, 5));
+        assert_eq!(std::fs::read(&target).unwrap(), b"the new program");
+        drop(running);
+        // Nothing left beside it once nobody runs the old one.
+        assert!(put_in_place(&new, &target, pause, 2, 5));
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["My World Tool 1.9.4.exe", "new build.exe"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The old program could not be put back the last time, and is there under its `.old` name only: a try that fails too
+    /// leaves it under its own.
+    #[test]
+    fn a_failed_update_leaves_a_program() {
+        let dir = std::env::temp_dir().join(format!("mctk-left-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new, target) = (dir.join("new build.exe"), dir.join("MCToolKit.exe"));
+        std::fs::write(&new, b"the new program").unwrap();
+        std::fs::write(target.with_extension("old"), b"old program").unwrap();
+        // (Nothing can be written beside the program: a folder is in the way.)
+        std::fs::create_dir_all(target.with_extension("new").join("in the way")).unwrap();
+        assert!(!super::put_in_place(&new, &target, std::time::Duration::from_millis(1), 1, 3));
+        assert_eq!(std::fs::read(&target).unwrap(), b"old program");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

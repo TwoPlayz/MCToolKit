@@ -170,6 +170,7 @@ pub fn edition_chooser(
             });
         });
     });
+    crate::season::on_card(ui.painter(), rect, 2);
     picked
 }
 
@@ -181,6 +182,11 @@ impl EditorPage {
             .filter(|w| !w.is_single_file())
             .map(|w| (w.edition.subject(&w.name), w.original.clone()))
             .collect()
+    }
+
+    /// Whether the page is a plain one: the choice of a world to edit, or the word that one is being opened.
+    pub fn shows_no_world(&self) -> bool {
+        self.opening.is_some() || self.workspaces.is_empty() || self.choosing
     }
 
     /// Switches to the open workspace for `found` and says it was already open.
@@ -230,6 +236,11 @@ impl EditorPage {
                     self.prune.dev_box(x, z, w, h);
                 }
             }
+            // MCTK_DEV_TOOL=rules|glide: a game rule box tool in hand (see `grf_boxes::dev_tool`).
+            #[cfg(debug_assertions)]
+            if let Ok(spec) = std::env::var("MCTK_DEV_TOOL") {
+                crate::grf_boxes::dev_tool(ws, &spec);
+            }
             // MCTK_DEV_EDIT=x0,y0,z0,x1,y1,z1;blocks|entities: selects a box and runs a tool on it
             // (for checking the edit tools in the real app).
             if let Ok(spec) = std::env::var("MCTK_DEV_EDIT") {
@@ -243,14 +254,18 @@ impl EditorPage {
                     ws.map.sel_box = Some(([v[0], v[1], v[2]], [v[3], v[4], v[5]]));
                     // `brush`: painting gold, a ball of 3 (shown where the pointer is).
                     if tool == "brush" {
-                        ws.map.block = crate::edit::states::default_state("minecraft:gold_block");
+                        ws.map.choose_block(crate::edit::states::default_state("minecraft:gold_block"));
                         ws.map.brush = Some(crate::map_view::BrushMode { radius: 3, ..Default::default() });
                         ws.map.sel_box = None;
                         return;
                     }
-                    // `box`: just selected, in Box Select (its handles showing).
+                    // `box`: just selected, in Box Select (its handles showing), or for the tool
+                    // MCTK_DEV_TOOL says (see `explorer_ui::dev_tool`).
                     if tool == "box" {
                         ws.map.box_mode = true;
+                        if let Ok(spec) = std::env::var("MCTK_DEV_TOOL") {
+                            crate::explorer_ui::dev_tool(ws, &spec);
+                        }
                         return;
                     }
                     // `copy`: copied, and placing it (the copy follows the pointer).
@@ -268,6 +283,9 @@ impl EditorPage {
                     let r = ws.run_edit(tool);
                     eprintln!("dev edit: {r:?}");
                 }
+            }
+            if let Ok(spec) = std::env::var("MCTK_DEV_TOOL") {
+                crate::explorer_ui::dev_tool(ws, &spec);
             }
         }
     }
@@ -943,7 +961,7 @@ impl EditorPage {
         let (done, undone) = self
             .workspaces
             .get(self.current)
-            .filter(|w| w.show_explorer)
+            .filter(|w| w.show_explorer && w.grf_boxes.tool.is_none())
             .and_then(|w| w.map.edits.read().ok().map(|l| l.history()))
             .unwrap_or_default();
         let mut jump: Option<(bool, usize)> = None;
@@ -2620,10 +2638,16 @@ fn tabs(
         }
     }
     crate::motion::veil(ui.painter(), body, arriving);
-    // "Locate in Explorer": the World Explorer opens at that place.
+    // "Locate in Explorer": the World Explorer opens at that place, in the dimension of the chunk it is in (the map may
+    // show another by now).
     if let Some((dimension, at)) = locate {
-        ws.map.locate(dimension.as_deref(), at);
+        let chunk = ws.active.and_then(|i| ws.docs.get(i)).and_then(|d| ws.tab_chunk(&d.source));
+        ws.map.locate(dimension.or(chunk.map(|c| c.0)).as_deref(), at);
         ws.show_explorer = true;
+        // (What was changed in this tab shows there once it is saved: said as the tools there say it.)
+        if let Some(d) = ws.active.and_then(|i| ws.docs.get(i)).filter(|d| d.tree.dirty && !d.tree.only_adopted()) {
+            *status = t!("workspace.save_or_close_the_tab_first_it_has", title = d.title);
+        }
     }
     // A map item asked for its map: the file in this world named after it.
     if let Some(name) = map_request {
@@ -2692,23 +2716,23 @@ mod tests {
             // The controls on the view folded out.
             ws.map.dev_fold(k as u8);
             // (Narrow and short too: the toolbar wraps onto more rows than the window is tall.)
-            let sizes = [(1200.0, 700.0), (0.0, 0.0), (1.0, 1.0), (40.0, 20.0), (300.0, 120.0), (160.0, 90.0), (240.0, 200.0), (120.0, 400.0), (500.0, 60.0), (0.0, 0.0), (1200.0, 700.0)];
-            for (w, h) in sizes {
-                for _ in 0..3 {
-                    let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h))), ..Default::default() };
-                    let _ = ctx.run(input, |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| explorer(ui, &mut ws, &mut status));
-                    });
+            let sizes = [(1200.0, 700.0), (0.0, 0.0), (1.0, 1.0), (40.0, 20.0), (300.0, 120.0), (300.0, 500.0), (160.0, 90.0), (240.0, 200.0), (120.0, 400.0), (500.0, 60.0), (0.0, 0.0), (1200.0, 700.0)];
+            for tool in ["select", "box", "fill", "replace", "biome", "brush", "place", "cloud", "paste"] {
+                crate::explorer_ui::dev_tool(&mut ws, tool);
+                for (w, h) in sizes {
+                    for _ in 0..3 {
+                        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h))), ..Default::default() };
+                        let _ = ctx.run(input, |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| explorer(ui, &mut ws, &mut status));
+                        });
+                    }
                 }
             }
-            ws.map.brush = Some(Default::default());
-            ws.map.clipboard = Some(Default::default());
-            ws.map.paste = Some(Default::default());
         }
     }
 
-    /// The World Explorer's block chooser opens a list tall enough to see many blocks (at the
-    /// smallest window too).
+    /// In the smallest window, too low for the list of blocks to be shown in the panel, the button
+    /// there opens one tall enough to see many.
     #[test]
     fn the_block_list_shows_many_blocks() {
         let Ok(world) = std::env::var("MCTK_SNAPSHOT_WORLD") else { return };
@@ -2743,8 +2767,9 @@ mod tests {
             vec![egui::Event::PointerMoved(p), b(true), b(false)]
         };
         let mut found = None;
-        'probe: for y in (40..140).step_by(4) {
-            let p = egui::pos2(30.0, y as f32);
+        // (The button is at the left of what the tool puts in, over the view's own buttons.)
+        'probe: for y in (150..240).step_by(6) {
+            let p = egui::pos2(size.x - 172.0, y as f32);
             frame(vec![egui::Event::PointerMoved(p)]);
             frame(click(p));
             for _ in 0..3 {

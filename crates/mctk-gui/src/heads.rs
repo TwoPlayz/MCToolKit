@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -40,38 +40,49 @@ pub fn cached_name(uuid: &str) -> Option<String> {
     std::fs::read_to_string(dir.join(format!("{id}.txt"))).ok()
 }
 
-/// Looks the players up before a world opens, so their names and heads are there from the
-/// first frame. It waits a few seconds at most; without a connection it gives up at once, and
-/// anything not answered in time carries on in the background.
+/// The lookups begun so far (each once, by its file: the working folder may be changed while the app runs), and the window
+/// to draw again when one is answered.
+static STARTED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+static WAKE: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
+/// How many lookups are going on.
+static GOING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Waits a moment for the lookups going on, for a worker that takes the names only once (never on the window's thread).
+pub fn settle() {
+    if let Ok(n) = GOING.0.lock() {
+        let _ = GOING.1.wait_timeout_while(n, Duration::from_secs(1), |n| *n > 0);
+    }
+}
+
+/// Begins looking a player up in the background, unless that was done before.
+fn start(cache: &Path, id: &str) {
+    if !STARTED.lock().expect("heads").insert(cache.join(id)) {
+        return;
+    }
+    if let Ok(mut n) = GOING.0.lock() {
+        *n += 1;
+    }
+    let (cache, id) = (cache.to_path_buf(), id.to_string());
+    std::thread::spawn(move || {
+        // A failure is remembered, so an offline-mode player is not asked about again.
+        lookup(&cache, &id);
+        if let Ok(mut n) = GOING.0.lock() {
+            *n -= 1;
+        }
+        GOING.1.notify_all();
+        if let Some(ctx) = WAKE.lock().ok().and_then(|w| w.clone()) {
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Starts looking up the players of a world being opened, all at once and in the background: their names and heads show
+/// as soon as the service answers. (That was waited for, up to four seconds in which the window stood still.)
 pub fn prefetch(cache: &Path, uuids: impl IntoIterator<Item = String>) {
-    static STARTED_NOW: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let (tx, rx) = mpsc::channel();
-    let mut waiting = 0;
     for text in uuids {
         let Some(id) = normalise(&text) else { continue };
-        if cache.join(format!("{id}.txt")).is_file() || cache.join(format!("{id}.none")).is_file() {
-            continue;
-        }
-        let fresh = STARTED_NOW
-            .get_or_init(Default::default)
-            .lock()
-            .expect("heads")
-            .insert(id.clone());
-        if !fresh {
-            continue;
-        }
-        waiting += 1;
-        let (tx, cache) = (tx.clone(), cache.to_path_buf());
-        std::thread::spawn(move || {
-            lookup(&cache, &id);
-            let _ = tx.send(());
-        });
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(4);
-    for _ in 0..waiting {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if rx.recv_timeout(left).is_err() {
-            break;
+        if !cache.join(format!("{id}.txt")).is_file() && !cache.join(format!("{id}.none")).is_file() {
+            start(cache, &id);
         }
     }
 }
@@ -99,21 +110,10 @@ pub fn profile(cache: &Path, uuid: &str, ctx: &eframe::egui::Context) -> Option<
     if cache.join(format!("{id}.none")).is_file() {
         return None;
     }
-    static STARTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    // A lookup that `prefetch` already began is not begun twice.
-    let fresh = STARTED
-        .get_or_init(Default::default)
-        .lock()
-        .expect("heads")
-        .insert(id.clone());
-    if fresh {
-        let (ctx, cache) = (ctx.clone(), cache.to_path_buf());
-        std::thread::spawn(move || {
-            // A failure is remembered, so an offline-mode player is not asked about again.
-            lookup(&cache, &id);
-            ctx.request_repaint();
-        });
+    if let Ok(mut w) = WAKE.lock() {
+        *w = Some(ctx.clone());
     }
+    start(cache, &id);
     None
 }
 

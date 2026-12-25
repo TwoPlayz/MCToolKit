@@ -162,6 +162,8 @@ pub enum Kind {
     Hopper,
     Dispenser,
     Furnace,
+    /// What a mob carries on itself: a villager's or a piglin's eight slots.
+    Pockets,
 }
 
 impl Kind {
@@ -190,6 +192,7 @@ impl Kind {
             Kind::Hopper => t!("inventory.hopper"),
             Kind::Dispenser => t!("inventory.dispenser"),
             Kind::Furnace => t!("common.furnace"),
+            Kind::Pockets => t!("common.inventory"),
         }
     }
 
@@ -199,6 +202,7 @@ impl Kind {
             Kind::Player => TOP + 6.0 + 3.0 * PITCH + 8.0 + PITCH,
             Kind::DoubleChest => 6.0 * PITCH,
             Kind::Hopper => PITCH,
+            Kind::Pockets => 2.0 * PITCH,
             _ => 3.0 * PITCH,
         }
     }
@@ -238,6 +242,10 @@ fn layout(kind: Kind) -> Vec<(i8, Pos2)> {
         }
         Kind::Dispenser => {
             grid(&mut out, 9, 3, 3.0 * PITCH);
+            return out;
+        }
+        Kind::Pockets => {
+            grid(&mut out, 8, 4, 2.5 * PITCH);
             return out;
         }
         Kind::Furnace => {
@@ -434,7 +442,7 @@ pub fn show(
                 if (state.dragging.is_none() && resp.hovered()) || (state.dragging.is_some() && over) {
                     ui.painter().rect_filled(r.shrink(2.0), 0.0, Color32::from_white_alpha(46));
                     // A hint with what the stack is; not while carrying one or with a menu open.
-                    let menu_open = ui.ctx().data(|d| d.get_temp::<(Id, Pos2)>(Id::new("mctk-ctx-menu"))).is_some();
+                    let menu_open = crate::ctx_menu::any_open(ui.ctx());
                     if state.dragging.is_none() && !menu_open {
                         resp.clone().on_hover_ui(|ui| {
                             ui.set_max_width(260.0);

@@ -64,8 +64,6 @@ pub enum EntityChange {
     FrameItem(Option<String>),
     /// Turns the item in a frame an eighth of a turn.
     FrameTurn,
-    /// Whether it is invisible.
-    Invisible(bool),
     /// Empties every slot of an armor stand.
     #[cfg_attr(not(test), allow(dead_code))]
     ClearGear,
@@ -76,6 +74,17 @@ pub enum EntityChange {
     StandPose(String),
     /// A stand's pose by number (Bedrock and the newer console games keep it so).
     StandNumber(i64),
+}
+
+impl EntityChange {
+    /// What the change did, for the note after it.
+    pub fn note(&self) -> String {
+        match self {
+            EntityChange::Mob(edit) => edit.note(),
+            EntityChange::Yaw(_) => t!("workspace.turned_it").into(),
+            _ => t!("workspace.changed_it").into(),
+        }
+    }
 }
 
 /// One of the World Explorer's editing tools.
@@ -111,8 +120,6 @@ pub enum EditTool {
     BiomeBrush { lo: [i32; 3], hi: [i32; 3], biome: String, stroke: bool },
     /// Changes what a block holds in its block entity: a container's lock, a beacon's powers.
     BlockEntity([i32; 3], crate::mob_edit::MobEdit),
-    /// Makes the entity standing at a place another kind (a Java id).
-    RetypeEntity([f64; 3], String),
     /// Moves the entity standing at a place to another.
     MoveEntity([f64; 3], [f64; 3]),
     /// Moves one block, with what it holds, to another place (air is left behind).
@@ -162,7 +169,6 @@ impl EditTool {
             EditTool::BlockProps(..) => t!("workspace.change_block"),
             EditTool::BlockEntity(..) => t!("workspace.change_block"),
             EditTool::BiomeBrush { .. } => t!("workspace.paint_biome"),
-            EditTool::RetypeEntity(..) => t!("workspace.change_entity"),
             EditTool::MoveEntity(..) => t!("workspace.move_entity"),
             EditTool::MoveBlock(..) => t!("workspace.move_block"),
             EditTool::SetYaw { .. } => t!("workspace.turn_entity"),
@@ -197,7 +203,7 @@ fn human_size(bytes: u64) -> String {
 }
 
 /// The chunks a box of blocks covers.
-fn box_chunks(lo: [i32; 3], hi: [i32; 3]) -> Vec<(i32, i32)> {
+pub(crate) fn box_chunks(lo: [i32; 3], hi: [i32; 3]) -> Vec<(i32, i32)> {
     let mut v = Vec::new();
     for cz in lo[2].div_euclid(16)..=hi[2].div_euclid(16) {
         for cx in lo[0].div_euclid(16)..=hi[0].div_euclid(16) {
@@ -205,6 +211,31 @@ fn box_chunks(lo: [i32; 3], hi: [i32; 3]) -> Vec<(i32, i32)> {
         }
     }
     v
+}
+
+/// The folder a Java region file is in: `region` (the chunks themselves), `entities` or `poi`.
+fn region_folder(region: &Path) -> String {
+    region.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The dimension of a Java region file, from its folder: the world's own, `DIM-1`, `DIM1`, or, since 26.1 (and for a
+/// world's own dimensions before), `dimensions/<namespace>/<name>`.
+fn region_dimension(region: &Path) -> String {
+    let name = |p: Option<&Path>| p.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = region.parent().and_then(Path::parent);
+    let space = dir.and_then(Path::parent);
+    match name(dir).as_str() {
+        "DIM-1" => "minecraft:the_nether".into(),
+        "DIM1" => "minecraft:the_end".into(),
+        own if name(space.and_then(Path::parent)) == "dimensions" => format!("{}:{own}", name(space)),
+        _ => "minecraft:overworld".into(),
+    }
+}
+
+/// A console chunk's tags packed for its region, over the chunk `region` holds now (see
+/// [`RawConsoleChunk::encode_over`]).
+fn console_chunk_over(root: &NamedTag, region: &ConsoleRegion, lx: usize, lz: usize, codec: mctk_console::ChunkCodec, now: u32) -> Result<RawConsoleChunk, String> {
+    RawConsoleChunk::encode_over(root, region, lx, lz, codec, now).map_err(|e| e.to_string())
 }
 
 /// The console dimension number for a dimension name (0, -1 the Nether, 1 the End).
@@ -264,6 +295,26 @@ pub fn source_name(source: &DocSource) -> String {
 fn next_uid() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A player turned in the World Explorer: a step of their own file's tab, opened behind it, which the next Undo there takes
+/// back.
+pub(crate) struct PlayerTurn {
+    /// That tab, and its generation and the editing tools' as the turn left them (others: something was done since).
+    pub doc: u64,
+    pub tree: u64,
+    pub tools: u64,
+    /// Who it is, and where they stand.
+    pub who: String,
+    pub at: [f64; 3],
+    /// How many turns of theirs there were one after another, each a step of that tab.
+    pub steps: usize,
+}
+
+/// Which way the player of a player's file faces (a world's `level.dat` keeps its player under Data).
+fn player_yaw(root: &Tag) -> Option<f32> {
+    let p = if root.get("Pos").is_some() { root } else { root.get("Data")?.get("Player")? };
+    p.get("Rotation").and_then(Tag::as_list).and_then(|l| l.get(0)).and_then(Tag::as_f64).map(|v| v as f32)
 }
 
 pub struct Doc {
@@ -357,6 +408,13 @@ pub struct Workspace {
     pub map: MapView,
     /// Where the camera's biome was last read (cell and edits generation), see `update_sky_biome`.
     sky_key: Option<([i32; 3], u64)>,
+    /// A biome being set on a big box, and the blocks counted in the box selected (see `box_jobs`).
+    pub biome_job: Option<crate::box_jobs::BiomeJob>,
+    /// The last thing done in the World Explorer, when that was turning a player.
+    pub(crate) player_turn: Option<PlayerTurn>,
+    pub counted: Option<crate::box_jobs::Counted>,
+    /// The dimension whose heights the explorer knows, whether it does, and the chunk last asked.
+    pub shape_of: Option<(String, bool, (i32, i32))>,
     pub show_explorer: bool,
     /// The working copy differs from the original (e.g. after pruning).
     pub world_changed: bool,
@@ -564,6 +622,10 @@ impl Workspace {
             active: None,
             map: MapView::new(path.to_path_buf(), we),
             sky_key: None,
+            biome_job: None,
+            player_turn: None,
+            counted: None,
+            shape_of: None,
             show_explorer: false,
             world_changed: false,
             optimize_on_save: false,
@@ -670,6 +732,10 @@ impl Workspace {
             active: None,
             map: MapView::new(dir, crate::world::Edition::Java),
             sky_key: None,
+            biome_job: None,
+            player_turn: None,
+            counted: None,
+            shape_of: None,
             show_explorer: false,
             world_changed: false,
             optimize_on_save: false,
@@ -987,31 +1053,55 @@ impl Workspace {
         }
     }
 
+    /// The document whose tag edits Undo and Redo go through: the open tab's; in the World
+    /// Explorer the game rules file its box tools change, while one of them is in hand.
+    fn history_index(&self) -> Option<usize> {
+        if self.show_explorer { crate::grf_boxes::document(self) } else { self.active.filter(|i| *i < self.docs.len()) }
+    }
+
     fn history_doc(&self) -> Option<&Doc> {
-        if self.show_explorer {
-            return None;
-        }
-        self.active.and_then(|i| self.docs.get(i))
+        self.history_index().and_then(|i| self.docs.get(i))
     }
 
     /// Whether the Undo button has anything to take back: the open tab's tag edits or a file
     /// change on the left.
     pub fn can_undo_any(&self) -> bool {
-        self.edit_history(false) || self.history_doc().is_some_and(|d| d.tree.can_undo()) || !self.ops.is_empty()
+        self.turned_player().is_some() || self.edit_history(false) || self.history_doc().is_some_and(|d| d.tree.can_undo()) || !self.ops.is_empty()
     }
 
     pub fn can_redo_any(&self) -> bool {
         self.edit_history(true) || self.history_doc().is_some_and(|d| d.tree.can_redo()) || !self.ops_redo.is_empty()
     }
 
-    /// In the World Explorer: whether its tools have a step to undo (or redo).
+    /// In the World Explorer: the tab of the player just turned, while nothing was done since.
+    pub(crate) fn turned_player(&self) -> Option<usize> {
+        let t = self.player_turn.as_ref().filter(|_| self.show_explorer && self.grf_boxes.tool.is_none())?;
+        let tools = self.map.edits.read().map_or(0, |l| l.generation);
+        self.docs.iter().position(|d| tools == t.tools && d.uid == t.doc && d.tree.generation == t.tree && d.tree.can_undo())
+    }
+
+    /// In the World Explorer: whether its tools have a step to undo (or redo). (Not those for the
+    /// game rules' boxes, whose steps are their file's.)
     fn edit_history(&self, redo: bool) -> bool {
-        self.show_explorer && self.map.edits.read().is_ok_and(|l| if redo { l.can_redo() } else { l.can_undo() })
+        self.show_explorer && self.grf_boxes.tool.is_none() && self.map.edits.read().is_ok_and(|l| if redo { l.can_redo() } else { l.can_undo() })
     }
 
     /// Takes back whichever happened last, a tag edit in the open tab or a file change (in the
     /// World Explorer, its tools' last step). Returns what was undone, to tell the user.
     pub fn undo_any(&mut self) -> Result<String, String> {
+        if let Some(i) = self.turned_player() {
+            let turn = self.player_turn.take();
+            self.docs[i].tree.undo();
+            if let (Some(t), Some(yaw)) = (turn, player_yaw(&self.docs[i].tree.root.tag)) {
+                crate::gpu_world::set_player_turn(&t.who, yaw);
+                self.map.player_turned(t.at);
+                // (Turned more than once: the next Undo is for the turn before.)
+                if t.steps > 1 {
+                    self.player_turn = Some(PlayerTurn { tree: self.docs[i].tree.generation, steps: t.steps - 1, ..t });
+                }
+            }
+            return Ok(std::mem::take(&mut self.docs[i].tree.status));
+        }
         if self.edit_history(false) {
             return Ok(self.undo_edit(false).unwrap_or_default());
         }
@@ -1043,7 +1133,7 @@ impl Workspace {
                 n => t!("workspace.restored_items", n = n),
             });
         }
-        if let Some(i) = self.active.filter(|_| !self.show_explorer && tag.is_some()) {
+        if let Some(i) = self.history_index().filter(|_| tag.is_some()) {
             if let Some(d) = self.docs.get_mut(i) {
                 d.tree.undo();
                 self.last_undone_file = false;
@@ -1084,7 +1174,7 @@ impl Workspace {
             });
         }
         if tag {
-            if let Some(i) = self.active {
+            if let Some(i) = self.history_index() {
                 if let Some(d) = self.docs.get_mut(i) {
                     d.tree.redo();
                     return Ok(std::mem::take(&mut d.tree.status));
@@ -1523,19 +1613,23 @@ impl Workspace {
         match source {
             DocSource::JavaChunk { region, x, z } => {
                 let jc = self.layer_java(source)?;
+                match region_folder(region).as_str() {
+                    "region" => {}
+                    // The entities' own file: what the World Explorer changed of them, if it did.
+                    "entities" => return jc.entities.flatten(),
+                    // (A chunk's points of interest are none of the explorer's.)
+                    _ => return None,
+                }
                 let mut root = jc.root.clone()?;
                 // The World Explorer's own record of the entities, if it changed them (they are among the
                 // chunk's tags here).
-                let entities = region.parent().and_then(|d| d.file_name()).is_some_and(|n| n == "entities");
-                if !entities {
-                    let own = jc.entities.clone().map(|rec| rec.and_then(|r| r.tag.get("Entities").cloned()));
-                    let list = match own {
-                        Some(list) => list,
-                        None => chunk_entities(region, *x, *z, &root),
-                    };
-                    if let (Some(list), Some(c)) = (list, root.tag.as_compound_mut()) {
-                        c.insert("Entities".into(), list);
-                    }
+                let own = jc.entities.clone().map(|rec| rec.and_then(|r| r.tag.get("Entities").cloned()));
+                let list = match own {
+                    Some(list) => list,
+                    None => chunk_entities(region, *x, *z, &root),
+                };
+                if let (Some(list), Some(c)) = (list, root.tag.as_compound_mut()) {
+                    c.insert("Entities".into(), list);
                 }
                 Some(root)
             }
@@ -1763,8 +1857,17 @@ impl Workspace {
         self.map.edits.read().ok()?.java.get(&id).cloned()
     }
 
-    /// After chunks changed: the flat map's Biomes view takes the biomes they have now (at each column's ground).
+    /// After chunks changed: the flat map's Biomes view takes the biomes they have now (at each column's ground). Only of
+    /// those a biome was painted in: reading every chunk a brush went over again held the window up at each stroke.
     fn refresh_map_biomes(&mut self, chunks: &[(i32, i32)]) {
+        let chunks: Vec<(i32, i32)> = {
+            let Ok(layer) = self.map.edits.read() else { return };
+            if layer.biomes.is_empty() {
+                return;
+            }
+            let dim = &self.map.dimension;
+            chunks.iter().copied().filter(|(x, z)| layer.biomes.contains(&(dim.clone(), *x, *z))).collect()
+        };
         if chunks.is_empty() || chunks.len() > 96 {
             return;
         }
@@ -1773,7 +1876,7 @@ impl Workspace {
         let Ok(mut layer) = edits.write() else { return };
         let ed = crate::edit::chunks::Editor { layer: &mut layer, base, dim: self.map.dimension.clone(), notes: Vec::new() };
         let mut found = Vec::new();
-        for &(cx, cz) in chunks {
+        for (cx, cz) in chunks {
             if let Some(h) = self.map.chunk_surface(cx, cz) {
                 found.push((cx, cz, crate::edit::tools::biome_columns(&ed, cx, cz, &h)));
             }
@@ -1790,16 +1893,17 @@ impl Workspace {
             self.map.sky_biome = None;
             return;
         };
-        let generation = self.map.edits.read().map_or(0, |l| l.generation);
+        let chunk = (self.map.dimension.clone(), eye[0].div_euclid(16), eye[2].div_euclid(16));
+        let (generation, painted) = self.map.edits.read().map_or((0, false), |l| (l.generation, l.biomes.contains(&chunk)));
         let key = ([eye[0].div_euclid(4), eye[1].div_euclid(4), eye[2].div_euclid(4)], generation);
         if self.sky_key == Some(key) {
             return;
         }
-        let edited = self.sky_key.is_some_and(|(_, g)| g != generation);
+        let edited = painted && self.sky_key.is_some_and(|(_, g)| g != generation);
         self.sky_key = Some(key);
         // Moving, the biome comes from the picture of the map (a look-up in a list): reading the
         // chunk itself decodes it from the save, which stalled every frame that crossed into a new cell.
-        // Only after the world's own changes (a biome painted) is the chunk read.
+        // Only after a change to a chunk a biome was painted in is the chunk read.
         if edited {
             self.map.sky_biome = self.biome_at(eye);
         } else if let Some(b) = self.map.image_biome(eye[0], eye[2]) {
@@ -1817,30 +1921,31 @@ impl Workspace {
     }
 
     /// The chunk a chunk tab shows (dimension, x, z).
-    fn tab_chunk(&self, source: &DocSource) -> Option<crate::edit::layer::ChunkId> {
+    pub(crate) fn tab_chunk(&self, source: &DocSource) -> Option<crate::edit::layer::ChunkId> {
         match source {
-            DocSource::JavaChunk { region, x, z } => {
-                let p = region.to_string_lossy();
-                let dim = if p.contains("DIM-1") {
-                    "minecraft:the_nether"
-                } else if p.contains("DIM1") {
-                    "minecraft:the_end"
-                } else {
-                    "minecraft:overworld"
-                };
+            DocSource::JavaChunk { region, x, z } => Some((region_dimension(region), *x, *z)),
+            DocSource::BedrockChunk { dim, x, z } => Some((["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"].get(*dim as usize).copied().unwrap_or("minecraft:overworld").to_string(), *x, *z)),
+            DocSource::ConsoleChunk { entry, x, z } => {
+                let regions = self.console.as_ref().map(|s| s.archive.regions()).unwrap_or_default();
+                let number = regions.into_iter().find(|r| r.3.name == *entry).map_or(0, |r| r.0);
+                let dim = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"].into_iter().find(|d| console_dim(d) == number)?;
                 Some((dim.to_string(), *x, *z))
             }
-            DocSource::BedrockChunk { dim, x, z } => Some((["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"].get(*dim as usize).copied().unwrap_or("minecraft:overworld").to_string(), *x, *z)),
-            DocSource::ConsoleChunk { x, z, .. } => Some((self.map.dimension.clone(), *x, *z)),
             _ => None,
         }
     }
 
     /// Before a tool changes chunks: a tab with unsaved changes open on one of them stops it;
     /// tabs without changes close (they would show the chunk as it was).
-    fn release_tabs(&mut self, chunks: &[(i32, i32)]) -> Result<(), String> {
+    pub(crate) fn release_tabs(&mut self, chunks: &[(i32, i32)]) -> Result<(), String> {
         let dim = self.map.dimension.clone();
-        let hit = |ws: &Workspace, d: &Doc| ws.tab_chunk(&d.source).is_some_and(|(dd, x, z)| dd == dim && chunks.contains(&(x, z)));
+        let ids: Vec<crate::edit::layer::ChunkId> = chunks.iter().map(|(x, z)| (dim.clone(), *x, *z)).collect();
+        self.release_tabs_of(&ids)
+    }
+
+    /// The same for chunks of any dimension.
+    fn release_tabs_of(&mut self, ids: &[crate::edit::layer::ChunkId]) -> Result<(), String> {
+        let hit = |ws: &Workspace, d: &Doc| ws.tab_chunk(&d.source).is_some_and(|id| ids.contains(&id));
         // (A tab holding only the explorer's own changes is let go: it is opened again from them.)
         if let Some(d) = self.docs.iter().find(|d| hit(self, d) && d.tree.dirty && !d.tree.only_adopted()) {
             return Err(t!("workspace.save_or_close_the_tab_first_it_has", title = d.title));
@@ -1855,14 +1960,16 @@ impl Workspace {
     /// one step to undo, shown at once in 3D, written when the world is saved.
     pub fn run_edit(&mut self, tool: EditTool) -> Result<String, String> {
         use crate::edit::tools;
+        self.finish_biome_job()?;
         let sel = self.map.sel_box;
         let chunks: Vec<(i32, i32)> = match (&tool, sel) {
             (EditTool::DeleteChunks, _) => self.map.selected.clone(),
-            (EditTool::DeleteEntity(p) | EditTool::RetypeEntity(p, _) | EditTool::SetYaw { at: p, .. } | EditTool::Ride(p, _) | EditTool::Unmount { mount: p, .. } | EditTool::Change { at: p, .. } | EditTool::PlaceCloud { at: p, .. } | EditTool::UpdateCloud { at: p, .. } | EditTool::PlaceMob { at: p, .. }, _) => box_chunks([p[0].floor() as i32, 0, p[2].floor() as i32], [p[0].floor() as i32, 0, p[2].floor() as i32]),
+            (EditTool::DeleteEntity(p) | EditTool::SetYaw { at: p, .. } | EditTool::Ride(p, _) | EditTool::Change { at: p, .. } | EditTool::PlaceCloud { at: p, .. } | EditTool::UpdateCloud { at: p, .. } | EditTool::PlaceMob { at: p, .. }, _) => box_chunks([p[0].floor() as i32, 0, p[2].floor() as i32], [p[0].floor() as i32, 0, p[2].floor() as i32]),
+            // (A rider taken off stands beside its mount, maybe in the next chunk.)
+            (EditTool::Unmount { mount: p, .. }, _) => box_chunks([p[0].floor() as i32, 0, p[2].floor() as i32], [(p[0] + 3.0).floor() as i32, 0, p[2].floor() as i32]),
             (EditTool::PlaceEntity { cell, .. }, _) => box_chunks([cell[0], 0, cell[2]], [cell[0], 0, cell[2]]),
             (EditTool::MoveBox { from, origin, place, .. }, _) => {
-                let clip = self.map.clipboard.as_ref().ok_or(t!("workspace.copy_something_first"))?;
-                let size = place.size(clip.size);
+                let size = place.size(std::array::from_fn(|k| from.1[k] - from.0[k] + 1));
                 let mut v = box_chunks(from.0, from.1);
                 v.extend(box_chunks(*origin, [origin[0] + size[0] - 1, origin[1] + size[1] - 1, origin[2] + size[2] - 1]));
                 v.sort();
@@ -1924,6 +2031,9 @@ impl Workspace {
         };
         let clip = self.map.clipboard.clone();
         let resume = matches!(tool, EditTool::Brush { stroke: true, .. } | EditTool::BiomeBrush { stroke: true, .. } | EditTool::SetYaw { stroke: true, .. } | EditTool::UpdateCloud { stroke: true, .. } | EditTool::TurnBox { stroke: true, .. });
+        // A move that would have lost blocks (see `no_place_for`): nothing was changed, and what was picked up stays selected
+        // where it is.
+        let mut refused = false;
         let (msg, notes) = self.edit_step(tool.label(), &chunks, resume, |ed| match &tool {
             EditTool::DeleteBlocks => {
                 let n = tools::delete_blocks(ed, sel.expect("checked"));
@@ -1955,7 +2065,12 @@ impl Workspace {
             }
             EditTool::Brush { center, radius, sphere, palette, only, .. } => t!("workspace.painted", value = blocks(&tools::brush(ed, *center, *radius, *sphere, palette, *only))),
             EditTool::SetBlock(p, state) => {
-                tools::fill(ed, (*p, *p), std::slice::from_ref(state));
+                if state.is_air() {
+                    // (Cleared, not filled: a Bedrock item frame, which Java has no equal of, counts as air already.)
+                    tools::delete_blocks(ed, (*p, *p));
+                } else {
+                    tools::fill(ed, (*p, *p), std::slice::from_ref(state));
+                }
                 if state.name.ends_with(":air") { t!("workspace.removed_the_block").into() } else { t!("workspace.made_it", value = crate::item_picker::display_name(&state.name)) }
             }
             EditTool::BlockProps(p, props) => {
@@ -1963,52 +2078,49 @@ impl Workspace {
                 props.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", ")
             }
             EditTool::BiomeBrush { lo, hi, biome, .. } => {
-                let done = tools::biome_brush(ed, *lo, *hi, biome);
-                if done.blocks == 0 {
-                    t!("workspace.this_world_keeps_no_such_biome_there").to_string()
-                } else {
-                    t!("workspace.painted_2", value = plural(done.blocks, "cell"), value2 = crate::item_picker::display_name(biome))
-                }
+                crate::box_jobs::biome_said(&tools::set_biome(ed, *lo, *hi, biome), biome)
             }
             EditTool::BlockEntity(p, change) => {
                 if tools::change_block_entity(ed, *p, change) { change.note() } else { t!("workspace.that_block_has_nothing_to_change").to_string() }
-            }
-            EditTool::RetypeEntity(p, id) => {
-                let id = id.clone();
-                if tools::edit_entity_at(ed, *p, &move |e| tools::retype_entity(e, &id)) { t!("workspace.changed_it").into() } else { t!("workspace.it_was_not_found_there").into() }
             }
             EditTool::MoveEntity(from, to) => {
                 let to = *to;
                 if tools::edit_entity_at(ed, *from, &move |e| tools::set_entity_pos(e, to)) { t!("workspace.moved_it").into() } else { t!("workspace.it_was_not_found_there").into() }
             }
             EditTool::MoveBlock(from, to) => {
-                tools::move_block(ed, *from, *to);
-                t!("workspace.moved_the_block").into()
+                let done = tools::move_block(ed, *from, *to);
+                refused = done.unmapped > 0;
+                if refused { t!("workspace.moved_2", value = blocks(&done)) } else { t!("workspace.moved_the_block").into() }
             }
             EditTool::SetYaw { at, yaw, .. } => {
                 let yaw = *yaw;
                 if tools::edit_entity_at(ed, *at, &move |e| tools::set_yaw(e, yaw)) { t!("workspace.turned_it").into() } else { t!("workspace.it_was_not_found_there").into() }
             }
             EditTool::TurnBox { from, turns, .. } => {
-                tools::turn_box(ed, *from, *turns);
-                t!("workspace.turned_the_blocks").into()
+                let done = tools::turn_box(ed, *from, *turns);
+                refused = done.unmapped > 0 && done.blocks == 0;
+                if done.unmapped > 0 { t!("workspace.changed", value = blocks(&done)) } else { t!("workspace.turned_the_blocks").into() }
             }
             EditTool::BoxProps { bounds, props } => t!("workspace.changed", value = blocks(&tools::set_box_props(ed, *bounds, props))),
-            EditTool::MoveBox { from, origin, place, with_air } => match &clip {
-                Some(c) => {
-                    // What was copied is taken out of where it was, then put where it goes.
-                    tools::delete_blocks(ed, *from);
-                    tools::delete_entities(ed, *from);
-                    let done = tools::paste(ed, c, *origin, *place, *with_air);
-                    let e = tools::paste_entities(ed, c, *origin, *place);
-                    let mut m = t!("workspace.moved_2", value = blocks(&done));
-                    if e > 0 {
-                        m.push_str(&t!("workspace.and", value = plural(e, "entity")));
-                    }
-                    m
+            EditTool::MoveBox { from, origin, place, with_air } => {
+                // What is there now is taken up (it may have changed since the move began, and the copy may be of something
+                // else by now), then put where it goes.
+                let c = tools::copy(ed, *from);
+                let unmapped = tools::no_place_for(ed, &c, *origin, *place);
+                if unmapped > 0 {
+                    refused = true;
+                    return t!("workspace.moved_2", value = blocks(&tools::Done { unmapped, ..Default::default() }));
                 }
-                None => t!("workspace.copy_something_first").into(),
-            },
+                tools::delete_blocks(ed, *from);
+                tools::delete_entities(ed, *from);
+                let done = tools::paste(ed, &c, *origin, *place, *with_air);
+                let e = tools::paste_entities(ed, &c, *origin, *place);
+                let mut m = t!("workspace.moved_2", value = blocks(&done));
+                if e > 0 {
+                    m.push_str(&t!("workspace.and", value = plural(e, "entity")));
+                }
+                m
+            }
             EditTool::PlaceMob { at, id } => {
                 if tools::place_mob(ed, id, *at) { t!("workspace.placed_a", value = crate::item_picker::display_name(id)) } else { t!("workspace.mobs_are_placed_in_java_worlds").into() }
             }
@@ -2038,19 +2150,36 @@ impl Workspace {
             EditTool::Ride(p, id) => {
                 let id = id.clone();
                 let done = if matches!(ed.base, crate::edit::chunks::Base::Java { .. }) {
-                    tools::edit_entity_at(ed, *p, &move |e| tools::add_passenger(e, &id, None))
+                    let version = tools::chunk_version(ed, *p);
+                    tools::edit_entity_at(ed, *p, &move |e| tools::add_passenger(e, &id, (version > 0).then_some(version)))
                 } else {
                     // Here each rider stands on its own: put one over the mount, then seat it.
                     let over = [p[0], p[1] + 1.0, p[2]];
-                    tools::place_mob(ed, &id, over) && crate::mcp::riders::mount(ed, *p, &[], over).is_ok()
+                    // (Nothing there to ride: no mob is put over it either.)
+                    tools::standing_at(ed, *p).is_some() && tools::place_mob(ed, &id, over) && crate::mcp::riders::mount(ed, *p, &[], over).is_ok()
                 };
                 if done { t!("workspace.put_a_rider_on_it").into() } else { t!("workspace.it_was_not_found_there").into() }
             }
         })?;
+        if refused {
+            return Err(msg);
+        }
         Ok(match notes.first() {
             Some(first) => format!("{msg}. {first}"),
             None => msg,
         })
+    }
+
+    /// Runs `f` with the tools at work in `dim`, whichever dimension is shown (see `MapView::elsewhere`), and puts back what
+    /// was.
+    pub(crate) fn in_dimension<T>(&mut self, dim: &str, f: impl FnOnce(&mut Self) -> T) -> T {
+        let before = std::mem::replace(&mut self.map.dimension, dim.to_string());
+        let shown = self.map.shown.clone();
+        self.map.shown.get_or_insert_with(|| before.clone());
+        let out = f(self);
+        self.map.dimension = before;
+        self.map.shown = shown;
+        out
     }
 
     /// One step of the editing tools over `chunks`: open tabs on them dealt with, `run` given
@@ -2072,9 +2201,13 @@ impl Workspace {
         let notes = std::mem::take(&mut ed.notes);
         let changed = ed.layer.commit();
         drop(layer);
-        let here: Vec<(i32, i32)> = changed.iter().filter(|(d, ..)| *d == dim).map(|(_, x, z)| (*x, *z)).collect();
-        self.map.edits_changed(&here);
-        self.refresh_map_biomes(&here);
+        // (A step gone on with gives every chunk of it: only those of this part changed now.)
+        let here: Vec<(i32, i32)> = changed.iter().filter(|(d, x, z)| *d == dim && (!resume || chunks.contains(&(*x, *z)))).map(|(_, x, z)| (*x, *z)).collect();
+        // (What is shown has the same chunks in it, but of another dimension, when a tool is at work elsewhere.)
+        if !self.map.elsewhere() {
+            self.map.edits_changed(&here);
+            self.refresh_map_biomes(&here);
+        }
         Ok((msg, notes))
     }
 
@@ -2108,6 +2241,8 @@ impl Workspace {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let clip = read(&bytes, format).map_err(|e| t!("workspace.could_not_read_the", format = format.name(), e = e))?;
         let (size, solid) = (clip.size, clip.solid());
+        self.map.put_tools_down();
+        self.map.sel_entity = None;
         self.map.clipboard = Some(clip);
         self.map.paste = Some(Default::default());
         Ok(t!("workspace.blocks_from_click_where_it_goes", value = size[0], value2 = size[1], value3 = size[2], solid = solid, value4 = path.file_name().unwrap_or_default().to_string_lossy()))
@@ -2133,15 +2268,46 @@ impl Workspace {
 
     /// Takes back the editing tools' last step (in the World Explorer).
     pub(crate) fn undo_edit(&mut self, redo: bool) -> Option<String> {
+        // (A biome still being set stops where it is; what it did so far is the step taken back.)
+        self.biome_job = None;
         let edits = self.map.edits.clone();
-        let mut layer = edits.write().ok()?;
-        let (label, chunks) = if redo { layer.redo()? } else { layer.undo()? };
-        drop(layer);
+        let step = |redo: bool| {
+            let mut layer = edits.write().ok()?;
+            if redo { layer.redo() } else { layer.undo() }
+        };
+        let (label, chunks) = step(redo)?;
         let dim = self.map.dimension.clone();
         let here: Vec<(i32, i32)> = chunks.iter().filter(|(d, ..)| *d == dim).map(|(_, x, z)| (*x, *z)).collect();
+        // (A tab opened on such a chunk, in any dimension, holds the step too, and would save it again: it closes, as before
+        // an edit. One with changes of its own stops this instead.)
+        if let Err(m) = self.release_tabs_of(&chunks) {
+            step(!redo);
+            return Some(m);
+        }
         self.map.edits_changed(&here);
         self.refresh_map_biomes(&here);
+        self.drop_stale_selection();
         Some(if redo { t!("workspace.redid", label = label) } else { t!("workspace.undid", label = label) })
+    }
+
+    /// After an undo (or redo): the mob selected may be somewhere else again, or gone, and a cloud's settings on the panel are
+    /// those from before it (clicked again, they are read as they are now). Either is let go of.
+    fn drop_stale_selection(&mut self) {
+        let Some(e) = self.map.sel_entity.clone() else { return };
+        // (A player is in no chunk; a rider and what hangs on a block are not found by where they are drawn.)
+        if e.get("MctkPlayer").is_some() || e.get("block_pos").is_some() || crate::gpu_world::is_rider(&e) {
+            return;
+        }
+        let stands = |ws: &Self| {
+            let (p, base) = (crate::map_view::tag_pos(&e)?, ws.edit_base(&ws.map.dimension).ok()?);
+            let mut layer = ws.map.edits.write().ok()?;
+            let ed = crate::edit::chunks::Editor { layer: &mut layer, base, dim: ws.map.dimension.clone(), notes: Vec::new() };
+            crate::edit::tools::standing_at(&ed, p)
+        };
+        if crate::cloud::is_cloud(&e) || stands(self).is_none() {
+            self.map.sel_entity = None;
+            self.map.cloud_edit = None;
+        }
     }
 
     /// Writes the editing tools' changes into the world (files for Java, the database for
@@ -2238,26 +2404,7 @@ impl Workspace {
                     b.set(lx, lz, r.raw_chunk(lx, lz).map_err(|e| e.to_string())?);
                 }
                 for (lx, lz, root) in chunks {
-                    let raw = match root {
-                        // A Version 12 chunk is written back in its own layout over what was read, so the blocks
-                        // the tree cannot hold (water layers, ids above 255) and every untouched cell stay as the
-                        // game wrote them.
-                        Some(root) => {
-                            let read = r.raw_chunk(lx, lz).ok().flatten();
-                            let original = read.as_ref().and_then(|c| Some((c.v12().ok().flatten()?, c.v12_layout)));
-                            Some(
-                                match original {
-                                    // record bit 30 kept as it was: genuine saves have it on only some chunks
-                                    Some((v12, flagged)) => mctk_console::ChunkV12::from_level_tree_over(&root, &v12)
-                                        .and_then(|c| RawConsoleChunk::from_v12(&c, codec, now))
-                                        .map(|c| RawConsoleChunk { v12_layout: flagged, ..c }),
-                                    None => RawConsoleChunk::encode(&root, codec, now),
-                                }
-                                .map_err(|e| e.to_string())?,
-                            )
-                        }
-                        None => None,
-                    };
+                    let raw = root.map(|root| console_chunk_over(&root, &r, lx, lz, codec, now)).transpose()?;
                     b.set(lx, lz, raw);
                 }
                 e.data = b.build().map_err(|e| e.to_string())?;
@@ -2276,7 +2423,13 @@ impl Workspace {
 
     /// Writes every changed document, then the world (back to the original if copied).
     pub fn save(&mut self) -> Result<String, String> {
-        self.save_docs(None)
+        let left = self.finish_biome_job().err();
+        let said = self.save_docs(None)?;
+        // (A biome that could not be set on all of its box: that is said, not passed over.)
+        Ok(match left {
+            Some(why) => format!("{said}. {why}"),
+            None => said,
+        })
     }
 
     /// Writes just the tab at `doc` (and, for a working copy, the copy back to the original).
@@ -2337,6 +2490,12 @@ impl Workspace {
                 (d.source.clone(), d.format, d.tree.root.clone())
             };
             let layer_id = self.tab_chunk(&source);
+            let folder = match &source {
+                DocSource::JavaChunk { region, .. } => region_folder(region),
+                _ => "region".into(),
+            };
+            // (Its light was just worked out for what the World Explorer changed in it.)
+            let lit = edit_console && layer_id.as_ref().is_some_and(|id| self.map.edits.read().is_ok_and(|l| l.has_chunk(id)));
             match source {
                 DocSource::File(p) => {
                     let bytes =
@@ -2385,6 +2544,20 @@ impl Workspace {
                     bedrock_db_changed = true;
                 }
                 DocSource::BedrockChunk { dim, x, z } => {
+                    // The tab holds the chunk's entities, block entities and ticks only. The World Explorer's other unsaved
+                    // changes to it (blocks, biomes) are let go of below, so they are written with it.
+                    if let (Some(id), Ok(layer), Some(w)) = (&layer_id, self.map.edits.read(), self.bedrock.as_mut()) {
+                        for (k, v) in layer.records_of(id) {
+                            match v {
+                                Some(v) => {
+                                    w.db.entries.insert(k.clone(), v.clone());
+                                }
+                                None => {
+                                    w.db.entries.remove(k);
+                                }
+                            }
+                        }
+                    }
                     self.save_bedrock_chunk(dim, x, z, &root)?;
                     bedrock_db_changed = true;
                 }
@@ -2415,21 +2588,29 @@ impl Workspace {
                         b.set(lx, lz, r.raw_chunk(lx, lz).map_err(|e| e.to_string())?);
                     }
                     let (lx, lz) = (x.rem_euclid(32) as usize, z.rem_euclid(32) as usize);
-                    b.set(
-                        lx,
-                        lz,
-                        Some(
-                            RawConsoleChunk::encode(&root, codec, now)
-                                .map_err(|e| e.to_string())?,
-                        ),
-                    );
+                    let mut root = root;
+                    if lit {
+                        let saved = r.raw_chunk(lx, lz).ok().flatten().and_then(|c| c.nbt().ok());
+                        if let (Some(saved), Some(level)) = (saved, root.tag.as_compound_mut().and_then(|c| c.get_mut("Level")).and_then(Tag::as_compound_mut)) {
+                            for k in ["SkyLight", "BlockLight", "HeightMap"] {
+                                if let Some(t) = saved.tag.get("Level").and_then(|l| l.get(k)) {
+                                    level.insert(k.into(), t.clone());
+                                }
+                            }
+                        }
+                    }
+                    b.set(lx, lz, Some(console_chunk_over(&root, &r, lx, lz, codec, now)?));
                     e.data = b.build().map_err(|e| e.to_string())?;
                     console_changed = true;
                 }
             }
             if let Some(id) = layer_id {
                 if let Ok(mut layer) = self.map.edits.write() {
-                    layer.forget(&id);
+                    match folder.as_str() {
+                        "region" => layer.forget(&id),
+                        "entities" => layer.forget_entities(&id),
+                        _ => {}
+                    }
                 }
             }
             self.docs[i].tree.mark_saved();
@@ -2756,5 +2937,78 @@ mod backup_names {
         assert_eq!(got, [format!("r.0.0.mca_MCTBackup_{stamp}"), format!("r.0.0.mca_MCTBackup_{stamp}_2"), format!("r.0.0.mca_MCTBackup_{stamp}_3")]);
         assert_eq!(name(&fresh_backup_name(&dir.join("World"), "_MCTBackup.zip")), format!("World_MCTBackup_{stamp}.zip"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod chunk_tab_tests {
+    use super::*;
+
+    /// The dimension a chunk's tab is of, from where its region file is.
+    #[test]
+    fn a_region_file_tells_its_dimension() {
+        let world = Path::new("saves").join("My DIM1 world");
+        let of = |folder: &str| region_dimension(&world.join(folder).join("region").join("r.0.0.mca"));
+        assert_eq!(region_dimension(&world.join("region").join("r.0.0.mca")), "minecraft:overworld");
+        assert_eq!(of("DIM-1"), "minecraft:the_nether");
+        assert_eq!(of("DIM1"), "minecraft:the_end");
+        assert_eq!(of("dimensions/minecraft/overworld"), "minecraft:overworld");
+        assert_eq!(of("dimensions/minecraft/the_nether"), "minecraft:the_nether");
+        assert_eq!(of("dimensions/other/moon"), "other:moon");
+    }
+
+    /// The tab of a chunk's own entities file holds those (as the World Explorer changed them), not the chunk's blocks, which
+    /// saving it would put in their place. One of its points of interest has nothing of the explorer's.
+    #[test]
+    fn a_tab_of_the_entities_file_holds_the_entities() {
+        let named = |k: &str| {
+            let mut c = Compound::new();
+            c.insert(k.into(), Tag::Int(1));
+            NamedTag { name: String::new(), tag: Tag::Compound(c) }
+        };
+        let world = Path::new("saves").join("a world");
+        let ws = Workspace::for_file(&world.join("level.dat"), "a world");
+        let id = ("minecraft:overworld".to_string(), 0, 0);
+        ws.map.edits.write().unwrap().java.insert(id, crate::edit::layer::JavaChunk { root: Some(named("sections")), entities: Some(Some(named("Entities"))) });
+        let of = |folder: &str| ws.layered_root(&DocSource::JavaChunk { region: world.join(folder).join("r.0.0.mca"), x: 0, z: 0 });
+        assert_eq!(of("entities"), Some(named("Entities")));
+        assert_eq!(of("poi"), None);
+        let whole = of("region").expect("the chunk");
+        assert!(whole.tag.get("sections").is_some() && whole.tag.get("Entities").is_some(), "the chunk's own tab has both");
+    }
+
+    /// A Version 12 console chunk saved from its tab keeps what its tags cannot say (blocks numbered above 255, water in
+    /// a block) and the change made to them.
+    #[test]
+    fn a_console_chunk_saved_from_its_tab_keeps_its_blocks() {
+        use mctk_console::{ChunkCodec, ChunkV12};
+        let mut level = Compound::new();
+        for k in ["xPos", "zPos"] {
+            level.insert(k.into(), Tag::Int(0));
+        }
+        level.insert("Blocks".into(), Tag::ByteArray(vec![0; 65536]));
+        for k in ["Data", "SkyLight", "BlockLight"] {
+            level.insert(k.into(), Tag::ByteArray(vec![0; 32768]));
+        }
+        level.insert("HeightMap".into(), Tag::ByteArray(vec![0; 256]));
+        level.insert("Biomes".into(), Tag::ByteArray(vec![1; 256]));
+        let mut root = Compound::new();
+        root.insert("Level".into(), Tag::Compound(level));
+        let mut saved = ChunkV12::from_level_tree(&NamedTag { name: String::new(), tag: Tag::Compound(root) }).expect("a chunk");
+        saved.blocks[5] = (300 << 4) | 2;
+        saved.liquid[7] = 9 << 4;
+        let mut b = ConsoleRegionBuilder::default();
+        b.set(0, 0, Some(RawConsoleChunk::from_v12(&saved, ChunkCodec::Deflate, 1).expect("packed")));
+        let region = ConsoleRegion::parse(b.build().unwrap()).unwrap();
+        let mut tree = region.raw_chunk(0, 0).unwrap().unwrap().nbt().unwrap();
+        let level = tree.tag.as_compound_mut().and_then(|c| c.get_mut("Level")).and_then(Tag::as_compound_mut).unwrap();
+        let mut pig = Compound::new();
+        pig.insert("id".into(), Tag::String("Pig".into()));
+        level.insert("Entities".into(), Tag::List(List::from_tags(TagType::Compound, vec![Tag::Compound(pig)]).unwrap()));
+        let again = console_chunk_over(&tree, &region, 0, 0, ChunkCodec::Deflate, 2).expect("packed again");
+        let read = again.v12().unwrap().expect("still a Version 12 chunk");
+        assert_eq!((read.blocks[5], read.liquid[7]), (saved.blocks[5], saved.liquid[7]), "its own blocks and water");
+        let mobs = again.nbt().unwrap().tag.get("Level").and_then(|l| l.get("Entities")).and_then(Tag::as_list).map(List::len);
+        assert_eq!(mobs, Some(1), "and the mob added");
     }
 }

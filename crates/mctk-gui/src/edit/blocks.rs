@@ -42,6 +42,47 @@ pub struct ChunkEdit {
     pub unmapped: usize,
 }
 
+/// What setting the biome of one cell did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellSet {
+    /// It was another biome.
+    Changed,
+    /// It was that biome already.
+    Same,
+    /// The world has no such biome, or keeps none there.
+    Not,
+}
+
+/// Whether all of a cell is that biome (Bedrock keeps them block by block, and in a world brought over from an older version a
+/// border can run through a cell); see [`bedrock_set_cell`] for where it is.
+fn bedrock_cell_is(d: &mctk_bedrock::Data3D, sec: usize, x4: usize, y4: usize, z4: usize, id: i32) -> bool {
+    use mctk_bedrock::BiomeStorage;
+    let mut at = sec;
+    loop {
+        match d.biomes.get(at) {
+            Some(BiomeStorage::Palettized { palette, indices, .. }) => {
+                return (0..64).all(|i| palette.get(indices[mctk_bedrock::block_index(x4 * 4 + i % 4, y4 * 4 + i / 16, z4 * 4 + i / 4 % 4)] as usize) == Some(&id));
+            }
+            Some(BiomeStorage::CopyPrevious) if at > 0 => at -= 1,
+            _ => return false,
+        }
+    }
+}
+
+/// The biome (a Bedrock number) of one 4 x 4 x 4 cell; see [`bedrock_set_cell`] for where it is.
+fn bedrock_cell(d: &mctk_bedrock::Data3D, sec: usize, x4: usize, y4: usize, z4: usize) -> Option<i32> {
+    use mctk_bedrock::BiomeStorage;
+    let mut at = sec;
+    loop {
+        match d.biomes.get(at)? {
+            BiomeStorage::Palettized { palette, indices, .. } => {
+                return palette.get(indices[mctk_bedrock::block_index(x4 * 4, y4 * 4, z4 * 4)] as usize).copied();
+            }
+            BiomeStorage::CopyPrevious => at = at.checked_sub(1)?,
+        }
+    }
+}
+
 /// Sets one 4 x 4 x 4 cell of a Bedrock subchunk's biomes (`sec` counts subchunks from the lowest; `y4` is the cell's height
 /// in it, 0 to 3). A subchunk that said "same as below" is written out first, and so are the ones above it that were
 /// copies of it, so only the cell changes.
@@ -190,14 +231,36 @@ impl ChunkEdit {
                 }
                 s
             }
-            Kind::Console { chunk } => chunk.block(x, y as usize, z).map_or_else(BlockState::air, |(id, d)| crate::world::legacy_java_state(u16::from(id), d)),
+            Kind::Console { chunk } => {
+                // What the one-byte ids of a newest-format chunk cannot say: an id above 255 (they show air there, or water)...
+                let extended = chunk.extended(x, y as usize, z);
+                if let Some(v) = extended.filter(|v| (v & !mctk_console::V12_IN_WATER) >> 4 > 255) {
+                    return mctk_convert::view::console_extended_state(v);
+                }
+                let mut s = chunk.block(x, y as usize, z).map_or_else(BlockState::air, |(id, d)| crate::world::legacy_java_state(u16::from(id), d));
+                // ...and that a block stands in water (where Java's can).
+                if extended.is_some() && mctk_mapping::mappings().complete_java(&s).properties.contains_key("waterlogged") {
+                    s.properties.insert("waterlogged".into(), "true".into());
+                }
+                s
+            }
         }
+    }
+
+    /// Whether this is a console chunk of the newest format, which has blocks no older one does (blue ice, corals, kelp...).
+    pub fn holds_extended(&self) -> bool {
+        matches!(&self.kind, Kind::Console { chunk } if chunk.holds_extended())
     }
 
     /// Sets the block at chunk-local x, z and world y (its block entity, if it had one, goes).
     /// False where the edition has no such block or the chunk cannot be changed.
     pub fn set(&mut self, x: usize, y: i32, z: usize, state: &BlockState) -> bool {
         if y < self.ylo || y > self.yhi {
+            return false;
+        }
+        // (A console block that no Java one is known for, copied into a world of another edition.)
+        if !matches!(self.kind, Kind::Console { .. }) && mctk_convert::view::is_nameless(state) {
+            self.unmapped += 1;
             return false;
         }
         let done = match &mut self.kind {
@@ -243,10 +306,19 @@ impl ChunkEdit {
                 true
             }
             Kind::Console { chunk } => {
-                let numeric = if state.is_air() { Some((0, 0)) } else { mctk_mapping::legacy::legacy().numeric_state(state) };
-                match numeric.filter(|(id, _)| *id <= 255) {
-                    Some((id, d)) => chunk.set_block(x, y as usize, z, id as u8, d).is_ok(),
-                    None => {
+                let numeric = if state.is_air() { Some((0, 0)) } else { mctk_mapping::legacy::legacy().numeric_state(state) }.filter(|(id, _)| *id <= 255);
+                // The newest format has more blocks, and keeps the water a block stands in.
+                let extended = if chunk.holds_extended() && !state.is_air() {
+                    let wet = state.properties.get("waterlogged").is_some_and(|v| v == "true");
+                    let in_water = numeric.filter(|_| wet).map(|(id, d)| (id << 4) | u16::from(d) | mctk_console::V12_IN_WATER);
+                    mctk_convert::view::console_extended_value(state).or(in_water)
+                } else {
+                    None
+                };
+                match (extended, numeric) {
+                    (Some(v), _) => chunk.set_extended(x, y as usize, z, v).is_ok(),
+                    (None, Some((id, d))) => chunk.set_block(x, y as usize, z, id as u8, d).is_ok(),
+                    (None, None) => {
                         self.unmapped += 1;
                         false
                     }
@@ -300,17 +372,7 @@ impl ChunkEdit {
             Kind::Bedrock { data3d, data2d, .. } => {
                 let id = if let Some(d) = data3d {
                     let sec = usize::try_from(y4.div_euclid(4) - self.ylo.div_euclid(16)).ok()?;
-                    let mut at = sec;
-                    loop {
-                        match d.biomes.get(at)? {
-                            mctk_bedrock::BiomeStorage::Palettized { palette, indices, .. } => {
-                                let i = indices[mctk_bedrock::block_index(x4 * 4, y4.rem_euclid(4) as usize * 4, z4 * 4)] as usize;
-                                break *palette.get(i)?;
-                            }
-                            mctk_bedrock::BiomeStorage::CopyPrevious if at > 0 => at -= 1,
-                            mctk_bedrock::BiomeStorage::CopyPrevious => return None,
-                        }
-                    }
+                    bedrock_cell(d, sec, x4, y4.rem_euclid(4) as usize, z4)?
                 } else {
                     i32::from(*data2d.as_ref()?.get(512 + (z4 * 4) * 16 + x4 * 4)?)
                 };
@@ -323,19 +385,31 @@ impl ChunkEdit {
     /// Sets the biome of one 4 x 4 x 4 block cell: `x4` and `z4` are the cell's place in the chunk (0 to 3), `y4` its height in
     /// cells from y 0 (a cell is the blocks from `y4 * 4` to `y4 * 4 + 3`). Every edition keeps biomes its own way: in cells of
     /// 4 x 4 x 4 (Java 1.18 and later, Bedrock 1.18 and later), 4 x 4 x 4 over 256 blocks (Java 1.15 to 1.17), or per column
-    /// (older Java, older Bedrock, the console games: then the cell's columns, at every height). False where there is nothing to set.
-    pub fn set_biome_cell(&mut self, x4: usize, y4: i32, z4: usize, biome: &str) -> bool {
+    /// (older Java, older Bedrock, the console games: then the cell's columns, at every height).
+    pub fn set_biome_cell(&mut self, x4: usize, y4: i32, z4: usize, biome: &str) -> CellSet {
         let ylo = self.ylo;
-        let done = match &mut self.kind {
+        /// Sets the 4 x 4 columns of a cell in a list of one biome a column; whether any was another.
+        fn columns<T: Copy + PartialEq>(list: &mut [T], x4: usize, z4: usize, id: T) -> bool {
+            let mut any = false;
+            for dz in 0..4 {
+                for dx in 0..4 {
+                    let at = (z4 * 4 + dz) * 16 + x4 * 4 + dx;
+                    any |= std::mem::replace(&mut list[at], id) != id;
+                }
+            }
+            any
+        }
+        let changed = match &mut self.kind {
             Kind::Java { chunk, .. } => {
                 if chunk.era == mctk_java::ChunkEra::Modern {
                     let sy = y4.div_euclid(4);
-                    let Some(b) = chunk.sections.iter_mut().find(|s| i32::from(s.y) == sy).and_then(|s| s.biomes.as_mut()) else { return false };
+                    let Some(b) = chunk.sections.iter_mut().find(|s| i32::from(s.y) == sy).and_then(|s| s.biomes.as_mut()) else { return CellSet::Not };
                     let i = (y4.rem_euclid(4) as usize * 4 + z4) * 4 + x4;
-                    if b.get(i).as_str() != biome {
+                    let other = b.get(i).as_str() != biome;
+                    if other {
                         b.set(i, biome.to_string());
                     }
-                    true
+                    other
                 } else {
                     // Before 1.18: a list of numbers in `Level`: 1024 (1.15 on: 4 x 4 x 4 cells up to 256), or 256 (a number a column).
                     let id = mctk_convert::old_java_biome_id(biome);
@@ -343,68 +417,73 @@ impl ChunkEdit {
                     match level.get_mut("Biomes") {
                         Some(Tag::IntArray(a)) if a.len() == 1024 => {
                             if !(0..64).contains(&y4) {
-                                return false;
+                                return CellSet::Not;
                             }
-                            a[(y4 as usize * 4 + z4) * 4 + x4] = id;
-                            true
+                            std::mem::replace(&mut a[(y4 as usize * 4 + z4) * 4 + x4], id) != id
                         }
-                        Some(Tag::IntArray(a)) if a.len() == 256 => {
-                            for dz in 0..4 {
-                                for dx in 0..4 {
-                                    a[(z4 * 4 + dz) * 16 + x4 * 4 + dx] = id;
-                                }
-                            }
-                            true
-                        }
-                        Some(Tag::ByteArray(a)) if a.len() == 256 => {
-                            for dz in 0..4 {
-                                for dx in 0..4 {
-                                    a[(z4 * 4 + dz) * 16 + x4 * 4 + dx] = id as i8;
-                                }
-                            }
-                            true
-                        }
-                        _ => false,
+                        Some(Tag::IntArray(a)) if a.len() == 256 => columns(a, x4, z4, id),
+                        Some(Tag::ByteArray(a)) if a.len() == 256 => columns(a, x4, z4, id as i8),
+                        _ => return CellSet::Not,
                     }
                 }
             }
             Kind::Bedrock { data3d, data2d, biomes_dirty, .. } => {
-                let Some(id) = mctk_mapping::mappings().java_biome_to_bedrock(biome) else { return false };
-                if let Some(d) = data3d {
+                let Some(id) = mctk_mapping::mappings().java_biome_to_bedrock(biome) else { return CellSet::Not };
+                let other = if let Some(d) = data3d {
                     let sec = y4.div_euclid(4) - ylo.div_euclid(16);
-                    let Ok(sec) = usize::try_from(sec) else { return false };
-                    if !bedrock_set_cell(d, sec, x4, y4.rem_euclid(4) as usize, z4, id) {
-                        return false;
+                    let Ok(sec) = usize::try_from(sec) else { return CellSet::Not };
+                    let y = y4.rem_euclid(4) as usize;
+                    if bedrock_cell_is(d, sec, x4, y, z4, id) {
+                        false
+                    } else if bedrock_set_cell(d, sec, x4, y, z4, id) {
+                        true
+                    } else {
+                        return CellSet::Not;
                     }
-                } else if let Some(r) = data2d {
+                } else if let Some(list) = data2d.as_mut().and_then(|r| r.get_mut(512..768)) {
                     // Before 1.18: 512 bytes of heights, then a biome number for each of the 256 columns.
-                    for dz in 0..4 {
-                        for dx in 0..4 {
-                            r[512 + (z4 * 4 + dz) * 16 + x4 * 4 + dx] = id as u8;
-                        }
-                    }
+                    columns(list, x4, z4, id as u8)
                 } else {
-                    return false;
-                }
-                *biomes_dirty = true;
-                true
+                    return CellSet::Not;
+                };
+                *biomes_dirty |= other;
+                other
             }
             Kind::Console { chunk } => {
-                let Some(id) = mctk_convert::console_biome_id(biome) else { return false };
-                let mut any = false;
+                let Some(id) = mctk_convert::console_biome_id(biome) else { return CellSet::Not };
+                let mut other = false;
                 for dz in 0..4 {
                     for dx in 0..4 {
-                        any |= chunk.set_biome(x4 * 4 + dx, z4 * 4 + dz, id);
+                        let (x, z) = (x4 * 4 + dx, z4 * 4 + dz);
+                        if chunk.biome(x, z) != Some(id) {
+                            if !chunk.set_biome(x, z, id) {
+                                return CellSet::Not;
+                            }
+                            other = true;
+                        }
                     }
                 }
-                any
+                other
             }
         };
-        if done {
-            self.changed = true;
-        }
-        done
+        self.changed |= changed;
+        if changed { CellSet::Changed } else { CellSet::Same }
     }
+
+    /// Whether this chunk keeps one biome for a whole column, whatever the height: Java before 1.15,
+    /// Bedrock before 1.18 and the console games.
+    pub fn biomes_by_column(&self) -> bool {
+        match &self.kind {
+            Kind::Java { chunk, .. } if chunk.era == mctk_java::ChunkEra::Modern => false,
+            Kind::Java { chunk, .. } => {
+                let root = chunk.to_nbt();
+                !matches!(root.tag.get("Level").and_then(|l| l.get("Biomes")), Some(Tag::IntArray(a)) if a.len() == 1024)
+            }
+            Kind::Bedrock { data3d, .. } => data3d.is_none(),
+            Kind::Console { .. } => true,
+        }
+    }
+
     /// Sets a Bedrock block by its own name and states, for blocks Java has no equal of (item
     /// frames). False elsewhere, or where the chunk cannot be changed.
     pub fn set_bedrock_named(&mut self, x: usize, y: i32, z: usize, name: &str, states: Compound) -> bool {
@@ -506,21 +585,12 @@ impl ChunkEdit {
                 }
             }
             Kind::Console { chunk } => {
-                let height = chunk.height;
                 let mut root = chunk.to_nbt().clone();
                 if let Some(level) = root.tag.as_compound_mut().and_then(|c| c.get_mut("Level")).and_then(Tag::as_compound_mut) {
                     fix_list(level, "TileEntities");
                     // The height map again (the light is worked out on saving).
-                    if let Some(Tag::ByteArray(blocks)) = level.get("Blocks").cloned() {
-                        let mut h = vec![0i8; 256];
-                        for z in 0..16 {
-                            for x in 0..16 {
-                                let top = (0..height).rev().find(|&y| blocks[mctk_console::console_block_index(x, y, z)] != 0).map_or(0, |y| y + 1);
-                                h[z * 16 + x] = top.min(255) as u8 as i8;
-                            }
-                        }
-                        level.insert("HeightMap".into(), Tag::ByteArray(h));
-                    }
+                    let heights = (0..256).map(|i| chunk.column_height(i % 16, i / 16).min(255) as u8 as i8).collect();
+                    level.insert("HeightMap".into(), Tag::ByteArray(heights));
                 }
                 ed.layer.set_console(id, Some(root));
             }
@@ -558,5 +628,21 @@ mod biome_tests {
         assert_eq!(at(&d, 2, 0, 0, 0), 7);
         assert_eq!(at(&d, 2, 1, 0, 0), 1);
         assert!(!bedrock_set_cell(&mut d, 9, 0, 0, 0, 7), "no such subchunk");
+    }
+
+    /// Bedrock keeps biomes block by block: a cell with another one in part of it is not that biome already, whatever its
+    /// first block is.
+    #[test]
+    fn a_bedrock_cell_is_judged_by_all_of_its_blocks() {
+        let mut d = Data3D { heightmap: vec![0; 256], biomes: vec![plains(1), BiomeStorage::CopyPrevious] };
+        assert!(bedrock_cell_is(&d, 1, 0, 0, 0, 1) && !bedrock_cell_is(&d, 1, 0, 0, 0, 12), "a copy is as the one below");
+        if let BiomeStorage::Palettized { palette, indices, .. } = &mut d.biomes[0] {
+            palette.push(12);
+            indices[mctk_bedrock::block_index(3, 3, 3)] = 1;
+        }
+        assert_eq!(bedrock_cell(&d, 0, 0, 0, 0), Some(1));
+        assert!(!bedrock_cell_is(&d, 0, 0, 0, 0, 1) && bedrock_cell_is(&d, 0, 1, 0, 0, 1));
+        assert!(bedrock_set_cell(&mut d, 0, 0, 0, 0, 1));
+        assert!(bedrock_cell_is(&d, 0, 0, 0, 0, 1));
     }
 }

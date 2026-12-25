@@ -12,7 +12,7 @@ thread_local! {
 
 /// The local date and time as year, month, day, hour, minute, second.
 #[cfg(windows)]
-fn local_now() -> [u32; 6] {
+pub fn local_now() -> [u32; 6] {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     // SAFETY: GetLocalTime only fills in the SYSTEMTIME it is given.
     let t = unsafe {
@@ -24,7 +24,7 @@ fn local_now() -> [u32; 6] {
 }
 
 #[cfg(unix)]
-fn local_now() -> [u32; 6] {
+pub fn local_now() -> [u32; 6] {
     // SAFETY: `time` and `localtime_r` only write to the values they are given.
     let tm = unsafe {
         let now = libc::time(std::ptr::null_mut());
@@ -38,7 +38,7 @@ fn local_now() -> [u32; 6] {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn local_now() -> [u32; 6] {
+pub fn local_now() -> [u32; 6] {
     utc_now()
 }
 

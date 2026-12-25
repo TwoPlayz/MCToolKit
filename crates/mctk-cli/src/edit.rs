@@ -264,7 +264,8 @@ fn write(source: Source, root: &NamedTag) -> Result<PathBuf> {
             for (lx, lz) in region.chunks().collect::<Vec<_>>() {
                 builder.set(lx, lz, region.raw_chunk(lx, lz)?);
             }
-            builder.set(x.rem_euclid(32) as usize, z.rem_euclid(32) as usize, Some(RawConsoleChunk::encode(root, save.platform.chunk_codec(), now)?));
+            let (lx, lz) = (x.rem_euclid(32) as usize, z.rem_euclid(32) as usize);
+            builder.set(lx, lz, Some(RawConsoleChunk::encode_over(root, &region, lx, lz, save.platform.chunk_codec(), now)?));
             let built = builder.build()?;
             write_console(*save, &entry, built)
         }

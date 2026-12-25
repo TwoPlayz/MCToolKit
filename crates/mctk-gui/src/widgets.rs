@@ -20,7 +20,8 @@ pub fn card<R>(ui: &mut Ui, margin: i8, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-fn text_width(ui: &Ui, text: &str, font: &egui::FontId) -> f32 {
+/// How wide `text` is on one line.
+pub fn text_width(ui: &Ui, text: &str, font: &egui::FontId) -> f32 {
     ui.fonts(|f| {
         f.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
             .size()

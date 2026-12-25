@@ -67,6 +67,41 @@ pub fn is_light() -> bool {
     LIGHT_ON.load(Ordering::Relaxed)
 }
 
+/// Whether the system is set to light, for the System theme.
+///
+/// On Windows its own setting is read. The window library's answer is no good there: it first asks which Windows
+/// this is, and Windows tells a program it runs in a compatibility mode that it is an old one, for which the
+/// answer is always light. (Windows remembers those modes by the program's file, so the app came up white under
+/// one name and not under another.)
+pub fn system_is_light(ctx: &egui::Context) -> bool {
+    #[cfg(windows)]
+    if let Some(light) = windows_is_light() {
+        return light;
+    }
+    ctx.system_theme() == Some(egui::Theme::Light)
+}
+
+/// "Choose your mode" for apps in Windows' settings (asked for at each frame, so it is followed while the app runs: some
+/// microseconds); `None` on a Windows from before there was one.
+#[cfg(windows)]
+fn windows_is_light() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
+    // SAFETY: the names are constant and end in a zero, and `size` is the size of `value`, which takes the number.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows_sys::w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            windows_sys::w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    (result == 0).then_some(value != 0)
+}
+
 /// The page's background.
 pub fn bg() -> Color32 {
     pal().bg

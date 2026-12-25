@@ -52,9 +52,9 @@ pub struct Baked {
     pub hi: [f32; 3],
     /// It fills its whole block (some element runs from corner to corner).
     pub full: bool,
-    /// Per side (the order of the cull faces: up, down, north, south, west, east), a face of its own
-    /// covers the whole side and lies on the block's edge.
-    pub sides: [bool; 6],
+    /// Per side (up, down, north, south, west, east), how much of it the faces lying there cover all across, from the
+    /// bottom up in sixteenths (the top and the bottom: 16 or 0). The back of stairs is 16, a path's side 15.
+    pub fills: [u8; 6],
 }
 
 impl Baked {
@@ -469,7 +469,40 @@ fn make(block: &str, props: &str) -> Option<Baked> {
     // Whole: every side is covered.
     let full = sides.iter().all(|s| *s);
     let total = alts.iter().map(|(_, w)| *w).sum();
-    Some(Baked { alts: alts.into_iter().map(|(m, w)| (Arc::new(m), w)).collect(), total, lo, hi, full, sides })
+    let mut fills = [16; 6];
+    for (m, _) in &alts {
+        for (s, fill) in fills.iter_mut().enumerate() {
+            *fill = side_fill(m, s).min(*fill);
+        }
+    }
+    Some(Baked { alts: alts.into_iter().map(|(m, w)| (Arc::new(m), w)).collect(), total, lo, hi, full, fills })
+}
+
+/// How much of a side a model's faces on it cover together (see [`Baked::fills`]).
+fn side_fill(m: &Model, side: usize) -> u8 {
+    // The two ways across the side, the second up it.
+    let (u, v) = match side {
+        0 | 1 => (0, 2),
+        2 | 3 => (0, 1),
+        _ => (2, 1),
+    };
+    let mut rows = [0u32; 16];
+    for q in m.quads.iter().filter(|q| q.on_side && q.face == Some(side)) {
+        let span = |k: usize| q.pos.iter().fold((1.0f32, 0.0f32), |(a, b), c| (a.min(c[k]), b.max(c[k])));
+        let (su, sv) = (span(u), span(v));
+        // (A face turned at a slant is no upright rectangle: not counted.)
+        let square = |x: f32, (a, b): (f32, f32)| (x - a).abs() < 1e-3 || (x - b).abs() < 1e-3;
+        if !q.pos.iter().all(|c| square(c[u], su) && square(c[v], sv)) {
+            continue;
+        }
+        let cells = |(a, b): (f32, f32)| ((a * 16.0 - 0.01).ceil().max(0.0) as usize, (b * 16.0 + 0.01).floor().clamp(0.0, 16.0) as usize);
+        let ((u0, u1), (v0, v1)) = (cells(su), cells(sv));
+        for row in rows.iter_mut().take(v1).skip(v0) {
+            *row |= (u0..u1).fold(0, |bits, k| bits | 1 << k);
+        }
+    }
+    let high = rows.iter().take_while(|r| **r == 0xFFFF).count() as u8;
+    if side < 2 && high < 16 { 0 } else { high }
 }
 
 // ---------------------------------------------------------------------------------------------

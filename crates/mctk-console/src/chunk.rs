@@ -7,6 +7,7 @@
 
 use mctk_nbt::{NamedTag, Tag};
 
+use crate::v12::{VIEW_KEY, tree_value, water_of};
 use crate::{Error, bad};
 
 pub fn console_block_index(x: usize, y: usize, z: usize) -> usize {
@@ -21,6 +22,10 @@ pub struct ConsoleChunk {
     /// World height: 128 or 256.
     pub height: usize,
     root: NamedTag,
+    /// Which pair of the list a Version 12 chunk's tree has (see [`V12_VIEW_KEY`](crate::V12_VIEW_KEY)) each block is, by
+    /// its place in the block arrays: 0 for a block that is not on it, else the pair's number, from 1. Empty for the older
+    /// chunks, which have no list. (Looking a block up in the list itself took as long as the list is.)
+    listed: Vec<u32>,
 }
 
 impl ConsoleChunk {
@@ -44,7 +49,16 @@ impl ConsoleChunk {
             }
             _ => return Err(bad("chunk without Blocks")),
         };
-        Ok(ConsoleChunk { x, z, height, root })
+        let mut listed = Vec::new();
+        if let Some(Tag::IntArray(pairs)) = level.get(VIEW_KEY) {
+            listed = vec![0; height * 256];
+            for (n, p) in pairs.chunks_exact(2).enumerate() {
+                if let Some(at) = listed.get_mut(p[0] as usize) {
+                    *at = n as u32 + 1;
+                }
+            }
+        }
+        Ok(ConsoleChunk { x, z, height, root, listed })
     }
 
     pub fn to_nbt(&self) -> &NamedTag {
@@ -110,7 +124,76 @@ impl ConsoleChunk {
                 (b & 0x0f) | (data << 4)
             } as i8;
         }
+        // (What was here before is not on the list any more: the save would put it back.)
+        self.list(i, None);
         Ok(())
+    }
+
+    /// Whether the chunk holds blocks the one-byte ids cannot say: those of the Version 12 layout do.
+    pub fn holds_extended(&self) -> bool {
+        !self.listed.is_empty()
+    }
+
+    /// The block at a place as a Version 12 chunk has it, where the one-byte ids cannot say it: an id above 255, or a
+    /// block in water (bit 15). `None` for every other block, and in the older chunks.
+    pub fn extended(&self, x: usize, y: usize, z: usize) -> Option<u16> {
+        if x >= 16 || z >= 16 || y >= self.height {
+            return None;
+        }
+        let pair = (*self.listed.get(console_block_index(x, y, z))? as usize).checked_sub(1)?;
+        match self.root.tag.get("Level")?.get(VIEW_KEY)? {
+            Tag::IntArray(v) => v.get(2 * pair + 1).map(|v| *v as u16),
+            _ => None,
+        }
+    }
+
+    /// Sets a block the one-byte ids cannot say (see [`extended`](Self::extended)), as if it had been read from the file.
+    /// The older chunks have no place for one.
+    pub fn set_extended(&mut self, x: usize, y: usize, z: usize, value: u16) -> Result<(), Error> {
+        if !self.holds_extended() {
+            return Err(bad("block: this chunk's layout has no such block"));
+        }
+        let shown = tree_value(value, water_of(value));
+        self.set_block(x, y, z, (shown >> 4) as u8, (shown & 15) as u8)?;
+        self.list(console_block_index(x, y, z), Some(value));
+        Ok(())
+    }
+
+    /// Puts a block (by its place in the block arrays) on a Version 12 chunk's list with this value, or takes it off.
+    fn list(&mut self, i: usize, value: Option<u16>) {
+        let Some(pair) = self.listed.get(i).map(|n| *n as usize) else { return };
+        if pair == 0 && value.is_none() {
+            return;
+        }
+        let level = self.root.tag.as_compound_mut().and_then(|r| r.get_mut("Level")).and_then(Tag::as_compound_mut);
+        let Some(Tag::IntArray(v)) = level.and_then(|l| l.get_mut(VIEW_KEY)) else { return };
+        let last = v.len() / 2;
+        v.truncate(2 * last);
+        match value {
+            Some(value) if pair == 0 => {
+                v.extend([i as i32, i32::from(value)]);
+                self.listed[i] = last as u32 + 1;
+            }
+            Some(value) => v[2 * pair - 1] = i32::from(value),
+            None => {
+                // (The last pair takes its place, so clearing a chunk full of them does not move the list along each time.)
+                let moved = v[2 * last - 2] as usize;
+                v.copy_within(2 * last - 2.., 2 * pair - 2);
+                v.truncate(2 * last - 2);
+                if let Some(at) = self.listed.get_mut(moved) {
+                    *at = pair as u32;
+                }
+                self.listed[i] = 0;
+            }
+        }
+    }
+
+    /// One above the highest block of a column (0 for an empty one), as the height map has it. The blocks the one-byte ids
+    /// show as air are blocks too.
+    pub fn column_height(&self, x: usize, z: usize) -> usize {
+        let Some(ids) = self.array("Blocks") else { return 0 };
+        let filled = |i: usize| ids[i] != 0 || self.listed.get(i).is_some_and(|n| *n != 0);
+        (0..self.height).rev().find(|&y| filled(console_block_index(x, y, z))).map_or(0, |y| y + 1)
     }
 
     /// The biome (its legacy number) of the column at x, z (0 to 15), if the chunk keeps them.

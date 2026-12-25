@@ -1563,6 +1563,20 @@ impl Street {
         box_lines(painter, cam, lo, hi, strong, Some(faint), Some(color.gamma_multiply(0.16)));
     }
 
+    /// A box's edges and faces drawn faintly over the blocks in front of it, so what they hide of
+    /// it can still be made out. (Its lines among the blocks are [`Street::selection`]'s.)
+    pub fn see_through(painter: &egui::Painter, cam: &Camera, lo: V3, hi: V3, color: Color32, fill: Option<Color32>) {
+        let line = egui::Stroke::new(1.0_f32, color);
+        over_blocks(|| box_lines(painter, cam, lo, hi, line, Some(line), fill));
+    }
+
+    /// A line in the world drawn as a box's edges are: among the blocks, and faintly over them.
+    pub fn line(painter: &egui::Painter, cam: &Camera, a: V3, b: V3, stroke: egui::Stroke) {
+        let view = cam.view();
+        segment(painter, &view, a, b, stroke);
+        over_blocks(|| segment(painter, &view, a, b, egui::Stroke::new(1.0_f32, stroke.color.gamma_multiply(0.5))));
+    }
+
     /// The top of the land in a column, for drawing lines on it (the chunk grid and highlight):
     /// the ground, under any water or lava (they count as air, as in the game's F3+G).
     fn land_top(&mut self, img: &MapImage, bx: i32, bz: i32) -> Option<f32> {
@@ -1738,6 +1752,14 @@ pub(crate) fn gather_lines() {
 /// The lines gathered since [`gather_lines`], and painting them again from now on.
 pub(crate) fn take_lines() -> Vec<(V3, V3, Color32)> {
     LINES.with(|l| l.borrow_mut().take().unwrap_or_default())
+}
+
+/// Runs `draw` with its lines painted over the view, where lines are otherwise handed to the GPU
+/// to be drawn among the blocks. (Where they are not, they are over everything as it is.)
+fn over_blocks(draw: impl FnOnce()) {
+    let Some(gathered) = LINES.with(|l| l.borrow_mut().take()) else { return };
+    draw();
+    LINES.with(|l| *l.borrow_mut() = Some(gathered));
 }
 
 /// A line between two points, cut at the near plane (or gathered for the GPU).

@@ -8,7 +8,7 @@ use super::build::point;
 use super::tools::{dimension, position, read, scoped};
 use crate::edit::blocks::ChunkEdit;
 use crate::edit::chunks::{Base, Editor};
-use crate::edit::tools::{self, Bounds};
+use crate::edit::tools;
 use crate::effects::{EffectEdit, Holder};
 use crate::item_edit::StackEdit;
 use crate::mob_edit::{self, MobEdit, Slot, TradeEdit};
@@ -27,13 +27,10 @@ fn chunk_of(p: [f64; 3]) -> (i32, i32) {
 
 /// The entity standing at `at`, as saved, with its chunk's data version.
 fn standing(ws: &mut Workspace, dim: &str, at: [f64; 3]) -> Result<(Compound, Option<i64>), String> {
-    let b: Bounds = (cell(at), cell(at));
     let found = read(ws, dim, |ed| {
         let dv = tools::chunk_version(ed, at);
-        tools::entities_in(ed, b)
-            .into_iter()
-            .find(|c| tools::entity_pos(c).is_some_and(|p| (0..3).all(|i| (p[i] - at[i]).abs() < 0.01)))
-            .map(|c| (c, (dv > 0).then_some(dv)))
+        // (Of several in one place, the one `edit_entity_at` changes.)
+        tools::standing_at(ed, at).map(|c| (c, (dv > 0).then_some(dv)))
     })?;
     found.ok_or_else(|| "no entity stands at that pos (get_entities gives the exact one)".into())
 }

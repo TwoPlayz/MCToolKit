@@ -120,6 +120,9 @@ pub struct ConverterPage {
     dev_start: bool,
     /// The conversion's picture, as a texture (see chunk_preview::image).
     preview_tex: Option<egui::TextureHandle>,
+    /// What that picture was last made of (the dimension, where its chunks start, how many are converted and how many
+    /// there are, whether it was converting, and the color), and when.
+    preview_of: Option<((String, usize, usize, Option<usize>, bool, Color32), Instant)>,
     /// What the finished conversion was made from and for (see `choice_key`).
     converted_for: Option<String>,
     /// When the world being converted last changed on disk (checked now and then), so a result made
@@ -196,6 +199,7 @@ impl ConverterPage {
             footprints: Default::default(),
             dev_start: false,
             preview_tex: None,
+            preview_of: None,
             converted_for: None,
             ps3_dialog: None,
             xbox_dialog: None,
@@ -502,7 +506,11 @@ impl ConverterPage {
         if self.has_replace_step() && self.step == 3 {
             self.ensure_scan(ui.ctx());
         }
-        self.watch_source();
+        // (Only as the user does something or comes back to the window. Frames are drawn all the time while snow falls behind
+        // the page, and going through a big world's files again and again for those would hold the window up.)
+        if ui.input(|i| !i.events.is_empty()) {
+            self.watch_source();
+        }
         // A finished conversion stays while the user looks back at the steps. It is forgotten when
         // they choose another world to convert, or another edition or version to convert to.
         if self.job.is_none() && self.result.is_some() && self.converted_for.as_deref() != Some(self.choice_key().as_str()) {
@@ -1650,40 +1658,42 @@ impl ConverterPage {
         {
             let pts = prog.converted.lock().expect("progress lock");
             let start = prog.dimension_start.load(Ordering::Relaxed).min(pts.len());
-            let colors = crate::chunk_preview::Colors {
-                frame,
-                chunk: theme::accent(),
-                fresh: Color32::from_rgb(0xE6, 0x9A, 0x2E),
-                todo: Color32::from_rgb(0x30, 0x35, 0x3F),
-            };
-            // A picture, a pixel a chunk, scaled up with sharp edges (so it stays whole however
-            // the page is scaled).
-            // While converting: the dimension now. Done: the first one converted (the last may be
-            // empty), kept from while it was converting.
-            if running {
-                match &mut self.pic_first {
-                    Some((name, v)) if *name == dim_now => *v = pts[start..].to_vec(),
-                    None if !dim_now.is_empty() => self.pic_first = Some((dim_now.clone(), pts[start..].to_vec())),
-                    _ => {}
+            // Made again only when there is something new to show, and a few times a second at most while converting: the
+            // page is drawn far more often than that while snow falls behind it, and in a huge world going through every
+            // chunk takes long enough to hold up the conversion, which waits for this lock.
+            let of = (dim_now.clone(), start, pts.len(), all.as_ref().map(|v| v.len()), running, theme::accent());
+            if self.preview_of.as_ref().is_none_or(|(was, at)| *was != of && (!running || at.elapsed().as_millis() >= 150)) {
+                self.preview_of = Some((of, Instant::now()));
+                let colors = crate::chunk_preview::Colors {
+                    frame,
+                    chunk: theme::accent(),
+                    fresh: Color32::from_rgb(0xE6, 0x9A, 0x2E),
+                    todo: Color32::from_rgb(0x30, 0x35, 0x3F),
+                };
+                // A picture, a pixel a chunk, scaled up with sharp edges (so it stays whole however
+                // the page is scaled).
+                // While converting: the dimension now. Done: the first one converted (the last may be
+                // empty), kept from while it was converting.
+                if running {
+                    match &mut self.pic_first {
+                        Some((name, v)) if *name == dim_now => *v = pts[start..].to_vec(),
+                        None if !dim_now.is_empty() => self.pic_first = Some((dim_now.clone(), pts[start..].to_vec())),
+                        _ => {}
+                    }
+                }
+                let kept = (!running).then(|| self.pic_first.as_ref().map(|(_, v)| v.as_slice())).flatten();
+                let shown: &[(i32, i32)] = kept.unwrap_or(&pts[start..]);
+                let img = crate::chunk_preview::image(shown, all.as_deref().map(|v| v.as_slice()), running, &colors, 256);
+                match &mut self.preview_tex {
+                    Some(t) => t.set(img, egui::TextureOptions::NEAREST),
+                    None => self.preview_tex = Some(ui.ctx().load_texture("conversion-picture", img, egui::TextureOptions::NEAREST)),
                 }
             }
-            let kept = (!running).then(|| self.pic_first.as_ref().map(|(_, v)| v.as_slice())).flatten();
-            let shown: &[(i32, i32)] = kept.unwrap_or(&pts[start..]);
-            let img = crate::chunk_preview::image(shown, all.as_deref().map(|v| v.as_slice()), running, &colors, 256);
             drop(pts);
-            let tex = match &mut self.preview_tex {
-                Some(t) => {
-                    t.set(img, egui::TextureOptions::NEAREST);
-                    t.clone()
-                }
-                None => {
-                    let t = ui.ctx().load_texture("conversion-picture", img, egui::TextureOptions::NEAREST);
-                    self.preview_tex = Some(t.clone());
-                    t
-                }
-            };
-            let inner = pv.shrink(3.0);
-            ui.painter().image(tex.id(), inner, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            if let Some(tex) = &self.preview_tex {
+                let inner = pv.shrink(3.0);
+                ui.painter().image(tex.id(), inner, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
         }
         let p = ui.painter();        let elapsed = if running {
             self.started.map_or(0.0, |s| s.elapsed().as_secs_f64())
@@ -2224,10 +2234,64 @@ mod tests {
         frame(&ctx, &mut page, &mut settings);
         assert!(page.result.is_none() && page.progress.is_none());
     }
+
+    /// Frames drawn only for what falls behind the page: they do not go through the world's files, nor make the
+    /// conversion's picture again. Both happen when there is a reason to.
+    #[test]
+    fn frames_with_nothing_new_leave_the_world_and_the_picture_alone() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        icons::install_textures(&ctx);
+        let mut settings = Settings::default();
+        let world = std::env::temp_dir().join(format!("mctk-watch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&world);
+        std::fs::create_dir_all(world.join("region")).unwrap();
+        let mut page = ConverterPage::new(&settings);
+        page.set_input(world.clone(), UiEdition::Xbox360);
+        page.output = Some(UiEdition::Java);
+        // A finished conversion, at its Save step.
+        let progress = Arc::new(Progress::default());
+        progress.converted.lock().unwrap().extend([(0, 0), (1, 0)]);
+        page.progress = Some(progress.clone());
+        page.result = Some(Ok("2".into()));
+        page.step = page.convert_idx() + 1;
+        page.converted_for = Some(page.choice_key());
+        for _ in 0..3 {
+            frame(&ctx, &mut page, &mut settings);
+        }
+        let made = page.preview_of.as_ref().expect("the picture is made").1;
+        frame(&ctx, &mut page, &mut settings);
+        assert_eq!(page.preview_of.as_ref().unwrap().1, made, "nothing new: the same picture");
+        progress.converted.lock().unwrap().push((2, 0));
+        frame(&ctx, &mut page, &mut settings);
+        assert!(page.preview_of.as_ref().unwrap().1 > made, "another chunk: another picture");
+
+        // The user is not there: the files are left alone. The mouse moves: they are looked at.
+        assert!(page.stamp_checked.is_none() && page.source_stamp.is_none());
+        let moved = || vec![egui::Event::PointerMoved(pos2(5.0, 5.0))];
+        frame_with(&ctx, &mut page, &mut settings, moved());
+        assert!(page.source_stamp.is_some() && page.result.is_some());
+        // The world has changed since: the conversion of it as it was is forgotten, once the user is back.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(world.join("region").join("r.0.0.mca"), b"x").unwrap();
+        page.stamp_checked = None;
+        frame(&ctx, &mut page, &mut settings);
+        assert!(page.result.is_some());
+        frame_with(&ctx, &mut page, &mut settings, moved());
+        let _ = std::fs::remove_dir_all(&world);
+        assert!(page.result.is_none() && page.progress.is_none());
+    }
+
     /// Runs one frame of the page and returns the clipped shapes drawn.
     fn frame(ctx: &egui::Context, page: &mut ConverterPage, settings: &mut Settings) -> usize {
+        frame_with(ctx, page, settings, Vec::new())
+    }
+
+    /// The same, with what the user did since the frame before.
+    fn frame_with(ctx: &egui::Context, page: &mut ConverterPage, settings: &mut Settings, events: Vec<egui::Event>) -> usize {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 820.0))),
+            events,
             ..Default::default()
         };
         let out = ctx.run(input, |ctx| {

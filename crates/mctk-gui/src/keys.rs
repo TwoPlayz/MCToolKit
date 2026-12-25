@@ -33,6 +33,8 @@ commands! {
     Help, "help", t!("keys.show_the_shortcuts"), "Questionmark", t!("common.general");
     ToolSelect, "tool_select", t!("common.select"), "V", t!("keys.world_explorer_tools");
     ToolBox, "tool_box", t!("common.box_select"), "X", t!("keys.world_explorer_tools");
+    ToolRules, "tool_rules", t!("grf_boxes.game_rule_boxes"), "U", t!("keys.world_explorer_tools");
+    ToolGlide, "tool_glide", t!("grf_boxes.glide"), "L", t!("keys.world_explorer_tools");
     ToolFill, "tool_fill", t!("common.fill"), "G", t!("keys.world_explorer_tools");
     ToolReplace, "tool_replace", t!("common.replace"), "H", t!("keys.world_explorer_tools");
     ToolPlace, "tool_place", t!("common.place"), "P", t!("keys.world_explorer_tools");
@@ -42,6 +44,10 @@ commands! {
     ToolCloud, "tool_cloud", t!("common.potion_cloud"), "C", t!("keys.world_explorer_tools");
     ToolSchematic, "tool_schematic", t!("keys.schematic"), "O", t!("keys.world_explorer_tools");
     ToolOpen, "tool_open", t!("common.open_chunks"), "", t!("keys.world_explorer_tools");
+    ToolPick, "tool_pick", t!("keys.take_what_is_under_the_pointer"), "E", t!("keys.world_explorer_tools");
+    BrushSmaller, "brush_smaller", t!("keys.smaller_brush"), "OpenBracket", t!("keys.world_explorer_tools");
+    BrushBigger, "brush_bigger", t!("keys.bigger_brush"), "CloseBracket", t!("keys.world_explorer_tools");
+    Confirm, "confirm", t!("keys.do_it_the_tools_main_button"), "Enter", t!("keys.placing_and_moving");
     Cancel, "cancel", t!("keys.stop_the_tool_clear"), "Escape", t!("keys.placing_and_moving");
     Rotate, "rotate", t!("common.turn"), "R", t!("keys.placing_and_moving");
     Mirror, "mirror", t!("common.mirror"), "M", t!("keys.placing_and_moving");
@@ -108,7 +114,7 @@ impl Binding {
     }
 
     pub fn label(self) -> String {
-        self.save().replace("Questionmark", "?")
+        self.save().replace("Questionmark", "?").replace("OpenBracket", "[").replace("CloseBracket", "]")
     }
 
     /// Whether pressing `key` with `m` held is this shortcut. One with Ctrl wants exactly
@@ -194,6 +200,12 @@ pub fn in_input(i: &InputState, cmd: Cmd) -> bool {
 /// Pressed this frame.
 pub fn pressed(ctx: &egui::Context, cmd: Cmd) -> bool {
     ctx.input(|i| in_input(i, cmd))
+}
+
+/// Pressed this frame, once for each press however long the key is held.
+pub fn pressed_once(ctx: &egui::Context, cmd: Cmd) -> bool {
+    let b = get(cmd);
+    ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { repeat: false, .. }) && is_press(e, b)))
 }
 
 /// Pressed this frame, and taken so nothing else sees it.

@@ -212,6 +212,26 @@ impl RawConsoleChunk {
         Ok(chunk)
     }
 
+    /// A chunk's tags packed for its region, over the chunk `region` holds now. A Version 12 chunk is written back
+    /// in its own layout over what was read, so the blocks the tree cannot hold (water layers, ids above 255) and
+    /// every untouched cell stay as the game wrote them.
+    pub fn encode_over(tag: &NamedTag, region: &ConsoleRegion, lx: usize, lz: usize, codec: ChunkCodec, timestamp: u32) -> Result<Self, Error> {
+        let read = region.raw_chunk(lx, lz).ok().flatten();
+        let original = read.as_ref().and_then(|c| Some((c.v12().ok().flatten()?, c.v12_layout)));
+        match original {
+            // record bit 30 kept as it was: genuine saves have it on only some chunks
+            Some((v12, flagged)) => {
+                let chunk = Self::from_v12(&crate::ChunkV12::from_level_tree_over(tag, &v12)?, codec, timestamp)?;
+                Ok(RawConsoleChunk { v12_layout: flagged, ..chunk })
+            }
+            // (A chunk the save did not have yet, made from one of its Version 12 chunks, is written as one.)
+            None => match crate::ChunkV12::from_new_tree(tag)? {
+                Some(v12) => Self::from_v12(&v12, codec, timestamp),
+                None => Self::encode(tag, codec, timestamp),
+            },
+        }
+    }
+
     pub fn nbt(&self) -> Result<NamedTag, Error> {
         let bytes = self.decompress()?;
         if crate::v12::is_v12(&bytes) {
@@ -220,7 +240,13 @@ impl RawConsoleChunk {
         if crate::compressed::is_compressed(&bytes) {
             return crate::compressed::decode(&bytes);
         }
-        Ok(mctk_nbt::from_bytes(&bytes, Flavor::Java)?)
+        let mut tree = mctk_nbt::from_bytes(&bytes, Flavor::Java)?;
+        // (The list of a Version 12 chunk's tree is no part of the game's own tags. New chunks once went into saves as plain
+        // tags with the list of the chunk they were copied from still in them: blocks this one does not have.)
+        if let Some(level) = tree.tag.as_compound_mut().and_then(|r| r.get_mut("Level")).and_then(mctk_nbt::Tag::as_compound_mut) {
+            level.shift_remove(crate::v12::VIEW_KEY);
+        }
+        Ok(tree)
     }
 
     /// Compresses chunk NBT the way `codec`'s platform stores it (RLE, then the codec).

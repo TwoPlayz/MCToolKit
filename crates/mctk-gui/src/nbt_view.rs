@@ -15,6 +15,7 @@ use crate::ctx_menu;
 use crate::icons::{self, Icon};
 use crate::theme;
 use crate::widgets;
+use crate::workspace::EntityChange;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Seg {
@@ -473,8 +474,11 @@ enum Action {
     SetName(TagPath, String),
     /// Make an item never wear out (true), or wear out again.
     SetUnbreakable(TagPath, bool),
-    /// Change a mob, villager or gateway (see mob_edit).
+    /// Change what a block entity holds (a spawner's mob, a lock, a beacon's powers), a villager's trades, or a
+    /// player's file (see mob_edit).
     EditMob(TagPath, crate::mob_edit::MobEdit),
+    /// Change a mob or another entity with one of its options, exactly as the World Explorer's tools do.
+    ChangeEntity(TagPath, EntityChange),
     /// Open the trades screen on the villager at this path.
     OpenTrades(TagPath),
     OpenGrf,
@@ -678,7 +682,7 @@ fn thing_of(c: &Compound) -> Option<(String, String)> {
         return Some((java.name.clone(), item_name(&java.name)));
     }
     // An entity.
-    let entity = c.contains_key("identifier") || (matches!(c.get("id"), Some(Tag::String(_))) && (c.contains_key("Pos") || c.contains_key("UUID")));
+    let entity = c.contains_key("identifier") || crate::naming::is_mob(c) || (matches!(c.get("id"), Some(Tag::String(_))) && c.contains_key("UUID"));
     if entity {
         let id = mctk_convert::view::java_entity_id(c)?;
         let n = bare(&id);
@@ -725,6 +729,35 @@ fn thing_of(c: &Compound) -> Option<(String, String)> {
     None
 }
 
+/// What is saved at `path` as its picture, name and options take it. Only a rider is ever different: one saved with
+/// nothing but its kind (as older versions of this program put them on a mob) is taken with the tags every entity has.
+fn as_entity<'a>(c: &'a Compound, path: &[Seg]) -> std::borrow::Cow<'a, Compound> {
+    let rides = matches!(path, [.., Seg::Key(k), Seg::Index(_)] if k == "Passengers");
+    if !rides || crate::naming::is_mob(c) || !matches!(c.get("id"), Some(Tag::String(_))) {
+        return std::borrow::Cow::Borrowed(c);
+    }
+    let mut whole = c.clone();
+    crate::edit::tools::mob_defaults(&mut whole, None);
+    std::borrow::Cow::Owned(whole)
+}
+
+/// The picture an entity is known by in menus: its spawn egg, or what it is as an item.
+pub(crate) fn entity_icon(c: &Compound) -> String {
+    thing_of(c).map(|(icon, _)| icon).unwrap_or_else(|| format!("{}_spawn_egg", mctk_convert::view::java_entity_id(c).unwrap_or_default().trim_start_matches("minecraft:")))
+}
+
+/// Whether an entity (`java_id`: what it is in current Java) is a mob, a living thing, and not something that only
+/// stands, rides or lies about (an armor stand, a boat, a dropped item...).
+pub(crate) fn is_living(c: &Compound, java_id: &str) -> bool {
+    !java_id.ends_with("armor_stand") && (crate::mob_edit::health(c).is_some() || crate::item_picker::mobs().iter().any(|(m, ..)| m == java_id))
+}
+
+/// The list of items an entity carries (a villager's pockets, a donkey's or a minecart's chest), by the name its
+/// edition gives it (Bedrock: `ChestItems`); `None` when it carries none.
+fn carried(c: &Compound) -> Option<&'static str> {
+    ["Inventory", "Items", "ChestItems"].into_iter().find(|k| matches!(c.get(*k), Some(Tag::List(_))))
+}
+
 /// What a compound's menu can change if it is a mob (or an armor stand, an item frame) or an end
 /// gateway: `None` for anything else.
 fn mob_menu(c: &Compound, block_entity: bool, data_version: Option<i64>) -> Option<MobMenu> {
@@ -751,16 +784,31 @@ fn mob_menu(c: &Compound, block_entity: bool, data_version: Option<i64>) -> Opti
         return None;
     }
     let id = mctk_convert::view::java_entity_id(c)?;
+    let bedrock = c.contains_key("identifier");
+    let stand = id.ends_with("armor_stand");
+    let living = is_living(c, &id);
+    // A Java mob saved with only some of its tags (by a structure, or another tool) is shown with those a whole one
+    // has, so all of it can be set.
+    let whole = (living && !bedrock && m::health(c).is_none()).then(|| {
+        let mut w = c.clone();
+        crate::edit::tools::mob_defaults(&mut w, None);
+        w
+    });
+    let c = whole.as_ref().unwrap_or(c);
     let health = m::health(c);
     // What it wears: living things (they have health) and armor stands.
-    let wears = health.is_some() || id.ends_with("armor_stand");
-    let icon = thing_of(c).map(|(i, _)| i).unwrap_or_else(|| format!("{}_spawn_egg", id.trim_start_matches("minecraft:")));
+    let wears = health.is_some() || stand;
+    let icon = entity_icon(c);
+    let flag = |k: &str| c.get(k).and_then(Tag::as_i64).unwrap_or(0) != 0;
+    let pose_number = c.get("Pose").and_then(|p| p.get("PoseIndex"));
+    let new_frames = data_version.is_some_and(|v| v >= 2566);
     Some(MobMenu {
         id: id.clone(),
         icon,
         invulnerable: Some(m::invulnerable(c)),
         no_ai: m::no_ai(c).filter(|_| health.is_some()),
-        invisible: m::invisible(c, &id),
+        // (A frame can be invisible, and fixed, since Java 1.16.)
+        invisible: m::invisible(c, &id).filter(|on| stand || *on || new_frames),
         gravity: m::gravity(c),
         equipment: if wears {
             m::equipment(c, data_version)
@@ -775,27 +823,149 @@ fn mob_menu(c: &Compound, block_entity: bool, data_version: Option<i64>) -> Opti
         },
         data_version,
         trades: m::trades_with(&id),
+        // (An armor stand's `Items` are what it wears: they are its equipment here.)
+        inventory: carried(c).filter(|_| !stand && id != "minecraft:player"),
         drops: m::drops(c, data_version).filter(|_| health.is_some() && !id.ends_with(":player")),
         effects: health.map(|_| (m::effects(c), crate::effects::choices(c, crate::effects::Holder::Mob, data_version))),
         shulker_color: m::shulker_color(c, &id),
         profession: m::profession(c),
         gateway: None,
+        // (What hangs, spins or has no front does not face by it.)
+        yaw: crate::gpu_world::has_front(&id).then(|| (c.get("Rotation").and_then(Tag::as_list).and_then(|l| l.get(0)).and_then(Tag::as_f64).unwrap_or(0.0) as f32).rem_euclid(360.0)),
+        // (Bedrock and the newer console games number a stand's poses, and Bedrock keeps none of its flags.)
+        stand: stand.then(|| StandMenu {
+            numbered: bedrock || pose_number.is_some(),
+            number: pose_number.and_then(Tag::as_i64).unwrap_or(0),
+            pose: crate::edit::tools::stand_pose_name(c),
+            flags: ["Small", "ShowArms", "NoBasePlate"].map(flag),
+        }),
+        // (Bedrock's item frame is a block, with a block entity.)
+        frame: (!bedrock && id.ends_with("item_frame")).then(|| FrameMenu {
+            item: c.get("Item").and_then(Tag::as_compound).and_then(m::stack_of).map(|(i, _)| i),
+            fixed: (new_frames || c.contains_key("Fixed")).then(|| flag("Fixed")),
+            numeric: m::StackForm::of(c, data_version) == m::StackForm::Numeric,
+        }),
+        retype: living && id != "minecraft:player",
+        name: Some(crate::naming::mob_name(c).unwrap_or_default()),
     })
 }
 
-/// What a mob's menu offers (its trades, switches, equipment, drops, effects, a villager's job, a shulker's
-/// color, a gateway's exit), drawn as the rows of the menu being built: the changes chosen, and whether the
-/// trades screen was asked for. key keeps what is typed apart from other mobs' menus. Shared by the NBT tree
-/// and the World Explorer.
-pub(crate) fn mob_menu_body(ui: &mut Ui, m: &MobMenu, key: &str) -> (Vec<crate::mob_edit::MobEdit>, bool) {
+/// An armor stand pose's name as shown (`tools::STAND_POSES` keeps the English one).
+fn stand_pose_label(name: &str) -> &str {
+    match name {
+        "Default" => t!("pose.default"),
+        "Walking" => t!("pose.walking"),
+        "Pointing" => t!("pose.pointing"),
+        "Salute" => t!("pose.salute"),
+        "Hooray" => t!("pose.hooray"),
+        "Sitting" => t!("pose.sitting"),
+        "Looking up" => t!("pose.looking_up"),
+        "Looking down" => t!("pose.looking_down"),
+        "Looking left" => t!("pose.looking_left"),
+        "Looking right" => t!("pose.looking_right"),
+        "Head tilted" => t!("pose.head_tilted"),
+        "Arms out" => t!("pose.arms_out"),
+        "Arms forward" => t!("pose.arms_forward"),
+        "Waving" => t!("pose.waving"),
+        "Running" => t!("pose.running"),
+        "Legs apart" => t!("pose.legs_apart"),
+        "Kneeling" => t!("pose.kneeling"),
+        "Bowing" => t!("pose.bowing"),
+        "Praying" => t!("pose.praying"),
+        other => other,
+    }
+}
+
+/// `Facing ▸`: one of the four ways, or straightened to the nearest of them when it looks off at an angle. Gives the
+/// yaw chosen, in degrees.
+fn facing_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, yaw: f32) -> Option<f32> {
+    ctx_menu::submenu(ui, cx, Icon::Refresh, &t!("nbt_view.facing", value = yaw.round() as i32 % 360), |ui| {
+        let mut pick = None;
+        for (name, y) in [(t!("common.north"), 180.0f32), (t!("common.east"), 270.0), (t!("common.south"), 0.0), (t!("common.west"), 90.0)] {
+            if ctx_menu::item(ui, Icon::ArrowRight, &format!("{name} ({}\u{b0})", y as i32), if (yaw - y).abs() < 0.5 { "\u{2713}" } else { "" }, true) {
+                pick = Some(y);
+            }
+        }
+        let straight = ((yaw / 90.0).round() * 90.0).rem_euclid(360.0);
+        let gap = (yaw - straight).abs().min(360.0 - (yaw - straight).abs());
+        ctx_menu::separator(ui);
+        if ctx_menu::item(ui, Icon::Check, &t!("nbt_view.straighten", i32 = straight as i32), "", gap > 0.5) {
+            pick = Some(straight);
+        }
+        pick
+    })
+}
+
+/// `Pose ▸` of an armor stand: the poses by name, or by number where its edition numbers them, the one it is in ticked.
+fn pose_menu(ui: &mut Ui, cx: &mut ctx_menu::Cx, s: &StandMenu) -> Option<EntityChange> {
+    let pretty = |n: &str| {
+        let n = n.replace('_', " ");
+        let mut ch = n.chars();
+        ch.next().map(|f| f.to_uppercase().collect::<String>() + ch.as_str()).unwrap_or_default()
+    };
+    // Each pose: its name, whether it is the one now, and the change it makes.
+    let rows: Vec<(String, bool, EntityChange)> = if s.numbered {
+        mctk_convert::single::STAND_POSE_NAMES.iter().enumerate().map(|(i, n)| (pretty(n), i as i64 == s.number, EntityChange::StandNumber(i as i64))).collect()
+    } else {
+        crate::edit::tools::STAND_POSES.iter().map(|(n, _)| (stand_pose_label(n).to_string(), s.pose == Some(*n), EntityChange::StandPose((*n).to_string()))).collect()
+    };
+    let now = rows.iter().find(|r| r.1).map_or_else(|| t!("nbt_view.custom").to_string(), |r| r.0.clone());
+    let height = 20.0 + rows.len() as f32 * 26.0;
+    ctx_menu::submenu_painted(ui, cx, ctx_menu::item_icon("armor_stand"), &t!("nbt_view.pose", value = now), 200.0, height, |ui| {
+        let old = ctx_menu::set_row_width(ui.ctx(), 200.0);
+        let mut pick = None;
+        for (name, on, change) in rows {
+            if ctx_menu::painted(ui, &name, if on { "\u{2713}" } else { "" }, true, |p, r, ink| icons::paint(p, r, Icon::ArrowRight, ink)) && !on {
+                pick = Some(change);
+            }
+        }
+        ctx_menu::set_row_width(ui.ctx(), old);
+        pick
+    })
+}
+
+/// How wide the rows of a mob's menu are.
+const MOB_MENU_WIDTH: f32 = 260.0;
+
+/// About how tall a mob's menu is, so its sub-menu is put where all of it fits on the screen.
+fn mob_menu_height(m: &MobMenu) -> f32 {
+    let on = |b: bool| usize::from(b);
+    let rows = on(m.trades) + on(m.inventory.is_some()) + on(m.invulnerable.is_some()) + on(m.no_ai.is_some()) + on(m.invisible.is_some()) + on(m.gravity.is_some())
+        + m.stand.as_ref().map_or(0, |s| if s.numbered { 1 } else { 4 })
+        + m.frame.as_ref().map_or(0, |f| 3 + on(f.fixed.is_some()))
+        + on(m.yaw.is_some()) + on(!m.equipment.is_empty()) + on(m.drops.is_some()) + on(m.effects.is_some())
+        + on(m.profession.is_some()) + on(m.shulker_color.is_some()) + on(m.retype) + on(m.name.is_some())
+        + m.gateway.map_or(0, |(_, exact)| 3 + on(exact.is_some()));
+    rows as f32 * 26.0 + 30.0
+}
+
+/// What a mob's or another entity's menu offers (its trades and inventory, switches, facing, an armor stand's pose, an
+/// item frame's item, equipment, drops, effects, a villager's job, a shulker's color, another kind, its name; a gateway's
+/// exit), drawn as the rows of the menu being built. Gives what was chosen, for the entity at `path`. Its own right-click
+/// menu and the Options button above the tree both show it.
+fn mob_menu_body(ui: &mut Ui, m: &MobMenu, path: &TagPath) -> Vec<Action> {
     use crate::mob_edit::MobEdit;
-    let old = ctx_menu::set_row_width(ui.ctx(), 260.0);
+    let old = ctx_menu::set_row_width(ui.ctx(), MOB_MENU_WIDTH);
     let mut inner = ctx_menu::Cx::default();
-    let mut out: Vec<MobEdit> = Vec::new();
-    let mut trades = false;
-    let edit = |out: &mut Vec<MobEdit>, e: MobEdit| out.push(e);
+    let mut out: Vec<Action> = Vec::new();
+    // (Keeps what is typed apart from other mobs' menus.)
+    let key = path_key(path);
+    let key = key.as_str();
+    let change = |out: &mut Vec<Action>, c: EntityChange| out.push(Action::ChangeEntity(path.clone(), c));
+    let edit = |out: &mut Vec<Action>, e: MobEdit| change(out, EntityChange::Mob(e));
+    // What opens a screen of its own.
     if m.trades && ctx_menu::painted(ui, t!("nbt_view.edit_trades"), "", true, ctx_menu::item_icon("emerald")) {
-        trades = true;
+        out.push(Action::OpenTrades(path.clone()));
+    }
+    if let Some(list) = m.inventory {
+        if ctx_menu::painted(ui, t!("common.edit_inventory"), "", true, ctx_menu::item_icon("chest")) {
+            let mut p = path.clone();
+            p.push(Seg::Key(list.into()));
+            out.push(Action::OpenInventory(p));
+        }
+    }
+    if m.trades || m.inventory.is_some() {
+        ctx_menu::separator(ui);
     }
     if let Some(on) = m.invulnerable {
         if ctx_menu::toggle(ui, t!("nbt_view.invulnerable"), on) {
@@ -816,6 +986,46 @@ pub(crate) fn mob_menu_body(ui: &mut Ui, m: &MobMenu, key: &str) -> (Vec<crate::
     if let Some(falls) = m.gravity {
         if ctx_menu::toggle(ui, t!("nbt_view.no_gravity"), !falls) {
             edit(&mut out, MobEdit::Gravity(!falls));
+        }
+    }
+    // An armor stand's size, arms and base plate, where its edition keeps them.
+    if let Some(s) = m.stand.as_ref().filter(|s| !s.numbered) {
+        for ((key, label), on) in [("Small", t!("nbt_view.small")), ("ShowArms", t!("nbt_view.arms")), ("NoBasePlate", t!("nbt_view.no_base_plate"))].into_iter().zip(s.flags) {
+            if ctx_menu::toggle(ui, label, on) {
+                change(&mut out, EntityChange::Flag(key.into(), !on));
+            }
+        }
+    }
+    if let Some(on) = m.frame.as_ref().and_then(|f| f.fixed) {
+        if ctx_menu::toggle(ui, t!("nbt_view.fixed_in_place"), on) {
+            change(&mut out, EntityChange::Flag("Fixed".into(), !on));
+        }
+    }
+    if let Some(yaw) = m.yaw {
+        if let Some(y) = facing_menu(ui, &mut inner, yaw) {
+            change(&mut out, EntityChange::Yaw(y));
+        }
+    }
+    if let Some(s) = &m.stand {
+        if let Some(c) = pose_menu(ui, &mut inner, s) {
+            change(&mut out, c);
+        }
+    }
+    // An item frame: what is in it, and which way up.
+    if let Some(f) = &m.frame {
+        let label = t!("nbt_view.frame_item", value = f.item.as_ref().map_or_else(|| t!("nbt_view.frame_empty").to_string(), |i| crate::item_picker::display_name(i)));
+        let shown = f.item.clone().unwrap_or_else(|| "item_frame".into());
+        let got = ctx_menu::submenu_painted(ui, &mut inner, ctx_menu::item_icon(&shown), &label, crate::item_picker::WIDTH, crate::item_picker::HEIGHT, |ui| {
+            crate::item_picker::show(ui, f.item.as_deref().unwrap_or(""), f.numeric)
+        });
+        if let Some(item) = got {
+            change(&mut out, EntityChange::FrameItem(Some(item)));
+        }
+        if ctx_menu::item(ui, Icon::Refresh, t!("nbt_view.turn_the_item"), "", f.item.is_some()) {
+            change(&mut out, EntityChange::FrameTurn);
+        }
+        if ctx_menu::item(ui, Icon::Trash, t!("nbt_view.take_the_item_out"), "", f.item.is_some()) {
+            change(&mut out, EntityChange::FrameItem(None));
         }
     }
     if !m.equipment.is_empty() {
@@ -1014,32 +1224,22 @@ pub(crate) fn mob_menu_body(ui: &mut Ui, m: &MobMenu, key: &str) -> (Vec<crate::
             }
         }
     }
+    // Another kind of mob, by name (zombie to parrot...), and its own name.
+    if m.retype {
+        let got = ctx_menu::submenu_wide(ui, &mut inner, Icon::Rename, t!("explorer_ui.change_to"), crate::item_picker::WIDTH, crate::item_picker::HEIGHT, |ui| {
+            crate::item_picker::show_mobs(ui, Some(&m.id))
+        });
+        if let Some(id) = got {
+            change(&mut out, EntityChange::Retype(id));
+        }
+    }
+    if let Some(current) = &m.name {
+        if let Some(n) = crate::item_edit::name_menu(ui, &mut inner, current) {
+            out.push(Action::SetName(path.clone(), n));
+        }
+    }
     ctx_menu::set_row_width(ui.ctx(), old);
-    (out, trades)
-}
-
-/// Mob ▸ of the World Explorer's right-click menu: the same rows the NBT tree's menu has for a mob (see
-/// [mob_menu_body]), under the mob's name. Gives the changes chosen and whether its trades were asked for.
-pub(crate) fn mob_submenu(ui: &mut Ui, cx: &mut ctx_menu::Cx, c: &Compound, key: &str) -> Option<(Vec<crate::mob_edit::MobEdit>, bool)> {
-    let m = mob_menu(c, false, None)?;
-    let title = item_name(&m.id);
-    let egg = m.icon.clone();
-    ctx_menu::submenu_painted(
-        ui,
-        cx,
-        move |p, r, ink| {
-            if !icons::item_icon_gray(p, r, &egg) {
-                icons::paint(p, r, Icon::File, ink);
-            }
-        },
-        &title,
-        260.0,
-        320.0,
-        |ui| {
-            let (edits, trades) = mob_menu_body(ui, &m, key);
-            (!edits.is_empty() || trades).then_some((edits, trades))
-        },
-    )
+    out
 }
 
 /// An item id as a name to read: `minecraft:diamond_sword` is "Diamond Sword".
@@ -1161,6 +1361,25 @@ pub struct NbtTree {
     edit_note: String,
     /// The tag whose value edit has already been announced, so typing in it says so once.
     announced: Option<TagPath>,
+}
+
+/// The four numbers an entity is known by, whichever way it is saved: Java's `UUID` (two longs before 1.16), the
+/// console games' (two longs, or text) and Bedrock's `UniqueID`, as the World Explorer's copies in Java's form have it.
+fn identity(c: &Compound) -> Option<[i32; 4]> {
+    let halves = |most: i64, least: i64| [(most >> 32) as i32, most as i32, (least >> 32) as i32, least as i32];
+    let long = |k: &str| c.get(k).and_then(Tag::as_i64);
+    if let Some(u) = long("UniqueID") {
+        return Some([0x4D43_544B, (u >> 32) as i32, u as i32, 1]);
+    }
+    match c.get("UUID") {
+        Some(Tag::IntArray(a)) => <[i32; 4]>::try_from(a.as_slice()).ok(),
+        Some(Tag::String(text)) => {
+            let hex: String = text.chars().filter(|c| *c != '-').collect();
+            let u = u128::from_str_radix(&hex, 16).ok().filter(|_| hex.len() == 32)?;
+            Some(halves((u >> 64) as i64, u as i64))
+        }
+        _ => Some(halves(long("UUIDMost")?, long("UUIDLeast")?)),
+    }
 }
 
 /// Whether a tag's name or value holds `find` (lower case). Arrays' elements are not searched.
@@ -1295,9 +1514,29 @@ struct BlockMenu {
     lock: Option<String>,
 }
 
+/// An armor stand's pose and parts, for its menu.
+struct StandMenu {
+    /// Its edition numbers the poses (Bedrock, the newer console games), and `number` is the one it is in.
+    numbered: bool,
+    number: i64,
+    /// The named pose it is in, where it keeps the angles of its limbs.
+    pose: Option<&'static str>,
+    /// Small, with arms, without its base plate.
+    flags: [bool; 3],
+}
+
+/// What is in an item frame, for its menu.
+struct FrameMenu {
+    item: Option<String>,
+    /// Whether it cannot be turned or emptied; `None` where frames have no such thing.
+    fixed: Option<bool>,
+    /// Its items are named by number (console and old worlds): only those that have one are offered.
+    numeric: bool,
+}
+
 /// What a mob's (or gateway's) menu offers, and how things are now; None where it does not apply.
 #[derive(Default)]
-pub(crate) struct MobMenu {
+struct MobMenu {
     /// Its current Java id, and the item to picture it by (its spawn egg).
     id: String,
     icon: String,
@@ -1311,6 +1550,8 @@ pub(crate) struct MobMenu {
     data_version: Option<i64>,
     /// A villager or wandering trader.
     trades: bool,
+    /// The list of items it carries (its key), for the inventory screen.
+    inventory: Option<&'static str>,
     /// What it drops and picks up (mobs, outside Bedrock).
     drops: Option<crate::mob_edit::Drops>,
     /// Living things and players: their status effects, and those they can be given.
@@ -1321,6 +1562,14 @@ pub(crate) struct MobMenu {
     profession: Option<String>,
     /// An end gateway: where it sends things, and whether exactly there.
     gateway: Option<([i64; 3], Option<bool>)>,
+    /// Which way it faces, in degrees (0 is south, 90 west).
+    yaw: Option<f32>,
+    stand: Option<StandMenu>,
+    frame: Option<FrameMenu>,
+    /// A mob, which can be made another kind.
+    retype: bool,
+    /// Its own name ("" for none), where it can have one.
+    name: Option<String>,
 }
 
 /// The tree's own scale, set from the tag bar; kept by the app for every document.
@@ -1422,10 +1671,16 @@ impl NbtTree {
     fn push_undo(&mut self, before: Snap) {
         let mut before = before;
         before.note = std::mem::take(&mut self.edit_note);
+        // (An edit made after going back past the save, or past the World Explorer's changes, leads somewhere else: as many
+        // steps as there were then are no longer that document.)
+        let steps = self.undo.len();
+        self.clean = self.clean.filter(|n| *n <= steps);
+        self.adopted = self.adopted.filter(|n| *n <= steps);
         self.undo.push(before);
         if self.undo.len() > 100 {
             self.undo.remove(0);
             self.clean = None;
+            self.adopted = None;
         }
         self.redo.clear();
         self.dirty = true;
@@ -1504,6 +1759,8 @@ impl NbtTree {
     pub fn mark_saved(&mut self) {
         self.dirty = false;
         self.clean = Some(self.undo.len());
+        // (The World Explorer has let go of its changes: going back to them is a change of this document's own.)
+        self.adopted = None;
     }
 
     /// Makes this document's root the one given, as edits: a tag that is gone from it is deleted (kept, red,
@@ -1513,6 +1770,7 @@ impl NbtTree {
         if new.tag == self.root.tag {
             return;
         }
+        let start = self.snap();
         /// A tag the new root has and the old one has not: an entry at the end of a list, or a key of a compound.
         enum Add {
             Entry(TagPath, Tag),
@@ -1537,7 +1795,8 @@ impl NbtTree {
                         path.pop();
                     }
                 }
-                (Tag::List(a), Tag::List(b)) => {
+                // (Lists of two kinds of tag have nothing to match: the new one is set as a whole, below.)
+                (Tag::List(a), Tag::List(b)) if a.is_empty() || b.is_empty() || a.element_type() == b.element_type() => {
                     // Matched in order: an entry of the old list that is not in the new one was removed; the new
                     // list's entries past the end of the old are added. One put in the middle is not told apart:
                     // the list is set as a whole.
@@ -1633,7 +1892,14 @@ impl NbtTree {
                 q
             });
             let done = match (get_mut(&mut self.root.tag, &parent), &seg) {
-                (Some(Tag::List(l)), Seg::Index(_)) => l.push(tag.clone()).is_ok(),
+                (Some(Tag::List(l)), Seg::Index(_)) => {
+                    // (An empty list has the type it was saved with, one of bytes in the console games and old Java, and
+                    // would refuse a mob put in a chunk that had none: it takes the type of what comes in.)
+                    if l.is_empty() && l.element_type() != tag.tag_type() {
+                        *l = List::new(tag.tag_type());
+                    }
+                    l.push(tag.clone()).is_ok()
+                }
                 (Some(Tag::Compound(c)), Seg::Key(k)) => {
                     c.insert(k.clone(), tag.clone());
                     true
@@ -1658,6 +1924,11 @@ impl NbtTree {
             }
         }
         self.dirty = true;
+        // (However many tags it took, it is one step to undo: half of it undone, a mob that was moved would be deleted at its
+        // old place and in no other. Going back to what is saved is a change too: the World Explorer still holds this chunk
+        // as it changed it.)
+        self.undo = vec![Snap { note: t!("nbt_view.changes_made_in_the_world_explorer").into(), ..start }];
+        self.clean = None;
         self.adopted = Some(self.undo.len());
     }
     /// Whether the only changes in this tree are the World Explorer's that it was opened with (nothing was edited here
@@ -1689,8 +1960,10 @@ impl NbtTree {
     }
 
     fn after_history(&mut self) {
-        self.marked.clear();
-        self.selected = None;
+        // What is selected stays so while it is still there (the mob whose options are being tried out).
+        let root = &self.root.tag;
+        self.marked.retain(|p| get_ref(root, p).is_some());
+        self.selected = self.selected.take().filter(|p| get_ref(root, p).is_some());
         // Undoing back to the saved point leaves nothing changed.
         self.dirty = Some(self.undo.len()) != self.clean;
         self.generation += 1;
@@ -2129,7 +2402,7 @@ impl NbtTree {
         let thing = match &*tag {
             // (Not where the notes already picture it: a Bedrock player has an `identifier` too, and
             // showed the player twice, a head and then the notes' own person.)
-            Tag::Compound(c) if item.is_none() && cx.styles.get(&path).is_none_or(|s| s.icon.is_none()) => thing_of(c),
+            Tag::Compound(c) if item.is_none() && cx.styles.get(&path).is_none_or(|s| s.icon.is_none()) => thing_of(&as_entity(c, &path)),
             _ => None,
         };
         // Where an extension's icon and label (or our own hint) go.
@@ -2379,13 +2652,15 @@ impl NbtTree {
                         actions.push(Action::Restore(root.clone()));
                     }
                 });
-            } else {
+            } else if resp.secondary_clicked() || ctx_menu::is_open_for(ui.ctx(), &resp) {
+                // (Worked out for the row whose menu is open only: a chunk can have thousands.)
                 let extras = {
                     let mut e = Extras { data_version: cx.data_version, ..Default::default() };
                     match &*tag {
                         Tag::Compound(c) => {
                             let kind_ok = c.get("id").and_then(Tag::as_str).is_some_and(|i| crate::inventory::Kind::of_container(i).is_some());
-                            if kind_ok && matches!(c.get("Items"), Some(Tag::List(_))) {
+                            // (A minecart's chest is among its own options, see `mob_menu`.)
+                            if kind_ok && !crate::naming::is_mob(c) && matches!(c.get("Items"), Some(Tag::List(_))) {
                                 let mut p = path.clone();
                                 p.push(Seg::Key("Items".into()));
                                 e.inventory = Some(p);
@@ -2418,7 +2693,7 @@ impl NbtTree {
                                 }
                             }
                             if item.is_none() {
-                                e.mob = mob_menu(c, block_entity, cx.data_version);
+                                e.mob = mob_menu(&as_entity(c, &path), block_entity, cx.data_version);
                             }
                             // A spawner's mob; a container's lock.
                             if block_entity {
@@ -2433,7 +2708,7 @@ impl NbtTree {
                             }
                         }
                         Tag::List(l) => {
-                            let named = matches!(label, "Inventory" | "EnderItems" | "EnderChestInventory") || (label == "Items" && cx.container.get());
+                            let named = matches!(label, "Inventory" | "EnderItems" | "EnderChestInventory" | "ChestItems") || (label == "Items" && cx.container.get());
                             if named && matches!(l.element_type(), TagType::Compound | TagType::End) {
                                 e.inventory = Some(path.clone());
                             }
@@ -2465,7 +2740,9 @@ impl NbtTree {
         if container && open {
             match tag {
                 Tag::Compound(c) => {
-                    let is_container = c.get("id").and_then(Tag::as_str).is_some_and(|i| crate::inventory::Kind::of_container(i).is_some());
+                    // (A mob's `Items` are a donkey's chest; an armor stand's are what it wears.)
+                    let carries = |i: &str| crate::naming::is_mob(c) && !i.to_ascii_lowercase().replace('_', "").ends_with("armorstand");
+                    let is_container = c.get("id").and_then(Tag::as_str).is_some_and(|i| crate::inventory::Kind::of_container(i).is_some() || carries(i));
                     let outer = cx.container.replace(is_container);
                     // Shown by type, then name; the stored order is unchanged.
                     let mut keys: Vec<String> = c.keys().cloned().collect();
@@ -2655,7 +2932,7 @@ impl NbtTree {
             actions.extend(chosen.into_iter().flatten());
             ctx_menu::separator(ui);
         }
-        // A mob (or armor stand, item frame): what it is and has, under its name; an end
+        // A mob (or armor stand, item frame, boat...): what it is and has, under its name; an end
         // gateway: where it sends things.
         if let Some(m) = &extras.mob {
             let gateway = m.gateway.is_some();
@@ -2665,18 +2942,8 @@ impl NbtTree {
                 if !icons::item_icon_gray(p, r, &egg) {
                     icons::paint(p, r, Icon::File, ink);
                 }
-            }, &title, 260.0, 320.0, |ui| {
-                let (edits, trades) = mob_menu_body(ui, m, &path_key(path));
-                let mut out: Vec<Action> = edits.into_iter().map(|e| Action::EditMob(path.clone(), e)).collect();
-                if trades {
-                    out.push(Action::OpenTrades(path.clone()));
-                }
-                let mut inner = ctx_menu::Cx::default();
-                if let Some((false, current)) = &extras.name {
-                    if let Some(n) = crate::item_edit::name_menu(ui, &mut inner, current) {
-                        out.push(Action::SetName(path.clone(), n));
-                    }
-                }
+            }, &title, MOB_MENU_WIDTH, mob_menu_height(m), |ui| {
+                let out = mob_menu_body(ui, m, path);
                 (!out.is_empty()).then_some(out)
             });
             actions.extend(chosen.into_iter().flatten());
@@ -3496,11 +3763,11 @@ impl NbtTree {
                 return;
             }
             Action::Locate(at) => {
-                // A player's file says which dimension they are in; others are in the one shown.
+                // A player's file says which dimension they are in; a chunk's is that of its tab (see editor).
                 let dim = match (self.root.tag.get("Dimension"), self.root.tag.get("DimensionId")) {
-                    (Some(Tag::String(s)), _) => Some(s.trim_start_matches("minecraft:").to_string()),
-                    (Some(t), _) => t.as_i64().map(|n| if n == -1 { "the_nether" } else if n == 1 { "the_end" } else { "overworld" }.to_string()),
-                    (None, Some(t)) => t.as_i64().map(|n| if n == 1 { "the_nether" } else if n == 2 { "the_end" } else { "overworld" }.to_string()),
+                    (Some(Tag::String(s)), _) => Some(if s.contains(':') { s.clone() } else { format!("minecraft:{s}") }),
+                    (Some(t), _) => t.as_i64().map(|n| if n == -1 { "minecraft:the_nether" } else if n == 1 { "minecraft:the_end" } else { "minecraft:overworld" }.to_string()),
+                    (None, Some(t)) => t.as_i64().map(|n| if n == 1 { "minecraft:the_nether" } else if n == 2 { "minecraft:the_end" } else { "minecraft:overworld" }.to_string()),
                     _ => None,
                 };
                 self.locate_request = Some((dim, at));
@@ -3514,6 +3781,15 @@ impl NbtTree {
                     return;
                 }
                 return self.apply(Action::SetValues(vec![(path, Tag::Compound(c))], edit.note()));
+            }
+            Action::ChangeEntity(path, change) => {
+                let Some(mut c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
+                let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
+                crate::edit::tools::apply_change(&mut c, &change, version);
+                if get_ref(&self.root.tag, &path) == Some(&Tag::Compound(c.clone())) {
+                    return;
+                }
+                return self.apply(Action::SetValues(vec![(path, Tag::Compound(c))], change.note()));
             }
             Action::EditItem(path, edit) => {
                 let Some(mut c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
@@ -3587,6 +3863,9 @@ impl NbtTree {
                     if let Some(x) = get_mut(&mut self.root.tag, p) {
                         *x = t.clone();
                     }
+                    // (A tag marked deleted that this sets anew is not deleted any more.)
+                    let (was, now) = (&before.root.tag, &self.root.tag);
+                    self.marks.list.retain(|m| !(m.kind == Kind::Gone && m.path.len() > p.len() && m.path.starts_with(p.as_slice()) && get_ref(now, &m.path) != get_ref(was, &m.path)));
                     self.note_edit(p, &before);
                 }
                 self.status = note;
@@ -3866,76 +4145,235 @@ impl NbtTree {
     /// Opens the inventory of the block entity of the block at a world position (a chest, a barrel...)
     /// in this chunk, as "Edit Inventory" does in the tree; false when there is none that holds items.
     pub fn open_block_inventory(&mut self, at: [i32; 3]) -> bool {
-        let lists: [TagPath; 3] = [
+        let Some(mut path) = self.block_entity_at(at) else { return false };
+        path.push(Seg::Key("Items".into()));
+        if !matches!(get_ref(&self.root.tag, &path), Some(Tag::List(_))) {
+            return false;
+        }
+        self.apply_open(Action::OpenInventory(path));
+        true
+    }
+
+    /// Where the block entity of the block at a world position is in this chunk's tags, in any edition (one marked
+    /// deleted is not it: the World Explorer's changed one follows it).
+    fn block_entity_at(&self, at: [i32; 3]) -> Option<TagPath> {
+        let lists: [TagPath; 4] = [
             vec![Seg::Key("block_entities".into())],
+            vec![Seg::Key("BlockEntities".into())],
             vec![Seg::Key("Level".into()), Seg::Key("TileEntities".into())],
             vec![Seg::Key("TileEntities".into())],
         ];
         for list in lists {
             let Some(Tag::List(l)) = get_ref(&self.root.tag, &list) else { continue };
-            let found = l.iter().position(|t| {
-                t.as_compound().is_some_and(|c| {
-                    let n = |k: &str| c.get(k).and_then(Tag::as_i64);
-                    n("x") == Some(i64::from(at[0])) && n("y") == Some(i64::from(at[1])) && n("z") == Some(i64::from(at[2])) && matches!(c.get("Items"), Some(Tag::List(_)))
-                })
-            });
-            if let Some(i) = found {
+            for (i, c) in l.iter().enumerate().filter_map(|(i, t)| Some((i, t.as_compound()?))) {
+                let n = |k: &str| c.get(k).and_then(Tag::as_i64);
+                if [n("x"), n("y"), n("z")] != at.map(|v| Some(i64::from(v))) {
+                    continue;
+                }
                 let mut path = list.clone();
                 path.push(Seg::Index(i));
-                path.push(Seg::Key("Items".into()));
-                self.apply(Action::OpenInventory(path));
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Opens the inventory of the mob standing at a world position in this chunk's Entities (a villager's,
-    /// a donkey's chest); false when there is none that holds items.
-    /// Opens the trades screen of the villager standing at a world position in this chunk's Entities.
-    pub fn open_mob_trades(&mut self, at: [f64; 3]) -> bool {
-        let list: TagPath = vec![Seg::Key("Entities".into())];
-        let Some(Tag::List(l)) = get_ref(&self.root.tag, &list) else { return false };
-        let found = l.iter().position(|t| {
-            t.as_compound().is_some_and(|c| {
-                let pos: Vec<f64> = c.get("Pos").and_then(Tag::as_list).map(|p| p.iter().filter_map(Tag::as_f64).collect()).unwrap_or_default();
-                pos.len() == 3 && (0..3).all(|k| (pos[k] - at[k]).abs() <= 0.01)
-            })
-        });
-        let Some(i) = found else { return false };
-        let mut path = list;
-        path.push(Seg::Index(i));
-        self.apply(Action::OpenTrades(path));
-        true
-    }
-
-    pub fn open_mob_inventory(&mut self, at: [f64; 3]) -> bool {
-        let list: TagPath = vec![Seg::Key("Entities".into())];
-        let Some(Tag::List(l)) = get_ref(&self.root.tag, &list) else { return false };
-        for (i, t) in l.iter().enumerate() {
-            let Some(c) = t.as_compound() else { continue };
-            let pos: Vec<f64> = c.get("Pos").and_then(Tag::as_list).map(|p| p.iter().filter_map(Tag::as_f64).collect()).unwrap_or_default();
-            if pos.len() != 3 || (0..3).any(|k| (pos[k] - at[k]).abs() > 0.01) {
-                continue;
-            }
-            for key in ["Inventory", "Items"] {
-                if matches!(c.get(key), Some(Tag::List(_))) {
-                    let mut path = list.clone();
-                    path.push(Seg::Index(i));
-                    path.push(Seg::Key(key.into()));
-                    self.apply(Action::OpenInventory(path));
-                    return true;
+                if !self.under_gone(&path) {
+                    return Some(path);
                 }
             }
         }
-        false
+        None
+    }
+
+    /// Every entity of this chunk, each rider after its mount, by where it is in the tags: the chunk's own list
+    /// (`Entities`: Java since 1.17, and Bedrock) or the one in its `Level` (Java before, and the console games).
+    fn entities(&self) -> Vec<TagPath> {
+        fn gather(c: &Compound, path: TagPath, out: &mut Vec<TagPath>) {
+            out.push(path.clone());
+            for (i, r) in c.get("Passengers").and_then(Tag::as_list).into_iter().flat_map(|l| l.iter()).enumerate() {
+                if let Some(r) = r.as_compound() {
+                    let mut p = path.clone();
+                    p.extend([Seg::Key("Passengers".into()), Seg::Index(i)]);
+                    gather(r, p, out);
+                }
+            }
+            // (Before 1.9 a rider holds its mount, not the other way round.)
+            if let Some(m) = c.get("Riding").and_then(Tag::as_compound) {
+                let mut p = path.clone();
+                p.push(Seg::Key("Riding".into()));
+                gather(m, p, out);
+            }
+        }
+        let mut out = Vec::new();
+        for list in [vec![Seg::Key("Entities".into())], vec![Seg::Key("Level".into()), Seg::Key("Entities".into())]] {
+            let Some(Tag::List(l)) = get_ref(&self.root.tag, &list) else { continue };
+            for (i, c) in l.iter().enumerate().filter_map(|(i, t)| Some((i, t.as_compound()?))) {
+                let mut p = list.clone();
+                p.push(Seg::Index(i));
+                gather(c, p, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Finds an entity in this chunk's tags. `who` is the entity as the World Explorer has it (in Java's form, whatever
+    /// the edition), known again by its UUID; without one (or with none that is here) it is the one standing at `at`, and
+    /// for a rider the one in `seats` (seat by seat) of the mount standing there.
+    fn find_entity(&self, who: Option<&Compound>, at: [f64; 3], seats: &[usize]) -> Option<TagPath> {
+        let at_path = |p: &[Seg]| get_ref(&self.root.tag, p).and_then(Tag::as_compound);
+        // (One the World Explorer changed is there twice: as it was, marked deleted, and as it is now.)
+        let all: Vec<TagPath> = self.entities().into_iter().filter(|p| !self.under_gone(p)).collect();
+        // How far from `at` it, or the mount at the bottom of its stack, stands: its entry in the list.
+        let entry = |p: &TagPath| p.iter().position(|s| matches!(s, Seg::Index(_))).map_or(0, |i| i + 1);
+        let off = |p: &TagPath| at_path(&p[..entry(p)]).and_then(crate::edit::tools::entity_pos).map_or(f64::MAX, |q| (0..3).map(|k| (q[k] - at[k]).abs()).fold(0.0, f64::max));
+        if let Some(id) = who.and_then(identity) {
+            let same = all.iter().filter(|p| at_path(p).and_then(identity) == Some(id));
+            if let Some(p) = same.min_by(|a, b| off(a).total_cmp(&off(b))) {
+                return Some(p.clone());
+            }
+        }
+        // (The 3D view counts in floats: far out, a place is a little off.)
+        let near = 0.01 + at.iter().fold(0.0f64, |m, v| m.max(v.abs())) * 2.5e-7;
+        // (Several can stand in one place, and not all of them carry a rider: those without that seat are passed over.)
+        let there: Vec<TagPath> = all
+            .iter()
+            .filter(|p| entry(p) == p.len() && off(p) < near)
+            .map(|p| p.iter().cloned().chain(seats.iter().flat_map(|seat| [Seg::Key("Passengers".into()), Seg::Index(*seat)])).collect())
+            .filter(|p: &TagPath| at_path(p).is_some())
+            .collect();
+        let kind = who.and_then(mctk_convert::view::java_entity_id);
+        let of_kind = there.iter().find(|p| kind.is_some() && at_path(p).and_then(mctk_convert::view::java_entity_id) == kind);
+        of_kind.or(there.first()).cloned()
+    }
+
+    /// Shows an entity picked in the World Explorer (see [`Self::find_entity`]) in the tree: selected, unfolded and in
+    /// view. False when it is not in this chunk.
+    pub fn reveal_entity(&mut self, who: Option<&Compound>, at: [f64; 3], seats: &[usize]) -> bool {
+        let Some(path) = self.find_entity(who, at, seats) else { return false };
+        self.reveal(path);
+        true
+    }
+
+    /// The same for the block entity of the block at a world position (a Bedrock item frame is one).
+    pub fn reveal_block_entity(&mut self, at: [i32; 3]) -> bool {
+        let Some(path) = self.block_entity_at(at) else { return false };
+        self.reveal(path);
+        true
+    }
+
+    /// Brings a tag into view: what it is folded in opened, and it too, and it alone selected. A screen open over the
+    /// tags (an inventory, the hex editor...) closes.
+    fn reveal(&mut self, path: TagPath) {
+        self.hex = None;
+        self.inventory = None;
+        self.inventory_partner = None;
+        self.trades = None;
+        self.text_edit = None;
+        self.grf = None;
+        self.rules = None;
+        for depth in 0..=path.len() {
+            self.expanded.insert(path_key(&path[..depth].to_vec()));
+        }
+        self.marked = vec![path.clone()];
+        self.selected = Some(path.clone());
+        self.scroll_to = Some(path);
+    }
+
+    /// The entity that is selected, or that what is selected belongs to (the innermost: a rider, not its mount).
+    fn selected_entity(&self) -> Option<TagPath> {
+        let p = self.selected.as_ref()?;
+        (1..=p.len())
+            .rev()
+            .map(|n| p[..n].to_vec())
+            .find(|q| get_ref(&self.root.tag, q).and_then(Tag::as_compound).is_some_and(|c| crate::naming::is_mob(&as_entity(c, q))))
+            .filter(|q| !self.under_gone(q))
+    }
+
+    /// The bar above the tags of a chunk with mobs in it: the entity selected by its picture, name and place, the button
+    /// that opens all its options (the same as in its right-click menu), and the way back to it in the World Explorer.
+    /// It is there while none is selected too, saying what it is for, so the tags do not jump when one is.
+    fn entity_bar(&mut self, ui: &mut Ui) {
+        let some = |p: &[&str]| p.iter().try_fold(&self.root.tag, |t, k| t.get(k)).and_then(Tag::as_list).is_some_and(|l| !l.is_empty());
+        if self.read_only || !(some(&["Entities"]) || some(&["Level", "Entities"])) {
+            return;
+        }
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+        ui.painter().rect_filled(bar, 0.0, theme::bg());
+        ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0_f32, theme::border()));
+        let y = bar.center().y;
+        let font = theme::regular(13.0);
+        let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
+        let found = self.selected_entity().and_then(|p| {
+            let c = get_ref(&self.root.tag, &p)?.as_compound()?;
+            // (A rider saved without a place of its own is where its mount is.)
+            let place = (1..=p.len()).rev().find_map(|n| crate::edit::tools::entity_pos(get_ref(&self.root.tag, &p[..n])?.as_compound()?));
+            Some((mob_menu(&as_entity(c, &p), false, version)?, place, p))
+        });
+        let Some((menu, pos, path)) = found else {
+            let hint = widgets::elide(ui, t!("nbt_view.select_a_mob_for_its_options"), &font, bar.width() - 24.0);
+            ui.painter().text(pos2(bar.left() + 12.0, y), Align2::LEFT_CENTER, hint, font, theme::text_dim());
+            return;
+        };
+        // The two buttons are measured first: they always fit, and the words before them give way (the place
+        // first, then the name is cut short; in a narrow window the second button is only its icon).
+        let width = |ui: &Ui, s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), theme::text()).size().x;
+        let (options, locate) = (t!("nbt_view.options"), t!("nbt_view.locate_in_explorer"));
+        let options_w = width(ui, options) + 58.0;
+        let roomy = bar.width() >= options_w + width(ui, locate) + 40.0 + 190.0;
+        let locate_w = if pos.is_none() { 0.0 } else if roomy { width(ui, locate) + 40.0 } else { 30.0 };
+        let left = bar.left() + 12.0;
+        let room = bar.right() - 10.0 - options_w - 6.0 - locate_w - 10.0 - (left + 28.0);
+        let picture = Rect::from_center_size(pos2(left + 10.0, y), Vec2::splat(20.0));
+        if !icons::item_icon(ui.painter(), picture, &menu.icon, Color32::WHITE) {
+            icons::paint(ui.painter(), picture.shrink(2.0), Icon::File, theme::text_muted());
+        }
+        let kind = item_name(&menu.id);
+        let title = match menu.name.as_deref().filter(|n| !n.is_empty()) {
+            Some(n) => format!("{n} ({kind})"),
+            None => kind,
+        };
+        let title = widgets::elide(ui, &title, &font, room.max(40.0));
+        let mut x = left + 28.0;
+        ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, &title, font.clone(), theme::strong());
+        x += width(ui, &title) + 10.0;
+        if let Some(p) = pos {
+            let place = t!("explorer_ui.at", value = format!("{:.1}", p[0]), value2 = format!("{:.1}", p[1]), value3 = format!("{:.1}", p[2]));
+            let w = width(ui, &place);
+            if x + w <= left + 28.0 + room {
+                ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, place, font.clone(), theme::text_muted());
+                x += w + 10.0;
+            }
+        }
+        // Options: in the page's color, the thing to press here.
+        let r = Rect::from_min_size(pos2(x, y - 13.0), vec2(options_w, 26.0));
+        let resp = ui.interact(r, Id::new("nbt-entity-options"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(r, theme::radius(4), if resp.hovered() { theme::accent_hover() } else { theme::accent() });
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 17.0, y), Vec2::splat(15.0)), Icon::Gear, Color32::WHITE);
+        ui.painter().text(pos2(r.left() + 31.0, y), Align2::LEFT_CENTER, options, font.clone(), Color32::WHITE);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 14.0, y), Vec2::splat(9.0)), Icon::ChevronDown, Color32::WHITE);
+        let mut chosen = Vec::new();
+        ctx_menu::dropdown(ui, &resp, |ui, _| {
+            ctx_menu::widen(ui, MOB_MENU_WIDTH);
+            chosen = mob_menu_body(ui, &menu, &path);
+        });
+        if let Some(p) = pos {
+            let r = Rect::from_min_size(pos2(r.right() + 6.0, y - 13.0), vec2(locate_w, 26.0));
+            let resp = ui.interact(r, Id::new("nbt-entity-locate"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            ui.painter().rect_filled(r, theme::radius(4), if resp.hovered() { theme::button_hover() } else { theme::button() });
+            icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 15.0, y), Vec2::splat(15.0)), Icon::ChunkGrid, theme::text());
+            if roomy {
+                ui.painter().text(pos2(r.left() + 29.0, y), Align2::LEFT_CENTER, locate, font, theme::text());
+            }
+            if (if roomy { resp } else { resp.on_hover_text(locate) }).clicked() {
+                chosen.push(Action::Locate(p));
+            }
+        }
+        for a in chosen {
+            self.apply_open(a);
+        }
     }
 
     pub fn open_player_inventory(&mut self) -> bool {
         if !matches!(self.root.tag.get("Inventory"), Some(Tag::List(_))) {
             return false;
         }
-        self.apply(Action::OpenInventory(vec![Seg::Key("Inventory".into())]));
+        // (`apply_open`: a tab opened just now has not been drawn yet.)
+        self.apply_open(Action::OpenInventory(vec![Seg::Key("Inventory".into())]));
         true
     }
 
@@ -4120,6 +4558,7 @@ impl NbtTree {
     /// The stacks of an inventory list as the screen shows them (deleted ones are not there).
     fn inventory_slots(&self, list: &TagPath) -> Vec<crate::inventory::SlotInfo> {
         let mut out: Vec<crate::inventory::SlotInfo> = Vec::new();
+        let packed = self.packed(list);
         for (which, lp) in self.inventory_lists(list) {
           let Some(Tag::List(l)) = get_ref(&self.root.tag, &lp) else { continue };
           for (i, t) in l.iter().enumerate() {
@@ -4136,7 +4575,7 @@ impl NbtTree {
             if is_bedrock_item(c) && (id.is_empty() || count == Some(0)) {
                 continue;
             }
-            let Some(slot) = Self::slot_of_elem(which, i, c) else { continue };
+            let Some(slot) = Self::slot_of_elem(which, i, c).or_else(|| packed.then_some(i as i8)) else { continue };
             if out.iter().any(|s| s.slot == slot) {
                 continue;
             }
@@ -4214,12 +4653,26 @@ impl NbtTree {
         use crate::inventory::Kind;
         match list.last() {
             Some(Seg::Key(k)) if k == "EnderItems" || k == "EnderChestInventory" => Kind::Ender,
-            Some(Seg::Key(k)) if k == "Items" => {
-                let id = get_ref(&self.root.tag, &list[..list.len() - 1]).and_then(|t| t.get("id")).and_then(Tag::as_str).unwrap_or("");
+            Some(Seg::Key(k)) if k == "Items" || k == "ChestItems" => {
+                let holder = get_ref(&self.root.tag, &list[..list.len() - 1]);
+                let id = holder.and_then(|t| t.get("id").or_else(|| t.get("identifier"))).and_then(Tag::as_str).unwrap_or("");
                 Kind::of_container(id).unwrap_or(Kind::Chest)
             }
+            // A villager's, a piglin's: a few slots of their own, not a player's.
+            Some(Seg::Key(k)) if k == "Inventory" && self.carrier(list).is_some() => Kind::Pockets,
             _ => Kind::Player,
         }
+    }
+
+    /// The mob (not a player) whose list of items this is: its kind, as a Java id.
+    fn carrier(&self, list: &TagPath) -> Option<String> {
+        let c = get_ref(&self.root.tag, list.split_last()?.1)?.as_compound().filter(|c| crate::naming::is_mob(c))?;
+        mctk_convert::view::java_entity_id(c).filter(|id| id != "minecraft:player")
+    }
+
+    /// Whether the stacks of this list say no slot: a mob's own (`Inventory`) are only one after another.
+    fn packed(&self, list: &TagPath) -> bool {
+        self.container_kind(list) == crate::inventory::Kind::Pockets && !matches!(get_ref(&self.root.tag, list), Some(Tag::List(l)) if l.iter().any(|t| t.get("Slot").is_some()))
     }
 
     /// The type of the chest block at a place in this chunk (`single`, `left`, `right`), read
@@ -4501,7 +4954,9 @@ impl NbtTree {
         };
         let numeric = self.numbered_items || matches!(get_ref(&self.root.tag, &list), Some(Tag::List(l)) if l.iter().any(|t| matches!(t.get("id"), Some(Tag::Short(_) | Tag::Int(_)))));
         let _ = name;
-        let (edits, open) = crate::inventory::show(ui, &mut state, &slots, kind.title(), kind, numeric, self.root.tag.get("DataVersion").and_then(Tag::as_i64));
+        // (A mob's, by whose it is.)
+        let title = self.carrier(&list).map_or_else(|| kind.title().to_string(), |id| format!("{}: {}", item_name(&id), t!("common.inventory")));
+        let (edits, open) = crate::inventory::show(ui, &mut state, &slots, &title, kind, numeric, self.root.tag.get("DataVersion").and_then(Tag::as_i64));
         for edit in edits {
             self.frame_start = Some(self.snap());
             self.inventory_edit(&list, &slots, edit, &mut state);
@@ -4559,6 +5014,14 @@ impl NbtTree {
                 c.entry("WasPickedUp".to_string()).or_insert(Tag::Byte(0));
                 self.apply(Action::SetValues(vec![(path, Tag::Compound(c))], t!("nbt_view.added_an_item").into()));
                 state.selected = Some(slot);
+            }
+            // (A list that keeps no slots: a stack is only where it comes in it, and an empty slot is past its end.)
+            Edit::Move { .. } if self.packed(list) => {}
+            Edit::Swap(a, b) if self.packed(list) => {
+                let (Some(x), Some(y)) = (slot_of(a), slot_of(b)) else { return };
+                let (px, py) = (stack_at(x.index), stack_at(y.index));
+                let (Some(cx), Some(cy)) = (get_ref(&self.root.tag, &px).cloned(), get_ref(&self.root.tag, &py).cloned()) else { return };
+                self.apply(Action::SetValues(vec![(px, cy), (py, cx)], t!("nbt_view.swapped_two_items").into()));
             }
             Edit::Move { from, to } => {
                 let Some(s) = slot_of(from) else { return };
@@ -4655,7 +5118,11 @@ impl NbtTree {
                         c.insert("Count".into(), Tag::Byte(n.clamp(1, 127) as i8));
                     }
                 }
-                c.insert("Slot".into(), Tag::Byte(local(slot) as i8));
+                if self.packed(list) {
+                    c.shift_remove("Slot");
+                } else {
+                    c.insert("Slot".into(), Tag::Byte(local(slot) as i8));
+                }
                 let bedrock_path = if bedrock { self.bedrock_slot_path(list, slot) } else { None };
                 if let Some(path) = bedrock_path {
                     self.apply(Action::SetValues(vec![(path, Tag::Compound(c))], t!("nbt_view.pasted_an_item").into()));
@@ -4670,7 +5137,10 @@ impl NbtTree {
                 let into = target(half(slot));
                 let Some(stack) = self.new_stack(&into, local(slot) as i8, &id) else { return };
                 // As many as asked, in the stack's own count.
-                let stack = if count > 1 { crate::mob_edit::with_count(&stack, count) } else { stack };
+                let mut stack = if count > 1 { crate::mob_edit::with_count(&stack, count) } else { stack };
+                if self.packed(list) {
+                    stack.shift_remove("Slot");
+                }
                 self.apply(Action::AddStack(into, stack));
                 state.selected = Some(slot);
             }
@@ -4868,6 +5338,7 @@ impl NbtTree {
             self.focus_find = true;
         }
         self.toolbar(ui);
+        self.entity_bar(ui);
         if let Some((path, mut name)) = self.rename.take() {
             let (mut keep, mut done) = (true, false);
             egui::Window::new(t!("nbt_view.rename_tag"))
@@ -5066,6 +5537,17 @@ mod tests {
         // The explorer's changes can be undone here: the added mob goes.
         tree.undo();
         assert_eq!(tree.root.tag.get("block_entities").and_then(Tag::as_list).map(List::len), Some(1), "undone");
+        assert!(tree.dirty && !tree.only_adopted(), "that is a change too: the explorer still holds the chunk with the mob");
+
+        // A mob moved (gone from its old place, there at the new one) is one step: undone, it is there once.
+        let saved = root(vec![entry("pig", 1), entry("cow", 2)]);
+        let mut tree = NbtTree::new(saved.clone());
+        tree.adopt(root(vec![entry("cow", 2), entry("pig", 7)]));
+        assert!(tree.only_adopted() && tree.can_undo());
+        tree.undo();
+        assert!(tree.root.tag == saved.tag && tree.marks.list.is_empty() && !tree.can_undo());
+        tree.redo();
+        assert!(tree.only_adopted());
     }
 
     #[test]
@@ -5497,8 +5979,8 @@ mod tests {
             crate::snapshot::save(&img, w as usize, h as usize, &std::path::Path::new(&out).join(name));
         };
         // Its row: below the root and the `Entities` row, one row (18) per entity before it.
-        render(&mut t, "villager_menu.png", Some(egui::pos2(200.0, 87.0 + 18.0 * villager as f32)), &[]);
-        let row = 87.0 + 18.0 * villager as f32;
+        render(&mut t, "villager_menu.png", Some(egui::pos2(200.0, 123.0 + 18.0 * villager as f32)), &[]);
+        let row = 123.0 + 18.0 * villager as f32;
         render(&mut t, "villager_group.png", Some(egui::pos2(200.0, row)), &[egui::pos2(290.0, row + 92.0)]);
         render(&mut t, "villager_equipment.png", Some(egui::pos2(200.0, row)), &[egui::pos2(290.0, row + 92.0), egui::pos2(480.0, row + 153.0)]);
         // A slot's own menu: its item, removing it, and what the stack has (kept when the item
@@ -5740,6 +6222,57 @@ mod tests {
         t.redo();
         assert!(!t.dirty);
     }
+    /// An edit made after undoing past the save, or past the World Explorer's changes, makes another document: it counts as
+    /// changed, and by this tab, however many steps there are (it would be let go without a word otherwise).
+    #[test]
+    fn an_edit_after_undoing_is_not_taken_for_what_was_there_before() {
+        let root = |n: i32| {
+            let mut c = Compound::new();
+            c.insert("a".into(), Tag::Int(n));
+            NamedTag { name: String::new(), tag: Tag::Compound(c) }
+        };
+        let set = |t: &mut NbtTree, n: i32| t.apply_open(Action::SetValues(vec![(vec![Seg::Key("a".into())], Tag::Int(n))], String::new()));
+        let mut t = NbtTree::new(root(1));
+        set(&mut t, 2);
+        t.mark_saved();
+        t.undo();
+        set(&mut t, 3);
+        set(&mut t, 4);
+        t.undo();
+        assert_eq!(t.root.tag, root(3).tag);
+        assert!(t.dirty, "3 was never saved");
+        // What the World Explorer changed, undone here and something else set.
+        let mut t = NbtTree::new(root(1));
+        t.adopt(root(2));
+        assert!(t.only_adopted());
+        t.undo();
+        set(&mut t, 3);
+        assert!(t.dirty && !t.only_adopted(), "3 was set here");
+        // Saved with a change of its own, then that one undone: not what the explorer still holds.
+        let mut t = NbtTree::new(root(1));
+        t.adopt(root(2));
+        set(&mut t, 3);
+        t.mark_saved();
+        t.undo();
+        assert!(t.dirty && !t.only_adopted());
+    }
+    /// "Locate in Explorer" names the dimension of a player's file as the map does, whichever way the file has it.
+    #[test]
+    fn a_players_dimension_is_named_as_the_map_names_it() {
+        for (key, tag, want) in [
+            ("Dimension", Tag::String("minecraft:the_nether".into()), Some("minecraft:the_nether")),
+            ("Dimension", Tag::Int(-1), Some("minecraft:the_nether")),
+            ("Dimension", Tag::Int(0), Some("minecraft:overworld")),
+            ("DimensionId", Tag::Int(2), Some("minecraft:the_end")),
+            ("Score", Tag::Int(2), None),
+        ] {
+            let mut c = Compound::new();
+            c.insert(key.into(), tag);
+            let mut t = NbtTree::new(NamedTag { name: String::new(), tag: Tag::Compound(c) });
+            t.apply_open(Action::Locate([1.0, 2.0, 3.0]));
+            assert_eq!(t.locate_request, Some((want.map(str::to_string), [1.0, 2.0, 3.0])), "{key}");
+        }
+    }
     #[test]
     fn hints_read_naturally() {
         assert_eq!(
@@ -5752,5 +6285,345 @@ mod tests {
         );
         // The value shown as "October 29, 2026, 03:36AM" for the sample world.
         assert_eq!(date(1_793_245_010_889), "October 29, 2026, 03:36AM");
+    }
+
+    /// A Java mob standing at a place, with an identity when given one.
+    fn mob(id: &str, at: [f64; 3], who: Option<i32>) -> Compound {
+        let mut c = Compound::new();
+        c.insert("id".into(), Tag::String(format!("minecraft:{id}")));
+        c.insert("Pos".into(), Tag::List(List::from_tags(TagType::Double, at.map(Tag::Double).to_vec()).unwrap()));
+        c.insert("Rotation".into(), Tag::List(List::from_tags(TagType::Float, vec![Tag::Float(30.0), Tag::Float(0.0)]).unwrap()));
+        if let Some(n) = who {
+            c.insert("UUID".into(), Tag::IntArray(vec![n, -n, n + 2, n - 100]));
+        }
+        c
+    }
+
+    /// The tags of a chunk holding these entities, in its own list or (`level`: Java before 1.17, and the console games)
+    /// in its `Level`.
+    fn chunk_tags(list: Vec<Compound>, level: bool, version: Option<i32>) -> NamedTag {
+        let list = Tag::List(List::from_tags(TagType::Compound, list.into_iter().map(Tag::Compound).collect()).unwrap());
+        let mut root = Compound::new();
+        if let Some(v) = version {
+            root.insert("DataVersion".into(), Tag::Int(v));
+        }
+        if level {
+            let mut l = Compound::new();
+            l.insert("Entities".into(), list);
+            root.insert("Level".into(), Tag::Compound(l));
+        } else {
+            root.insert("Entities".into(), list);
+        }
+        NamedTag { name: String::new(), tag: Tag::Compound(root) }
+    }
+
+    /// Where the entity `i` of such a chunk is.
+    fn entity_path(level: bool, i: usize) -> TagPath {
+        let mut p = if level { vec![Seg::Key("Level".into())] } else { vec![] };
+        p.extend([Seg::Key("Entities".into()), Seg::Index(i)]);
+        p
+    }
+
+    /// "Edit Mob" of the World Explorer: the mob it was asked for is the one selected, unfolded and scrolled to, also when
+    /// another of its kind stands in the very same place, or right beside it.
+    #[test]
+    fn a_mob_is_found_among_others_of_its_kind() {
+        let (here, beside) = ([10.5, 64.0, 10.5], [10.6, 64.0, 10.5]);
+        let list = vec![mob("pig", here, Some(1)), mob("pig", here, Some(20)), mob("pig", beside, None), mob("cow", beside, None)];
+        for level in [false, true] {
+            let mut saved = list.clone();
+            if level {
+                // Before 1.16 an identity is two numbers.
+                for c in &mut saved {
+                    if let Some(Tag::IntArray(u)) = c.shift_remove("UUID") {
+                        let half = |a: i32, b: i32| Tag::Long((i64::from(a) << 32) | i64::from(b as u32));
+                        c.insert("UUIDMost".into(), half(u[0], u[1]));
+                        c.insert("UUIDLeast".into(), half(u[2], u[3]));
+                    }
+                }
+            }
+            let mut t = NbtTree::new(chunk_tags(saved, level, Some(if level { 1343 } else { 4189 })));
+            for (i, who) in list.iter().enumerate() {
+                let at = crate::edit::tools::entity_pos(who).unwrap();
+                assert!(t.reveal_entity(Some(who), at, &[]), "{i} found");
+                let path = entity_path(level, i);
+                assert_eq!(t.selected.as_ref(), Some(&path), "the one asked for");
+                assert_eq!(t.marked, vec![path.clone()], "and no other");
+                assert_eq!(t.scroll_to.as_ref(), Some(&path));
+                assert!((0..=path.len()).all(|d| t.expanded.contains(&path_key(&path[..d].to_vec()))), "the way to it is unfolded");
+                assert_eq!(t.selected_entity(), Some(path));
+            }
+            // One that is not here is not mistaken for another.
+            let gone = [3.5, 64.0, 3.5];
+            assert!(!t.reveal_entity(Some(&mob("pig", gone, Some(7))), gone, &[]));
+            // A tag inside it is still that mob's: its options stay above the tree.
+            let mut inside = entity_path(level, 1);
+            inside.push(Seg::Key("Rotation".into()));
+            t.selected = Some(inside);
+            assert_eq!(t.selected_entity(), Some(entity_path(level, 1)));
+        }
+    }
+
+    /// A rider is found through its mount (by its seats when it is saved without an identity), as deep as they are
+    /// stacked, and has the same options as a mob that stands in the world.
+    #[test]
+    fn a_rider_is_found_on_its_mount() {
+        let at = [10.5, 64.0, 10.5];
+        let riders = |list: Vec<Compound>| Tag::List(List::from_tags(TagType::Compound, list.into_iter().map(Tag::Compound).collect()).unwrap());
+        // (Saved with nothing but its kind, as riders once were put on a mob here.)
+        let mut zombie = Compound::new();
+        zombie.insert("id".into(), Tag::String("minecraft:zombie".into()));
+        zombie.insert("Passengers".into(), riders(vec![mob("chicken", at, Some(40))]));
+        let mut horse = mob("horse", at, Some(1));
+        horse.insert("Passengers".into(), riders(vec![zombie.clone()]));
+        let mut t = NbtTree::new(chunk_tags(vec![mob("zombie", at, Some(5)), horse], false, Some(4189)));
+        let seat = |mut p: TagPath| {
+            p.extend([Seg::Key("Passengers".into()), Seg::Index(0)]);
+            p
+        };
+        // (The first entity in the place is a zombie: it has no such seat, the horse does.)
+        let on_horse = seat(entity_path(false, 1));
+        assert!(t.reveal_entity(Some(&zombie), at, &[0]));
+        assert_eq!(t.selected_entity(), Some(on_horse.clone()));
+        assert!(t.reveal_entity(Some(&mob("chicken", [10.5, 65.2, 10.5], Some(40))), at, &[0, 0]));
+        assert_eq!(t.selected_entity(), Some(seat(on_horse.clone())));
+        let rider = get_ref(&t.root.tag, &on_horse).and_then(Tag::as_compound).unwrap();
+        assert_eq!(thing_of(&as_entity(rider, &on_horse)).map(|t| t.1).as_deref(), Some("Zombie"), "it is called what it is");
+        let menu = mob_menu(&as_entity(rider, &on_horse), false, Some(4189)).expect("its options");
+        assert!(menu.retype && !menu.equipment.is_empty() && menu.effects.is_some() && menu.yaw.is_some());
+        // Before 1.9 the rider holds its mount.
+        let mut skeleton = mob("skeleton", at, Some(60));
+        skeleton.insert("Riding".into(), Tag::Compound(mob("spider", at, Some(70))));
+        let mut t = NbtTree::new(chunk_tags(vec![skeleton], true, None));
+        assert!(t.reveal_entity(Some(&mob("spider", at, Some(70))), at, &[]));
+        let mut mount = entity_path(true, 0);
+        mount.push(Seg::Key("Riding".into()));
+        assert_eq!(t.selected_entity(), Some(mount));
+    }
+
+    /// The World Explorer shows every edition's mobs in Java's form: one of them is found again in its own edition's
+    /// chunk, beside another in the same place, and its options are there.
+    #[test]
+    fn a_mob_is_found_in_every_editions_chunk() {
+        let at = [10.5, 64.0, 10.5];
+        let whole = |id: &str, who: i32| {
+            let mut c = mob(id, at, Some(who));
+            crate::edit::tools::mob_defaults(&mut c, None);
+            c
+        };
+        let pigs = [whole("pig", 5), whole("pig", 6)];
+        // Bedrock.
+        let saved: Vec<Compound> = pigs.iter().zip([5u32, 6]).map(|(p, n)| mctk_convert::single::entity_for_bedrock(p, n).expect("a Bedrock pig")).collect();
+        let mut t = NbtTree::new(chunk_tags(saved.clone(), false, None));
+        for (i, s) in saved.iter().enumerate() {
+            let shown = mctk_convert::view::bedrock_actor(s).expect("shown");
+            assert!(t.reveal_entity(Some(&shown), at, &[]), "Bedrock: found");
+            assert_eq!(t.selected_entity(), Some(entity_path(false, i)), "Bedrock: the right one");
+            let menu = mob_menu(s, false, None).expect("its options");
+            assert!(menu.retype && !menu.equipment.is_empty() && menu.effects.is_some());
+        }
+        // The console games, with their old names and with the newer ones.
+        for current in [false, true] {
+            let saved: Vec<Compound> = pigs.iter().map(|p| mctk_convert::single::entity_for_console(p, current).expect("a console pig")).collect();
+            let mut root = chunk_tags(saved, true, None);
+            if let Some(level) = root.tag.as_compound_mut().and_then(|c| c.get_mut("Level")).and_then(Tag::as_compound_mut) {
+                level.insert("xPos".into(), Tag::Int(0));
+                level.insert("zPos".into(), Tag::Int(0));
+                level.insert("Blocks".into(), Tag::ByteArray(vec![0; 65536]));
+                for k in ["Data", "SkyLight", "BlockLight"] {
+                    level.insert(k.into(), Tag::ByteArray(vec![0; 32768]));
+                }
+            }
+            let shown = mctk_convert::view::console_chunk(&mctk_console::ConsoleChunk::from_nbt(root.clone()).unwrap(), 0).expect("shown").1;
+            assert_eq!(shown.len(), 2);
+            let mut t = NbtTree::new(root);
+            for (i, s) in shown.iter().enumerate() {
+                let s = s.as_compound().unwrap();
+                assert!(t.reveal_entity(Some(s), crate::edit::tools::entity_pos(s).unwrap(), &[]), "console: found");
+                assert_eq!(t.selected_entity(), Some(entity_path(true, i)), "console: the right one (newer names: {current})");
+                let c = get_ref(&t.root.tag, &entity_path(true, i)).and_then(Tag::as_compound).unwrap();
+                let menu = mob_menu(c, false, None).expect("its options");
+                assert!(menu.retype && !menu.equipment.is_empty() && menu.effects.is_some());
+            }
+        }
+    }
+
+    /// The console games (and old Java) save an empty list as one of bytes: a mob the World Explorer put in a chunk that
+    /// had none is in the chunk's tab all the same (saving the tab would lose it otherwise), and is undone as one step.
+    #[test]
+    fn a_mob_put_in_a_chunk_without_any_is_in_its_tab() {
+        let at = [10.5, 64.0, 10.5];
+        let stand = mob("armor_stand", at, Some(1));
+        for level in [false, true] {
+            let list = entity_path(level, 0)[..if level { 2 } else { 1 }].to_vec();
+            let mut saved = chunk_tags(Vec::new(), level, None);
+            *get_mut(&mut saved.tag, &list).unwrap() = Tag::List(List::new(TagType::Byte));
+            let mut t = NbtTree::new(saved.clone());
+            t.adopt(chunk_tags(vec![stand.clone()], level, None));
+            assert!(t.reveal_entity(Some(&stand), at, &[]), "it is there");
+            assert_eq!(t.selected_entity(), Some(entity_path(level, 0)));
+            assert_eq!(get_ref(&t.root.tag, &entity_path(level, 0)), Some(&Tag::Compound(stand.clone())));
+            t.undo();
+            assert_eq!(t.root.tag, saved.tag, "as it was saved");
+        }
+    }
+
+    /// A mob the World Explorer changed is in the tree as it was too, marked deleted, when the change moved it in the
+    /// list: the one opened is the one that stays.
+    #[test]
+    fn a_mob_changed_in_the_explorer_is_found_as_it_is_now() {
+        let at = [10.5, 64.0, 10.5];
+        let (pig, cow) = (mob("pig", at, Some(1)), mob("cow", at, Some(20)));
+        let mut t = NbtTree::new(chunk_tags(vec![pig.clone(), cow.clone()], false, Some(4189)));
+        // (The tools take a mob out and put it back changed, at the end.)
+        let mut turned = pig.clone();
+        crate::edit::tools::set_yaw(&mut turned, 90.0);
+        t.adopt(chunk_tags(vec![cow, turned.clone()], false, Some(4189)));
+        assert!(t.reveal_entity(Some(&turned), at, &[]));
+        let path = t.selected_entity().expect("it is there");
+        assert!(!t.under_gone(&path));
+        let found = get_ref(&t.root.tag, &path).and_then(Tag::as_compound).unwrap();
+        assert_eq!(found.get("Rotation"), turned.get("Rotation"), "as it is now");
+        // An item frame that is a block (Bedrock) is found by its place.
+        let mut root = Compound::new();
+        let frame = |x: i32| {
+            let mut c = Compound::new();
+            c.insert("id".into(), Tag::String("ItemFrame".into()));
+            for (k, v) in [("x", x), ("y", 64), ("z", 3)] {
+                c.insert(k.into(), Tag::Int(v));
+            }
+            Tag::Compound(c)
+        };
+        root.insert("BlockEntities".into(), Tag::List(List::from_tags(TagType::Compound, vec![frame(1), frame(2)]).unwrap()));
+        let mut t = NbtTree::new(NamedTag { name: String::new(), tag: Tag::Compound(root) });
+        assert!(t.reveal_block_entity([2, 64, 3]));
+        assert_eq!(t.selected, Some(vec![Seg::Key("BlockEntities".into()), Seg::Index(1)]));
+        assert!(!t.reveal_block_entity([9, 64, 3]));
+    }
+
+    /// Every option of a mob, an armor stand and an item frame makes the change the World Explorer's tools make, as one
+    /// step that Undo takes back, and the entity stays selected through it.
+    #[test]
+    fn options_change_an_entity_as_the_explorer_does() {
+        use crate::mob_edit::{MobEdit, Slot};
+        let at = [10.5, 64.0, 10.5];
+        let mut zombie = mob("zombie", at, Some(1));
+        crate::edit::tools::mob_defaults(&mut zombie, Some(3700));
+        let mut frame = mob("item_frame", at, Some(9));
+        frame.insert("Item".into(), Tag::Compound(crate::mob_edit::make_stack(crate::mob_edit::StackForm::Counted, "minecraft:map", 1)));
+        let (stand, raft) = (mob("armor_stand", at, Some(5)), mob("oak_boat", at, Some(13)));
+        let list = vec![zombie, stand, frame, raft];
+        let changes: Vec<(usize, EntityChange)> = vec![
+            (0, EntityChange::Yaw(270.0)),
+            (0, EntityChange::Retype("minecraft:parrot".into())),
+            (0, EntityChange::Mob(MobEdit::NoAi(true))),
+            (0, EntityChange::Mob(MobEdit::Invulnerable(true))),
+            (0, EntityChange::Mob(MobEdit::Gravity(false))),
+            (0, EntityChange::Mob(MobEdit::Equip(Slot::Head, Some(("minecraft:iron_helmet".into(), 1))))),
+            (0, EntityChange::Mob(MobEdit::Effect(crate::effects::EffectEdit::Add("speed".into())))),
+            (1, EntityChange::Yaw(180.0)),
+            (1, EntityChange::Mob(MobEdit::Invisible(true))),
+            (1, EntityChange::Flag("Small".into(), true)),
+            (1, EntityChange::Flag("ShowArms".into(), true)),
+            (1, EntityChange::Flag("NoBasePlate".into(), true)),
+            (1, EntityChange::StandPose("Waving".into())),
+            (1, EntityChange::StandNumber(5)),
+            (1, EntityChange::Mob(MobEdit::Equip(Slot::Chest, Some(("minecraft:elytra".into(), 1))))),
+            (2, EntityChange::FrameItem(Some("minecraft:clock".into()))),
+            (2, EntityChange::FrameTurn),
+            (2, EntityChange::FrameItem(None)),
+            (2, EntityChange::Flag("Fixed".into(), true)),
+            (2, EntityChange::Mob(MobEdit::Invisible(true))),
+            (3, EntityChange::Yaw(90.0)),
+        ];
+        for (i, change) in changes {
+            let mut t = NbtTree::new(chunk_tags(list.clone(), false, Some(3700)));
+            assert!(t.reveal_entity(Some(&list[i]), at, &[]));
+            let path = t.selected_entity().unwrap();
+            t.apply_open(Action::ChangeEntity(path.clone(), change.clone()));
+            let mut want = list[i].clone();
+            crate::edit::tools::apply_change(&mut want, &change, Some(3700));
+            assert_ne!(want, list[i], "{change:?} changes it");
+            assert_eq!(get_ref(&t.root.tag, &path), Some(&Tag::Compound(want)), "{change:?}: the same data");
+            assert_eq!((t.undo.len(), t.dirty), (1, true), "{change:?}: one step");
+            assert_eq!(t.selected_entity(), Some(path.clone()), "{change:?}: still selected");
+            t.undo();
+            assert_eq!(get_ref(&t.root.tag, &path), Some(&Tag::Compound(list[i].clone())), "{change:?}: undone");
+            assert_eq!(t.selected_entity(), Some(path), "{change:?}: and still selected");
+        }
+    }
+
+    /// What each kind of entity is offered: all that the World Explorer's own menu had for it before.
+    #[test]
+    fn the_options_fit_the_entity() {
+        let at = [10.5, 64.0, 10.5];
+        let menu = |c: &Compound, dv: Option<i64>| mob_menu(c, false, dv).expect("its options");
+        // A villager: its trades, its pockets, its job.
+        let mut villager = mob("villager", at, Some(1));
+        crate::edit::tools::mob_defaults(&mut villager, Some(3700));
+        villager.insert("Inventory".into(), Tag::List(List::new(TagType::Compound)));
+        let m = menu(&villager, Some(3700));
+        assert!(m.trades && m.inventory == Some("Inventory") && m.profession.is_some() && m.retype && m.name.is_some());
+        // A mob saved with next to nothing (another tool's) has the options of a whole one.
+        let m = menu(&mob("cow", at, None), Some(3700));
+        assert!(m.no_ai.is_some() && !m.equipment.is_empty() && m.effects.is_some() && m.retype);
+        // An armor stand: what it wears, its parts and its pose; not another kind of mob, and what it wears is no inventory.
+        let mut stand = mob("armor_stand", at, None);
+        crate::edit::tools::apply_change(&mut stand, &EntityChange::StandPose("Waving".into()), Some(3700));
+        crate::edit::tools::apply_change(&mut stand, &EntityChange::Flag("Small".into(), true), Some(3700));
+        let m = menu(&stand, Some(3700));
+        let s = m.stand.as_ref().expect("a stand's own");
+        assert_eq!((s.numbered, s.pose, s.flags), (false, Some("Waving"), [true, false, false]));
+        assert!(!m.retype && m.inventory.is_none() && !m.equipment.is_empty() && m.invisible == Some(false));
+        // Bedrock's numbers its poses, and keeps no parts.
+        let bedrock = mctk_convert::single::entity_for_bedrock(&stand, 7).expect("a Bedrock stand");
+        let m = menu(&bedrock, None);
+        assert!(m.stand.as_ref().is_some_and(|s| s.numbered) && m.invisible.is_none());
+        // An item frame: its item; fixed and invisible only since Java 1.16.
+        let frame = mob("item_frame", at, None);
+        let m = menu(&frame, Some(3700));
+        assert!(m.frame.as_ref().is_some_and(|f| f.item.is_none() && f.fixed == Some(false)) && m.invisible == Some(false) && !m.retype && m.equipment.is_empty());
+        let m = menu(&frame, Some(1343));
+        assert!(m.frame.is_some_and(|f| f.fixed.is_none()) && m.invisible.is_none());
+        // A boat and a minecart turn, but are no mobs; the minecart's chest opens.
+        let mut cart = mob("chest_minecart", at, None);
+        cart.insert("Items".into(), Tag::List(List::new(TagType::Compound)));
+        let m = menu(&cart, Some(3700));
+        assert!(m.inventory == Some("Items") && !m.retype && m.yaw == Some(30.0) && m.effects.is_none());
+        assert!(!menu(&mob("oak_boat", at, None), Some(3700)).retype);
+        // Anything else has none.
+        assert!(mob_menu(&Compound::new(), false, Some(3700)).is_none());
+    }
+
+    /// A villager's pockets are a list with no slots: what is put in goes to the end, two swapped trade places, and none
+    /// is given a `Slot` the game does not save there.
+    #[test]
+    fn a_mobs_own_inventory_is_edited_without_slots() {
+        use crate::inventory::Edit;
+        let stack = |id: &str, n: i32| {
+            let mut c = Compound::new();
+            c.insert("id".into(), Tag::String(format!("minecraft:{id}")));
+            c.insert("count".into(), Tag::Int(n));
+            Tag::Compound(c)
+        };
+        let mut villager = mob("villager", [10.5, 64.0, 10.5], Some(1));
+        villager.insert("Inventory".into(), Tag::List(List::from_tags(TagType::Compound, vec![stack("bread", 3), stack("wheat", 5)]).unwrap()));
+        let mut t = NbtTree::new(chunk_tags(vec![villager], false, Some(4189)));
+        let mut list = entity_path(false, 0);
+        list.push(Seg::Key("Inventory".into()));
+        assert_eq!(t.container_kind(&list), crate::inventory::Kind::Pockets);
+        let held = |t: &NbtTree| -> Vec<(String, i64, bool)> {
+            get_ref(&t.root.tag, &list).and_then(Tag::as_list).unwrap().iter().map(|s| (s.get("id").and_then(Tag::as_str).unwrap().to_string(), s.get("count").and_then(Tag::as_i64).unwrap_or(0), s.get("Slot").is_some())).collect()
+        };
+        let edit = |t: &mut NbtTree, e: Edit| {
+            let slots = t.inventory_slots(&list);
+            t.frame_start = Some(t.snap());
+            t.inventory_edit(&list, &slots, e, &mut crate::inventory::State::default());
+        };
+        assert_eq!(t.inventory_slots(&list).iter().map(|s| s.slot).collect::<Vec<_>>(), [0, 1]);
+        edit(&mut t, Edit::Swap(0, 1));
+        assert_eq!(held(&t), [("minecraft:wheat".to_string(), 5, false), ("minecraft:bread".to_string(), 3, false)], "swapped");
+        edit(&mut t, Edit::Add { slot: 6, id: "minecraft:carrot".into(), count: 2 });
+        assert_eq!(held(&t).last(), Some(&("minecraft:carrot".to_string(), 2, false)), "added at the end");
     }
 }

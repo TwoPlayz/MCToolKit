@@ -47,6 +47,8 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 
 **Discord Rich Presence** (Settings, on by default, needs the Discord app running) shows on your Discord profile what you are doing, for example *Exploring a world* and the edition, and how long MCToolKit has been open. It never shows a world's name, a path or a player, and turning it off clears it.
 
+**Seasonal themes** (Settings, on by default) let leaves fall behind the app's plain pages from September to November and snow from December to February, with lights and a hat on the logo in December. They never cover a world, its map or its data, stand still while you use another window, and with Reduce Motion nothing falls.
+
 **Wii U over Wi-Fi.** With FTP homebrew (FTPiiU) running on the console, the Wii U world picker takes its address, lists every world on it (filter by player and by the game's region), and opens one by copying it off. The converter's Save dialog has Send to Wii U: pick the player and region, and the world is added as a new save (nothing on the console is replaced). Untested on real hardware.
 
 **Names and pictures.** A converted world keeps the name the source gives it, and its picture is the MCToolKit logo in every edition, so you can tell it was made with the tool. Saving edits from the editor puts the logo on the world too; a Java or Bedrock world moved to another version of the same edition keeps its own picture.
@@ -57,9 +59,11 @@ The app's shortcuts are listed by pressing `?` and can be changed in Settings, K
 
 The **Edit** tab changes the world, the **Prune** tab removes chunks. **Fixed Cam** follows the
 land and **Free Cam** goes anywhere; drop back to the flat map with **Top-down**. The tools are down
-the left of the view and the chosen tool's settings on the right. Every change can be undone
-(Ctrl+Z, or right-click Undo for the list of steps) and is written back, with a backup, when you
-save.
+the left of the view and the chosen tool's settings on the right, with what it puts in always below
+them: the blocks (one, or a mix), the item or mob, the biome or the effects, each in a list to
+search. Every tool goes the same way: choose, see what will happen, then do it (its button, or
+Enter); Esc puts it down. Every change can be undone (Ctrl+Z, or right-click Undo for the list of
+steps) and is written back, with a backup, when you save.
 
 Both cameras are controlled like a 3D editor's scene view:
 
@@ -76,32 +80,46 @@ Scrolling past the Top-down view takes a few notches, so it does not tilt into 3
 the **Prune** tab the closest zoom shows the blocks from straight above, without perspective, and
 the camera never turns.
 
-- **Select and edit.** Click a block, a mob or a box of blocks. The right-click menu moves it,
-  turns it (or drag the turn handle), sets block states (a stair's shape, a door's hinge...),
-  changes it to another block or mob, and deletes it.
+- **Select and edit.** Click a block, a mob or a box of blocks. The right-click menu moves or
+  deletes it; a block is also turned there, given other states (a stair's shape, a door's
+  hinge...) or changed to another. Drag the turn handle to face a mob another way.
 - **Players and signs.** Every saved player stands where they were left (Java, Bedrock and console
   worlds), with their name and inventory on hover; right-click a player to edit their file, or drag
   the turn handle to face them another way. Signs show their text on both faces. In the NBT
   Editor, right-click a player or mob, a dropped item or a block entity, or a player in the
   Files list, to **Locate in Explorer**: the free camera starts a few blocks away, looking at it.
-- **Brush, fill, replace, copy and paste.** Spheres, cubes and whole chunks, with a mixed palette
-  of blocks; paint anywhere, only where there is something, or only on the terrain below; paste
-  and move boxes with a hologram, turn and mirror them.
-- **Place.** One tool for a block, an armor stand, an item frame, a minecart or boat, or a mob.
+- **Box Select, Fill and Replace.** Click the corners and the height, then size the box by its
+  handles or its numbers, or move it with the arrow keys. **Fill** puts the blocks chosen in it once
+  you press its button; **Replace** lists the blocks in it with how many there are, to pick the ones
+  to change. A middle click (or E) takes the block under the pointer.
+- **Brush, copy and paste.** Spheres and cubes of any size, on the block pointed at or the middle of
+  its chunk, with a mixed palette of blocks; paint anywhere, only where there is something, or only
+  on the terrain below; paste and move boxes with a hologram, turn and mirror them.
+- **Place.** One tool for a block (R turns it), an armor stand, an item frame, a minecart or boat,
+  or a mob.
 - **Mobs and riders.** Add a rider (a new mob or one in the world), unmount it, or delete it; a
   mount seats one rider (two in a boat or on a camel). Riders can be selected like any mob.
-- **Armor stands and item frames.** Put an item on each slot of a stand, pose it, make it small
-  or armed; set, turn and take out the item of a frame, make it invisible or fixed.
-- **Mob menus.** The same menu in the 3D view and in the NBT tree: edit a mob's gear and
-  inventory slots, a villager's occupation and trades, and set whole-mob defaults.
+- **Edit Mob.** Right-click a mob in the 3D view to open it in the NBT Editor, where it is found
+  and selected in its chunk. **Options** above the tree (or a right-click on the mob in it) edits
+  its gear and inventory slots, a villager's occupation and trades, the way it faces and the kind
+  of mob it is, and sets whole-mob defaults.
+- **Armor stands and item frames.** In the same **Options**: put an item on each slot of a stand,
+  pose it, make it small or armed; set, turn and take out the item of a frame, make it invisible
+  or fixed.
 - **Containers and beacons.** Lock chests, shulker boxes and dispensers; a **Beacon** submenu sets
   the primary and secondary power (any effect, not only the game's list), activates or disables
   the beacon, and shows its details in the 3D view.
-- **Biomes.** The **Biome** tool paints the game's own 4 x 4 x 4 block cells: pick a biome from a
-  searchable list, size the box along X, Y and Z (or take the full height), and click, or Alt+drag
-  to paint along. The box is drawn in the biome's colour, the biome under the pointer is shown,
-  the flat map's Biomes view and the sky follow it (a Nether or End biome gives that sky). Works
-  on Java (every era), Bedrock and Console worlds.
+- **Biomes.** The **Biome** tool draws a box as Box Select does, in the biome's colour and in steps
+  of the game's own 4 x 4 x 4 block cells (or the full height, which it always is in worlds that keep
+  one biome for a whole column). Pick a biome from a searchable list, or take the one under the
+  pointer, and press **Set biome**; the flat map's Biomes view and the sky follow it (a Nether or
+  End biome gives that sky). Works on Java (every era), Bedrock and Console worlds.
+- **Game rule boxes.** In a console world, a tool of its own (U) shows the boxes its `.grf` marks
+  out, on the flat map and in 3D: named areas, kill zones, the bounds players are kept in. Click one
+  to pick it, drag its sides or type its corners, move it with the arrow keys, add and delete boxes.
+  A second tool (L) does the same for the Glide mini game's boosts and updrafts, with an arrow for
+  the way each pushes, its speed or lift, and the height the lift ends at. Ctrl+Z undoes their
+  changes while one of the two is chosen.
 - **Potion clouds and effects.** Place and edit lingering clouds (effects, strength, time or
   for ever, radius, colour, particles); mobs with effects show their particles.
 - **Schematics.** Import a `.schem`, `.schematic`, Java structure `.nbt` or Bedrock `.mcstructure`
@@ -329,7 +347,7 @@ open (not minimized) while the AI works.
 | Hex editor | `hex_read`, `hex_write` (byte, int and long arrays) |
 | Names | `list_blocks`, `block_info`, `list_items`, `list_entities`, `list_biomes` |
 | Whole worlds and files | `run_command`: the converter, the pruner, NBT and `.grf` files and console saves, as the `mctk` command line has them |
-| App | `get_settings`, `set_setting` (world folders, working folder, language, theme, reduce motion, Discord Rich Presence, log, update check, key bindings), `check_for_updates`, `install_update`, `update_mappings`, `resource_pack` |
+| App | `get_settings`, `set_setting` (world folders, working folder, language, theme, seasonal themes, reduce motion, Discord Rich Presence, log, update check, key bindings), `check_for_updates`, `install_update`, `update_mappings`, `resource_pack` |
 
 ### Safety
 

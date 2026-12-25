@@ -191,8 +191,8 @@ struct FixedView {
     lift: f32,
 }
 
-/// A handle of the game rule box being edited: see `MapView::rule_handles`.
-type RuleHandle = (Option<(usize, bool)>, Pos2, Vec2, Vec2);
+mod rule_boxes;
+pub use rule_boxes::{Corners, Push, RuleBox, RuleView};
 
 pub struct MapView {
     pub task: Task,
@@ -270,23 +270,38 @@ pub struct MapView {
     /// the second the other; the box (lowest and highest corner blocks, inclusive) picks the
     /// chunks it covers. `box_anchor` is the first corner while the second is being chosen.
     pub box_mode: bool,
+    /// What the box is for: Fill, Replace and Biome draw theirs as Box Select does.
+    pub box_tool: BoxTool,
     pub sel_box: Option<([i32; 3], [i32; 3])>,
-    /// Boxes drawn over the world with their names: the game rules' areas.
-    pub rule_boxes: Vec<([i32; 3], [i32; 3], Color32, String)>,
-    /// Game rule boxes are being edited: clicks and drags are theirs, and the block and chunk
-    /// selection is out of the way.
+    /// The box there was before the one being made: Esc brings it back.
+    box_before: Option<([i32; 3], [i32; 3])>,
+    /// The box selected as it was before the Biome tool grew it to the game's whole cells, and what it became.
+    box_grown: Option<(([i32; 3], [i32; 3]), ([i32; 3], [i32; 3]))>,
+    /// The lowest and highest block of this world's dimension (the explorer keeps it up to date).
+    pub heights: (i32, i32),
+    /// What the Biome tool sets.
+    pub biome: BiomeChoice,
+    /// The blocks Replace takes out (their ids).
+    pub replace_from: Vec<String>,
+    /// The block last under the pointer (kept when the pointer goes to the panel).
+    pub pointed_at: Option<[i32; 3]>,
+    /// Set by a middle click: the tool in hand takes up the block (or biome) under the pointer.
+    pub pick_request: bool,
+    /// Esc went to a text field or a menu this frame: the tool in hand does not see it.
+    pub esc_taken: bool,
+    /// The press under way (or let go of this frame) was one that closed a menu: the click it ends in is not for the tool.
+    pub click_taken: bool,
+    /// The dimension shown, while a tool is at work in another for a moment (see `Workspace::in_dimension`).
+    pub shown: Option<String>,
+    /// The brush, the thing placed and the cloud as they were when last put down, for next time.
+    pub last_brush: BrushMode,
+    pub last_place: PlaceMode,
+    pub last_cloud: crate::cloud::Cloud,
+    /// A tool for the game rules' boxes is in hand: clicks and drags are theirs, and the block and
+    /// chunk selection is out of the way.
     pub rules_on: bool,
-    /// The box being edited (its handles move it).
-    pub rule_pick: Option<([i32; 3], [i32; 3], Color32, String)>,
-    /// Set by a click: the box of `rule_boxes` clicked, or `None` for bare ground.
-    pub rule_clicked: Option<Option<usize>>,
-    /// Where each box was last drawn (`None`: the one being edited).
-    rule_hits: Vec<(Option<usize>, Rect)>,
-    /// The edited box's handles as last drawn: a face (axis, end) or the middle (`None`), its
-    /// place on screen and where one block along the axis (for the middle: along x, along z) goes.
-    rule_handles: Vec<RuleHandle>,
-    /// The handle being dragged, the box as it was, and where the drag began.
-    rule_drag: Option<(RuleHandle, ([i32; 3], [i32; 3]))>,
+    /// Those boxes, the picked one, and what the pointer did to them.
+    pub rules: RuleView,
     box_anchor: Option<[i32; 3]>,
     /// The chunk borders drawn over the map (the game's F3+G).
     pub chunk_grid: bool,
@@ -296,10 +311,10 @@ pub struct MapView {
     pub edits: std::sync::Arc<std::sync::RwLock<crate::edit::EditLayer>>,
     /// What Copy or Cut took, for Paste.
     pub clipboard: Option<crate::edit::tools::Clipboard>,
-    /// The block Fill and Replace put in (with its properties): the first of the palette.
-    pub block: mctk_java::BlockState,
-    /// The blocks Fill, Replace and the brush put in, mixed evenly (one is a single block).
+    /// The blocks Fill, Replace and the brush put in, mixed evenly (one is a single block; never empty).
     pub block_palette: Vec<mctk_java::BlockState>,
+    /// The blocks chosen lately (their ids, the last one first).
+    pub recent_blocks: Vec<String>,
 
     /// Placing the clipboard: how it is turned and mirrored, where it would go (its lowest
     /// north-west corner, under the pointer), and how far it was nudged from there.
@@ -334,8 +349,8 @@ pub struct MapView {
     box_floor: Option<([i32; 3], [i32; 3])>,
     /// Set by the selected entity's Delete: where it stands; the page removes it.
     pub entity_delete_request: Option<[f64; 3]>,
-    /// Set by a selected player's Edit button: the player (see `MctkPlayer`); the page opens its file.
-    pub edit_player_request: Option<std::sync::Arc<mctk_nbt::Tag>>,
+    /// Set by the Edit button of the mob or player selected: which one; the page opens it in the NBT editor.
+    pub edit_request: Option<std::sync::Arc<mctk_nbt::Tag>>,
     /// The control folded out (0 search, 1 view options, 2 dimension), and whether a click
     /// pinned it open (else it folds back when the pointer leaves it).
     fold: Option<(u8, bool)>,
@@ -777,21 +792,30 @@ impl MapView {
             selectable: true,
             can_rotate: true,
             box_mode: false,
+            box_tool: BoxTool::Select,
             sel_box: None,
-            rule_boxes: Vec::new(),
+            box_before: None,
+            box_grown: None,
+            heights: (-64, 319),
+            biome: BiomeChoice::default(),
+            replace_from: Vec::new(),
+            pointed_at: None,
+            pick_request: false,
+            esc_taken: false,
+            click_taken: false,
+            shown: None,
+            last_brush: BrushMode::default(),
+            last_place: PlaceMode::default(),
+            last_cloud: Default::default(),
             rules_on: false,
-            rule_pick: None,
-            rule_clicked: None,
-            rule_hits: Vec::new(),
-            rule_handles: Vec::new(),
-            rule_drag: None,
+            rules: Default::default(),
             box_anchor: None,
             chunk_grid: false,
             show_details: true,
             edits: Default::default(),
             clipboard: None,
-            block: mctk_java::BlockState::new("minecraft:stone"),
             block_palette: vec![mctk_java::BlockState::new("minecraft:stone")],
+            recent_blocks: Vec::new(),
             paste: None,
             paste_request: None,
             ghost_sent: None,
@@ -807,7 +831,7 @@ impl MapView {
             sel_entity: None,
             box_floor: None,
             entity_delete_request: None,
-            edit_player_request: None,
+            edit_request: None,
             fold: None,
             fold_panel: None,
             find: Find::default(),
@@ -1041,6 +1065,28 @@ impl MapView {
         }
     }
 
+    /// Developer builds: says on stderr when the flat map, the 3D view's blocks and the land further out are all in
+    /// (each once), to time the loading of a world.
+    #[cfg(debug_assertions)]
+    fn note_loading(&self) {
+        thread_local! {
+            static SAID: std::cell::Cell<[bool; 3]> = const { std::cell::Cell::new([false; 3]) };
+        }
+        let Some(began) = self.started else { return };
+        let far = self.gpu.as_ref().is_some_and(|w| w.far_left() == 0);
+        let now = [self.job.is_none() && self.image.is_some(), self.blocks_settled, self.blocks_settled && far];
+        let mut said = SAID.get();
+        for (k, what) in ["the flat map", "the 3D blocks", "the land further out"].iter().enumerate() {
+            if now[k] && !said[k] {
+                said[k] = true;
+                eprintln!("timing: {what} complete {:.2} s after the map began", began.elapsed().as_secs_f32());
+            }
+        }
+        SAID.set(said);
+        if self.blocks_settled {
+            crate::dev_shot::SETTLED.store(true, Ordering::Relaxed);
+        }
+    }
     /// Developer builds: writes where the camera is to mctk-camera.txt in the temp folder (when it moved, at most twice a second):
     /// a line to use as MCTK_DEV_MAP to come back to this view, and the eye's and target's blocks.
     #[cfg(debug_assertions)]
@@ -1344,15 +1390,7 @@ impl MapView {
             }
         }
         if task == Task::Prune {
-            self.box_mode = false;
-            self.box_anchor = None;
-            self.box_floor = None;
-            self.brush = None;
-            self.paste = None;
-            self.place = None;
-            self.cloud = None;
-            self.moving = None;
-            self.pick_rider = None;
+            self.put_tools_down();
             self.sel_entity = None;
             self.fold = None;
             self.keep_flat();
@@ -1405,9 +1443,179 @@ impl MapView {
         self.sync_box_chunks();
     }
 
+    /// Puts down whatever tool is in hand, and what it had half done: every tool starts and ends
+    /// through here, so no two are ever on at once and none leaves half a box behind.
+    pub fn put_tools_down(&mut self) {
+        self.drop_half_box();
+        // (A box the Biome tool grew, and that was not changed since, is again as it was selected: Cut or Fill would take
+        // more than that.)
+        if let Some((own, grown)) = self.box_grown.take() {
+            if self.sel_box == Some(grown) {
+                self.sel_box = Some(own);
+                self.sync_box_chunks();
+            }
+        }
+        self.box_mode = false;
+        self.box_tool = BoxTool::Select;
+        self.box_drag = None;
+        self.marquee = None;
+        if let Some(b) = self.brush.take() {
+            self.last_brush = b;
+        }
+        self.brush_last = None;
+        self.brush_at = None;
+        self.paste = None;
+        if let Some(c) = self.cloud.take() {
+            self.last_cloud = c.cloud;
+        }
+        if let Some(p) = self.place.take() {
+            self.last_place = PlaceMode { at: None, ..p };
+        }
+        self.moving = None;
+        self.pick_rider = None;
+        self.end_turn(true);
+    }
+
+    /// Starts one of the tools that work on a box. The box selected before is taken over (for a
+    /// biome, grown to the game's whole cells).
+    pub fn start_box_tool(&mut self, tool: BoxTool) {
+        self.put_tools_down();
+        self.sel_entity = None;
+        self.cloud_edit = None;
+        self.box_mode = true;
+        self.box_tool = tool;
+        if let Some(b) = self.sel_box {
+            self.take_over(b);
+        }
+    }
+
+    /// Takes over the box selected before, as the tool in hand takes it. (What the Biome tool grows is given back as it was
+    /// when that is put down.)
+    pub fn take_over(&mut self, own: ([i32; 3], [i32; 3])) {
+        self.set_box(own);
+        self.box_grown = self.sel_box.filter(|_| self.biome_tool()).map(|grown| (own, grown));
+    }
+
+    /// Switches whether the Biome tool works on every height. A selection it took over is still the one that is given back.
+    pub fn switch_full_height(&mut self) {
+        let own = self.box_grown.filter(|(_, grown)| self.sel_box == Some(*grown)).map(|(own, _)| own);
+        self.biome.full = !self.biome.full;
+        if let Some(own) = own {
+            self.take_over(own);
+        } else if let Some((mut lo, mut hi)) = self.sel_box {
+            // (Off again: as high as the land there, not the whole world.)
+            if !self.biome.full {
+                (lo[1], hi[1]) = self.land_between((lo[0], lo[2]), (hi[0], hi[2])).unwrap_or((lo[1], hi[1]));
+            }
+            self.sel_box = Some(self.fitted((lo, hi)));
+        }
+    }
+
+    /// Selects a box, as the tool in hand takes it (see [`MapView::fitted`]).
+    pub fn set_box(&mut self, b: ([i32; 3], [i32; 3])) {
+        self.sel_box = Some(self.fitted(b));
+        self.box_changed();
+    }
+
+    /// Lets go of what is selected, and of a move or a rider being picked, which are of what was selected. (A plain copy can
+    /// still be pasted.)
+    pub fn clear_selection(&mut self) {
+        self.moving = None;
+        self.pick_rider = None;
+        if self.paste.as_ref().is_some_and(|p| p.move_from.is_some()) {
+            self.paste = None;
+        }
+        // (And of what the Biome tool would give back: a box made after this is meant as it is.)
+        self.box_grown = None;
+        self.sel_box = None;
+        self.sel_entity = None;
+        self.cloud_edit = None;
+        self.box_changed();
+    }
+
+    /// Whether the chunks picked are marked on the map: while selecting, for Open Chunks. With another
+    /// tool in hand they would only be in the way of what it is about to do.
+    fn marks_chunks(&self) -> bool {
+        let paints = self.brush.is_some() || self.place.is_some() || self.cloud.is_some() || self.paste.is_some();
+        !self.rules_on && !paints && !(self.box_mode && self.box_tool != BoxTool::Select)
+    }
+
+    /// Whether the Biome tool is in hand.
+    pub fn biome_tool(&self) -> bool {
+        self.box_mode && self.box_tool == BoxTool::Biome
+    }
+
+    /// A box as the tool in hand takes it: inside the world's heights, and for a biome in the
+    /// game's whole cells of 4 x 4 x 4 blocks (every height when it is set so, or when the world
+    /// keeps one biome for a whole column).
+    pub fn fitted(&self, (lo, hi): ([i32; 3], [i32; 3])) -> ([i32; 3], [i32; 3]) {
+        let (bottom, top) = self.heights;
+        let (mut lo, mut hi) = if self.biome_tool() { crate::edit::tools::whole_cells(lo, hi) } else { (lo, hi) };
+        if self.biome_tool() && self.biome.every_height() {
+            (lo[1], hi[1]) = (bottom, top);
+        }
+        lo[1] = lo[1].clamp(bottom, top);
+        hi[1] = hi[1].clamp(bottom, top);
+        (lo, hi)
+    }
+
+    /// The box selected, once it is whole (not while its corners or height are being set).
+    pub fn whole_box(&self) -> Option<([i32; 3], [i32; 3])> {
+        self.sel_box.filter(|_| self.box_anchor.is_none() && self.box_floor.is_none())
+    }
+
+    /// A box half made is let go: the one there was before it comes back.
+    fn drop_half_box(&mut self) {
+        let half = self.box_anchor.take().is_some() | self.box_floor.take().is_some();
+        if half {
+            self.sel_box = self.box_before.take();
+            self.sync_box_chunks();
+        }
+    }
+
+    /// Makes one block all that is put in.
+    pub fn choose_block(&mut self, state: mctk_java::BlockState) {
+        self.used_block(&state.name);
+        self.block_palette = vec![state];
+    }
+
+    /// Adds a block to the ones put in, mixed evenly (one that is in already is mixed in twice as
+    /// often).
+    pub fn mix_block(&mut self, state: mctk_java::BlockState) {
+        self.used_block(&state.name);
+        self.block_palette.push(state);
+    }
+
+    /// Takes a block out of the ones put in; the last one stays, so there is always something to
+    /// put in.
+    pub fn unmix_block(&mut self, i: usize) {
+        if self.block_palette.len() > 1 && i < self.block_palette.len() {
+            self.block_palette.remove(i);
+        }
+    }
+
+    /// Keeps a block among the ones used lately. (One that is there already keeps its place: the
+    /// row it is clicked in does not move under the pointer.)
+    pub fn used_block(&mut self, id: &str) {
+        if !id.ends_with(":air") && !self.recent_blocks.iter().any(|r| r == id) {
+            self.recent_blocks.insert(0, id.to_string());
+            self.recent_blocks.truncate(24);
+        }
+    }
+
+    /// Whether Esc was pressed for the tool in hand: not by someone typing, nor to leave a text
+    /// field or a menu.
+    fn cancelled(&self, ui: &Ui) -> bool {
+        !self.esc_taken && crate::keys::pressed(ui.ctx(), Cmd::Cancel) && !ui.ctx().wants_keyboard_input()
+    }
+
     /// What the pointer is on in the blocks' views (a mob before the block behind it), for the
     /// right-click menu.
     pub fn pointed(&self) -> Option<MenuTarget> {
+        // (The game rules' boxes are for picking then: a menu would select a block unseen.)
+        if self.rules_on {
+            return None;
+        }
         if let Some(e) = &self.hover_entity {
             let l = e.get("Pos").and_then(mctk_nbt::Tag::as_list)?;
             let n = |i: usize| l.get(i).and_then(mctk_nbt::Tag::as_f64);
@@ -1531,20 +1739,30 @@ impl MapView {
                     ui.label(egui::RichText::new(t!("map_view.within")).color(theme::text_muted()));
                     ui.add(egui::DragValue::new(&mut self.find.radius).range(16.0..=512.0).speed(2.0).suffix(t!("map_view.blocks")))
                         .on_hover_text(t!("map_view.how_far_from_the_camera_to_look_16_to_512"));
-                    if running {
-                        let total = self.find.total.load(Ordering::Relaxed).max(1);
-                        let done = self.find.done.load(Ordering::Relaxed);
-                        ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_width(ui.available_width()).text(t!("map_view.of_chunks", done = done, total = total)));
-                    } else {
-                        if let Some(note) = &self.find.note {
-                            ui.label(egui::RichText::new(note).color(theme::text_dim()));
+                });
+                // (How far it is, and then what came of it, on a row of its own: the docked panel is too narrow
+                // for it beside the distance.)
+                let note = self.find.note.as_ref().map(|n| egui::RichText::new(n).color(theme::text_dim()));
+                if running {
+                    let total = self.find.total.load(Ordering::Relaxed).max(1);
+                    let done = self.find.done.load(Ordering::Relaxed);
+                    ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_width(ui.available_width()).text(t!("map_view.of_chunks", done = done, total = total)));
+                } else if self.find.results.is_empty() {
+                    if let Some(note) = note {
+                        ui.label(note);
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        if let Some(note) = note {
+                            ui.label(note);
                         }
-                        if !self.find.results.is_empty() && ui.small_button(t!("common.clear")).clicked() {
+                        if ui.small_button(t!("common.clear")).clicked() {
                             self.find.results.clear();
                             self.find.note = None;
                         }
-                    }
-                });                if !self.find.results.is_empty() {
+                    });
+                }
+                if !self.find.results.is_empty() {
                     egui::ScrollArea::vertical().max_height(220.0 * ks).auto_shrink([false, true]).show(ui, |ui| {
                         for f in &self.find.results {
                             let mut text = egui::text::LayoutJob::default();
@@ -1621,12 +1839,18 @@ impl MapView {
     /// known) and looking down at it. Leaving Free Cam goes back to the view there was.
     pub fn locate(&mut self, dimension: Option<&str>, at: [f64; 3]) {
         self.set_task(Task::FreeCam);
+        // (Players' files say it with or without the game's own prefix; the map, the tools and the tabs go by the whole name.)
+        let dimension = dimension.map(|d| if d.contains(':') { d.to_string() } else { format!("minecraft:{d}") });
         if let Some(d) = dimension.filter(|d| *d != self.dimension) {
-            self.dimension = d.to_string();
+            self.dimension = d;
             self.window = None;
             self.invalidate();
             self.error = None;
+            // (What was selected or half done was in the other one.)
+            self.drop_half_box();
+            self.clear_selection();
             self.selected.clear();
+            self.pointed_at = None;
             self.fold = None;
         }
         self.center = vec2(at[0] as f32, at[2] as f32);
@@ -1670,7 +1894,7 @@ impl MapView {
             None => {
                 let p = [f.pos[0] as i32, f.pos[1] as i32, f.pos[2] as i32];
                 self.sel_entity = None;
-                self.sel_box = Some((p, p));
+                self.take_over((p, p));
             }
         }
         self.box_changed();
@@ -1686,6 +1910,16 @@ impl MapView {
         self.fold = Some((0, true));
         self.find.query = query.to_string();
         self.find.start_soon = true;
+    }
+
+    /// Whether a panel folded out of the docked buttons lies over a place (the settings under it are drawn before it).
+    pub fn folded_over(&self, p: Pos2) -> bool {
+        self.dock.is_some() && self.fold.is_some() && self.fold_panel.is_some_and(|r| r.contains(p))
+    }
+
+    /// Whether the tools are at work in another dimension than the one shown.
+    pub fn elsewhere(&self) -> bool {
+        self.shown.as_ref().is_some_and(|d| *d != self.dimension)
     }
 
     /// An icon on the view that folds out its panel: hovering opens it, and it folds back once
@@ -1730,7 +1964,7 @@ impl MapView {
             _ => None,
         };
         let brush = match (&self.brush, self.brush_at, paste.is_none()) {
-            (Some(b), Some(at), true) if b.biome.is_none() => Some((b.clone(), at)),
+            (Some(b), Some(at), true) => Some((b.clone(), at)),
             _ => None,
         };
         // A block being moved: the block itself, where it would go (the real one stays until it is
@@ -1741,7 +1975,7 @@ impl MapView {
         }
         // Or the block about to be placed.
         .or_else(|| match self.place.as_ref() {
-            Some(m) if m.kind() == PlaceKind::Block && m.at.is_some() => m.at.map(|at| (at, crate::edit::states::default_state(m.id()))),
+            Some(m) if m.kind() == PlaceKind::Block && m.at.is_some() => m.at.map(|at| (at, m.block())),
             _ => None,
         });
         let key = if self.camera.is_none() {
@@ -1776,8 +2010,7 @@ impl MapView {
             },
             (Some(_), Some((at, place, c)), _) => crate::gpu_world::ghost_chunks(c, at, place),
             (Some(_), None, Some((b, at))) => {
-                let palette = if self.block_palette.is_empty() { vec![self.block.clone()] } else { self.block_palette.clone() };
-                let shape = crate::edit::tools::brush_shape(b.radius, b.sphere, &palette, b.only == crate::edit::tools::BrushOnly::TerrainBelow);
+                let shape = crate::edit::tools::brush_shape(at, b.radius, b.sphere, &self.block_palette, b.only == crate::edit::tools::BrushOnly::TerrainBelow);
                 let r = b.radius.max(0);
                 crate::gpu_world::ghost_chunks(&shape, [at[0] - r, at[1] - r, at[2] - r], Default::default())
             }
@@ -1786,13 +2019,13 @@ impl MapView {
         self.ghost_sent = key;
     }
 
-    /// The block the 3D camera is in, if the view is in 3D.
     /// The biome of the map's picture at a block column (None where it is not drawn yet).
     pub fn image_biome(&self, x: i32, z: i32) -> Option<String> {
         let (img, _) = self.image.as_ref()?;
         crate::atlas::biome_at(img, x, z)
     }
 
+    /// The block the 3D camera is in, if the view is in 3D.
     pub fn eye_block(&self) -> Option<[i32; 3]> {
         let (eye, ..) = self.camera.as_ref()?.basis();
         Some([eye[0].floor() as i32, eye[1].floor() as i32, eye[2].floor() as i32])
@@ -2061,7 +2294,11 @@ impl MapView {
         // (Looking straight down it is the flat map's view, orthographic, with its rulers and pointer.)
         self.ruler = if in_3d && self.tilt > 0.0 { 0.0 } else { RULER };
         let rect = Rect::from_min_max(outer.min + vec2(self.ruler, self.ruler), outer.max);
-        let response = ui.allocate_rect(outer, Sense::click_and_drag());
+        let mut response = ui.allocate_rect(outer, Sense::click_and_drag());
+        // (A click on the map that closed a menu does nothing else: it would paint, paste or begin a new box.)
+        if self.click_taken && response.clicked_by(egui::PointerButton::Primary) {
+            response.flags.remove(egui::response::Flags::CLICKED);
+        }
         let painter = ui.painter_at(outer);
         painter.rect_filled(outer, 0.0, theme::bg());
         // On the flat map the pointer is a crosshair, as on the Overview.
@@ -2464,7 +2701,13 @@ impl MapView {
             } else if !self.blocks_settled && todo >= 40 {
                 self.blocks_note = true;
             }
+            // (While they are what is being looked at, the flat map and the disk cache leave the processors to them.)
+            if three_d && todo > 0 {
+                world::blocks_loading();
+            }
         }
+        #[cfg(debug_assertions)]
+        self.note_loading();
         self.top_note = self.job.is_some() && self.image.is_some();
         if self.job.is_none() && self.image.is_some() && self.blocks_note {
             self.top_note = true;
@@ -2604,14 +2847,16 @@ impl MapView {
             if let Some((axis, max, start, from, step)) = self.box_drag {
                 grabbing = true;
                 if let (Some(p), Some((mut lo, mut hi))) = (response.interact_pointer_pos(), self.sel_box) {
-                    let blocks = ((p - from).dot(step) / step.length_sq().max(1e-3)).round() as i32;
-                    let v = start + blocks;
+                    // (A biome's box goes by whole cells of 4 blocks.)
+                    let cell = if self.biome_tool() { 4.0 } else { 1.0 };
+                    let blocks = ((p - from).dot(step) / step.length_sq().max(1e-3) / cell).round() * cell;
+                    let v = start + blocks as i32;
                     if max {
                         hi[axis] = v.max(lo[axis]);
                     } else {
                         lo[axis] = v.min(hi[axis]);
                     }
-                    self.sel_box = Some((lo, hi));
+                    self.sel_box = Some(self.fitted((lo, hi)));
                 }
                 if !response.dragged() {
                     self.box_drag = None;
@@ -2623,6 +2868,10 @@ impl MapView {
         let painting = self.brush.is_some() && self.selectable && ui.input(|i| i.modifiers.alt);
         // A drag that begins on the turn handle turns the selected mob or block instead.
         let turning = street_now && !orbits && self.turn_input(&response, primary_pans);
+        // (Zoomed out of 3D with the handle held: it is turned as far as it was.)
+        if !street_now {
+            self.end_turn(true);
+        }
         let pans = !turns
             && !turns_flat
             && !boxing
@@ -2705,7 +2954,7 @@ impl MapView {
             ctx.request_repaint();
         }
         let street = self.tilt > 0.0;
-        let tool_active = self.paste.is_some() || self.brush.is_some() || self.cloud.is_some() || self.place.is_some() || self.box_mode || self.moving.is_some();
+        let tool_active = self.paste.is_some() || self.brush.is_some() || self.cloud.is_some() || self.place.is_some() || self.box_mode || self.moving.is_some() || self.rules_on;
         // What is under the pointer only changes when the pointer, the camera, the world or what
         // is asked changes: while all stay as they were, the last answer stands.
         let pointer = response.hover_pos().filter(|p| rect.contains(*p));
@@ -2781,6 +3030,17 @@ impl MapView {
         } else {
             frame.response.hover_pos().filter(|p| rect.contains(*p)).map(|p| frame.to_block(p))
         };
+        // What the pointer is on, for the panel (the biome there) and for taking it up: a middle
+        // click, as in the game. (A middle drag moves the view.)
+        if self.selectable && !turns && !self.moving_view {
+            if let Some(b) = self.hover_block(&frame) {
+                self.pointed_at = Some(b);
+            }
+            // (Not with a tool for the game rules' boxes, which puts no block in.)
+            if self.shows_blocks() && !self.rules_on && frame.response.middle_clicked() {
+                self.pick_request = true;
+            }
+        }
         if self.moving.is_some() && primary_pans && self.selectable {
             self.move_input(ui, &frame);
         } else if self.pick_rider.is_some() && primary_pans && self.selectable {
@@ -2793,11 +3053,22 @@ impl MapView {
             self.paste_input(ui, &frame);
         } else if self.brush.is_some() && primary_pans && self.selectable {
             // The brush: a click paints around the block under the pointer; Esc stops.
-            if crate::keys::pressed(ui.ctx(), Cmd::Cancel) && !ui.ctx().wants_keyboard_input() {
-                self.brush = None;
+            if self.cancelled(ui) {
+                self.put_tools_down();
+            }
+            // [ and ] make it smaller and bigger.
+            if let Some(b) = self.brush.as_mut().filter(|_| !ui.ctx().wants_keyboard_input()) {
+                let by = i32::from(crate::keys::pressed(ui.ctx(), Cmd::BrushBigger)) - i32::from(crate::keys::pressed(ui.ctx(), Cmd::BrushSmaller));
+                b.radius = (b.radius + by).clamp(0, BRUSH_MOST);
             }
             let snap = self.brush.as_ref().is_some_and(|b| b.snap);
-            self.brush_at = self.hover_block(&frame).map(|b| if snap { [b[0].div_euclid(16) * 16 + 8, b[1], b[2].div_euclid(16) * 16 + 8] } else { b });
+            match self.hover_block(&frame) {
+                Some(b) => self.brush_at = Some(if snap { [b[0].div_euclid(16) * 16 + 8, b[1], b[2].div_euclid(16) * 16 + 8] } else { b }),
+                // (Over the sky there is nothing to paint. With the pointer on the panel it stays where
+                // it was, to see there what its settings make of it.)
+                None if frame.response.hovered() => self.brush_at = None,
+                None => {}
+            }
             // A click paints once; Alt+drag paints along the way, one step to undo for the stroke.
             let alt = ui.input(|i| i.modifiers.alt);
             if frame.response.clicked() {
@@ -2825,10 +3096,7 @@ impl MapView {
                 self.brush_last = None;
             }
         } else if self.rules_on && primary_pans && self.selectable {
-            self.marquee = None;
-            if frame.response.clicked() {
-                self.rule_click(frame.response.interact_pointer_pos());
-            }
+            self.rule_input(ui, &frame);
         } else if self.box_mode && primary_pans && self.selectable {
             self.box_input(ui, &frame, shift);
         } else if street || self.camera.is_some() {
@@ -2836,10 +3104,8 @@ impl MapView {
             // item, minecart...), else the block (plants and flowers too); Shift+click adds the
             // block clicked to the box. Esc clears the selection.
             self.marquee = None;
-            if self.selectable && crate::keys::pressed(ui.ctx(), Cmd::Cancel) && !ui.ctx().wants_keyboard_input() {
-                self.sel_entity = None;
-                self.sel_box = None;
-                self.sync_box_chunks();
+            if self.selectable && self.cancelled(ui) {
+                self.clear_selection();
             }
             if primary_pans && self.selectable && frame.response.clicked() && !self.pointer_on_turn_handle(&frame.response) {
                 let shift = ui.input(|i| i.modifiers.shift);
@@ -2863,7 +3129,7 @@ impl MapView {
             // clears), for Open Chunks. (While a Prune shape is being drawn the clicks are the
             // shape's.) Zoomed in, the block or box selected says which chunks Open Chunks opens.
             self.marquee = None;
-            if self.selectable && crate::keys::pressed(ui.ctx(), Cmd::Cancel) && !ui.ctx().wants_keyboard_input() {
+            if self.selectable && self.cancelled(ui) {
                 self.selected.clear();
             }
             if primary_pans && self.selectable && frame.response.clicked() {
@@ -2886,7 +3152,7 @@ impl MapView {
     }
 
     /// The top block of the land in a column on the flat map: the water's surface or the ground.
-    fn surface_y(&self, bx: i32, bz: i32) -> Option<i32> {
+    pub fn surface_y(&self, bx: i32, bz: i32) -> Option<i32> {
         let (img, _) = self.image.as_ref()?;
         let (x, z) = (bx - img.min_x * 16, bz - img.min_z * 16);
         if x < 0 || z < 0 || x as usize >= img.width || z as usize >= img.height {
@@ -2909,12 +3175,7 @@ impl MapView {
 
     /// Starts moving the selected mob or block (the right-click menu's Move).
     pub fn start_move(&mut self, what: MoveWhat) {
-        self.paste = None;
-        self.brush = None;
-        self.cloud = None;
-        self.place = None;
-        self.box_mode = false;
-        self.turn_drag = None;
+        self.put_tools_down();
         self.moving = Some(MoveMode::new(what));
     }
 
@@ -2924,7 +3185,7 @@ impl MapView {
     fn move_input(&mut self, ui: &Ui, frame: &MapFrame) {
         let typing = ui.ctx().wants_keyboard_input();
         let keys = |c: Cmd| !typing && crate::keys::pressed(ui.ctx(), c);
-        if keys(Cmd::Cancel) {
+        if self.cancelled(ui) {
             self.moving = None;
             return;
         }
@@ -2959,21 +3220,14 @@ impl MapView {
 
     /// Starts picking the mob that will ride `mount` (the right-click menu's rider pick).
     pub fn start_pick_rider(&mut self, mount: Arc<mctk_nbt::Tag>) {
-        self.paste = None;
-        self.brush = None;
-        self.cloud = None;
-        self.place = None;
-        self.box_mode = false;
-        self.moving = None;
-        self.turn_drag = None;
+        self.put_tools_down();
         self.pick_rider = Some(mount);
     }
 
     /// Picking a rider: the mobs light up under the pointer (as when selecting); a click on one
     /// (not the mount itself) puts it on the mount; Esc stops.
     fn rider_input(&mut self, ui: &Ui, frame: &MapFrame) {
-        let typing = ui.ctx().wants_keyboard_input();
-        if !typing && crate::keys::pressed(ui.ctx(), Cmd::Cancel) {
+        if self.cancelled(ui) {
             self.pick_rider = None;
             return;
         }
@@ -2993,13 +3247,6 @@ impl MapView {
         if from != rider && !rides {
             self.ride_request = Some((root.unwrap_or(from), seats, rider));
             self.pick_rider = None;
-        }
-    }
-
-    /// The selected mob was turned to face `yaw` (from the menu): what is kept of it says so.
-    pub fn selected_turned(&mut self, yaw: f32) {
-        if let Some(e) = &self.sel_entity {
-            self.sel_entity = Some(Arc::new(with_yaw(e, yaw)));
         }
     }
 
@@ -3079,19 +3326,21 @@ impl MapView {
     }
 
     /// Placing a block, mob or item: the block under the pointer is outlined and the thing stands
-    /// on top of it; a click puts one there (as often as wanted); Esc stops.
+    /// on top of it; a click puts one there (as often as wanted), R turns a block, Esc stops.
     fn place_input(&mut self, ui: &Ui, frame: &MapFrame) {
-        let typing = ui.ctx().wants_keyboard_input();
-        if !typing && crate::keys::pressed(ui.ctx(), Cmd::Cancel) {
-            self.place = None;
+        if self.cancelled(ui) {
+            self.put_tools_down();
             return;
         }
         let hover = self.hover_block(frame);
         let eye = self.camera.map(|c| c.eye());
         let Some(m) = &mut self.place else { return };
-        m.facing = None;
+        if !ui.ctx().wants_keyboard_input() && crate::keys::pressed(ui.ctx(), Cmd::Rotate) {
+            m.turns += 1;
+        }
         if let Some(h) = hover {
             m.at = Some([h[0], h[1] + 1, h[2]]);
+            m.facing = None;
             // An item frame hangs on the side of the block that faces the camera.
             if m.id().ends_with("item_frame") {
                 if let Some(eye) = eye {
@@ -3136,9 +3385,8 @@ impl MapView {
     /// Placing clouds: the block under the pointer is outlined and the cloud stands on top of it;
     /// a click places one (as often as wanted) and Esc stops.
     fn cloud_input(&mut self, ui: &Ui, frame: &MapFrame) {
-        let typing = ui.ctx().wants_keyboard_input();
-        if !typing && crate::keys::pressed(ui.ctx(), Cmd::Cancel) {
-            self.cloud = None;
+        if self.cancelled(ui) {
+            self.put_tools_down();
             return;
         }
         let hover = self.hover_block(frame);
@@ -3198,6 +3446,9 @@ impl MapView {
     /// another way (a `facing` with several sides, or a sign's or banner's 16-step `rotation`).
     fn turnable(&self) -> Option<Turnable> {
         if let Some(e) = &self.sel_entity {
+            if !crate::gpu_world::turns(e) {
+                return None;
+            }
             let pos = tag_pos(e)?;
             let yaw = e.get("Rotation").and_then(mctk_nbt::Tag::as_list).and_then(|l| l.get(0)).and_then(mctk_nbt::Tag::as_f64).unwrap_or(0.0) as f32;
             let (r, _) = crate::gpu_world::entity_size(e);
@@ -3255,25 +3506,39 @@ impl MapView {
     fn turn_input(&mut self, response: &egui::Response, primary_pans: bool) -> bool {
         let key = self.turn_key();
         if key != self.turn_for {
-            self.turn_drag = None;
+            self.end_turn(false);
             self.turn_for = key;
         }
+        if !self.turn_free(primary_pans) || !response.dragged() {
+            self.end_turn(true);
+        }
         if !self.turn_free(primary_pans) {
-            self.turn_drag = None;
             return false;
         }
         if self.turn_drag.is_none() && response.drag_started_by(egui::PointerButton::Primary) && self.pointer_on_press(response) {
+            // (What is selected may be from before it was made another kind, or before an undo: the one that stands there
+            // now is turned.)
+            let now = self.sel_entity.as_ref().and_then(|e| self.gpu.as_ref()?.drawn_entity(tag_pos(e)?).filter(|n| ["MctkPath", "MctkPlayer"].iter().all(|k| n.get(k) == e.get(k))));
+            if now.is_some() {
+                self.sel_entity = now;
+                self.turn_for = self.turn_key();
+            }
             if let Some(t) = self.turnable() {
                 let yaw = match &t {
                     Turnable::Entity { yaw, .. } | Turnable::Block { yaw, .. } => *yaw,
                     Turnable::Group { .. } => 0.0,
                 };
-                self.turn_drag = Some(TurnDrag { yaw, sent: None, value: None, applied: false });
+                let who = self.sel_entity.clone().filter(|_| matches!(t, Turnable::Entity { .. }));
+                self.turn_drag = Some(TurnDrag { yaw, sent: None, value: None, applied: false, who, refused: false });
             }
         }
         let Some(mut drag) = self.turn_drag.take() else { return false };
         if !response.dragged() {
             return false;
+        }
+        if drag.refused {
+            self.turn_drag = Some(drag);
+            return true;
         }
         if let (Some(cam), Some(p), Some(t)) = (self.camera, response.interact_pointer_pos(), self.turnable()) {
             // Where the pointer's ray meets the level of the thing's feet: the way from it to there.
@@ -3289,13 +3554,17 @@ impl MapView {
                 if dx.hypot(dz) > 0.05 {
                     let yaw = (-dx).atan2(dz).to_degrees().rem_euclid(360.0);
                     match t {
-                        Turnable::Entity { pos, .. } => {
+                        // Only drawn turned while the handle is held: the save is changed when it is let go (`end_turn`).
+                        Turnable::Entity { .. } => {
                             drag.yaw = yaw;
                             let q = (yaw.round() as i32).rem_euclid(360);
                             if drag.sent != Some(q) {
-                                self.rotate_request = Some(RotateOrder::Entity { at: pos, yaw: q as f32, stroke: drag.sent.is_some() });
                                 if let Some(e) = &self.sel_entity {
-                                    self.sel_entity = Some(Arc::new(with_yaw(e, q as f32)));
+                                    let e = Arc::new(with_yaw(e, q as f32));
+                                    if let Some(g) = &mut self.gpu {
+                                        g.pose(e.clone());
+                                    }
+                                    self.sel_entity = Some(e);
                                 }
                                 drag.sent = Some(q);
                             }
@@ -3332,6 +3601,39 @@ impl MapView {
         }
         self.turn_drag = Some(drag);
         true
+    }
+
+    /// The turn handle was let go of: a mob it turned is turned in the save now, one step to undo. With `keep` unset the turn
+    /// is given up.
+    fn end_turn(&mut self, keep: bool) {
+        let Some(drag) = self.turn_drag.take() else { return };
+        let (Some(who), Some(yaw)) = (drag.who, drag.sent) else { return };
+        if keep {
+            self.rotate_request = Some(RotateOrder::Entity { who, yaw: yaw as f32 });
+        } else {
+            self.turned(&who, false);
+        }
+    }
+
+    /// The turn of a mob (`who`, as it was before) was made in the save, or could not be: what is drawn and selected follows.
+    pub fn turned(&mut self, who: &Arc<mctk_nbt::Tag>, done: bool) {
+        if let Some(g) = &mut self.gpu {
+            g.pose_end(done);
+        }
+        if !done && self.sel_entity.as_ref().is_some_and(|e| crate::gpu_world::same_one(e, who)) {
+            self.sel_entity = Some(who.clone());
+        }
+    }
+
+    /// A box was turned (`done`), or could not be: it is selected where it is now, so that the next tool takes the blocks that
+    /// were turned and no others. After a turn that could not be made, the rest of the handle's drag turns nothing.
+    pub fn box_turned(&mut self, from: ([i32; 3], [i32; 3]), turns: u8, done: bool) {
+        self.sel_box = Some(if done { crate::edit::tools::turned_box(from.0, from.1, turns) } else { from });
+        self.turn_for = self.turn_key();
+        self.box_changed();
+        if let (Some(drag), false) = (&mut self.turn_drag, done) {
+            drag.refused = true;
+        }
     }
 
     /// Whether the press that began this drag was on the turn handle.
@@ -3404,8 +3706,8 @@ impl MapView {
         };
         let typing = ui.ctx().wants_keyboard_input();
         let keys = |c: Cmd| !typing && crate::keys::pressed(ui.ctx(), c);
-        if keys(Cmd::Cancel) {
-            self.paste = None;
+        if self.cancelled(ui) {
+            self.put_tools_down();
             return;
         }
         let hover = self.hover_block(frame);
@@ -3420,6 +3722,12 @@ impl MapView {
             if keys(k) {
                 for (n, dv) in p.nudge.iter_mut().zip(d) {
                     *n += dv;
+                }
+                // (With the pointer off the land it stays where it was, and is nudged from there.)
+                if let Some(at) = p.at.as_mut().filter(|_| hover.is_none()) {
+                    for (n, dv) in at.iter_mut().zip(d) {
+                        *n += dv;
+                    }
                 }
             }
         }
@@ -3436,149 +3744,6 @@ impl MapView {
     }
 
     /// The chunks the selection box covers become the chunks picked.
-    /// A click while editing game rule boxes: the smallest box under it, else bare ground.
-    fn rule_click(&mut self, at: Option<Pos2>) {
-        let Some(at) = at else { return };
-        if self.rule_handles.iter().any(|h| h.1.distance(at) < 14.0) {
-            return;
-        }
-        let hit = self.rule_hits.iter().filter(|h| h.1.contains(at)).min_by(|a, b| a.1.area().total_cmp(&b.1.area()));
-        match hit {
-            Some(&(None, _)) => {}
-            Some(&(Some(i), _)) => self.rule_clicked = Some(Some(i)),
-            None => self.rule_clicked = Some(None),
-        }
-    }
-
-    /// Drags the edited box by a face, or all of it (level) by its middle. True while it has the
-    /// drag.
-    fn rule_drag_input(&mut self, response: &egui::Response) -> bool {
-        if response.drag_started_by(egui::PointerButton::Primary) {
-            if let (Some(p), Some(pick)) = (response.interact_pointer_pos(), &self.rule_pick) {
-                let near = self.rule_handles.iter().filter(|h| h.1.distance(p) < 14.0).min_by(|a, b| a.1.distance(p).total_cmp(&b.1.distance(p)));
-                if let Some(&(face, _, a, b)) = near {
-                    self.rule_drag = Some(((face, p, a, b), (pick.0, pick.1)));
-                }
-            }
-        }
-        let Some(((face, from, a, b), (mut lo, mut hi))) = self.rule_drag else { return false };
-        if let (Some(p), Some(pick)) = (response.interact_pointer_pos(), &mut self.rule_pick) {
-            let moved = p - from;
-            match face {
-                Some((axis, max)) => {
-                    let v = (moved.dot(a) / a.length_sq().max(1e-3)).round() as i32;
-                    if max {
-                        hi[axis] = (hi[axis] + v).max(lo[axis]);
-                    } else {
-                        lo[axis] = (lo[axis] + v).min(hi[axis]);
-                    }
-                }
-                None => {
-                    // The pointer's movement as so many blocks of x and of z on screen.
-                    let det = a.x * b.y - b.x * a.y;
-                    if det.abs() > 1e-3 {
-                        let x = ((moved.x * b.y - b.x * moved.y) / det).round() as i32;
-                        let z = ((a.x * moved.y - moved.x * a.y) / det).round() as i32;
-                        (lo[0], hi[0], lo[2], hi[2]) = (lo[0] + x, hi[0] + x, lo[2] + z, hi[2] + z);
-                    }
-                }
-            }
-            (pick.0, pick.1) = (lo, hi);
-        }
-        if !response.dragged() {
-            self.rule_drag = None;
-        }
-        true
-    }
-
-    /// The game rules' boxes, and the handles of the one being edited.
-    fn draw_rule_boxes(&mut self, p: &egui::Painter, frame: &MapFrame, view3d: Option<Camera>, ui: &Ui) {
-        self.rule_hits.clear();
-        self.rule_handles.clear();
-        let others = self.rule_boxes.iter().enumerate().map(|(i, b)| (Some(i), b, false));
-        let all: Vec<_> = others.chain(self.rule_pick.iter().map(|b| (None, b, true))).collect();
-        let flat = view3d.is_none() && !frame.street;
-        let project = |c: [f32; 3]| match view3d {
-            Some(cam) => cam.project(c).map(|(p, _)| p),
-            None if !frame.street => Some(frame.to_screen(vec2(c[0], c[2]))),
-            None => None,
-        };
-        let ends = |lo: [i32; 3], hi: [i32; 3]| ([lo[0] as f32, lo[1] as f32, lo[2] as f32], [hi[0] as f32 + 1.0, hi[1] as f32 + 1.0, hi[2] as f32 + 1.0]);
-        for (index, (lo, hi, color, text), picked) in all {
-            let (l, h) = ends(*lo, *hi);
-            // The one being edited stands out; the rest keep back.
-            let color = if picked || self.rule_pick.is_none() { *color } else { color.gamma_multiply(0.45) };
-            let corners: Vec<Pos2> = (0..8).filter_map(|i| project([if i & 1 == 0 { l[0] } else { h[0] }, if i & 2 == 0 { l[1] } else { h[1] }, if i & 4 == 0 { l[2] } else { h[2] }])).collect();
-            if corners.is_empty() {
-                continue;
-            }
-            let area = Rect::from_points(&corners);
-            self.rule_hits.push((index, area));
-            match view3d {
-                Some(cam) => Street::selection(p, &cam, l, h, color),
-                None if flat => {
-                    let pts = vec![area.left_top(), area.right_top(), area.right_bottom(), area.left_bottom()];
-                    if picked {
-                        p.add(egui::Shape::convex_polygon(pts.clone(), color.gamma_multiply(0.18), Stroke::NONE));
-                    }
-                    p.add(egui::Shape::closed_line(pts, Stroke::new(if picked { 3.0_f32 } else { 2.0 }, color)));
-                }
-                None => {}
-            }
-            let middle = [(l[0] + h[0]) / 2.0, (l[1] + h[1]) / 2.0, (l[2] + h[2]) / 2.0];
-            if let Some(at) = project([middle[0], h[1], middle[2]]) {
-                let at = if flat { area.center_top() + vec2(0.0, 10.0) } else { at - vec2(0.0, 10.0) };
-                let font = egui::FontId::proportional(12.0);
-                p.text(at + vec2(1.0, 1.0), Align2::CENTER_CENTER, text, font.clone(), Color32::BLACK);
-                p.text(at, Align2::CENTER_CENTER, text, font, color);
-            }
-            if !picked {
-                continue;
-            }
-            let along = |c: [f32; 3], axis: usize| {
-                let mut next = c;
-                next[axis] += 1.0;
-                project(c).zip(project(next)).map(|(a, b)| (a, b - a))
-            };
-            for axis in 0..3 {
-                for max in [false, true] {
-                    if flat && axis == 1 {
-                        continue;
-                    }
-                    let mut c = middle;
-                    c[axis] = if max { h[axis] } else { l[axis] };
-                    if let Some((at, step)) = along(c, axis) {
-                        self.rule_handles.push((Some((axis, max)), at, step, Vec2::ZERO));
-                    }
-                }
-            }
-            if let (Some((at, x)), Some((_, z))) = (along(middle, 0), along(middle, 2)) {
-                self.rule_handles.push((None, at, x, z));
-            }
-        }
-        let pointer = frame.response.hover_pos();
-        let held = self.rule_drag.map(|d| d.0.0);
-        for &(face, at, ..) in &self.rule_handles {
-            if !frame.rect.contains(at) {
-                continue;
-            }
-            let hot = held == Some(face) || pointer.is_some_and(|q| q.distance(at) < 14.0);
-            let fill = if hot { Color32::from_rgb(80, 220, 255) } else { Color32::WHITE };
-            let side = if hot { 12.0 } else { 9.0 };
-            let edge = Stroke::new(1.0_f32, Color32::from_black_alpha(160));
-            if face.is_some() {
-                let r = Rect::from_center_size(at, vec2(side, side));
-                p.rect_filled(r, 2.0, fill);
-                p.rect_stroke(r, 2.0, edge, StrokeKind::Inside);
-            } else {
-                p.circle(at, side * 0.7, fill, edge);
-            }
-            if hot {
-                ui.ctx().set_cursor_icon(if face.is_some() { egui::CursorIcon::Grab } else { egui::CursorIcon::Move });
-            }
-        }
-    }
-
     fn sync_box_chunks(&mut self) {
         self.selected.clear();
         let Some((lo, hi)) = self.sel_box else { return };
@@ -3593,15 +3758,52 @@ impl MapView {
         }
     }
 
-    /// Clicks and drags in Box Select. A click sets one corner, the next the other (the box
-    /// follows the pointer in between); Shift+drag on the flat map boxes an area as tall as the
-    /// land in it; Esc clears the box.
+    /// The lowest and highest top block of the land in an area (looked at every few columns over a
+    /// big one); none where the map has no land.
+    pub fn land_between(&self, (x0, z0): (i32, i32), (x1, z1): (i32, i32)) -> Option<(i32, i32)> {
+        let step = (((x1 - x0 + 1) as i64 * (z1 - z0 + 1) as i64) as f64 / 250_000.0).sqrt().ceil().max(1.0) as usize;
+        let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+        for z in (z0..=z1).step_by(step) {
+            for x in (x0..=x1).step_by(step) {
+                if let Some(y) = self.surface_y(x, z) {
+                    lo = lo.min(y);
+                    hi = hi.max(y);
+                }
+            }
+        }
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    /// Clicks and drags in Box Select, and in the tools that work on a box. A click sets one
+    /// corner, the next the other (the box follows the pointer in between); Shift+drag on the flat
+    /// map boxes an area as tall as the land in it; the arrow keys and Page Up/Down move a whole
+    /// box. Esc lets go of a box half made, then of the box, then of the tool.
     fn box_input(&mut self, ui: &Ui, frame: &MapFrame, shift: bool) {
-        if crate::keys::pressed(ui.ctx(), Cmd::Cancel) {
-            self.sel_box = None;
-            self.box_anchor = None;
-            self.box_floor = None;
-            self.sync_box_chunks();
+        if self.cancelled(ui) {
+            if self.box_anchor.is_some() || self.box_floor.is_some() {
+                self.drop_half_box();
+            } else if self.sel_box.is_some() {
+                self.clear_selection();
+            } else {
+                self.put_tools_down();
+                return;
+            }
+        }
+        if let Some((lo, hi)) = self.whole_box().filter(|_| !ui.ctx().wants_keyboard_input()) {
+            let cell = if self.biome_tool() { 4 } else { 1 };
+            let mut by = [0; 3];
+            for (k, axis, d) in [(Cmd::NudgeWest, 0, -1), (Cmd::NudgeEast, 0, 1), (Cmd::NudgeNorth, 2, -1), (Cmd::NudgeSouth, 2, 1), (Cmd::NudgeUp, 1, 1), (Cmd::NudgeDown, 1, -1)] {
+                if crate::keys::pressed(ui.ctx(), k) {
+                    by[axis] += d * cell;
+                }
+            }
+            // (Not out of the world: it would lose a layer there.)
+            if lo[1] + by[1] < self.heights.0 || hi[1] + by[1] > self.heights.1 {
+                by[1] = 0;
+            }
+            if by != [0; 3] {
+                self.set_box((std::array::from_fn(|a| lo[a] + by[a]), std::array::from_fn(|a| hi[a] + by[a])));
+            }
         }
         let hover = self.hover_block(frame);
         if !frame.street && shift {
@@ -3619,32 +3821,21 @@ impl MapView {
             if let Some((a, b)) = self.marquee.take() {
                 let (x0, x1) = (a.x.min(b.x).floor() as i32, a.x.max(b.x).floor() as i32);
                 let (z0, z1) = (a.y.min(b.y).floor() as i32, a.y.max(b.y).floor() as i32);
-                // As tall as the land in the area: from its lowest top block to its highest
-                // (looked at every few columns over a big area).
-                let step = (((x1 - x0 + 1) as i64 * (z1 - z0 + 1) as i64) as f64 / 250_000.0).sqrt().ceil().max(1.0) as usize;
-                let (mut lo, mut hi) = (i32::MAX, i32::MIN);
-                for z in (z0..=z1).step_by(step) {
-                    for x in (x0..=x1).step_by(step) {
-                        if let Some(y) = self.surface_y(x, z) {
-                            lo = lo.min(y);
-                            hi = hi.max(y);
-                        }
-                    }
-                }
-                if lo <= hi {
-                    self.sel_box = Some(([x0, lo, z0], [x1, hi, z1]));
-                    self.box_anchor = None;
-                    self.sync_box_chunks();
+                // As tall as the land in the area: from its lowest top block to its highest.
+                if let Some((lo, hi)) = self.land_between((x0, z0), (x1, z1)) {
+                    self.set_box(([x0, lo, z0], [x1, hi, z1]));
                 }
             }
             return;
         }
+        // (A click on one of the box's own handles is not the first corner of a new box.)
+        let on_handle = self.whole_box().is_some() && frame.response.interact_pointer_pos().is_some_and(|p| self.handles.iter().any(|h| h.2.distance(p) < 14.0));
+        let clicked = frame.response.clicked() && !on_handle;
         // In 3D, three steps: a click sets the first corner; moving stretches the box across that
         // block's level (width and length) and a click sets them; then the box's height follows
         // the pointer up and down (over air too) and a click sets it.
         if let Some(cam) = self.camera.filter(|_| frame.street) {
             let ray = frame.response.hover_pos().filter(|p| frame.rect.contains(*p)).map(|p| cam.ray(p));
-            let clicked = frame.response.clicked();
             if let Some((lo, hi)) = self.box_floor {
                 if let Some((eye, dir)) = ray {
                     let mid = [(lo[0] + hi[0] + 1) as f32 / 2.0, (lo[2] + hi[2] + 1) as f32 / 2.0];
@@ -3657,7 +3848,7 @@ impl MapView {
                     } else {
                         ((h.floor() as i32).min(floor), floor)
                     };
-                    self.sel_box = Some(([lo[0], y0.clamp(-64, 319), lo[2]], [hi[0], y1.clamp(-64, 319), hi[2]]));
+                    self.sel_box = Some(self.fitted(([lo[0], y0, lo[2]], [hi[0], y1, hi[2]])));
                 }
                 if clicked {
                     self.box_floor = None;
@@ -3678,39 +3869,59 @@ impl MapView {
                     })
                     .or(hover.map(|h| [h[0], h[2]]));
                 if let Some(b) = xz {
-                    self.sel_box = Some(span(a, [b[0], a[1], b[1]]));
+                    self.sel_box = Some(self.fitted(span(a, [b[0], a[1], b[1]])));
                 }
                 if clicked {
                     self.box_anchor = None;
-                    self.box_floor = self.sel_box;
+                    // (A biome set on every height has no height to choose.)
+                    if self.biome_tool() && self.biome.every_height() {
+                        self.sync_box_chunks();
+                    } else {
+                        self.box_floor = self.sel_box;
+                    }
                 }
                 return;
             }
             if clicked {
                 if let Some(b) = hover {
-                    self.box_anchor = Some(b);
-                    self.sel_box = Some((b, b));
-                    self.sel_entity = None;
-                    self.sync_box_chunks();
+                    self.start_box(b);
                 }
             }
             return;
         }
-        if frame.response.clicked() {
+        // (A box whose height was being set when the view went flat is whole as it is.)
+        if self.box_floor.take().is_some() {
+            self.sync_box_chunks();
+        }
+        if clicked {
             if let Some(b) = hover {
                 match self.box_anchor.take() {
-                    Some(a) => self.sel_box = Some(span(a, b)),
-                    None => {
-                        self.sel_box = Some((b, b));
-                        self.box_anchor = Some(b);
+                    Some(a) => {
+                        let (mut lo, mut hi) = span(a, b);
+                        // A biome from above goes on the land between the corners too, hills and
+                        // all, not only as high as the two blocks clicked.
+                        if let Some((y0, y1)) = self.land_between((lo[0], lo[2]), (hi[0], hi[2])).filter(|_| self.biome_tool()) {
+                            (lo[1], hi[1]) = (y0, y1);
+                        }
+                        self.sel_box = Some(self.fitted((lo, hi)));
+                        self.sync_box_chunks();
                     }
+                    None => self.start_box(b),
                 }
-                self.sync_box_chunks();
             }
         } else if let (Some(a), Some(b)) = (self.box_anchor, hover) {
             // Choosing the second corner: the box follows the pointer.
-            self.sel_box = Some(span(a, b));
+            self.sel_box = Some(self.fitted(span(a, b)));
         }
+    }
+
+    /// The first corner of a new box (the one there was is kept for Esc).
+    fn start_box(&mut self, b: [i32; 3]) {
+        self.box_before = self.sel_box;
+        self.box_anchor = Some(b);
+        self.sel_box = Some(self.fitted((b, b)));
+        self.sel_entity = None;
+        self.sync_box_chunks();
     }
 
     /// Applies `d` zoom steps (positive: in) around the point zoomed at. On the flat map past the
@@ -3878,7 +4089,8 @@ impl MapView {
         self.homing = false;
     }
 
-    /// The middle and the radius of what is selected: a mob, a box, or chunks.
+    /// The middle and the radius of what is selected: a mob, a box (of the game rules, with their
+    /// tool in hand), or chunks.
     fn selection_sphere(&self) -> Option<([f32; 3], f32)> {
         if let Some(p) = self.sel_entity.as_ref().and_then(|e| tag_pos(e)) {
             return Some(([p[0] as f32, p[1] as f32 + 1.0, p[2] as f32], 2.0));
@@ -3887,7 +4099,7 @@ impl MapView {
             let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
             (mid, (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f32>().sqrt() / 2.0)
         };
-        if let Some((lo, hi)) = self.sel_box {
+        if let Some((lo, hi)) = self.rules.pick.as_ref().map(|b| (b.lo, b.hi)).or(self.sel_box) {
             return Some(half(lo.map(|v| v as f32), hi.map(|v| v as f32 + 1.0)));
         }
         let first = *self.selected.first()?;
@@ -4131,7 +4343,7 @@ impl MapView {
         #[cfg(debug_assertions)]
         crate::gpu_world::mark("c: chunk grid");
         if self.selectable {
-            if let (false, Some(cam), Some((img, _))) = (self.rules_on, view3d, &self.image) {
+            if let (true, Some(cam), Some((img, _))) = (self.marks_chunks(), view3d, &self.image) {
                 let stroke = Stroke::new(2.0_f32, green);
                 // The first few picked chunks lined every 16 blocks up; the rest by their corners.
                 for (k, &(cx, cz)) in self.selected.iter().take(400).enumerate() {
@@ -4226,7 +4438,7 @@ impl MapView {
             #[cfg(debug_assertions)]
             crate::gpu_world::mark("c: barriers");
             if let Some(cam) = view3d {
-                let same =|a: &Option<std::sync::Arc<mctk_nbt::Tag>>, b: &Option<std::sync::Arc<mctk_nbt::Tag>>| matches!((a, b), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b));
+                let same =|a: &Option<std::sync::Arc<mctk_nbt::Tag>>, b: &Option<std::sync::Arc<mctk_nbt::Tag>>| matches!((a, b), (Some(a), Some(b)) if crate::gpu_world::same_one(a, b));
                 if let Some(e) = self.hover_entity.as_ref().filter(|_| !self.over_controls && !same(&self.hover_entity, &self.sel_entity)) {
                     entity_outline(&inside, &cam, e, frame.rect, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
                 }
@@ -4262,23 +4474,22 @@ impl MapView {
             // The brush: the block it would paint around, and how far it reaches (magenta).
             if let (Some(b), Some(at)) = (&self.brush, self.brush_at) {
                 let r = b.radius as f32;
-                let (mut l3, mut h3) = ([at[0] as f32 - r, at[1] as f32 - r, at[2] as f32 - r], [at[0] as f32 + r + 1.0, at[1] as f32 + r + 1.0, at[2] as f32 + r + 1.0]);
-                // The biome tool: whole 4 x 4 x 4 cells, as many as it is sized to.
-                if let Some(bio) = &b.biome {
-                    let (lo, hi) = crate::edit::tools::biome_box(at, bio.size, bio.full);
-                    l3 = [lo[0] as f32 * 4.0, lo[1] as f32 * 4.0, lo[2] as f32 * 4.0];
-                    h3 = [hi[0] as f32 * 4.0 + 4.0, hi[1] as f32 * 4.0 + 4.0, hi[2] as f32 * 4.0 + 4.0];
-                }
-                let mut magenta = Color32::from_rgb(240, 90, 220);
-                if let Some(bio) = &b.biome {
-                    // The biome tool: the box is in the color of the biome it would paint.
-                    let c = crate::atlas::biome_color(&bio.id);
-                    magenta = Color32::from_rgb(c[0], c[1], c[2]);
-                }
+                let (l3, h3) = ([at[0] as f32 - r, at[1] as f32 - r, at[2] as f32 - r], [at[0] as f32 + r + 1.0, at[1] as f32 + r + 1.0, at[2] as f32 + r + 1.0]);
+                let magenta = Color32::from_rgb(240, 90, 220);
                 match view3d {
                     Some(cam) => Street::selection(&inside, &cam, l3, h3, magenta),
                     None if !frame.street => {
-                        inside.add(egui::Shape::closed_line(square(l3[0], l3[2], h3[0], h3[2]), Stroke::new(2.0_f32, magenta)));
+                        // (From above, a ball is a circle.)
+                        let pts = if b.sphere {
+                            (0..48).map(|i| {
+                                let a = i as f32 / 48.0 * std::f32::consts::TAU;
+                                frame.to_screen(vec2(at[0] as f32 + 0.5 + a.cos() * (r + 0.5), at[2] as f32 + 0.5 + a.sin() * (r + 0.5)))
+                            }).collect()
+                        } else {
+                            square(l3[0], l3[2], h3[0], h3[2])
+                        };
+                        inside.add(egui::Shape::convex_polygon(pts.clone(), magenta.gamma_multiply(0.18), Stroke::NONE));
+                        inside.add(egui::Shape::closed_line(pts, Stroke::new(2.0_f32, magenta)));
                     }
                     None => {}
                 }
@@ -4294,6 +4505,10 @@ impl MapView {
                 let (l, h) = ([lo[0] as f32, lo[1] as f32, lo[2] as f32], [hi[0] as f32 + 1.0, hi[1] as f32 + 1.0, hi[2] as f32 + 1.0]);
                 let mid = [(l[0] + h[0]) / 2.0, (l[1] + h[1]) / 2.0, (l[2] + h[2]) / 2.0];
                 for axis in 0..3 {
+                    // (A biome set on every height has no top or bottom to drag.)
+                    if axis == 1 && self.biome_tool() && self.biome.every_height() {
+                        continue;
+                    }
                     for max in [false, true] {
                         let mut c = mid;
                         c[axis] = if max { h[axis] } else { l[axis] };
@@ -4325,13 +4540,14 @@ impl MapView {
                 }
             }
             if let Some((lo, hi)) = self.sel_box.filter(|_| !self.rules_on) {
-                let color = Color32::from_rgb(255, 255, 255);
+                // (The Biome tool's box is in the color of the biome it sets.)
+                let color = if self.biome_tool() { biome_line(&self.biome.id) } else { Color32::WHITE };
                 let (l3, h3) = ([lo[0] as f32, lo[1] as f32, lo[2] as f32], [hi[0] as f32 + 1.0, hi[1] as f32 + 1.0, hi[2] as f32 + 1.0]);
                 match view3d {
                     Some(cam) => Street::selection(&inside, &cam, l3, h3, color),
                     None if !frame.street => {
                         let pts = square(l3[0], l3[2], h3[0], h3[2]);
-                        inside.add(egui::Shape::convex_polygon(pts.clone(), Color32::from_white_alpha(28), Stroke::NONE));
+                        inside.add(egui::Shape::convex_polygon(pts.clone(), color.gamma_multiply(if self.biome_tool() { 0.3 } else { 0.11 }), Stroke::NONE));
                         inside.add(egui::Shape::closed_line(pts, Stroke::new(2.0_f32, color)));
                     }
                     None => {}
@@ -4340,7 +4556,7 @@ impl MapView {
         }
         #[cfg(debug_assertions)]
         crate::gpu_world::mark("c: brush+rules+handles+box");
-        if self.selectable && !self.rules_on && view3d.is_none() && !frame.street {
+        if self.selectable && self.marks_chunks() && view3d.is_none() && !frame.street {
             for &(cx, cz) in &self.selected {
                 let (x0, z0) = (cx as f32 * 16.0, cz as f32 * 16.0);
                 let pts = square(x0, z0, x0 + 16.0, z0 + 16.0);
@@ -4490,7 +4706,7 @@ impl MapView {
         // (Over everything on the view, its folded-out panels too, so nothing covers it; and not
         // while the pointer is on those, or a menu is open.)
         let menu_open = crate::ctx_menu::any_open(ui.ctx());
-        if !self.over_controls && !self.hide_hover && !self.moving_view && !menu_open && self.camera.is_some() && self.show_details {
+        if !self.over_controls && !self.hide_hover && !self.moving_view && !menu_open && !self.rules_on && self.camera.is_some() && self.show_details {
             if let Some(pointer) = frame.response.hover_pos().filter(|p| frame.rect.contains(*p)) {
                 if let Some(card) = self.contents_card() {
                     let top = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("explorer-contents-card")));
@@ -4511,15 +4727,19 @@ impl MapView {
             // looking down from `OUTLINE_FROM` in.
             let picked = self.picked.filter(|_| self.camera.is_some() && (frame.street || self.zoom >= OUTLINE_FROM));
             let (bx, bz) = picked.map_or((h.x.floor() as i64, h.y.floor() as i64), |k| (k.x as i64, k.z as i64));
-            if let (Some(cam), Some(k), false) = (self.camera, picked, self.moving_view) {
+            // (Not while the game rules' boxes are what a click picks; a new one stands on the block.)
+            let boxes_only = self.rules_on && self.rules.new.is_none();
+            if let (Some(cam), Some(k), false) = (self.camera, picked, self.moving_view || boxes_only) {
                 Street::outline(&p.with_clip_rect(frame.rect), &cam, &k);
             }
             // The chunk under the pointer's walls: on the GPU drawn inverted over what is behind
             // them (as the game's crosshair), so they show on any ground; else dark.
             let wall = if to_gpu { Stroke::new(2.0_f32, crate::gpu_world::INVERT_LINE) } else { Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(0x14, 0x18, 0x1C, 220)) };
-            // (Not while a box is being made or a face of it dragged: the box is what matters.)
+            // (Not while a box is being made or a face of it dragged, or round one in 3D: the box is what matters. Nor in 3D
+            // with a tool that shows where it works itself.)
             // (The highlight can be hidden in Top-down and 3D; the flat map always has it.)
-            let show_chunk = !self.moving_view && !self.rules_on && (self.chunk_highlight || self.camera.is_none()) && self.box_anchor.is_none() && self.box_floor.is_none() && self.box_drag.is_none();
+            let own_outline = self.box_mode && self.sel_box.is_some() || self.place.is_some() || self.brush.is_some() || self.paste.is_some();
+            let show_chunk = !self.moving_view && !self.rules_on && (self.chunk_highlight || self.camera.is_none()) && self.box_anchor.is_none() && self.box_floor.is_none() && self.box_drag.is_none() && !(self.camera.is_some() && own_outline);
             let _pointer = if frame.street {
                 if let (true, Some(cam), Some((img, _))) = (show_chunk, self.camera, &self.image) {
                     let stroke = wall;
@@ -4641,15 +4861,18 @@ impl MapView {
             ui.painter().rect_filled(Rect::from_min_max(pos2(d.left() - 4.0, pop_top - 4.0), pos2(d.right() + 4.0, d.top() - 4.0)), theme::radius(6), theme::bg());
         }
         // (Not in Free Cam: its tabs say which camera is on.)
-        if frame.street && self.task != Task::FreeCam {
+        let to_top_down = frame.street && self.task != Task::FreeCam;
+        // The Slicer's width and the size of its text and of Top-down's beside it.
+        let foot = dock.map_or((96.0 * ks, 14.0 * ks), |d| foot_row(ui, d.width(), to_top_down, ks));
+        if to_top_down {
             let r = match dock {
-                Some(d) => Rect::from_min_max(d.min + vec2(102.0 * ks, icon + 6.0), pos2(d.right(), d.top() + icon + 6.0 + 30.0 * ks)),
+                Some(d) => Rect::from_min_max(d.min + vec2(foot.0 + 6.0 * ks, icon + 6.0), pos2(d.right(), d.top() + icon + 6.0 + 30.0 * ks)),
                 None => Rect::from_min_size(last_icon.right_top() + vec2(6.0 * ks, 0.0), vec2(124.0 * ks, 44.0 * ks)),
             };
             let resp = ui.interact(r, ui.id().with("street-back"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("map_view.back_to_the_top_down_view_or_scroll_out"));
             ui.memory_mut(|m| m.surrender_focus(resp.id));
             ui.painter().rect_filled(r, theme::radius(5), if resp.hovered() { theme::button_hover() } else { theme::deep() });
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.top_down"), theme::regular(14.0 * ks), theme::text());
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.top_down"), theme::regular(foot.1), theme::text());
             if resp.clicked() {
                 self.go_top_down();
             }
@@ -4801,7 +5024,7 @@ impl MapView {
         };
         // Top right: the Slicer, and the dimension shown (an icon that folds out the three).
         let slicer_rect = match dock {
-            Some(d) => Rect::from_min_size(d.min + vec2(0.0, icon + 6.0), vec2(96.0 * ks, 30.0 * ks)),
+            Some(d) => Rect::from_min_size(d.min + vec2(0.0, icon + 6.0), vec2(foot.0, 30.0 * ks)),
             None => Rect::from_min_size(pos2(frame.rect.right() - 118.0 * ks, frame.rect.top() + 22.0 * ks), vec2(96.0 * ks, 44.0 * ks)),
         };
         let dims_icon = match dock {
@@ -4867,7 +5090,11 @@ impl MapView {
                 self.invalidate();
                 self.error = None;
                 self.fitted = false;
+                // (What was selected or half done was in the other one.)
+                self.drop_half_box();
+                self.clear_selection();
                 self.selected.clear();
+                self.pointed_at = None;
                 self.fold = None;
             }
         }
@@ -4927,7 +5154,7 @@ impl MapView {
             header.left_center() + vec2(40.0 * ks, 0.0),
             Align2::LEFT_CENTER,
             t!("map_view.slicer"),
-            theme::regular(14.0 * ks),
+            theme::regular(foot.1),
             theme::text(),
         );
         if resp.clicked() {
@@ -5315,6 +5542,68 @@ impl MapView {
 // What a container or mob holds, shown by the pointer in the 3D view
 // ---------------------------------------------------------------------------------------------
 
+/// The most blocks from the brush's middle to its edge.
+pub const BRUSH_MOST: i32 = 32;
+
+/// The docked row with the Slicer and, `both`, Top-down beside it: the Slicer's width, and the size of both
+/// texts. They are long in German or Dutch: the Slicer gets the width its text needs, and where the row is too
+/// narrow for both, both are written smaller.
+fn foot_row(ui: &Ui, width: f32, both: bool, ks: f32) -> (f32, f32) {
+    let font = theme::regular(14.0 * ks);
+    let slicer = crate::widgets::text_width(ui, t!("map_view.slicer"), &font);
+    let top_down = if both { crate::widgets::text_width(ui, t!("map_view.top_down"), &font) } else { 0.0 };
+    // (Its icon and edges, and the gap and the other's edges.)
+    let (left, right) = (48.0 * ks, if both { 22.0 * ks } else { 0.0 });
+    let smaller = ((width - left - right) / (slicer + top_down)).clamp(0.6, 1.0);
+    ((left + slicer * smaller).max(96.0 * ks), 14.0 * ks * smaller)
+}
+
+/// What the box drawn in `MapView::box_mode` is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoxTool {
+    /// Box Select: selecting, no more.
+    #[default]
+    Select,
+    Fill,
+    Replace,
+    Biome,
+}
+
+/// What the Biome tool sets (see `MapView::biome`).
+#[derive(Clone, Debug)]
+pub struct BiomeChoice {
+    /// A Java id.
+    pub id: String,
+    /// On every height, whatever the box's own.
+    pub full: bool,
+    /// This world keeps one biome for a whole column (Java before 1.15, Bedrock before 1.18, the
+    /// console games), so the height does not matter.
+    pub columns: bool,
+}
+
+impl Default for BiomeChoice {
+    fn default() -> Self {
+        BiomeChoice { id: "minecraft:plains".into(), full: false, columns: false }
+    }
+}
+
+impl BiomeChoice {
+    /// Whether the box is as tall as the world.
+    pub fn every_height(&self) -> bool {
+        self.full || self.columns
+    }
+}
+
+/// The color a biome's box is drawn in: the biome's own, lightened where it is too dark to be seen
+/// on the land.
+fn biome_line(id: &str) -> Color32 {
+    let c = crate::atlas::biome_color(id).map(f32::from);
+    let light = 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    let t = ((130.0 - light) / 255.0).max(0.0);
+    let [r, g, b] = c.map(|v| (v + (255.0 - v) * t) as u8);
+    Color32::from_rgb(r, g, b)
+}
+
 /// Painting with the brush (see `MapView::brush`).
 #[derive(Clone, Debug)]
 pub struct BrushMode {
@@ -5325,28 +5614,11 @@ pub struct BrushMode {
     pub snap: bool,
     /// What it may paint over: anything, only terrain, or only terrain below the pointer.
     pub only: crate::edit::tools::BrushOnly,
-    /// Painting a biome and not blocks: which, and the heights it reaches.
-    pub biome: Option<BiomeBrush>,
-}
-
-/// What the biome tool paints: the biome (a Java id) and how many 4 x 4 x 4 cells across (x, height, z); `full` is every height.
-#[derive(Clone, Debug)]
-pub struct BiomeBrush {
-    pub id: String,
-    pub size: [i32; 3],
-    pub full: bool,
 }
 
 impl Default for BrushMode {
     fn default() -> Self {
-        BrushMode { radius: 2, sphere: true, snap: false, only: Default::default(), biome: None }
-    }
-}
-
-impl BrushMode {
-    /// The biome tool: one cell (4 x 4 x 4 blocks) to start with.
-    pub fn for_biome() -> Self {
-        BrushMode { radius: 0, biome: Some(BiomeBrush { id: "minecraft:plains".into(), size: [1, 1, 1], full: false }), ..Default::default() }
+        BrushMode { radius: 2, sphere: true, snap: false, only: Default::default() }
     }
 }
 
@@ -5545,11 +5817,13 @@ pub struct PlaceMode {
     /// For an item frame: which way it faces (the Facing byte: 2 north, 3 south, 4 west, 5 east),
     /// from the side of the block the camera sees.
     pub facing: Option<u8>,
+    /// How often R turned the block.
+    pub turns: usize,
 }
 
 impl Default for PlaceMode {
     fn default() -> Self {
-        PlaceMode { pick: "minecraft:stone".into(), at: None, facing: None }
+        PlaceMode { pick: "minecraft:stone".into(), at: None, facing: None, turns: 0 }
     }
 }
 
@@ -5569,6 +5843,43 @@ impl PlaceMode {
     pub fn id(&self) -> &str {
         self.pick.strip_prefix("mob:").or_else(|| self.pick.strip_prefix("ent:")).unwrap_or(&self.pick)
     }
+
+    /// The block picked as it would be put down: its usual state, turned as often as asked.
+    pub fn block(&self) -> mctk_java::BlockState {
+        turned_by_hand(&crate::edit::states::default_state(self.id()), self.turns)
+    }
+
+    /// Whether what is picked can be turned: a block that looks another way for it.
+    pub fn turnable(&self) -> bool {
+        self.kind() == PlaceKind::Block && {
+            let usual = crate::edit::states::default_state(self.id());
+            turned_by_hand(&usual, 1) != usual
+        }
+    }
+}
+
+/// A block turned `n` times: a log or pillar stands, then lies along x, then along z; a block that
+/// can look up and down too looks each way in turn; the rest go a quarter turn clockwise each time.
+/// The same block when it has no way to turn.
+fn turned_by_hand(s: &mctk_java::BlockState, n: usize) -> mctk_java::BlockState {
+    let values = |key: &str| crate::edit::states::properties(&s.name).iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice());
+    let order: Option<(&str, &[&str])> = if values("axis").is_some_and(|v| v.iter().any(|a| a == "y")) {
+        Some(("axis", &["y", "x", "z"]))
+    } else if values("facing").is_some_and(|v| v.iter().any(|f| f == "up" || f == "down")) {
+        Some(("facing", &["north", "east", "south", "west", "up", "down"]))
+    } else {
+        None
+    };
+    let Some((key, order)) = order else {
+        return crate::edit::transform::Placement { turns: (n % 4) as u8, mirror: false }.state(s);
+    };
+    let can = values(key).unwrap_or(&[]);
+    let ways: Vec<&str> = order.iter().copied().filter(|w| can.iter().any(|c| c == w)).collect();
+    let now = s.properties.get(key).and_then(|v| ways.iter().position(|w| w == v)).unwrap_or(0);
+    match ways.get((now + n) % ways.len().max(1)) {
+        Some(way) => s.clone().with(key, *way),
+        None => s.clone(),
+    }
 }
 
 /// Placing lingering potion clouds (see `MapView::cloud`): what the cloud is, and the block it
@@ -5587,8 +5898,8 @@ pub enum MoveOrder {
 
 /// A turn asked for with the turn handle (see `MapView::rotate_request`).
 pub enum RotateOrder {
-    /// A mob to face `yaw` degrees; `stroke` once the turn is under way (one step to undo).
-    Entity { at: [f64; 3], yaw: f32, stroke: bool },
+    /// A mob (as it was before) to face `yaw` degrees.
+    Entity { who: Arc<mctk_nbt::Tag>, yaw: f32 },
     /// A block's `facing` or `rotation` made `value`.
     Block { at: [i32; 3], key: &'static str, value: String },
     /// A box of blocks turned `turns` quarter turns clockwise about its middle (`stroke`: going on
@@ -5615,6 +5926,10 @@ struct TurnDrag {
     value: Option<String>,
     /// A turn of the box has been made (the ones after it are the same step to undo).
     applied: bool,
+    /// The mob being turned, as it was before.
+    who: Option<Arc<mctk_nbt::Tag>>,
+    /// The box could not be turned (see `MapView::box_turned`).
+    refused: bool,
 }
 
 /// Which way yaw 0 faces: south (+Z); a positive yaw turns toward the west.
@@ -6173,4 +6488,102 @@ pub(crate) fn sample_cards(p: &egui::Painter, bounds: Rect) {
     chest[5] = s("oak_log", 64);
     chest[30] = s("golden_apple", 1);
     paint_contents(p, bounds, bounds.min + vec2(4.0, 170.0), &Card { title: "Large Chest".into(), named: false, kind: None, stats: None, lines: Vec::new(), grids: vec![(9, chest)] });
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+
+    fn view() -> MapView {
+        MapView::new(PathBuf::from("no-such-world"), Edition::Java)
+    }
+
+    /// The palette is never empty, a plain choice makes it that one block, and adding mixes (the same
+    /// block twice is twice as much of it).
+    #[test]
+    fn the_palette_always_has_a_block() {
+        let mut m = view();
+        let names = |m: &MapView| m.block_palette.iter().map(|s| s.name.trim_start_matches("minecraft:").to_string()).collect::<Vec<_>>();
+        let block = |id: &str| mctk_java::BlockState::new(format!("minecraft:{id}"));
+        assert_eq!(names(&m), ["stone"]);
+        m.unmix_block(0);
+        assert_eq!(names(&m), ["stone"], "the last one stays");
+        m.mix_block(block("dirt"));
+        m.mix_block(block("dirt"));
+        assert_eq!(names(&m), ["stone", "dirt", "dirt"]);
+        m.unmix_block(0);
+        m.unmix_block(7);
+        assert_eq!(names(&m), ["dirt", "dirt"]);
+        m.choose_block(block("air"));
+        assert_eq!(names(&m), ["air"]);
+        assert_eq!(m.recent_blocks, ["minecraft:dirt"], "air has a place of its own");
+    }
+
+    /// The Biome tool's box goes by whole cells of 4 blocks and stays in the world; the others take
+    /// a box as it is.
+    #[test]
+    fn a_box_is_taken_as_the_tool_needs_it() {
+        let mut m = view();
+        m.sel_box = Some(([-1, 62, -5], [-1, 62, 3]));
+        m.start_box_tool(BoxTool::Fill);
+        assert_eq!(m.sel_box, Some(([-1, 62, -5], [-1, 62, 3])));
+        m.start_box_tool(BoxTool::Biome);
+        assert_eq!(m.sel_box, Some(([-4, 60, -8], [-1, 63, 3])));
+        m.biome.full = true;
+        assert_eq!(m.fitted(([0, 5, 0], [0, 5, 0])), ([0, -64, 0], [3, 319, 3]));
+        // (A world with one biome for a whole column takes every height, whatever was chosen.)
+        (m.biome.full, m.biome.columns, m.heights) = (false, true, (0, 127));
+        assert_eq!(m.fitted(([0, 5, 0], [0, 5, 0])), ([0, 0, 0], [3, 127, 3]));
+        // The next tool has the box as it was selected, not as the Biome tool grew it...
+        m.start_box_tool(BoxTool::Fill);
+        assert_eq!(m.sel_box, Some(([-1, 62, -5], [-1, 62, 3])));
+        // ...unless it was made another one meanwhile.
+        m.start_box_tool(BoxTool::Biome);
+        m.set_box(([0, 0, 0], [9, 9, 9]));
+        m.put_tools_down();
+        assert_eq!(m.sel_box, Some(([0, 0, 0], [11, 127, 11])));
+    }
+
+    /// A box that could not be turned is still the one selected (the handle selects it where it would be as it asks for the
+    /// turn), or the next turn would take other blocks than those chosen; and that drag turns nothing more.
+    #[test]
+    fn a_box_that_was_not_turned_stays_selected() {
+        let mut m = view();
+        let from = ([4, 100, 5], [22, 103, 15]);
+        let there = crate::edit::tools::turned_box(from.0, from.1, 1);
+        m.sel_box = Some(there);
+        m.turn_drag = Some(TurnDrag { yaw: 90.0, sent: Some(1), value: None, applied: true, who: None, refused: false });
+        m.box_turned(from, 1, false);
+        assert_eq!((m.sel_box, m.selected.as_slice()), (Some(from), [(0, 0), (1, 0)].as_slice()));
+        assert!(m.turn_drag.as_ref().is_some_and(|d| d.refused) && m.turn_for == m.turn_key());
+        // One that was is where it went.
+        m.turn_drag = None;
+        m.box_turned(from, 1, true);
+        assert_eq!(m.sel_box, Some(there));
+    }
+
+    /// A box half made is let go with its tool: the one there was before comes back.
+    #[test]
+    fn half_a_box_is_not_left_behind() {
+        let mut m = view();
+        let old = Some(([0, 60, 0], [5, 65, 5]));
+        m.sel_box = old;
+        m.start_box_tool(BoxTool::Select);
+        m.start_box([40, 70, 40]);
+        assert!(m.whole_box().is_none() && m.sel_box != old);
+        m.put_tools_down();
+        assert_eq!((m.whole_box(), m.box_mode), (old, false));
+    }
+
+    /// R turns what can be turned: a log lies down, a furnace faces the next way, stone stays.
+    #[test]
+    fn a_block_is_turned_by_hand() {
+        let state = |id: &str| crate::edit::states::default_state(&format!("minecraft:{id}"));
+        let ways = |id: &str, key: &str| (0..6).map(|n| turned_by_hand(&state(id), n).properties.get(key).cloned().unwrap_or_default()).collect::<Vec<_>>();
+        assert_eq!(ways("oak_log", "axis"), ["y", "x", "z", "y", "x", "z"]);
+        assert_eq!(ways("furnace", "facing")[..5], ["north", "east", "south", "west", "north"]);
+        assert_eq!(ways("piston", "facing"), ["north", "east", "south", "west", "up", "down"]);
+        let place = |id: &str| PlaceMode { pick: format!("minecraft:{id}"), ..Default::default() };
+        assert!(place("oak_stairs").turnable() && !place("stone").turnable());
+    }
 }

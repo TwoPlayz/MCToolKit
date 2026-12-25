@@ -186,7 +186,7 @@ fn console_clear(ed: &mut Editor, cx: i32, cz: i32, b: Bounds, xs: [usize; 2], z
         for key in ["TileEntities", "TileTicks"] {
             retain_list(level, key, |c| !at_in(c, b));
         }
-        console_relight(level, chunk.height, xs, zs);
+        console_relight(level, &chunk, xs, zs);
     }
     let id = ed.id(cx, cz);
     ed.layer.set_console(id, Some(root));
@@ -196,8 +196,7 @@ fn console_clear(ed: &mut Editor, cx: i32, cz: i32, b: Bounds, xs: [usize; 2], z
 /// After blocks of a console chunk changed (the game does not light chunks again when it loads
 /// them): for the columns changed, the height map again and full sky light above the highest
 /// block.
-fn console_relight(level: &mut Compound, height: usize, xs: [usize; 2], zs: [usize; 2]) {
-    let Some(Tag::ByteArray(blocks)) = level.get("Blocks").cloned() else { return };
+fn console_relight(level: &mut Compound, chunk: &mctk_console::ConsoleChunk, xs: [usize; 2], zs: [usize; 2]) {
     let mut heights = match level.get("HeightMap") {
         Some(Tag::ByteArray(h)) if h.len() == 256 => h.clone(),
         _ => vec![0; 256],
@@ -205,9 +204,9 @@ fn console_relight(level: &mut Compound, height: usize, xs: [usize; 2], zs: [usi
     let Some(Tag::ByteArray(sky)) = level.get_mut("SkyLight") else { return };
     for z in zs[0]..=zs[1] {
         for x in xs[0]..=xs[1] {
-            let top = (0..height).rev().find(|&y| blocks[mctk_console::console_block_index(x, y, z)] != 0).map_or(0, |y| y + 1);
+            let top = chunk.column_height(x, z);
             heights[z * 16 + x] = top.min(255) as u8 as i8;
-            for y in top..height {
+            for y in top..chunk.height {
                 let i = mctk_console::console_block_index(x, y, z);
                 if let Some(byte) = sky.get_mut(i / 2) {
                     let b = *byte as u8;
@@ -225,41 +224,80 @@ fn console_relight(level: &mut Compound, height: usize, xs: [usize; 2], zs: [usi
 
 /// Removes the entities (mobs, items, minecarts, frames...) standing in the box. Gives how many.
 pub fn delete_entities(ed: &mut Editor, b: Bounds) -> usize {
+    delete_entities_where(ed, b, &|_| true)
+}
+
+/// Removes those of the entities standing in the box that `hit` picks. Gives how many.
+pub fn delete_entities_where(ed: &mut Editor, b: Bounds, hit: &dyn Fn(&Compound) -> bool) -> usize {
+    let out = |c: &Compound| entity_in(c, b) && hit(c);
     let mut gone = 0;
     for (cx, cz, ..) in chunk_parts(b) {
         gone += match &ed.base {
-            Base::Java { .. } => java_entities_out(ed, cx, cz, &|c| entity_in(c, b)),
-            Base::Bedrock { .. } => bedrock_entities_out(ed, cx, cz, &|c| entity_in(c, b)),
-            Base::Console { .. } => console_entities_out(ed, cx, cz, &|c| entity_in(c, b)),
+            Base::Java { .. } => java_entities_out(ed, cx, cz, &out),
+            Base::Bedrock { .. } => bedrock_entities_out(ed, cx, cz, &out),
+            Base::Console { .. } => console_entities_out(ed, cx, cz, &out),
         };
     }
     gone
 }
 
-/// Removes the one entity standing at pos (as the 3D view showed it: matched by where it is).
-/// Gives whether it was found.
+fn stands_at(e: &Compound, pos: [f64; 3]) -> bool {
+    // (A Bedrock painting is shown where Java keeps it, a little off its own place.)
+    let painting = e.get("identifier").and_then(Tag::as_str) == Some("minecraft:painting");
+    let at = if painting { mctk_convert::view::bedrock_actor(e).as_ref().and_then(entity_pos) } else { entity_pos(e) };
+    at.is_some_and(|p| (0..3).all(|i| (p[i] - pos[i]).abs() < 0.01))
+}
+
+/// Where what is shown at `pos` is looked for: its block, and in a Bedrock world those round it (see [`stands_at`]).
+fn round(ed: &Editor, pos: [f64; 3]) -> Bounds {
+    let by = i32::from(matches!(ed.base, Base::Bedrock { .. }));
+    (pos.map(|v| v.floor() as i32 - by), pos.map(|v| v.floor() as i32 + by))
+}
+
+/// The entity standing at `pos` (as the 3D view showed it: matched by where it is). Of several in the very same place it is
+/// the last one: one that is changed is put back last, so the next change finds the same one again.
+pub fn standing_at(ed: &Editor, pos: [f64; 3]) -> Option<Compound> {
+    entities_in(ed, round(ed, pos)).into_iter().rfind(|c| stands_at(c, pos))
+}
+
+/// Removes the one entity [`standing_at`] `pos`. Gives whether it was found.
 pub fn delete_entity_at(ed: &mut Editor, pos: [f64; 3]) -> bool {
-    let (cx, cz) = ((pos[0].floor() as i32).div_euclid(16), (pos[2].floor() as i32).div_euclid(16));
-    let near = |c: &Compound| entity_pos(c).is_some_and(|p| (0..3).all(|i| (p[i] - pos[i]).abs() < 0.01));
-    let gone = match &ed.base {
-        Base::Java { .. } => java_entities_out(ed, cx, cz, &near),
-        Base::Bedrock { .. } => bedrock_entities_out(ed, cx, cz, &near),
-        Base::Console { .. } => console_entities_out(ed, cx, cz, &near),
+    let b = round(ed, pos);
+    // (Others in the very same place come before it, and stay.)
+    let before = std::cell::Cell::new(entities_in(ed, b).iter().filter(|c| stands_at(c, pos)).count().saturating_sub(1));
+    let near = |c: &Compound| {
+        let here = stands_at(c, pos);
+        let it = here && before.get() == 0;
+        if here && !it {
+            before.set(before.get() - 1);
+        }
+        it
     };
-    gone > 0
+    chunk_parts(b).into_iter().any(|(cx, cz, ..)| {
+        let gone = match &ed.base {
+            Base::Java { .. } => java_entities_out(ed, cx, cz, &near),
+            Base::Bedrock { .. } => bedrock_entities_out(ed, cx, cz, &near),
+            Base::Console { .. } => console_entities_out(ed, cx, cz, &near),
+        };
+        gone > 0
+    })
 }
 
 /// Changes the one entity standing at `pos` (matched as [`delete_entity_at`] does) with
-/// `change`: it is taken out and put back changed. Gives whether it was found.
+/// `change`: it is taken out and put back changed. Gives whether it was found (and, moved, had a chunk to go to).
 pub fn edit_entity_at(ed: &mut Editor, pos: [f64; 3], change: &dyn Fn(&mut Compound)) -> bool {
-    let at = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
-    let near = |c: &Compound| entity_pos(c).is_some_and(|p| (0..3).all(|i| (p[i] - pos[i]).abs() < 0.01));
-    let Some(mut e) = entities_in(ed, (at, at)).into_iter().find(|c| near(c)) else { return false };
+    let Some(e) = standing_at(ed, pos) else { return false };
     if !delete_entity_at(ed, pos) {
         return false;
     }
-    change(&mut e);
-    add_entities(ed, vec![e]) > 0
+    let mut new = e.clone();
+    change(&mut new);
+    if add_entities(ed, vec![new]) > 0 {
+        return true;
+    }
+    // (No chunk is stored where it was to go: it stays where it was.)
+    add_entities(ed, vec![e]);
+    false
 }
 
 /// Sets which way an entity looks (its yaw in degrees, 0 to 360), keeping its pitch.
@@ -272,6 +310,18 @@ pub fn set_yaw(e: &mut Compound, yaw: f32) {
 
 /// Moves an entity to `pos`, in the number type its edition keeps (Bedrock: floats).
 pub fn set_entity_pos(e: &mut Compound, pos: [f64; 3]) {
+    // (A frame or a painting is shown, and loaded by the game, at the block it hangs on: that moves as far.)
+    if let Some(from) = entity_pos(e) {
+        let by = [0, 1, 2].map(|i| pos[i].floor() as i32 - from[i].floor() as i32);
+        if let Some(Tag::IntArray(at)) = e.get_mut("block_pos") {
+            at.iter_mut().zip(by).for_each(|(v, d)| *v += d);
+        }
+        for (k, d) in ["TileX", "TileY", "TileZ"].into_iter().zip(by) {
+            if let Some(Tag::Int(v)) = e.get_mut(k) {
+                *v += d;
+            }
+        }
+    }
     let floats = matches!(e.get("Pos"), Some(Tag::List(l)) if l.element_type() == TagType::Float);
     let list = if floats {
         List::from_tags(TagType::Float, pos.iter().map(|v| Tag::Float(*v as f32)).collect())
@@ -281,11 +331,17 @@ pub fn set_entity_pos(e: &mut Compound, pos: [f64; 3]) {
     e.insert("Pos".into(), Tag::List(list.expect("numbers")));
 }
 
-/// Puts a new mob of a kind (a Java id) on an entity as its passenger (Java worlds).
+/// Puts a new mob of a kind (a Java id) on an entity as its passenger (Java worlds): where its mount is, looking the
+/// way it looks and with an identity of its own, as the game saves a rider.
 pub fn add_passenger(e: &mut Compound, java_id: &str, dv: Option<i64>) {
-    let id = if java_id.contains(':') { java_id.to_string() } else { format!("minecraft:{java_id}") };
-    let mut rider = Compound::new();
-    rider.insert("id".into(), Tag::String(id));
+    let at = entity_pos(e);
+    let mut rider = new_entity(java_id, at.unwrap_or_default());
+    if at.is_none() {
+        rider.shift_remove("Pos");
+    }
+    if let Some(look) = e.get("Rotation") {
+        rider.insert("Rotation".into(), look.clone());
+    }
     mob_defaults(&mut rider, dv);
     push_passenger(e, rider);
 }
@@ -384,12 +440,10 @@ pub fn mount_existing(ed: &mut Editor, mount: [f64; 3], path: &[usize], rider: [
     if !matches!(ed.base, Base::Java { .. }) {
         return crate::mcp::riders::mount(ed, mount, path, rider).is_ok();
     }
-    let cell = |p: [f64; 3]| [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
-    let is_at = |p: [f64; 3]| move |c: &Compound| entity_pos(c).is_some_and(|q| (0..3).all(|i| (q[i] - p[i]).abs() < 0.01));
-    let (a, b) = (cell(mount), cell(rider));
-    let Some(r) = entities_in(ed, (b, b)).into_iter().find(|c| is_at(rider)(c)) else { return false };
-    // The mount must be there before the rider leaves the world.
-    if !entities_in(ed, (a, a)).iter().any(|c| is_at(mount)(c)) || (path.is_empty() && mount == rider) || !delete_entity_at(ed, rider) {
+    let Some(r) = standing_at(ed, rider) else { return false };
+    // The seat must be there, and not on the rider itself, before the rider leaves the world.
+    let Some(mut m) = standing_at(ed, mount) else { return false };
+    if mount == rider || rider_at(&mut m, path).is_none() || !delete_entity_at(ed, rider) {
         return false;
     }
     // (A mount that is itself a rider is reached through the seats from the mob standing in the world.)
@@ -446,7 +500,14 @@ pub fn unmount(ed: &mut Editor, mount: [f64; 3], path: &[usize], seat: Option<us
                 r
             })
             .collect();
-        add_entities(ed, freed);
+        if add_entities(ed, freed.clone()) == 0 {
+            // (No chunk is stored beside it: they stand where the mount is.)
+            let here = freed.into_iter().map(|mut r| {
+                set_entity_pos(&mut r, mount);
+                r
+            });
+            add_entities(ed, here.collect());
+        }
     }
     n
 }
@@ -558,9 +619,14 @@ pub fn place_entity(ed: &mut Editor, java_id: &str, cell: [i32; 3], facing: Opti
         };
         e = new_entity(java_id, [centre(0) - dx * 0.46875, cell[1] as f64 + 0.5, centre(2) - dz * 0.46875]);
         e.insert("Facing".into(), Tag::Byte(face as i8));
-        e.insert("TileX".into(), Tag::Int(cell[0]));
-        e.insert("TileY".into(), Tag::Int(cell[1]));
-        e.insert("TileZ".into(), Tag::Int(cell[2]));
+        // (Java 1.21.5 keeps the block it hangs on in one list, and lets go of a frame without it.)
+        if matches!(ed.base, Base::Java { .. }) && chunk_version(ed, [centre(0), centre(1), centre(2)]) >= 4325 {
+            e.insert("block_pos".into(), Tag::IntArray(cell.to_vec()));
+        } else {
+            e.insert("TileX".into(), Tag::Int(cell[0]));
+            e.insert("TileY".into(), Tag::Int(cell[1]));
+            e.insert("TileZ".into(), Tag::Int(cell[2]));
+        }
         e.insert("ItemRotation".into(), Tag::Byte(0));
         e.insert("ItemDropChance".into(), Tag::Float(1.0));
     } else {
@@ -684,7 +750,6 @@ pub fn apply_change(e: &mut Compound, change: &crate::workspace::EntityChange, d
             let r = e.get("ItemRotation").and_then(Tag::as_i64).unwrap_or(0);
             e.insert("ItemRotation".into(), Tag::Byte(((r + 1) % 8) as i8));
         }
-        C::Invisible(on) => crate::mob_edit::set_invisible(e, *on),
         C::Flag(key, on) => {
             if *on {
                 e.insert(key.clone(), Tag::Byte(1));
@@ -737,9 +802,13 @@ pub fn turn_box(ed: &mut Editor, b: Bounds, turns: u8) -> Done {
     }
     let clip = copy(ed, b);
     let (origin, _) = turned_box(b.0, b.1, turns);
+    let place = Placement { turns, mirror: false };
+    let unmapped = no_place_for(ed, &clip, origin, place);
+    if unmapped > 0 {
+        return Done { unmapped, ..Done::default() };
+    }
     delete_blocks(ed, b);
     delete_entities(ed, b);
-    let place = Placement { turns, mirror: false };
     let done = paste(ed, &clip, origin, place, true);
     paste_entities(ed, &clip, origin, place);
     done
@@ -762,9 +831,43 @@ pub fn set_box_props(ed: &mut Editor, b: Bounds, props: &[(String, String)]) -> 
     })
 }
 
+/// How many blocks of a copy the chunks they would go to cannot hold, in the console world it is from: the chunks the newest
+/// game has not written yet have no blocks above 255 (blue ice, corals, kelp...). What moves blocks asks this before it takes
+/// anything up, and leaves all of it where it is when there are any: they would be gone.
+pub fn no_place_for(ed: &Editor, clip: &Clipboard, origin: [i32; 3], place: Placement) -> usize {
+    if !matches!(ed.base, Base::Console { .. }) {
+        return 0;
+    }
+    let newer: Vec<bool> = clip.palette.iter().map(|s| mctk_convert::view::console_extended_value(s).is_some()).collect();
+    if !newer.contains(&true) {
+        return 0;
+    }
+    let mut held: std::collections::HashMap<(i32, i32), bool> = Default::default();
+    let mut not = 0;
+    for y in 0..clip.size[1] {
+        for z in 0..clip.size[2] {
+            for x in 0..clip.size[0] {
+                if !newer[clip.blocks[clip.index([x, y, z])] as usize] {
+                    continue;
+                }
+                let t = place.pos(clip.size, [x, y, z]);
+                let key = ((origin[0] + t[0]).div_euclid(16), (origin[2] + t[2]).div_euclid(16));
+                // (Where no chunk is, nothing of any kind can be put.)
+                let holds = *held.entry(key).or_insert_with(|| ChunkEdit::load(ed, key.0, key.1).is_none_or(|c| c.holds_extended()));
+                not += usize::from(!holds);
+            }
+        }
+    }
+    not
+}
+
 /// Moves one block (with what it holds) from one place to another, leaving air behind.
 pub fn move_block(ed: &mut Editor, from: [i32; 3], to: [i32; 3]) -> Done {
     let clip = copy(ed, (from, from));
+    let unmapped = no_place_for(ed, &clip, to, Placement::default());
+    if unmapped > 0 {
+        return Done { unmapped, ..Done::default() };
+    }
     if from != to {
         delete_blocks(ed, (from, from));
     }
@@ -775,7 +878,16 @@ pub fn move_block(ed: &mut Editor, from: [i32; 3], to: [i32; 3]) -> Done {
 pub fn retype_entity(e: &mut Compound, java_id: &str) {
     let id = if java_id.contains(':') { java_id.to_string() } else { format!("minecraft:{java_id}") };
     if e.contains_key("identifier") {
-        e.insert("identifier".into(), Tag::String(id));
+        // Bedrock has names of its own for some kinds, and lists what a kind is made up of beside its name.
+        // (A whole mob: the converter lists that for things with health only.)
+        let mut whole = new_entity(&id, entity_pos(e).unwrap_or_default());
+        mob_defaults(&mut whole, None);
+        let fresh = mctk_convert::single::entity_for_bedrock(&whole, unique_number()).unwrap_or_default();
+        e.insert("identifier".into(), fresh.get("identifier").cloned().unwrap_or(Tag::String(id)));
+        match fresh.get("definitions") {
+            Some(d) => e.insert("definitions".into(), d.clone()),
+            None => e.shift_remove("definitions"),
+        };
     } else if e.get("id").and_then(Tag::as_str).is_some_and(|old| !old.contains(':')) {
         // The console games (and Java before 1.9) name a kind the old way (`PigZombie`).
         let name = mctk_mapping::legacy::legacy().old_entity_name(&id).map_or_else(|| id.trim_start_matches("minecraft:").to_string(), str::to_string);
@@ -918,47 +1030,96 @@ pub fn biome_columns(ed: &Editor, cx: i32, cz: i32, heights: &[i32]) -> Vec<Opti
     heights.iter().enumerate().map(|(i, y)| c.biome_cell((i % 16) / 4, y.div_euclid(4), (i / 16) / 4)).collect()
 }
 
-/// The biome cells (inclusive, in cells: x, height from y 0, z) a biome brush of `size` cells covers when it is on the cell holding the
-/// block `at`; the lowest cell of an even size is the one the block is in. `full`: every height, whatever the height size.
-pub fn biome_box(at: [i32; 3], size: [i32; 3], full: bool) -> ([i32; 3], [i32; 3]) {
-    let mut lo = [0; 3];
-    let mut hi = [0; 3];
-    for a in 0..3 {
-        let n = size[a].max(1);
-        lo[a] = at[a].div_euclid(4) - (n - 1) / 2;
-        hi[a] = lo[a] + n - 1;
-    }
-    if full {
-        // The world's own limits are at most y -64 to 319.
-        lo[1] = -16;
-        hi[1] = 79;
-    }
-    (lo, hi)
+/// A box grown to the whole cells of 4 x 4 x 4 blocks the game keeps biomes in: its corners, still
+/// in blocks (the lowest a multiple of 4, below zero too).
+pub fn whole_cells(lo: [i32; 3], hi: [i32; 3]) -> ([i32; 3], [i32; 3]) {
+    (lo.map(|v| v.div_euclid(4) * 4), hi.map(|v| v.div_euclid(4) * 4 + 3))
 }
 
-/// Paints a biome on the cells from `lo` to `hi` (inclusive, see `biome_box`), `Done.blocks` the cells set.
-pub fn biome_brush(ed: &mut Editor, lo: [i32; 3], hi: [i32; 3], biome: &str) -> Done {
-    // The cells, by the chunk they are in (a cell's x and z in cells, its height in cells from y 0).
-    let mut by_chunk: std::collections::BTreeMap<(i32, i32), Vec<(usize, i32, usize)>> = std::collections::BTreeMap::new();
-    for cy in lo[1]..=hi[1] {
-        for cz in lo[2]..=hi[2] {
-            for cx in lo[0]..=hi[0] {
-                by_chunk.entry((cx.div_euclid(4), cz.div_euclid(4))).or_default().push((cx.rem_euclid(4) as usize, cy, cz.rem_euclid(4) as usize));
-            }
-        }
+/// What setting a biome did: the chunks it changed, how many cells were made that biome, how many
+/// were it already, and how many it could not be set in (the world has no such biome, or keeps none
+/// there).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct BiomeDone {
+    pub chunks: usize,
+    pub set: usize,
+    pub same: usize,
+    pub not: usize,
+}
+
+impl std::ops::AddAssign for BiomeDone {
+    fn add_assign(&mut self, o: BiomeDone) {
+        self.chunks += o.chunks;
+        self.set += o.set;
+        self.same += o.same;
+        self.not += o.not;
     }
-    let mut done = Done::default();
-    for ((cx, cz), cells) in by_chunk {
+}
+
+/// Sets a biome on the cells from `lo` to `hi` (inclusive, in cells of 4 blocks counted from 0). In
+/// a chunk that keeps one biome for a whole column, a column counts once.
+pub fn set_biome(ed: &mut Editor, lo: [i32; 3], hi: [i32; 3], biome: &str) -> BiomeDone {
+    use super::blocks::CellSet;
+    let mut done = BiomeDone::default();
+    let blocks = ([lo[0] * 4, 0, lo[2] * 4], [hi[0] * 4 + 3, 0, hi[2] * 4 + 3]);
+    for (cx, cz, xs, zs) in chunk_parts(blocks) {
         let Some(mut c) = ChunkEdit::load(ed, cx, cz) else { continue };
-        for (x4, y4, z4) in cells {
-            if c.set_biome_cell(x4, y4, z4, biome) {
-                done.blocks += 1;
+        // (The world's own heights: cells above or below them are not there to set.)
+        let (y0, y1) = (lo[1].max(c.ylo.div_euclid(4)), hi[1].min(c.yhi.div_euclid(4)));
+        let heights = if c.biomes_by_column() { y0..=y0 } else { y0..=y1 };
+        for y4 in heights {
+            for z4 in zs[0] / 4..=zs[1] / 4 {
+                for x4 in xs[0] / 4..=xs[1] / 4 {
+                    match c.set_biome_cell(x4, y4, z4, biome) {
+                        CellSet::Changed => done.set += 1,
+                        CellSet::Same => done.same += 1,
+                        CellSet::Not => done.not += 1,
+                    }
+                }
             }
         }
-        done.chunks += usize::from(c.store(ed));
+        if c.store(ed) {
+            done.chunks += 1;
+            let id = ed.id(cx, cz);
+            ed.layer.biomes.insert(id);
+        }
     }
     done
-}/// Fills the box with blocks: one, or a palette mixed evenly (the same mix for the same place).
+}
+
+/// A chunk's lowest and highest block, and whether it keeps one biome for a whole column (`None` when
+/// the chunk is not there).
+pub fn chunk_shape(ed: &Editor, cx: i32, cz: i32) -> Option<(i32, i32, bool)> {
+    ChunkEdit::load(ed, cx, cz).map(|c| (c.ylo, c.yhi, c.biomes_by_column()))
+}
+
+/// Adds up the kinds of block in the part of a box in one chunk (by id; air as `minecraft:air`,
+/// whichever air it is).
+pub fn count_blocks(ed: &Editor, b: Bounds, chunk: (i32, i32), counts: &mut std::collections::HashMap<String, usize>) {
+    let Some((cx, cz, xs, zs)) = chunk_parts(b).into_iter().find(|p| (p.0, p.1) == chunk) else { return };
+    let Some(c) = ChunkEdit::load(ed, cx, cz) else { return };
+    for y in b.0[1].max(c.ylo)..=b.1[1].min(c.yhi) {
+        for z in zs[0]..=zs[1] {
+            for x in xs[0]..=xs[1] {
+                let s = c.get(x, y, z);
+                let name = if is_air(&s.name) { "minecraft:air" } else { s.name.as_str() };
+                match counts.get_mut(name) {
+                    Some(n) => *n += 1,
+                    None => {
+                        counts.insert(name.to_string(), 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether an id is one of the game's airs.
+pub fn is_air(id: &str) -> bool {
+    matches!(id.trim_start_matches("minecraft:"), "air" | "cave_air" | "void_air")
+}
+
+/// Fills the box with blocks: one, or a palette mixed evenly (the same mix for the same place).
 pub fn fill(ed: &mut Editor, b: Bounds, palette: &[BlockState]) -> Done {
     if palette.is_empty() {
         return Done::default();
@@ -1214,6 +1375,11 @@ fn placed_entity(e: &Compound, pos: [f64; 3], place: Placement, origin: [i32; 3]
         e.insert("TileY".into(), Tag::Int(origin[1] + p[1]));
         e.insert("TileZ".into(), Tag::Int(origin[2] + p[2]));
     }
+    // (Newer Java keeps it in one list.)
+    if let Some([x, y, z]) = e.get("block_pos").and_then(|b| if let Tag::IntArray(b) = b { <[i32; 3]>::try_from(b.as_slice()).ok() } else { None }) {
+        let p = place.pos(clip_size, rel_block([x, y, z]));
+        e.insert("block_pos".into(), Tag::IntArray(vec![origin[0] + p[0], origin[1] + p[1], origin[2] + p[2]]));
+    }
     let side3 = ["down", "up", "north", "south", "west", "east"];
     if let Some(f) = e.get("Facing").and_then(Tag::as_i64).filter(|f| (2..6).contains(f)) {
         if let Some(s) = side3.get(f as usize) {
@@ -1274,6 +1440,10 @@ pub fn add_entities(ed: &mut Editor, list: Vec<Compound>) -> usize {
             }
             Base::Bedrock { dim, .. } => {
                 let dim = *dim;
+                // (Where no chunk is stored the game makes a new one, without what was put there.)
+                if ChunkEdit::load(ed, cx, cz).is_none() {
+                    continue;
+                }
                 let old_key = ed.bedrock_key(cx, cz, ChunkTag::Entity, None);
                 if let Some(raw) = ed.bedrock(&old_key) {
                     // A chunk from before 1.18.30 keeps them all in one record.
@@ -1345,11 +1515,11 @@ mod entity_tests {
     #[test]
     fn the_brush_preview_is_its_shape() {
         let s = [BlockState::new("minecraft:glass")];
-        assert_eq!(brush_shape(3, true, &s, false).solid(), 179);
-        assert_eq!(brush_shape(1, false, &s, false).solid(), 27);
-        assert_eq!(brush_shape(0, true, &s, false).solid(), 1);
+        assert_eq!(brush_shape([0; 3], 3, true, &s, false).solid(), 179);
+        assert_eq!(brush_shape([0; 3], 1, false, &s, false).solid(), 27);
+        assert_eq!(brush_shape([0; 3], 0, true, &s, false).solid(), 1);
         // Painting terrain below: only the half at and below the middle.
-        assert_eq!(brush_shape(1, false, &s, true).solid(), 18);
+        assert_eq!(brush_shape([0; 3], 1, false, &s, true).solid(), 18);
     }
 
     /// A palette is mixed evenly across the shape, the same blocks each time, every block of it
@@ -1357,17 +1527,54 @@ mod entity_tests {
     #[test]
     fn a_palette_is_mixed_across_the_shape() {
         let p = [BlockState::new("minecraft:stone"), BlockState::new("minecraft:dirt"), BlockState::new("minecraft:gravel")];
-        let a = brush_shape(5, true, &p, false);
-        let b = brush_shape(5, true, &p, false);
+        let a = brush_shape([-7, 64, 3], 5, true, &p, false);
+        let b = brush_shape([-7, 64, 3], 5, true, &p, false);
         assert_eq!(a.blocks, b.blocks, "the same mix each time");
         for k in 1..=3u32 {
             let n = a.blocks.iter().filter(|v| **v == k).count();
             let total = a.solid();
             assert!(n > total / 6, "block {k} used about a third of the time ({n} of {total})");
         }
-        let one = brush_shape(2, true, &p[..1], false);
+        let one = brush_shape([0; 3], 2, true, &p[..1], false);
         assert!(one.blocks.iter().all(|v| *v <= 1), "a single block fills with just that block");
         assert_eq!((0..100).map(|i| pick_index(1, i, i, i)).sum::<usize>(), 0);
+    }
+
+    /// A box grown to whole cells: their corners are multiples of 4, below zero too.
+    #[test]
+    fn cells_are_whole_below_zero_too() {
+        assert_eq!(whole_cells([0, 0, 0], [0, 0, 0]), ([0, 0, 0], [3, 3, 3]));
+        assert_eq!(whole_cells([-1, -64, 3], [4, 319, 4]), ([-4, -64, 0], [7, 319, 7]));
+        assert_eq!(whole_cells([-4, -5, -8], [-1, -4, -5]), ([-4, -8, -8], [-1, -1, -5]), "and one that is whole stays");
+    }
+
+    /// Where no chunk is stored the game makes a new one, without what was put there: a mob is not taken over the edge of
+    /// a Bedrock world, and a rider taken off its mount there stands where that does.
+    #[test]
+    fn a_bedrock_mob_stays_on_the_stored_land() {
+        let level = mctk_bedrock::LevelDat { storage_version: 10, root: NamedTag { name: String::new(), tag: Tag::Compound(Compound::new()) } };
+        let world = mctk_bedrock::BedrockWorld { source: Default::default(), level, level_name_txt: None, db: Default::default(), other_files: Default::default() };
+        let mut layer = super::super::layer::EditLayer::default();
+        let base = Base::Bedrock { world: &world, dim: mctk_bedrock::Dimension::Overworld };
+        let mut ed = Editor { layer: &mut layer, base, dim: "minecraft:overworld".into(), notes: Vec::new() };
+        // (One chunk, at 0, 0.)
+        let (id, key) = (ed.id(0, 0), ed.bedrock_key(0, 0, ChunkTag::Version, None));
+        ed.layer.set_bedrock(id, key, Some(vec![40]));
+        let mob = |n: i64, x: f32| {
+            let at = [x, 64.0, 4.0].map(Tag::Float).to_vec();
+            Compound::from([("UniqueID".to_string(), Tag::Long(n)), ("Pos".to_string(), Tag::List(List::from_tags(TagType::Float, at).unwrap()))])
+        };
+        let (pig, cow) = ([15.0, 64.0, 4.0], [12.0, 64.0, 4.0]);
+        assert_eq!(add_entities(&mut ed, vec![mob(1, 15.0), mob(2, 12.0), mob(3, 17.0)]), 2, "no chunk for the last one");
+        assert!(!edit_entity_at(&mut ed, pig, &|e| set_entity_pos(e, [17.0, 64.0, 4.0])));
+        assert!(standing_at(&ed, pig).is_some(), "it stays where it was");
+        crate::mcp::riders::mount(&mut ed, pig, &[], cow).unwrap();
+        assert!(standing_at(&ed, cow).is_none());
+        assert_eq!(crate::mcp::riders::unmount(&mut ed, pig, &[], None, false), Ok(1));
+        let mut left = entities_in(&ed, ([0, 0, 0], [15, 100, 15]));
+        left.sort_by_key(|c| c.get("UniqueID").and_then(Tag::as_i64));
+        assert_eq!(left.iter().map(entity_pos).collect::<Vec<_>>(), [Some(pig), Some(pig)], "both are there");
+        assert!(left.iter().all(|c| c.get("LinksTag").and_then(Tag::as_list).is_none_or(|l| l.is_empty())), "and nothing rides");
     }
 
     /// Land is not air, water or lava.
@@ -1411,6 +1618,33 @@ mod entity_tests {
         let yaw = p.get("Rotation").and_then(Tag::as_list).and_then(|l| l.get(0)).and_then(Tag::as_f64);
         assert_eq!(yaw, Some(270.0));
     }
+
+    /// The game loads a frame at the block it hangs on: moved or pasted, that goes along, in either form it is saved in.
+    #[test]
+    fn a_frame_takes_the_block_it_hangs_on_along() {
+        let frame = |new: bool| {
+            let mut e = new_entity("minecraft:item_frame", [5.5, 64.5, 5.97]);
+            if new {
+                e.insert("block_pos".into(), Tag::IntArray(vec![5, 64, 5]));
+            } else {
+                for (k, v) in [("TileX", 5), ("TileY", 64), ("TileZ", 5)] {
+                    e.insert(k.into(), Tag::Int(v));
+                }
+            }
+            e
+        };
+        let block = |e: &Compound| match e.get("block_pos") {
+            Some(Tag::IntArray(b)) => b.clone(),
+            _ => ["TileX", "TileY", "TileZ"].iter().filter_map(|k| e.get(*k).and_then(Tag::as_i64)).map(|v| v as i32).collect(),
+        };
+        for new in [true, false] {
+            let mut e = frame(new);
+            set_entity_pos(&mut e, [8.5, 66.5, 4.97]);
+            assert_eq!(block(&e), [8, 66, 4], "moved");
+            let p = placed_entity(&frame(new), [10.5, 64.5, 10.97], Placement::default(), [10, 64, 10], [1, 1, 1], |t| [t[0] - 5, t[1] - 64, t[2] - 5]);
+            assert_eq!(block(&p), [10, 64, 10], "pasted");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1418,8 +1652,8 @@ mod entity_tests {
 // ---------------------------------------------------------------------------------------------
 
 /// The brush's shape as a clipboard (for showing it see-through): a ball (or cube) of a block,
-/// `2 * radius + 1` across, its middle block in the middle.
-pub fn brush_shape(radius: i32, sphere: bool, palette: &[BlockState], below: bool) -> Clipboard {
+/// `2 * radius + 1` across, its middle block in the middle, at `center` in the world.
+pub fn brush_shape(center: [i32; 3], radius: i32, sphere: bool, palette: &[BlockState], below: bool) -> Clipboard {
     let r = radius.max(0);
     let n = 2 * r + 1;
     let reach = (r as f64 + 0.5).powi(2);
@@ -1434,7 +1668,7 @@ pub fn brush_shape(radius: i32, sphere: bool, palette: &[BlockState], below: boo
                 if (!sphere || d <= reach) && (!below || y <= r) && !palette.is_empty() {
                     let i = clip.index([x, y, z]);
                     // Which of the palette goes here, as the real paint will pick it (by place).
-                    clip.blocks[i] = 1 + pick_index(palette.len(), x, y, z) as u32;
+                    clip.blocks[i] = 1 + pick_index(palette.len(), center[0] - r + x, center[1] - r + y, center[2] - r + z) as u32;
                 }
             }
         }
@@ -1597,5 +1831,331 @@ mod change_tests {
         assert_eq!(frame.get("ItemRotation").and_then(Tag::as_i64), Some(1), "eight turns come round");
         apply_change(&mut frame, &C::FrameItem(None), Some(4300));
         assert!(frame.get("Item").is_none() && frame.get("ItemRotation").is_none());
+    }
+
+    /// A rider put on a mob is a whole mob where its mount is, with an identity of its own, so it can be found again.
+    #[test]
+    fn a_new_rider_is_where_its_mount_is() {
+        let mut horse = new_entity("minecraft:horse", [1.5, 64.0, 2.5]);
+        set_yaw(&mut horse, 90.0);
+        add_passenger(&mut horse, "minecraft:zombie", Some(3700));
+        let rider = horse.get("Passengers").and_then(Tag::as_list).and_then(|l| l.get(0)).and_then(Tag::as_compound).expect("a rider");
+        assert_eq!(entity_pos(rider), Some([1.5, 64.0, 2.5]));
+        assert_eq!(rider.get("Rotation"), horse.get("Rotation"));
+        assert!(rider.get("UUID").is_some() && rider.get("UUID") != horse.get("UUID"));
+        assert!(crate::naming::is_mob(rider) && rider.get("Health").is_some());
+    }
+
+    /// A mob made another kind is called what its edition calls that kind (Bedrock: with what the kind is made up of).
+    #[test]
+    fn another_kind_has_its_editions_name() {
+        let zombie = new_entity("minecraft:zombie", [1.5, 64.0, 2.5]);
+        let mut bedrock = mctk_convert::single::entity_for_bedrock(&zombie, 5).expect("a Bedrock zombie");
+        let id = bedrock.get("UniqueID").cloned();
+        retype_entity(&mut bedrock, "minecraft:zombified_piglin");
+        assert_eq!(bedrock.get("identifier").and_then(Tag::as_str), Some("minecraft:zombie_pigman"));
+        let groups: Vec<&str> = bedrock.get("definitions").and_then(Tag::as_list).map(|l| l.iter().filter_map(Tag::as_str).collect()).unwrap_or_default();
+        assert!(groups.iter().any(|g| g.contains("zombie_pigman")) && !groups.contains(&"+minecraft:zombie"), "{groups:?}");
+        assert_eq!(bedrock.get("UniqueID").cloned(), id, "still the same mob");
+        let mut java = zombie.clone();
+        retype_entity(&mut java, "minecraft:parrot");
+        assert_eq!(java.get("id").and_then(Tag::as_str), Some("minecraft:parrot"));
+        let mut console = mctk_convert::single::entity_for_console(&zombie, false).expect("a console zombie");
+        retype_entity(&mut console, "minecraft:zombified_piglin");
+        assert_eq!(console.get("id").and_then(Tag::as_str), Some("PigZombie"));
+    }
+
+    /// Of two mobs in the very same place, one is removed or changed and the other stays as it is.
+    #[test]
+    fn one_of_two_mobs_in_one_place_is_edited() {
+        let dir = std::env::temp_dir().join(format!("mctk-two-mobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (regions, entities) = (dir.join("region"), dir.join("entities"));
+        std::fs::create_dir_all(&regions).unwrap();
+        std::fs::create_dir_all(&entities).unwrap();
+        let at = [1.5, 64.0, 2.5];
+        let mut chunk = Compound::new();
+        chunk.insert("DataVersion".into(), Tag::Int(3700));
+        chunk.insert("xPos".into(), Tag::Int(0));
+        chunk.insert("zPos".into(), Tag::Int(0));
+        chunk.insert("sections".into(), Tag::List(List::new(TagType::Compound)));
+        let mut held = Compound::new();
+        held.insert("DataVersion".into(), Tag::Int(3700));
+        held.insert("Position".into(), Tag::IntArray(vec![0, 0]));
+        held.insert("Entities".into(), Tag::List(List::from_tags(TagType::Compound, vec![Tag::Compound(new_entity("minecraft:pig", at)), Tag::Compound(new_entity("minecraft:cow", at))]).unwrap()));
+        for (folder, root) in [(&regions, chunk), (&entities, held)] {
+            let mut b = mctk_anvil::RegionBuilder::default();
+            let root = mctk_nbt::NamedTag { name: String::new(), tag: Tag::Compound(root) };
+            b.set(0, 0, Some(mctk_anvil::RawChunk::encode(&root, mctk_anvil::ChunkCompression::Zlib, 0).unwrap()));
+            b.write(folder, mctk_anvil::ChunkPos::new(0, 0).region()).unwrap();
+        }
+        let mut layer = crate::edit::EditLayer::default();
+        let mut ed = Editor { layer: &mut layer, base: Base::Java { region_dir: regions, entities_dir: entities }, dim: "minecraft:overworld".into(), notes: Vec::new() };
+        let kinds = |ed: &Editor| -> Vec<(String, f64)> {
+            entities_in(ed, ([0, 0, 0], [15, 100, 15])).iter().map(|e| (e.get("id").and_then(Tag::as_str).unwrap().to_string(), e.get("Rotation").and_then(Tag::as_list).and_then(|l| l.get(0)).and_then(Tag::as_f64).unwrap())).collect()
+        };
+        // (Changed twice, it is the same one both times.)
+        assert!(edit_entity_at(&mut ed, at, &|e| set_yaw(e, 45.0)));
+        assert!(edit_entity_at(&mut ed, at, &|e| set_yaw(e, 90.0)));
+        let mut now = kinds(&ed);
+        now.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(now, [("minecraft:cow".to_string(), 90.0), ("minecraft:pig".to_string(), 0.0)], "one turned, both there");
+        assert!(delete_entity_at(&mut ed, at));
+        assert_eq!(kinds(&ed), [("minecraft:pig".to_string(), 0.0)], "one removed, the other stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The blocks of the newest console games that the one-byte ids of a chunk's tree cannot say.
+#[cfg(test)]
+mod console_tests {
+    use super::*;
+    use mctk_console::{ArchiveEntry, ChunkV12, ConsoleRegion, ConsoleRegionBuilder, ConsoleSave, Platform, RawConsoleChunk, SaveArchive, V12_VIEW_KEY, v12_cell};
+
+    /// Blue ice, stairs in water, kelp, and a block no table knows: what the chunk at 0, 0 has at x 4, z 5 from y 100 up.
+    const THEM: [u16; 4] = [0x1110, 0x8352, 0x9020, 0x5003];
+    const COLUMN: Bounds = ([4, 100, 5], [4, 103, 5]);
+
+    /// A PS3 world: a chunk of the newest format at 0, 0 and at 2, 0, and one of the format before it at 1, 0.
+    fn world() -> ConsoleSave {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("mctk-console").join("tests/fixtures/v12/chunk1.bin");
+        let mut c = ChunkV12::parse(&std::fs::read(fixture).unwrap()).unwrap();
+        let codec = Platform::Ps3.chunk_codec();
+        let mut region = ConsoleRegionBuilder::default();
+        (c.x, c.z) = (2, 0);
+        region.set(2, 0, Some(RawConsoleChunk::from_v12(&c, codec, 0).unwrap()));
+        c.x = 1;
+        let mut old = c.to_level_tree();
+        old.tag.as_compound_mut().unwrap().get_mut("Level").unwrap().as_compound_mut().unwrap().shift_remove(V12_VIEW_KEY);
+        region.set(1, 0, Some(RawConsoleChunk::encode(&old, codec, 0).unwrap()));
+        c.x = 0;
+        for (y, block) in (100..).zip(THEM) {
+            c.blocks[v12_cell(4, y, 5)] = block;
+            // (The kelp in still water, which the tree shows as another block than the plain water one gets when it is put in.)
+            c.liquid[v12_cell(4, y, 5)] = match block {
+                0x9020 => 0x90,
+                b if b & 0x8000 != 0 => 0x80,
+                _ => 0,
+            };
+        }
+        region.set(0, 0, Some(RawConsoleChunk::from_v12(&c, codec, 0).unwrap()));
+        let entries = vec![ArchiveEntry::new("r.0.0.mcr", region.build().unwrap(), 0)];
+        ConsoleSave { platform: Platform::Ps3, archive: SaveArchive::new(9, entries, false), source: "GAMEDATA".into(), gamedata_compressed: false }
+    }
+
+    fn editor<'a>(layer: &'a mut crate::edit::EditLayer, save: &'a ConsoleSave) -> Editor<'a> {
+        Editor { layer, base: Base::Console { save, dim: 0 }, dim: "minecraft:overworld".into(), notes: Vec::new() }
+    }
+
+    fn at(ed: &Editor, p: [i32; 3]) -> BlockState {
+        ChunkEdit::load(ed, p[0].div_euclid(16), p[2].div_euclid(16)).unwrap().get(p[0].rem_euclid(16) as usize, p[1], p[2].rem_euclid(16) as usize)
+    }
+
+    /// A chunk of the newest format as it is once the edits are saved, and as it was.
+    fn saved(ed: &Editor, save: &ConsoleSave, cx: i32) -> (ChunkV12, ChunkV12) {
+        let region = ConsoleRegion::parse(save.archive.regions()[0].3.data.clone()).unwrap();
+        let was = region.raw_chunk(cx as usize, 0).unwrap().unwrap();
+        let now = RawConsoleChunk::encode_over(&ed.console(cx, 0).unwrap(), &region, cx as usize, 0, save.platform.chunk_codec(), 0).unwrap();
+        (now.v12().unwrap().unwrap(), was.v12().unwrap().unwrap())
+    }
+
+    /// The places (and what is there now) of the blocks that a save changed.
+    fn changed((now, was): &(ChunkV12, ChunkV12)) -> Vec<(usize, u16, bool)> {
+        (0..now.blocks.len()).filter(|&i| (now.blocks[i], now.liquid[i]) != (was.blocks[i], was.liquid[i])).map(|i| (i, now.blocks[i], now.liquid[i] != 0)).collect()
+    }
+
+    #[test]
+    fn they_are_seen_and_replacing_air_leaves_them() {
+        let save = world();
+        let mut layer = crate::edit::EditLayer::default();
+        let mut ed = editor(&mut layer, &save);
+        assert_eq!(at(&ed, [4, 100, 5]).name, "minecraft:blue_ice");
+        let stairs = at(&ed, [4, 101, 5]);
+        assert_eq!((stairs.name.as_str(), stairs.properties.get("waterlogged").map(String::as_str)), ("minecraft:oak_stairs", Some("true")));
+        assert_eq!(at(&ed, [4, 102, 5]).name, "minecraft:kelp_plant");
+        assert!(!at(&ed, [4, 103, 5]).is_air(), "a block without a name is one all the same");
+        let mut counts = Default::default();
+        count_blocks(&ed, ([4, 99, 5], [4, 104, 5]), (0, 0), &mut counts);
+        assert_eq!((counts["minecraft:air"], counts["minecraft:blue_ice"], counts.values().sum::<usize>()), (2, 1, 6));
+        let done = replace(&mut ed, ([4, 99, 5], [4, 104, 5]), &["air".into()], &[BlockState::new("minecraft:glass")], false);
+        assert_eq!((done.blocks, done.unmapped), (2, 0));
+        let mut want = [(v12_cell(4, 99, 5), 0x140, false), (v12_cell(4, 104, 5), 0x140, false)];
+        want.sort_unstable();
+        assert_eq!(changed(&saved(&ed, &save, 0)), want, "the air only, and nothing else in the chunk");
+    }
+
+    #[test]
+    fn deleted_they_stay_deleted_and_the_rest_stays() {
+        let save = world();
+        let mut layer = crate::edit::EditLayer::default();
+        let mut ed = editor(&mut layer, &save);
+        // One of them...
+        fill(&mut ed, ([4, 100, 5], [4, 100, 5]), &[BlockState::air()]);
+        assert!(at(&ed, [4, 100, 5]).is_air());
+        assert_eq!(changed(&saved(&ed, &save, 0)), [(v12_cell(4, 100, 5), 0, false)]);
+        // ...the 3D view does not have it any more either...
+        let tree = ed.console(0, 0).unwrap();
+        let chunk = mctk_console::ConsoleChunk::from_nbt(tree).unwrap();
+        assert_eq!((chunk.extended(4, 100, 5), chunk.extended(4, 101, 5)), (None, Some(0x8352)));
+        // ...then the box they are all in.
+        delete_blocks(&mut ed, COLUMN);
+        let want: Vec<_> = (100..=103).map(|y| (v12_cell(4, y, 5), 0, false)).collect();
+        assert_eq!(changed(&saved(&ed, &save, 0)), want);
+    }
+
+    #[test]
+    fn moved_and_turned_they_are_the_blocks_they_were() {
+        let save = world();
+        let mut layer = crate::edit::EditLayer::default();
+        let mut ed = editor(&mut layer, &save);
+        let clip = copy(&ed, COLUMN);
+        // Into another chunk of the newest format.
+        let to = [40, 110, 5];
+        assert_eq!(no_place_for(&ed, &clip, to, Placement::default()), 0);
+        let done = paste(&mut ed, &clip, to, Placement::default(), true);
+        assert_eq!((done.blocks, done.unmapped), (4, 0));
+        let want: Vec<_> = (110..).zip(THEM).map(|(y, b)| (v12_cell(8, y, 5), b, b & 0x8000 != 0)).collect();
+        assert_eq!(changed(&saved(&ed, &save, 2)), want);
+        // One of them by itself, within its chunk.
+        let done = move_block(&mut ed, [4, 103, 5], [6, 103, 5]);
+        assert_eq!((done.blocks, done.unmapped), (1, 0));
+        let mut want = [(v12_cell(4, 103, 5), 0, false), (v12_cell(6, 103, 5), 0x5003, false)];
+        want.sort_unstable();
+        assert_eq!(changed(&saved(&ed, &save, 0)), want);
+    }
+
+    #[test]
+    fn a_chunk_of_an_older_format_takes_none_and_nothing_is_lost() {
+        let save = world();
+        let mut layer = crate::edit::EditLayer::default();
+        let mut ed = editor(&mut layer, &save);
+        let clip = copy(&ed, COLUMN);
+        // (The stairs go there, without their water, as before.)
+        assert_eq!(no_place_for(&ed, &clip, [20, 110, 5], Placement::default()), 3);
+        let done = move_block(&mut ed, [4, 100, 5], [20, 110, 5]);
+        assert_eq!((done.blocks, done.unmapped), (0, 1));
+        assert!(ed.layer.console.is_empty(), "nothing was changed");
+        assert_eq!(at(&ed, [4, 100, 5]).name, "minecraft:blue_ice");
+        // A copy pasted there says how many it had no place for.
+        let done = paste(&mut ed, &clip, [20, 110, 5], Placement::default(), true);
+        assert_eq!((done.blocks, done.unmapped), (1, 3));
+        assert_eq!(at(&ed, [20, 111, 5]).name, "minecraft:oak_stairs");
+    }
+
+    #[test]
+    fn moved_away_and_back_they_are_still_there() {
+        let save = world();
+        let mut layer = crate::edit::EditLayer::default();
+        let mut ed = editor(&mut layer, &save);
+        for y in 100..=103 {
+            assert_eq!(move_block(&mut ed, [4, y, 5], [6, y, 5]).blocks, 1);
+            assert_eq!(move_block(&mut ed, [6, y, 5], [4, y, 5]).blocks, 1);
+        }
+        // (And all of them pasted over themselves.)
+        let clip = copy(&ed, COLUMN);
+        assert_eq!(paste(&mut ed, &clip, COLUMN.0, Placement::default(), true).unmapped, 0);
+        // The kelp has the water of a block put in now, and is still kelp; the rest is as it was to the last bit.
+        assert_eq!(changed(&saved(&ed, &save, 0)), [(v12_cell(4, 102, 5), 0x9020, true)]);
+    }
+
+    #[test]
+    fn undone_they_are_back_and_redone_they_are_gone() {
+        let save = world();
+        let mut layer = crate::edit::EditLayer::default();
+        // (An edit before them, so that an undo goes back to a chunk that was edited and not to the world's own.)
+        let stone = [BlockState::new("minecraft:stone")];
+        layer.begin("one");
+        fill(&mut editor(&mut layer, &save), ([9, 120, 9], [9, 120, 9]), &stone);
+        layer.commit();
+        let first = vec![(v12_cell(9, 120, 9), 0x10, false)];
+        let edits: [fn(&mut Editor); 5] = [
+            |ed| {
+                delete_blocks(ed, COLUMN);
+            },
+            |ed| {
+                fill(ed, ([3, 99, 4], [5, 104, 6]), &[BlockState::new("minecraft:glass")]);
+            },
+            |ed| {
+                turn_box(ed, ([4, 100, 5], [7, 103, 8]), 1);
+            },
+            |ed| {
+                move_block(ed, [4, 101, 5], [40, 101, 5]);
+            },
+            |ed| {
+                set_block_props(ed, [4, 101, 5], &[("waterlogged".into(), "false".into())]);
+            },
+        ];
+        for (n, edit) in edits.into_iter().enumerate() {
+            layer.begin("two");
+            edit(&mut editor(&mut layer, &save));
+            assert!(!layer.commit().is_empty(), "{n}");
+            let after = changed(&saved(&editor(&mut layer, &save), &save, 0));
+            assert_ne!(after, first, "{n}");
+            layer.undo().unwrap();
+            assert_eq!(changed(&saved(&editor(&mut layer, &save), &save, 0)), first, "{n}: undone");
+            layer.redo().unwrap();
+            assert_eq!(changed(&saved(&editor(&mut layer, &save), &save, 0)), after, "{n}: done again");
+            layer.undo().unwrap();
+        }
+    }
+
+    /// A block that every console world can have is never taken for one that only the newest can (a move of it into an older
+    /// chunk would be refused), and is the same block in water as out of it.
+    #[test]
+    fn plain_blocks_are_not_taken_for_newer_ones() {
+        let maps = mctk_mapping::mappings();
+        let legacy = mctk_mapping::legacy::legacy();
+        for (id, d) in (1..=255u16).flat_map(|id| (0..16u8).map(move |d| (id, d))) {
+            let dry = crate::world::legacy_java_state(id, d);
+            assert_eq!(mctk_convert::view::console_extended_value(&dry), None, "{id}:{d} is {dry:?}");
+            if maps.complete_java(&dry).properties.contains_key("waterlogged") {
+                let wet = dry.clone().with("waterlogged", "true");
+                assert_eq!(mctk_convert::view::console_extended_value(&wet), None, "{id}:{d} is {dry:?}");
+                assert_eq!(legacy.numeric_state(&wet), legacy.numeric_state(&dry), "{id}:{d} is {dry:?}");
+            }
+        }
+    }
+
+    /// The same through a world on the disk: a turn that would put blocks where they cannot be says so, and changes neither
+    /// the world nor what can be undone. Saved and opened again, the world has every block that was not edited as it was.
+    #[test]
+    fn a_world_on_the_disk_is_edited_saved_and_opened_again() {
+        use crate::workspace::{EditTool, Workspace};
+        let dir = std::env::temp_dir().join(format!("mctk-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("GAMEDATA");
+        std::fs::write(&path, world().encode().unwrap()).unwrap();
+        let mut ws = Workspace::open(&path, crate::world_picker::UiEdition::Ps3, &crate::settings::Settings::default(), false, false).expect("opens");
+        let from = ([4, 100, 5], [22, 103, 15]);
+        ws.run_edit(EditTool::SetBlock([9, 120, 9], BlockState::new("minecraft:stone"))).unwrap();
+        for stroke in [false, true] {
+            assert!(ws.run_edit(EditTool::TurnBox { from, turns: 1, stroke }).is_err());
+            assert_eq!(ws.map.edits.read().unwrap().history().0.len(), 1);
+        }
+        // (What was done before it is there still, and is all there is to undo.)
+        assert_eq!(crate::gpu_world::read_box(&ws.path, crate::world::Edition::Console, &ws.map.edits.read().unwrap(), [9, 120, 9], [9, 120, 9]).0, 1);
+        assert!(ws.map.edits.write().unwrap().undo().is_some());
+        assert!(!ws.dirty());
+        assert!(ws.map.edits.write().unwrap().redo().is_some());
+        ws.run_edit(EditTool::MoveBlock([4, 100, 5], [6, 100, 5])).unwrap();
+        ws.save().expect("saves");
+        let chunk = |save: &ConsoleSave, x: usize| {
+            let region = ConsoleRegion::parse(save.archive.regions()[0].3.data.clone()).unwrap();
+            region.raw_chunk(x, 0).unwrap().unwrap()
+        };
+        let (now, was) = (ConsoleSave::open(&path).unwrap(), world());
+        let v12 = |save: &ConsoleSave| chunk(save, 0).v12().unwrap().unwrap();
+        assert_eq!(changed(&(v12(&now), v12(&was))), [(v12_cell(4, 100, 5), 0, false), (v12_cell(6, 100, 5), 0x1110, false), (v12_cell(9, 120, 9), 0x10, false)]);
+        // The chunks beside it too, but for their light: that is worked out again round an edit.
+        let unlit = |save: &ConsoleSave, x: usize| {
+            let mut tree = chunk(save, x).nbt().unwrap();
+            let level = tree.tag.as_compound_mut().unwrap().get_mut("Level").unwrap().as_compound_mut().unwrap();
+            assert!(["SkyLight", "BlockLight"].iter().all(|k| level.shift_remove(*k).is_some()));
+            tree
+        };
+        for x in [1, 2] {
+            assert!(unlit(&now, x) == unlit(&was, x), "the chunk at {x}, 0 is another one");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

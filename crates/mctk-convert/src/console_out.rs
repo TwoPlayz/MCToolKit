@@ -1782,7 +1782,7 @@ const PUMPKIN: u16 = 0x1010;
 /// plants and the bubble column sit in water, so they carry bit 15 as well (seagrass 270, tall seagrass 270
 /// with data 1 for the upper half and 2 for the lower, bubble column 272).
 #[allow(clippy::precedence)] // id << 4 | data reads as the value's layout
-fn extended_value(state: &BlockState) -> Option<u16> {
+pub(crate) fn extended_value(state: &BlockState) -> Option<u16> {
     let prop = |k: &str| state.properties.get(k).map(String::as_str);
     let value = match state.name.as_str() {
         "minecraft:pumpkin" => PUMPKIN,

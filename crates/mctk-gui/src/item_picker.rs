@@ -41,6 +41,10 @@ pub struct Item {
     search_numbered: String,
 }
 
+/// One thing in a list to choose from: its id, its name, the item that pictures it, and the text a
+/// search looks in.
+pub type Choice = (String, String, String, String);
+
 /// `diamond_sword` as "Diamond Sword".
 pub fn display_name(id: &str) -> String {
     id.rsplit(':')
@@ -387,11 +391,23 @@ pub fn show_loot_tables(ui: &mut Ui, current: Option<&str>, own: &str) -> Option
     show_choices(ui, "loot", current, &entries, Some((default_name.as_str(), own)))
 }
 
-/// A search box over every biome of the newest Java version, each with a block that stands for it. Gives the one picked, once,
-/// and closes the menu.
-pub fn show_biomes(ui: &mut Ui, current: Option<&str>) -> Option<String> {
-    static ALL: OnceLock<Vec<(String, String, String, String)>> = OnceLock::new();
-    let all = ALL.get_or_init(|| {
+/// Every block, in the game's order.
+pub fn blocks() -> &'static [Choice] {
+    static ALL: OnceLock<Vec<Choice>> = OnceLock::new();
+    ALL.get_or_init(|| items().iter().filter(|i| is_block(&i.id)).map(|i| (i.id.clone(), i.name.clone(), i.id.clone(), i.search.clone())).collect())
+}
+
+/// The things that stand on their own (see [`is_placed_entity`]), their ids given as
+/// `ent:minecraft:armor_stand`.
+pub fn things() -> &'static [Choice] {
+    static ALL: OnceLock<Vec<Choice>> = OnceLock::new();
+    ALL.get_or_init(|| items().iter().filter(|i| !is_block(&i.id) && is_placed_entity(&i.id)).map(|i| (format!("ent:{}", i.id), i.name.clone(), i.id.clone(), format!("{} entity", i.search))).collect())
+}
+
+/// Every biome of the newest Java version, by name, each with a block that stands for it.
+pub fn biomes() -> &'static [Choice] {
+    static ALL: OnceLock<Vec<Choice>> = OnceLock::new();
+    ALL.get_or_init(|| {
         let newest = mctk_registry::builtin::java_versions()[0];
         let mut biomes: Vec<String> = mctk_registry::builtin::java(newest).map(|r| r.biomes.clone()).unwrap_or_default();
         biomes.sort();
@@ -431,9 +447,13 @@ pub fn show_biomes(ui: &mut Ui, current: Option<&str>) -> Option<String> {
                 (id, name, icon.to_string(), search)
             })
             .collect()
-    });
-    let entries: Vec<(&str, &str, &str, &str)> = all.iter().map(|(a, b, c, d)| (a.as_str(), b.as_str(), c.as_str(), d.as_str())).collect();
-    show_choices(ui, "biomes", current, &entries, None).flatten()
+    })
+}
+
+/// A search box over a list of biomes (see [`biomes`]), called `key`. Gives the one picked, once, and closes the menu.
+pub fn show_biomes(ui: &mut Ui, key: &str, list: &[Choice], current: Option<&str>) -> Option<String> {
+    let entries: Vec<(&str, &str, &str, &str)> = list.iter().map(|(a, b, c, d)| (a.as_str(), b.as_str(), c.as_str(), d.as_str())).collect();
+    show_choices(ui, key, current, &entries, None).flatten()
 }
 
 /// Whether an item is put down as an entity of its own, not a block: an armor stand, an item
@@ -448,20 +468,9 @@ pub fn is_placed_entity(id: &str) -> bool {
 /// `ent:minecraft:armor_stand`) and every mob (named "(mob)"; `mob:minecraft:pig`, since a few
 /// mobs and items share a name). Gives what was picked, once, and closes the menu.
 pub fn show_placeable(ui: &mut Ui, current: &str) -> Option<String> {
-    static ALL: OnceLock<Vec<(String, String, String, String)>> = OnceLock::new();
+    static ALL: OnceLock<Vec<Choice>> = OnceLock::new();
     let all = ALL.get_or_init(|| {
-        let mut v: Vec<(String, String, String, String)> = items()
-            .iter()
-            .filter_map(|i| {
-                if is_block(&i.id) {
-                    Some((i.id.clone(), i.name.clone(), i.id.clone(), i.search.clone()))
-                } else if is_placed_entity(&i.id) {
-                    Some((format!("ent:{}", i.id), i.name.clone(), i.id.clone(), format!("{} entity", i.search)))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let mut v: Vec<Choice> = blocks().iter().chain(things()).cloned().collect();
         for (id, name, icon, search) in mobs() {
             v.push((format!("mob:{id}"), t!("item_picker.mob", name = name), icon.clone(), format!("{search} mob")));
         }
@@ -472,8 +481,8 @@ pub fn show_placeable(ui: &mut Ui, current: &str) -> Option<String> {
 }
 
 /// Every mob a spawner can spawn: those with a spawn egg, and a few with none.
-pub fn mobs() -> &'static [(String, String, String, String)] {
-    static MOBS: OnceLock<Vec<(String, String, String, String)>> = OnceLock::new();
+pub fn mobs() -> &'static [Choice] {
+    static MOBS: OnceLock<Vec<Choice>> = OnceLock::new();
     MOBS.get_or_init(|| {
         let mut names: Vec<String> = items().iter().filter_map(|i| i.id.strip_prefix("minecraft:")?.strip_suffix("_spawn_egg").map(str::to_string)).collect();
         for m in ["ender_dragon", "wither", "iron_golem", "snow_golem", "giant", "illusioner"] {

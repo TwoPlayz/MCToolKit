@@ -196,19 +196,20 @@ pub fn version() -> Option<String> {
 /// the kept copy, downloaded first if need be. `None` if the game has no such file (or it
 /// cannot be fetched now).
 pub fn fetch(rel: &str) -> Option<PathBuf> {
-    let root = {
+    let (root, lacking) = {
         let mut s = STATE.lock().ok()?;
         let root = s.root.clone()?;
         check(&mut s, &root);
-        let p = root.join(rel);
-        if p.is_file() {
-            return Some(p);
-        }
-        if s.offline || s.missing.contains(rel) || rel.contains("..") {
-            return None;
-        }
-        root
+        (root, s.offline || s.missing.contains(rel) || rel.contains(".."))
     };
+    // (Looked for with nothing locked: many threads ask for many files while a world comes in.)
+    let kept = root.join(rel);
+    if kept.is_file() {
+        return Some(kept);
+    }
+    if lacking {
+        return None;
+    }
     // Not in its folder's listing: the game has no such file.
     if let Some((dir, name)) = rel.rsplit_once('/') {
         if listing(&root, dir, false).is_some_and(|l| !l.contains(name)) {

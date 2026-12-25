@@ -216,7 +216,8 @@ pub fn set_invisible(c: &mut Compound, on: bool) {
 /// A mob's health, if it has one.
 pub fn health(c: &Compound) -> Option<f64> {
     if is_bedrock(c) {
-        return bedrock_health(c).and_then(|h| h.get("Current")).and_then(Tag::as_f64);
+        // (`Current` is left out while it is the same as `Base`: a mob that is not hurt.)
+        return bedrock_health(c).and_then(|h| h.get("Current").or_else(|| h.get("Base"))).and_then(Tag::as_f64);
     }
     c.get("HealF").or_else(|| c.get("Health")).and_then(Tag::as_f64)
 }
@@ -229,7 +230,7 @@ fn bedrock_health(c: &Compound) -> Option<&Compound> {
 /// game's usual for its kind (`java_id`), where known.
 pub fn max_health(c: &Compound, java_id: &str) -> Option<f64> {
     if is_bedrock(c) {
-        if let Some(m) = bedrock_health(c).and_then(|h| h.get("Max")).and_then(Tag::as_f64) {
+        if let Some(m) = bedrock_health(c).and_then(|h| h.get("Max").or_else(|| h.get("DefaultMax"))).and_then(Tag::as_f64) {
             return Some(m);
         }
     }
@@ -1366,6 +1367,10 @@ mod tests {
         let mut b = of(&[("identifier", s("minecraft:cow")), ("Attributes", Tag::List(List::from_tags(TagType::Compound, vec![Tag::Compound(attr)]).unwrap()))]);
         set_health(&mut b, 3.0);
         assert_eq!(health(&b), Some(3.0));
+        // (One that is not hurt is saved with its `Base` only: it is as alive, and has its gear and effects to edit.)
+        let attr = of(&[("Name", s("minecraft:health")), ("Base", Tag::Float(10.0)), ("DefaultMax", Tag::Float(10.0))]);
+        let whole = of(&[("identifier", s("minecraft:cow")), ("Attributes", Tag::List(List::from_tags(TagType::Compound, vec![Tag::Compound(attr)]).unwrap()))]);
+        assert_eq!((health(&whole), max_health(&whole, "minecraft:cow")), (Some(10.0), Some(10.0)));
         // Old: the short and its exact value.
         let mut o = of(&[("id", s("Zombie")), ("Health", Tag::Short(20)), ("HealF", Tag::Float(20.0))]);
         set_health(&mut o, 4.5);

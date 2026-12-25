@@ -755,7 +755,11 @@ fn image_name(icon: Icon) -> Option<&'static str> {
         | Icon::Paste
         | Icon::Level
         | Icon::Rename
-        | Icon::Biome => return None,
+        | Icon::Fill
+        | Icon::Mirror
+        | Icon::Biome
+        | Icon::RuleBoxes
+        | Icon::Glide => return None,
     })
 }
 
@@ -842,8 +846,16 @@ pub enum Icon {
     Place,
     Sun,
     Pointer,
+    /// A bucket tipped over, half full: filling the selection.
+    Fill,
+    /// A shape and its outline on either side of a line: mirroring.
+    Mirror,
     /// Hills with a sun: the biome tool.
     Biome,
+    /// A box seen from a corner, marked on its sides: the areas the game rules set apart.
+    RuleBoxes,
+    /// Gusts of wind: what carries a player along in the Glide mini game.
+    Glide,
     BrushBall,
     BrushCube,
     BrushChunk,
@@ -970,6 +982,25 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             pen.closed(&[(0.42, 0.82), (0.68, 0.5), (0.94, 0.82)]);
             pen.circle(0.76, 0.24, 0.1);
         }
+        Icon::RuleBoxes => {
+            // The box's far edges are left out; the near corner is where the three lines meet.
+            pen.closed(&[(0.5, 0.05), (0.92, 0.27), (0.92, 0.73), (0.5, 0.95), (0.08, 0.73), (0.08, 0.27)]);
+            pen.line(&[(0.08, 0.27), (0.5, 0.5), (0.92, 0.27)]);
+            pen.line(&[(0.5, 0.5), (0.5, 0.95)]);
+            pen.dot(0.29, 0.62, 0.07, c);
+            pen.dot(0.71, 0.62, 0.07, c);
+        }
+        Icon::Glide => {
+            // Three gusts, the outer two curling up and down at their ends.
+            let half = std::f32::consts::PI;
+            let mut up = vec![(0.06, 0.38)];
+            up.extend(pen.arc(0.56, 0.22, 0.16, half * 0.5, -half * 0.75));
+            pen.line(&up);
+            pen.line(&[(0.06, 0.54), (0.94, 0.54)]);
+            let mut down = vec![(0.2, 0.7)];
+            down.extend(pen.arc(0.68, 0.83, 0.13, -half * 0.5, half * 0.75));
+            pen.line(&down);
+        }
         Icon::Logo => {
             // The original box mark. See `examples/gen_logo.rs` for the matching
             // high-resolution render used for the window/taskbar/exe icon.
@@ -1053,6 +1084,20 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
         Icon::Plus => {
             pen.line(&[(0.5, 0.18), (0.5, 0.82)]);
             pen.line(&[(0.18, 0.5), (0.82, 0.5)]);
+        }
+        Icon::Fill => {
+            pen.fill(&[(0.13, 0.54), (0.75, 0.54), (0.44, 0.85)], c);
+            pen.closed(&[(0.13, 0.54), (0.44, 0.23), (0.75, 0.54), (0.44, 0.85)]);
+            pen.line(&[(0.3, 0.1), (0.52, 0.32)]);
+            pen.dot(0.87, 0.76, 0.075, c);
+            pen.line(&[(0.87, 0.6), (0.87, 0.74)]);
+        }
+        Icon::Mirror => {
+            pen.fill(&[(0.38, 0.24), (0.38, 0.76), (0.1, 0.76)], c);
+            pen.closed(&[(0.62, 0.24), (0.62, 0.76), (0.9, 0.76)]);
+            for y in [0.1, 0.38, 0.66] {
+                pen.line(&[(0.5, y), (0.5, y + 0.2)]);
+            }
         }
         Icon::Close => {
             pen.line(&[(0.24, 0.24), (0.76, 0.76)]);

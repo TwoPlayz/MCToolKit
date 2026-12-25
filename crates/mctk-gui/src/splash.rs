@@ -113,10 +113,9 @@ impl Splash {
         Outcome::Waiting
     }
 
-    /// Draws the screen in `body` (below the title bar).
+    /// Draws the screen in `body` (below the title bar), over the window's own background.
     pub fn draw(&self, ui: &mut egui::Ui, body: Rect) {
         let p = ui.painter();
-        p.rect_filled(body, 0.0, theme::bg());
         let c = pos2(body.center().x, body.center().y - 36.0);
         icons::paint(p, Rect::from_center_size(c - vec2(0.0, 50.0), Vec2::splat(96.0)), Icon::Logo, Color32::WHITE);
         p.text(c + vec2(0.0, 26.0), Align2::CENTER_CENTER, "MCToolKit", theme::regular(32.0), theme::strong());
