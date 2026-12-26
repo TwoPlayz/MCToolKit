@@ -12,7 +12,7 @@ use mctk_nbt::TagType;
 use super::{Cell, Column, ColumnSoFar, Painted, Resolved, cell_of, hidden_block, intern_biome, java_map_name, paint, paint_whole, resolve};
 
 /// Draws a chunk of a region; `None` when there is none there or it cannot be read.
-pub(super) fn paint_chunk(region: &Region, lx: usize, lz: usize, max_y: i32, min_y: i32) -> Option<Painted> {
+pub(super) fn paint_chunk(region: &Region, lx: usize, lz: usize, max_y: i32, min_y: i32) -> Option<Box<Painted>> {
     thread_local! {
         static READER: RefCell<Reader> = Default::default();
     }
@@ -108,7 +108,7 @@ impl<T> Known<T> {
 const MOST_KNOWN: usize = 10_000;
 
 impl Tops {
-    fn paint(&mut self, chunk: &ChunkScan, max_y: i32, min_y: i32) -> Painted {
+    fn paint(&mut self, chunk: &ChunkScan, max_y: i32, min_y: i32) -> Box<Painted> {
         if self.blocks.list.len() > MOST_KNOWN {
             self.blocks = Known::default();
         }
@@ -264,7 +264,7 @@ mod tests {
 
     /// Checks that every chunk is drawn from its top blocks as it is from all of its NBT, and between two heights too (as
     /// the Slicer has it). `known`: whether they are of a kind that is read for its top blocks at all. Gives them drawn.
-    fn same(what: &str, known: bool, chunks: &[NamedTag]) -> Vec<Option<Painted>> {
+    fn same(what: &str, known: bool, chunks: &[NamedTag]) -> Vec<Option<Box<Painted>>> {
         let mut b = RegionBuilder::new();
         for (i, c) in chunks.iter().enumerate() {
             b.set(i % 32, i / 32, Some(RawChunk::encode(c, ChunkCompression::Zlib, 0).unwrap()));

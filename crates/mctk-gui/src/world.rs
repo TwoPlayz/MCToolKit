@@ -434,24 +434,32 @@ impl ColumnSoFar {
 }
 
 /// A drawn chunk: its pixels (lit as far as the chunk itself allows, for showing while the rest is
-/// still being drawn) and what is needed to light it properly and to draw it in detail.
+/// still being drawn) and what is needed to light it properly and to draw it in detail. (All in one piece: the window
+/// lets go of thousands of these as they come in, and with a list for each part that took it a quarter of the time.)
 #[derive(Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct Painted {
     /// 16 x 16 RGBA.
-    pub px: Vec<u8>,
+    pub px: [u8; 1024],
     /// The block at the bottom of each column, and the plant or leaves over it (0 for none).
-    pub base: Vec<u16>,
-    pub over: Vec<u16>,
+    pub base: [u16; 256],
+    pub over: [u16; 256],
     /// The unlit color of each column (RGB), its height for lighting, and its water depth.
-    pub albedo: Vec<u8>,
-    pub y: Vec<i16>,
-    pub water: Vec<u8>,
+    pub albedo: [u8; 768],
+    pub y: [i16; 256],
+    pub water: [u8; 256],
     /// The height of the ground block, of the plant or leaves over it (see [`MapImage`]), and the
     /// biome the column stands in (see [`biome_name`]; 0 when the save does not say).
-    pub ground: Vec<i16>,
-    pub top: Vec<i16>,
-    pub biome: Vec<u16>,
+    pub ground: [i16; 256],
+    pub top: [i16; 256],
+    pub biome: [u16; 256],
+}
+
+impl Painted {
+    /// One with nothing drawn in it.
+    pub fn empty() -> Box<Painted> {
+        Box::new(Painted { px: [0; 1024], base: [0; 256], over: [0; 256], albedo: [0; 768], y: [0; 256], water: [0; 256], ground: [0; 256], top: [0; 256], biome: [0; 256] })
+    }
 }
 
 /// Names of the biomes on the map, as for blocks; id 0 is "not known".
@@ -539,33 +547,29 @@ pub fn lit(albedo: [u8; 3], y: i32, water: i32, north: Option<i32>, west: Option
 
 /// The chunk's 16 x 16 columns made into a [`Painted`].
 /// `biome_at(x, z, y)` gives the biome number at a column's surface.
-fn paint(cols: &[Option<Column>; 256], mut biome_at: impl FnMut(usize, usize, i32) -> u16) -> Painted {
-    let mut px = vec![0u8; 16 * 16 * 4];
-    let (mut base, mut over) = (vec![0u16; 256], vec![0u16; 256]);
-    let (mut albedo, mut ys, mut water) = (vec![0u8; 768], vec![0i16; 256], vec![0u8; 256]);
-    let (mut ground, mut top, mut biome) = (vec![0i16; 256], vec![0i16; 256], vec![0u16; 256]);
+fn paint(cols: &[Option<Column>; 256], mut biome_at: impl FnMut(usize, usize, i32) -> u16) -> Box<Painted> {
+    let mut p = Painted::empty();
     for z in 0..16 {
         for x in 0..16 {
             let Some(c) = cols[z * 16 + x] else { continue };
             let n = (z > 0).then(|| cols[(z - 1) * 16 + x]).flatten().map(|c| c.y);
             let w = (x > 0).then(|| cols[z * 16 + x - 1]).flatten().map(|c| c.y);
             let rgb = lit(c.rgb, c.y, c.water, n, w, 1.0);
-            let i = (z * 16 + x) * 4;
-            px[i..i + 3].copy_from_slice(&rgb);
-            px[i + 3] = 255;
             let k = z * 16 + x;
-            base[k] = c.base;
-            over[k] = c.over;
-            albedo[k * 3..k * 3 + 3].copy_from_slice(&c.rgb);
-            ys[k] = c.y.clamp(-32768, 32767) as i16;
-            water[k] = c.water.clamp(0, 255) as u8;
-            ground[k] = c.gy.clamp(-32768, 32767) as i16;
-            top[k] = c.oy.clamp(-32768, 32767) as i16;
+            p.px[k * 4..k * 4 + 3].copy_from_slice(&rgb);
+            p.px[k * 4 + 3] = 255;
+            p.base[k] = c.base;
+            p.over[k] = c.over;
+            p.albedo[k * 3..k * 3 + 3].copy_from_slice(&c.rgb);
+            p.y[k] = c.y.clamp(-32768, 32767) as i16;
+            p.water[k] = c.water.clamp(0, 255) as u8;
+            p.ground[k] = c.gy.clamp(-32768, 32767) as i16;
+            p.top[k] = c.oy.clamp(-32768, 32767) as i16;
             // The biome where the column meets the air (the surface of water, the ground of land).
-            biome[k] = biome_at(x, z, if c.water > 0 { c.y } else { c.gy });
+            p.biome[k] = biome_at(x, z, if c.water > 0 { c.y } else { c.gy });
         }
     }
-    Painted { px, base, over, albedo, y: ys, water, ground, top, biome }
+    p
 }
 /// The average color of a block's texture in the resource pack, if the pack has one. Worked
 /// out once per name (the decoding is done without holding the shared list).
@@ -843,7 +847,8 @@ impl MapImage {
     /// Lights a column by the ones north and west of it, as they are in the picture now.
     fn relight(&mut self, x: usize, z: usize) {
         let (w, i) = (self.width, z * self.width + x);
-        if self.blocks[i] == 0 {
+        // (Water is not lit by slope.)
+        if self.blocks[i] == 0 || self.water[i] > 0 {
             return;
         }
         let north = (z > 0 && self.blocks[i - w] != 0).then(|| self.heights[i - w] as i32);
@@ -1092,7 +1097,7 @@ impl std::ops::Deref for Wanted {
 
 /// One rendered chunk: 16 Ã— 16 RGBA pixels (transparent where nothing was drawn) and the block
 /// each column shows.
-pub type Tile = (i32, i32, Painted);
+pub type Tile = (i32, i32, Box<Painted>);
 
 /// When the 3D view last said it was waiting for chunks (see [`blocks_loading`]).
 static BLOCKS_LOADING: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -1181,7 +1186,7 @@ type Stored<T> = (i32, i32, T);
 /// A save the chunks of a map are read from.
 trait Save<T>: Sync {
     /// Draws a chunk, `None` when it cannot be read.
-    fn draw(&self, c: &Stored<T>) -> Option<Painted>;
+    fn draw(&self, c: &Stored<T>) -> Option<Box<Painted>>;
 
     /// Reads what the chunks of a square (see [`square_of`]) are drawn from, so that it is there when they are.
     fn read_ahead(&self, _square: (i32, i32)) {}
@@ -1191,8 +1196,8 @@ trait Save<T>: Sync {
 }
 
 /// (One that is all in memory: nothing is to be read ahead.)
-impl<T, F: Fn(&Stored<T>) -> Option<Painted> + Sync> Save<T> for F {
-    fn draw(&self, c: &Stored<T>) -> Option<Painted> {
+impl<T, F: Fn(&Stored<T>) -> Option<Box<Painted>> + Sync> Save<T> for F {
+    fn draw(&self, c: &Stored<T>) -> Option<Box<Painted>> {
         self(c)
     }
 }
@@ -1215,7 +1220,7 @@ impl Regions {
 }
 
 impl Save<()> for Regions {
-    fn draw(&self, &(cx, cz, ()): &Stored<()>) -> Option<Painted> {
+    fn draw(&self, &(cx, cz, ()): &Stored<()>) -> Option<Box<Painted>> {
         let region = self.get(square_of(cx, cz))?;
         top_blocks::paint_chunk(&region, (cx & 31) as usize, (cz & 31) as usize, self.heights.0, self.heights.1)
     }
@@ -1238,7 +1243,7 @@ fn square_of(cx: i32, cz: i32) -> (i32, i32) {
 
 /// A chunk from the disk cache if it is there, else drawn from the save (and put in the cache). `meanwhile`: see
 /// [`Shards::take`].
-fn through<T>(c: &Stored<T>, shards: Option<&Shards>, save: &impl Save<T>, meanwhile: &dyn Fn() -> bool) -> Option<Painted> {
+fn through<T>(c: &Stored<T>, shards: Option<&Shards>, save: &impl Save<T>, meanwhile: &dyn Fn() -> bool) -> Option<Box<Painted>> {
     let (square, chunk) = (square_of(c.0, c.1), (c.0, c.1));
     if let Some(p) = shards.and_then(|s| s.take(square, chunk, meanwhile)) {
         return Some(p);
@@ -1871,7 +1876,7 @@ pub(crate) fn java_map_name(b: &mctk_java::BlockState, biome: Option<&str>) -> S
 }
 
 /// A Java chunk drawn from all of its NBT: any version, and whatever [`top_blocks`] does not know.
-fn paint_whole(nbt: &[u8], max_y: i32, min_y: i32) -> Option<Painted> {
+fn paint_whole(nbt: &[u8], max_y: i32, min_y: i32) -> Option<Box<Painted>> {
     let root = mctk_nbt::from_bytes(nbt, mctk_nbt::Flavor::Java).ok()?;
     let chunk = Chunk::from_nbt_read_only(root).ok()?;
     let mut cols = [None; 256];
@@ -2161,7 +2166,7 @@ mod drawing_order {
     struct Awkward(Mutex<Vec<(i32, i32)>>);
 
     impl Save<()> for Awkward {
-        fn draw(&self, c: &Stored<()>) -> Option<Painted> {
+        fn draw(&self, c: &Stored<()>) -> Option<Box<Painted>> {
             assert!(!self.0.lock().unwrap().contains(&square_of(c.0, c.1)), "let go of too early");
             (c.0 % 60 > 0).then(|| paint(&[None; 256], |_, _, _| 0))
         }
@@ -2197,14 +2202,14 @@ mod huge_world_window {
     use super::*;
 
     /// A chunk that is all one color, and which other than those beside it.
-    fn tile(cx: i32, cz: i32) -> Painted {
+    fn tile(cx: i32, cz: i32) -> Box<Painted> {
         let shade = |c: i32| (c.rem_euclid(200) + 20) as u8;
         let rgb = [shade(cx), shade(cz), 9];
         let y = 60 + (cx * 7 + cz * 3).rem_euclid(20);
         paint(&[Some(Column { rgb, y, water: 0, base: intern("stone"), over: 0, gy: y, oy: y }); 256], |_, _, _| 0)
     }
 
-    fn draw(c: &Stored<()>) -> Option<Painted> {
+    fn draw(c: &Stored<()>) -> Option<Box<Painted>> {
         Some(tile(c.0, c.1))
     }
 
@@ -2281,7 +2286,7 @@ mod huge_world_window {
         // (Not all of it had come in yet when it moved.)
         let lost = [(40, 40), (90, 101), (150, 60)];
         for (cx, cz) in lost {
-            let hole = Painted { base: vec![0; 256], px: vec![0; 1024], ..tile(cx, cz) };
+            let hole = Painted { base: [0; 256], px: [0; 1024], ..*tile(cx, cz) };
             old.put(cx, cz, &hole);
         }
         let (at, old) = (old.extent(), Arc::new(old));

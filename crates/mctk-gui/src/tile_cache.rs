@@ -151,9 +151,9 @@ enum Slot {
     #[default]
     Unread,
     /// Cached chunks not taken yet.
-    Hit(HashMap<(i32, i32), Painted>),
+    Hit(HashMap<(i32, i32), Box<Painted>>),
     /// The same, unpacked by [`Shards::fetch`] and not come to yet.
-    Ahead(HashMap<(i32, i32), Painted>),
+    Ahead(HashMap<(i32, i32), Box<Painted>>),
     /// Not cached: which chunks were drawn so far, and their records (see [`record`]). Written once there are all of them.
     Miss(HashSet<(i32, i32)>, Vec<Vec<u8>>),
     /// Written, or all taken.
@@ -221,7 +221,7 @@ impl Shards {
     }
 
     /// Reads the file of a shard (which the caller has locked): what `hit` makes of its chunks if it is there.
-    fn read(&self, i: usize, hit: fn(HashMap<(i32, i32), Painted>) -> Slot) -> Slot {
+    fn read(&self, i: usize, hit: fn(HashMap<(i32, i32), Box<Painted>>) -> Slot) -> Slot {
         self.reading[i].store(true, Ordering::Relaxed);
         let found = load(&self.keys[i]);
         self.reading[i].store(false, Ordering::Relaxed);
@@ -230,7 +230,7 @@ impl Shards {
 
     /// A chunk from the cache, if its shard is cached and has it. While another thread reads the shard, `meanwhile` is
     /// called again and again for as long as it finds something to do.
-    pub fn take(&self, shard: (i32, i32), chunk: (i32, i32), meanwhile: &dyn Fn() -> bool) -> Option<Painted> {
+    pub fn take(&self, shard: (i32, i32), chunk: (i32, i32), meanwhile: &dyn Fn() -> bool) -> Option<Box<Painted>> {
         let i = *self.index.get(&shard)?;
         while self.reading[i].load(Ordering::Relaxed) && meanwhile() {}
         let mut slot = self.slots[i].lock().ok()?;
@@ -249,7 +249,7 @@ impl Shards {
         if p.is_none() {
             self.unreadable.store(true, Ordering::Relaxed);
         }
-        // (The room the chunks had goes with the last of them: half a megabyte.)
+        // (The room the chunks had goes with the last of them.)
         if matches!(&*slot, Slot::Hit(map) if map.is_empty()) {
             *slot = Slot::Done;
         }
@@ -452,16 +452,18 @@ impl<'a> Reader<'a> {
         }
         Some(v)
     }
-    fn u16s(&mut self, n: usize) -> Option<Vec<u16>> {
-        Some(self.take(n * 2)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
-    }
-    fn i16s(&mut self, n: usize) -> Option<Vec<i16>> {
-        Some(self.take(n * 2)?.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect())
+    /// Fills `out` with numbers of two bytes each; `read` makes each one of its bytes.
+    fn pairs<T>(&mut self, out: &mut [T], read: impl Fn([u8; 2]) -> Option<T>) -> Option<()> {
+        let bytes = self.take(out.len() * 2)?;
+        for (to, b) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+            *to = read([b[0], b[1]])?;
+        }
+        Some(())
     }
 }
 
 /// The cached chunks (by chunk x, chunk z) and the caller's number, if the file is there and still valid.
-fn load(key: &Key) -> Option<(i64, HashMap<(i32, i32), Painted>)> {
+fn load(key: &Key) -> Option<(i64, HashMap<(i32, i32), Box<Painted>>)> {
     let packed = std::fs::read(&key.file).ok()?;
     // (Most shards come to 8 to 14 times that, a full one to its 1024 records. Moving it into more room half way took as
     // long as a third of the unpacking.)
@@ -474,22 +476,25 @@ fn load(key: &Key) -> Option<(i64, HashMap<(i32, i32), Painted>)> {
     let biomes = r.names()?;
     let block_map: Vec<u16> = std::iter::once(0).chain(blocks.iter().map(|n| crate::world::intern(n))).collect();
     let biome_map: Vec<u16> = std::iter::once(0).chain(biomes.iter().map(|n| crate::world::intern_biome(n))).collect();
-    let remap = |v: Vec<u16>, map: &[u16]| -> Option<Vec<u16>> { v.into_iter().map(|i| map.get(i as usize).copied()).collect() };
+    let block = |b: [u8; 2]| block_map.get(u16::from_le_bytes(b) as usize).copied();
+    let biome = |b: [u8; 2]| biome_map.get(u16::from_le_bytes(b) as usize).copied();
+    let height = |b: [u8; 2]| Some(i16::from_le_bytes(b));
     let extra = i64::from_le_bytes(r.take(8)?.try_into().ok()?);
     let count = r.u32()? as usize;
     let mut out = HashMap::with_capacity(count);
     for _ in 0..count {
-        let (cx, cz) = (r.u32()? as i32, r.u32()? as i32);
-        let px = r.take(1024)?.to_vec();
-        let base = remap(r.u16s(256)?, &block_map)?;
-        let over = remap(r.u16s(256)?, &block_map)?;
-        let albedo = r.take(768)?.to_vec();
-        let y = r.i16s(256)?;
-        let water = r.take(256)?.to_vec();
-        let ground = r.i16s(256)?;
-        let top = r.i16s(256)?;
-        let biome = remap(r.u16s(256)?, &biome_map)?;
-        out.insert((cx, cz), Painted { px, base, over, albedo, y, water, ground, top, biome });
+        let at = (r.u32()? as i32, r.u32()? as i32);
+        let mut p = Painted::empty();
+        p.px.copy_from_slice(r.take(1024)?);
+        r.pairs(&mut p.base, block)?;
+        r.pairs(&mut p.over, block)?;
+        p.albedo.copy_from_slice(r.take(768)?);
+        r.pairs(&mut p.y, height)?;
+        p.water.copy_from_slice(r.take(256)?);
+        r.pairs(&mut p.ground, height)?;
+        r.pairs(&mut p.top, height)?;
+        r.pairs(&mut p.biome, biome)?;
+        out.insert(at, p);
     }
     Some((extra, out))
 }
@@ -545,15 +550,15 @@ pub(crate) mod tests {
 
     fn chunk(seed: u8) -> Painted {
         Painted {
-            px: (0..1024).map(|i| (i as u8).wrapping_add(seed)).collect(),
-            base: vec![0; 256],
-            over: vec![0; 256],
-            albedo: vec![seed; 768],
-            y: (0..256).map(|i| i as i16 - 64).collect(),
-            water: vec![seed; 256],
-            ground: vec![-60; 256],
-            top: vec![70; 256],
-            biome: vec![0; 256],
+            px: std::array::from_fn(|i| (i as u8).wrapping_add(seed)),
+            base: [0; 256],
+            over: [0; 256],
+            albedo: [seed; 768],
+            y: std::array::from_fn(|i| i as i16 - 64),
+            water: [seed; 256],
+            ground: [-60; 256],
+            top: [70; 256],
+            biome: [0; 256],
         }
     }
 
@@ -603,10 +608,10 @@ pub(crate) mod tests {
         for i in 0..n {
             assert_eq!(s.fetch((i, 0)), (i < MOST_AHEAD as i32).then_some(true));
         }
-        assert!(take(&s, 0, 1).is_some_and(|p| p == chunk(1)));
+        assert!(take(&s, 0, 1).is_some_and(|p| *p == chunk(1)));
         assert_eq!((s.fetch((n - 1, 0)), s.fetch((n - 2, 0))), (Some(true), None));
         for i in 0..n {
-            assert!((i == 0 || take(&s, i, 1).is_some()) && take(&s, i, 2).is_some_and(|p| p == chunk(2)));
+            assert!((i == 0 || take(&s, i, 1).is_some()) && take(&s, i, 2).is_some_and(|p| *p == chunk(2)));
         }
         assert!(s.complete() && !s.broken() && s.fetch((0, 0)) == Some(true));
         // One more than there were: its file is not what it was taken for.
@@ -633,7 +638,7 @@ pub(crate) mod tests {
                 }
                 calls.get() < useful
             };
-            assert!(s.take((0, 0), (0, 1), &meanwhile).is_some_and(|p| p == chunk(1)));
+            assert!(s.take((0, 0), (0, 1), &meanwhile).is_some_and(|p| *p == chunk(1)));
             assert_eq!(calls.get(), read.min(useful));
         }
         let _ = std::fs::remove_dir_all(&dir);
