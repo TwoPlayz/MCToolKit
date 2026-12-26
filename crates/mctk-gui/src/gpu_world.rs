@@ -1470,50 +1470,74 @@ fn info_of(id: u16) -> Info {
     i
 }
 
-/// Blocks' [`Info`] by map number, worked out once each (a list by number: looked up a dozen
+/// Blocks' [`Info`] by map number, worked out once each (lists by number: looked up a dozen
 /// times a face, a hash map was a good part of meshing).
 #[derive(Default)]
-struct Infos(Vec<Option<(Info, u8)>>);
+struct Infos {
+    infos: Vec<Info>,
+    /// What is asked of nearly every block (see [`SOLID`]), and what each lets through of the light with the light it
+    /// gives itself, four times (see [`LightGrid::fill`]). [`NOT_MET`] for a block not worked out yet.
+    bits: Vec<u8>,
+    light: Vec<u8>,
+}
 
 /// What meshing asks of nearly every block and its six neighbors, as bits: it is solid; it is water and nothing else
-/// (no plant stands in it); it is lava; water beside it shows no face there; lava beside it shows none.
+/// (no plant stands in it); it is lava; water beside it shows no face there; lava beside it shows none; something of it
+/// is drawn. (What joins a liquid is two bits above the liquid's own: see [`Cells::showing`].)
 const SOLID: u8 = 1;
 const PLAIN_WATER: u8 = 2;
 const LAVA: u8 = 4;
-const JOINS_WATER: u8 = 8;
-const JOINS_LAVA: u8 = 16;
+const JOINS_WATER: u8 = PLAIN_WATER << 2;
+const JOINS_LAVA: u8 = LAVA << 2;
+const DRAWN: u8 = 32;
+const NOT_MET: u8 = u8::MAX;
 
 impl Infos {
-    fn both(&mut self, id: u16) -> (Info, u8) {
-        let i = id as usize;
-        if i >= self.0.len() {
-            self.0.resize(i + 1, None);
-        }
-        *self.0[i].get_or_insert_with(|| {
-            let info = info_of(id);
-            // (Whole see-through blocks of another kind, ice and glass, have the face between them and a liquid.)
-            let clear = info.group > 1 && !info.solid;
-            let mut bits = 0;
-            for (bit, on) in [
-                (SOLID, info.solid),
-                (PLAIN_WATER, info.group == 1 && !info.sea_plant),
-                (LAVA, info.group == 2),
-                (JOINS_WATER, info.group == 1 || info.wet || clear),
-                (JOINS_LAVA, clear),
-            ] {
-                bits |= if on { bit } else { 0 };
-            }
-            (info, bits)
-        })
-    }
-
-    fn get(&mut self, id: u16) -> Info {
-        self.both(id).0
-    }
-
     /// Whether a block's is worked out already.
     fn met(&self, id: u16) -> bool {
-        self.0.get(id as usize).is_some_and(Option::is_some)
+        self.bits.get(id as usize).is_some_and(|b| *b != NOT_MET)
+    }
+
+    /// Works out a block's, unless it is already.
+    fn meet(&mut self, id: u16) {
+        if self.met(id) {
+            return;
+        }
+        let i = id as usize;
+        if i >= self.bits.len() {
+            self.infos.resize(i + 1, info_guess(0));
+            self.bits.resize(i + 1, NOT_MET);
+            self.light.resize(i + 1, NOT_MET);
+        }
+        let info = info_of(id);
+        // (Whole see-through blocks of another kind, ice and glass, have the face between them and a liquid.)
+        let clear = info.group > 1 && !info.solid;
+        let bits = [
+            (SOLID, info.solid),
+            (PLAIN_WATER, info.group == 1 && !info.sea_plant),
+            (LAVA, info.group == 2),
+            (JOINS_WATER, info.group == 1 || info.wet || clear),
+            (JOINS_LAVA, clear),
+            (DRAWN, info.shape != Shape::Air),
+        ];
+        self.bits[i] = bits.iter().map(|(bit, on)| if *on { *bit } else { 0 }).sum();
+        self.light[i] = (if info.solid { 0 } else if info.dims { 2 } else { 1 }) | (info.glow << 2);
+        self.infos[i] = info;
+    }
+
+    /// A block's, met before.
+    fn get(&self, id: u16) -> &Info {
+        &self.infos[id as usize]
+    }
+
+    fn bits(&mut self, id: u16) -> u8 {
+        self.meet(id);
+        self.bits[id as usize]
+    }
+
+    fn light(&mut self, id: u16) -> u8 {
+        self.meet(id);
+        self.light[id as usize]
     }
 }
 
@@ -1617,14 +1641,18 @@ fn info_guess(id: u16) -> Info {
 /// light around them the same way. Worked out over the chunk and a border of `LIGHT_PAD` blocks
 /// of the chunks beside it, so light coming in across a side (under a tree just over the edge,
 /// into an overhang) is right where faces meet the next chunk.
+#[derive(Default)]
 struct LightGrid {
     min_y: i32,
     /// How high it goes: above that there is only open sky.
     h: i32,
     /// The sky's light and the glowing blocks' (kept apart: the time of day dims only the sky), with a layer of
-    /// closed cells all around (see [`light_grid`]).
+    /// closed cells all around (see [`LightGrid::fill`]).
     sky: Vec<u8>,
     lamp: Vec<u8>,
+    /// What each cell lets through, and the cells light has yet to spread from (kept for the next chunk's).
+    pass: Vec<u8>,
+    queue: Vec<u32>,
 }
 
 /// How far into the chunks beside it a chunk's light is worked out.
@@ -1634,6 +1662,15 @@ const LIGHT_W: i32 = 16 + 2 * LIGHT_PAD;
 /// The cells in a row and in a layer of the light grid, the closed ones around it included.
 const LIGHT_ROW: usize = LIGHT_W as usize + 2;
 const LIGHT_LAYER: usize = LIGHT_ROW * LIGHT_ROW;
+/// The steps to the cells beside one, as [`NORMALS`] lists them.
+const LIGHT_STEPS: [isize; 6] = [LIGHT_LAYER as isize, -(LIGHT_LAYER as isize), -(LIGHT_ROW as isize), LIGHT_ROW as isize, -1, 1];
+
+/// What a section's blocks let through of the light: all the same, by its list of its kinds, or as each block's number says.
+enum Lets<'a> {
+    One(u8),
+    Small([u8; 256], &'a [u8]),
+    Wide(&'a [u16]),
+}
 
 impl LightGrid {
     /// The sky's light and the glowing blocks' in a cell.
@@ -1644,9 +1681,79 @@ impl LightGrid {
         if y < self.min_y {
             return (0, 0);
         }
-        let (gx, gz) = ((x + LIGHT_PAD).clamp(0, LIGHT_W - 1), (z + LIGHT_PAD).clamp(0, LIGHT_W - 1));
-        let i = (y - self.min_y + 1) as usize * LIGHT_LAYER + (gz + 1) as usize * LIGHT_ROW + (gx + 1) as usize;
+        self.held(self.place(x.clamp(-LIGHT_PAD, LIGHT_W - LIGHT_PAD - 1), y, z.clamp(-LIGHT_PAD, LIGHT_W - LIGHT_PAD - 1)))
+    }
+
+    /// The place of a cell in the lists: of the chunk or its border, from one under the lowest up to one over the highest.
+    fn place(&self, x: i32, y: i32, z: i32) -> usize {
+        (y - self.min_y + 1) as usize * LIGHT_LAYER + (z + LIGHT_PAD + 1) as usize * LIGHT_ROW + (x + LIGHT_PAD + 1) as usize
+    }
+
+    /// [`LightGrid::at`] for a place in the lists.
+    fn held(&self, i: usize) -> (u8, u8) {
         (self.sky[i], self.lamp[i])
+    }
+
+    /// Works out the light in the chunk `me` with those beside it.
+    fn fill(&mut self, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], infos: &mut Infos) {
+        let LightGrid { min_y, h, sky, lamp, pass, queue } = self;
+        let glow = light_ways(me, near, infos, pass);
+        (*min_y, *h) = (me.min_section * 16, (pass.len() / LIGHT_LAYER) as i32 - 2);
+        for list in [&mut *sky, &mut *lamp] {
+            list.clear();
+            list.resize(pass.len(), 0);
+        }
+        // (The cells all around are closed, so spreading light never has to look where the grid ends.)
+        open_sky(pass, sky, queue);
+        spread_light(pass, sky, queue, true);
+        for (c, g) in glow {
+            lamp[c as usize] = g;
+            queue.push(c);
+        }
+        spread_light(pass, lamp, queue, false);
+        // Above it all is open sky.
+        sky[pass.len() - LIGHT_LAYER..].fill(15);
+    }
+}
+
+/// The columns of a layer of the light grid (without the closed cells around it).
+fn light_columns() -> impl Iterator<Item = usize> {
+    (1..=LIGHT_W as usize).flat_map(|gz| (gz * LIGHT_ROW + 1)..=(gz * LIGHT_ROW + LIGHT_W as usize))
+}
+
+/// The sky's light where nothing is over it: full above the land in each column, down to its highest block that stops it.
+/// Puts in `queue` the cells it may spread from.
+fn open_sky(pass: &[u8], sky: &mut [u8], queue: &mut Vec<u32>) {
+    let h = pass.len() / LIGHT_LAYER - 2;
+    // Whether each column is still open (all bits, or none), and how far down it was.
+    let (mut open, mut deep) = ([0u8; LIGHT_LAYER], [0u16; LIGHT_LAYER]);
+    light_columns().for_each(|c| open[c] = u8::MAX);
+    for y in (0..h).rev() {
+        let layer = (y + 1) * LIGHT_LAYER..(y + 2) * LIGHT_LAYER;
+        let mut any = 0;
+        for ((o, s), p) in open.iter_mut().zip(&mut sky[layer.clone()]).zip(&pass[layer]) {
+            *o &= if *p == 1 { u8::MAX } else { 0 };
+            *s = *o & 15;
+            any |= *o;
+        }
+        if any == 0 {
+            break;
+        }
+        for (d, o) in deep.iter_mut().zip(&open) {
+            *d += u16::from(*o & 1);
+        }
+    }
+    // The block it stops at in each column (-1 where none does).
+    let mut tops = [i32::MIN; LIGHT_LAYER];
+    light_columns().for_each(|c| tops[c] = h as i32 - 1 - i32::from(deep[c]));
+    // Only open sky that can spread sideways into shade needs spreading: at most as high as a
+    // neighboring column's top (open sky above every neighbor only meets more open sky).
+    // (Spreading every open cell made lighting most of the time a chunk took.)
+    for c in light_columns() {
+        let reach = [c - 1, c + 1, c - LIGHT_ROW, c + LIGHT_ROW].iter().fold(tops[c], |r, &j| r.max(tops[j]));
+        for y in (tops[c] + 1)..(reach + 2).min(h as i32) {
+            queue.push(((y as usize + 1) * LIGHT_LAYER + c) as u32);
+        }
     }
 }
 
@@ -1679,18 +1786,19 @@ fn spread_light(pass: &[u8], light: &mut [u8], queue: &mut Vec<u32>, sky: bool) 
     queue.clear();
 }
 
-fn light_grid(me: &Blocks, near: &[Option<Arc<Blocks>>; 4], info: &dyn Fn(u16) -> Info) -> LightGrid {
+/// What each cell of the light grid lets through, in `pass`: 0 stops light, 1 passes it, 2 dims it a step more (the cells
+/// all around are closed). Gives those that glow, with their light.
+fn light_ways(me: &Blocks, near: &[Option<Arc<Blocks>>; 4], infos: &mut Infos, pass: &mut Vec<u8>) -> Vec<(u32, u8)> {
     const PAD: usize = LIGHT_PAD as usize;
     const W: usize = LIGHT_W as usize;
-    let min_y = me.min_section * 16;
     let parts: [Option<&Blocks>; 5] = [Some(me), near[0].as_deref(), near[1].as_deref(), near[2].as_deref(), near[3].as_deref()];
     // Up to the highest block of them all and a section more (as far up as a glowing block's light goes): above that is
     // only open sky.
     let end = parts.iter().flatten().map(|b| b.end_section()).max().unwrap_or(me.min_section);
     let sections = (end + 1 - me.min_section).clamp(0, me.sections.len() as i32) as usize;
-    let h = sections * 16;
-    let n = (h + 2) * LIGHT_LAYER;
     let layer_at = |y: usize| (y + 1) * LIGHT_LAYER;
+    pass.clear();
+    pass.resize((sections * 16 + 2) * LIGHT_LAYER, 0);
 
     // Where each row of the grid comes from: its two borders and its middle, each a part of the chunks (0 this one, then
     // those beside it) and a place in the section's layer; `true`: that one block all along. Beside the chunk are the
@@ -1710,64 +1818,41 @@ fn light_grid(me: &Blocks, near: &[Option<Arc<Blocks>>; 4], info: &dyn Fn(u16) -
         }
     });
 
-    // What each cell lets through: 0 stops light, 1 passes it, 2 dims it a step more. (The cells all around are closed,
-    // so spreading light never has to look where the grid ends.)
-    let mut pass = vec![0u8; n];
     let mut glow: Vec<(u32, u8)> = Vec::new();
-    let code = |id: u16| -> u8 {
-        if id == 0 {
-            return 1;
-        }
-        let i = info(id);
-        (if i.solid { 0 } else if i.dims { 2 } else { 1 }) | (i.glow << 2)
-    };
-    let mut codes = [[0u8; 4096]; 5];
     for s in 0..sections {
-        // Each part's blocks in this section as what they let through (and the light they give, four times): one code
-        // where they are all the same, else in `codes`.
-        let mut one = [Some(1u8); 5];
+        // Each part's blocks in this section as what they let through (and the light they give, four times).
         let mut glows = false;
-        for (k, part) in parts.iter().enumerate() {
-            let Some(sec) = part.and_then(|b| b.section(me.min_section + s as i32)) else { continue };
-            match sec {
-                Section::One(id) => {
-                    one[k] = Some(code(*id));
-                    glows |= code(*id) > 3;
-                }
-                Section::Small { kinds, at } => {
-                    let mut table = [0u8; 256];
-                    for (t, &id) in table.iter_mut().zip(kinds.iter()) {
-                        *t = code(id);
-                        glows |= *t > 3;
-                    }
-                    for (c, &k) in codes[k].iter_mut().zip(at.iter()) {
-                        *c = table[k as usize];
-                    }
-                    one[k] = None;
-                }
-                Section::Wide(ids) => {
-                    let mut last = (0u16, 1u8);
-                    for (c, &id) in codes[k].iter_mut().zip(ids.iter()) {
-                        if id != last.0 {
-                            last = (id, code(id));
-                            glows |= last.1 > 3;
-                        }
-                        *c = last.1;
-                    }
-                    one[k] = None;
-                }
+        let lets = parts.map(|part| match part.and_then(|b| b.section(me.min_section + s as i32)) {
+            None => Lets::One(1),
+            Some(Section::Wide(ids)) => {
+                glows |= ids.iter().any(|&id| infos.light(id) > 3);
+                Lets::Wide(ids)
             }
-        }
+            Some(Section::One(id)) => {
+                glows |= infos.light(*id) > 3;
+                Lets::One(infos.light(*id))
+            }
+            Some(Section::Small { kinds, at }) => {
+                let mut table = [0u8; 256];
+                for (t, &id) in table.iter_mut().zip(kinds.iter()) {
+                    *t = infos.light(id);
+                    glows |= *t > 3;
+                }
+                Lets::Small(table, at)
+            }
+        });
         for ly in 0..16 {
             for (gz, row) in rows.iter().enumerate() {
                 let mut at = layer_at(s * 16 + ly) + (gz + 1) * LIGHT_ROW + 1;
                 for (&(k, from, same), len) in row.iter().zip([PAD, 16, PAD]) {
                     let to = &mut pass[at..at + len];
                     let from = ly * 256 + from;
-                    match one[k] {
-                        Some(v) => to.fill(v),
-                        None if same => to.fill(codes[k][from]),
-                        None => to.copy_from_slice(&codes[k][from..from + len]),
+                    match &lets[k] {
+                        Lets::One(v) => to.fill(*v),
+                        Lets::Small(table, kinds) if same => to.fill(table[kinds[from] as usize]),
+                        Lets::Small(table, kinds) => to.iter_mut().zip(&kinds[from..from + len]).for_each(|(t, &k)| *t = table[k as usize]),
+                        Lets::Wide(ids) if same => to.fill(infos.light(ids[from])),
+                        Lets::Wide(ids) => to.iter_mut().zip(&ids[from..from + len]).for_each(|(t, &id)| *t = infos.light(id)),
                     }
                     at += len;
                 }
@@ -1781,49 +1866,7 @@ fn light_grid(me: &Blocks, near: &[Option<Arc<Blocks>>; 4], info: &dyn Fn(u16) -
             }
         }
     }
-
-    // The sky: full above the land in each column, down to its highest block that stops it (`tops`; -1 where none does).
-    let mut sky = vec![0u8; n];
-    let mut tops = [i32::MIN; LIGHT_LAYER];
-    let columns = || (1..=W).flat_map(|gz| (gz * LIGHT_ROW + 1)..=(gz * LIGHT_ROW + W));
-    let mut open: Vec<usize> = columns().collect();
-    for y in (0..h).rev() {
-        if open.is_empty() {
-            break;
-        }
-        let first = layer_at(y);
-        open.retain(|&c| {
-            let lit = pass[first + c] == 1;
-            if lit {
-                sky[first + c] = 15;
-            } else {
-                tops[c] = y as i32;
-            }
-            lit
-        });
-    }
-    for c in open {
-        tops[c] = -1;
-    }
-    // Only open sky that can spread sideways into shade needs spreading: at most as high as a
-    // neighboring column's top (open sky above every neighbor only meets more open sky).
-    // (Spreading every open cell made lighting most of the time a chunk took.)
-    let mut queue: Vec<u32> = Vec::with_capacity(16 * 1024);
-    for c in columns() {
-        let reach = [c - 1, c + 1, c - LIGHT_ROW, c + LIGHT_ROW].iter().fold(tops[c], |r, &j| r.max(tops[j]));
-        for y in (tops[c] + 1)..(reach + 2).min(h as i32) {
-            queue.push((layer_at(y as usize) + c) as u32);
-        }
-    }
-    spread_light(&pass, &mut sky, &mut queue, true);
-    // Glowing blocks.
-    let mut lamp = vec![0u8; n];
-    for (c, g) in glow {
-        lamp[c as usize] = g;
-        queue.push(c);
-    }
-    spread_light(&pass, &mut lamp, &mut queue, false);
-    LightGrid { min_y, h: h as i32, sky, lamp }
+    glow
 }
 
 /// For saving console chunks the editing tools changed: each one's light worked out again (the
@@ -1853,14 +1896,13 @@ pub fn console_relight(save: &std::path::Path, dim: &str, edits: &crate::edit::E
     }
     let mut cache: HashMap<Key, Option<Arc<Blocks>>> = HashMap::new();
     let mut blocks = |k: Key| -> Option<Arc<Blocks>> { cache.entry(k).or_insert_with(|| load(&source, k.0, k.1, None, edits, dim).map(Arc::new)).clone() };
-    let mut infos = Infos::default();
+    let (mut infos, mut grid) = (Infos::default(), LightGrid::default());
     let mut out = Vec::new();
     for (cx, cz) in todo {
         let Some(mut root) = root_of(cx, cz) else { continue };
         let Some(me) = blocks((cx, cz)) else { continue };
         let near = [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|(dx, dz)| blocks((cx + dx, cz + dz)));
-        let infos = std::cell::RefCell::new(&mut infos);
-        let grid = light_grid(&me, &near, &|id| infos.borrow_mut().get(id));
+        grid.fill(&me, &near, &mut infos);
         let Some(level) = root.tag.as_compound_mut().and_then(|c| c.get_mut("Level")).and_then(mctk_nbt::Tag::as_compound_mut) else { continue };
         let height = match level.get("Blocks") {
             Some(mctk_nbt::Tag::ByteArray(b)) => b.len() / 256,
@@ -2027,19 +2069,51 @@ const NORMALS: [[i32; 3]; 6] = [[0, 1, 0], [0, -1, 0], [0, 0, -1], [0, 0, 1], [-
 const ACROSS: [[usize; 2]; 6] = [[0, 2], [0, 2], [0, 1], [0, 1], [2, 1], [2, 1]];
 
 /// What a worker keeps from one chunk to the next: how each block is drawn and where its pictures are in the block
-/// texture. (Worked out afresh for every chunk, out of tables all the workers share, this was most of what meshing took.)
+/// texture (worked out afresh for every chunk, out of tables all the workers share, this was most of what meshing took),
+/// and the lists it works with, which are big enough already then.
 #[derive(Default)]
 struct Known {
-    infos: std::cell::RefCell<Infos>,
+    infos: Infos,
+    pictures: Pictures,
+    cells: Cells,
+    light: LightGrid,
+    solid: Vec<Vert>,
+}
+
+impl Known {
+    /// Before a chunk: the kinds of block in it this worker has not met are worked out, with their models and pictures;
+    /// first those no other worker has begun with, then what is left. (A world's first chunks are made by all the workers
+    /// at the same time, and are much alike: met block by block, each worker waited for the same ones.)
+    fn learn(&mut self, me: &Blocks, atlas: &Mutex<Atlas>) {
+        let kinds = me.sections.iter().flatten().flat_map(|s| s.kinds());
+        let mut new: Vec<u16> = kinds.copied().filter(|&id| !self.infos.met(id)).collect();
+        new.sort_unstable();
+        new.dedup();
+        while !new.is_empty() {
+            let free = atlas.lock().ok().and_then(|mut a| new.iter().position(|&id| a.begun.insert(id)));
+            let id = new.swap_remove(free.unwrap_or(0));
+            self.infos.meet(id);
+            let info = self.infos.get(id);
+            if info.model {
+                self.pictures.model_of(atlas, id);
+            } else if matches!(info.shape, Shape::Liquid { .. }) {
+                self.pictures.slot(atlas, id, Face::Top);
+            }
+        }
+    }
+}
+
+/// The models of blocks and where their pictures are in the block texture, as far as a worker has met them.
+#[derive(Default)]
+struct Pictures {
     slots: HashMap<(u16, u8), Option<Slot>>,
     files: HashMap<Arc<str>, Option<(Slot, bool)>>,
     models: Vec<Option<Option<Rc<ChunkModel>>>>,
     /// Some picture could not be had (a download that failed): it is asked for again with the next chunk.
     missed: bool,
-    cells: Cells,
 }
 
-impl Known {
+impl Pictures {
     /// Before a chunk: what could not be had for the last one is forgotten, to be asked for again.
     fn next_chunk(&mut self) {
         if !std::mem::take(&mut self.missed) {
@@ -2047,10 +2121,61 @@ impl Known {
         }
         self.files.retain(|_, s| s.is_some());
         for m in &mut self.models {
-            if m.as_ref().is_some_and(|m| m.as_ref().is_some_and(|m| m.slots.iter().flatten().any(Option::is_none))) {
+            if m.as_ref().is_some_and(|m| m.as_ref().is_some_and(|m| m.missed)) {
                 *m = None;
             }
         }
+    }
+
+    fn slot(&mut self, atlas: &Mutex<Atlas>, id: u16, face: Face) -> Option<Slot> {
+        let k = match face {
+            Face::Top => 0,
+            Face::Side => 1,
+            Face::Under => 2,
+            Face::Extra => 3,
+        };
+        *self.slots.entry((id, k)).or_insert_with(|| crate::street_view::slot_shared(atlas, id, face))
+    }
+
+    /// A block's models with their faces as they go in a mesh (once a worker: the shared tables are
+    /// locked once per kind of block, not once per block).
+    fn model_of(&mut self, atlas: &Mutex<Atlas>, id: u16) -> Option<Rc<ChunkModel>> {
+        if let Some(m) = self.models.get(id as usize).and_then(Option::as_ref) {
+            return m.clone();
+        }
+        let made = baked_of(id).map(|baked| {
+            let name = world::block_name(id).unwrap_or_default();
+            let tint = world::block_tint(&name, world::block_props(id).as_deref().unwrap_or(""));
+            let (mut faces, mut missed) = (Vec::with_capacity(baked.alts.len()), false);
+            for (m, _) in &baked.alts {
+                let mut stamps = Vec::with_capacity(m.quads.len());
+                for q in &m.quads {
+                    match self.file_slot(atlas, &q.tex) {
+                        Some(slot) => stamps.push(Stamp::new(q, slot, tint, m.ao)),
+                        None => missed = true,
+                    }
+                }
+                faces.push(stamps);
+            }
+            Rc::new(ChunkModel { baked, faces, missed, clear: whole_clear(id) })
+        });
+        if self.models.len() <= id as usize {
+            self.models.resize(id as usize + 1, None);
+        }
+        self.models[id as usize] = Some(made.clone());
+        made
+    }
+
+    /// A texture file's place in the block texture, and whether it is partly see-through (once
+    /// looked up).
+    fn file_slot(&mut self, atlas: &Mutex<Atlas>, file: &str) -> Option<(Slot, bool)> {
+        if let Some(s) = self.files.get(file) {
+            return *s;
+        }
+        let found = crate::street_view::file_slot(atlas, file);
+        self.missed |= found.is_none();
+        self.files.insert(file.into(), found);
+        found
     }
 }
 
@@ -2068,6 +2193,53 @@ struct Cells {
 /// The cells in a row and in a layer of [`Cells`].
 const CELL_ROW: usize = 18;
 const CELL_LAYER: usize = CELL_ROW * CELL_ROW;
+/// The steps to the cells beside one, as [`NORMALS`] lists them, and to the next one along x, y and z.
+const CELL_STEPS: [isize; 6] = [CELL_LAYER as isize, -(CELL_LAYER as isize), -(CELL_ROW as isize), CELL_ROW as isize, -1, 1];
+const CELL_AXES: [isize; 3] = [1, CELL_LAYER as isize, CELL_ROW as isize];
+
+/// For each side of a block, the steps to the eight cells around the one its face there looks into, in the face's plane:
+/// before and after it along the first direction across the face (see [`ACROSS`]), along the second one, and before,
+/// after and so on along both.
+const AROUND: [[isize; 8]; 6] = {
+    let mut all = [[0; 8]; 6];
+    let mut k = 0;
+    while k < 6 {
+        let (f, a, b) = (CELL_STEPS[k], CELL_AXES[ACROSS[k][0]], CELL_AXES[ACROSS[k][1]]);
+        all[k] = [f - a, f + a, f - b, f + b, f - a - b, f + a - b, f - a + b, f + a + b];
+        k += 1;
+    }
+    all
+};
+
+/// How open each corner of a face is, from 0 (tucked into a corner of blocks) to 255 (out in the open), by which of the
+/// eight cells of [`AROUND`] are whole blocks (a bit each). A corner's number: one if it is at the far end of the face's
+/// first direction, and two if at that of the second.
+const OPEN: [[u8; 4]; 256] = {
+    let mut all = [[0; 4]; 256];
+    let mut around = 0;
+    while around < 256 {
+        let mut c = 0;
+        while c < 4 {
+            let (one, other, both) = (around >> (c & 1) & 1, around >> (2 + (c >> 1)) & 1, around >> (4 + c) & 1);
+            all[around][c] = if one + other == 2 { 0 } else { (3 - one - other - both) as u8 * 85 };
+            c += 1;
+        }
+        around += 1;
+    }
+    all
+};
+
+/// Which corner of its block's side `k` a place in the block is nearest to, as [`OPEN`] numbers them.
+fn corner_at(k: usize, p: [f32; 3]) -> usize {
+    let [a, b] = ACROSS[k];
+    let far = |t: usize| usize::from(!matches!(p[t].partial_cmp(&0.5), Some(std::cmp::Ordering::Less)));
+    far(a) + 2 * far(b)
+}
+
+/// A place in a list, a step from another.
+fn step(from: usize, by: isize) -> usize {
+    (from as isize + by) as usize
+}
 
 impl Cells {
     /// The place of a cell in the lists (x and z from -1 to 16, at a height held).
@@ -2083,21 +2255,59 @@ impl Cells {
         y >= self.low && y < self.low + self.h && self.bits[self.place(x, y, z)] & SOLID != 0
     }
 
+    /// Which of the cells around the one the face on side `k` of the block at `c` looks into are whole blocks (see [`AROUND`]).
+    fn around(&self, c: usize, k: usize) -> usize {
+        AROUND[k].iter().enumerate().fold(0, |all, (i, by)| all | usize::from(self.bits[step(c, *by)] & SOLID) << i)
+    }
+
+    /// Which of the 16 blocks of a row from `c` on may have something to show: a byte each, 1 for those. Most have nothing:
+    /// whole ones shut in by whole ones, water in water. (Looked at all 16 together; one by one it took as long as all else.)
+    fn showing(&self, c: usize) -> u128 {
+        let row = |c: usize| self.bits[c..c + 16].try_into().map_or(0, u128::from_le_bytes);
+        let every = |bits: u8| u128::from_le_bytes([bits; 16]);
+        let me = row(c);
+        let around = CELL_STEPS.iter().fold(u128::MAX, |all, by| all & row(step(c, *by)));
+        // (Shut in, a whole block has the first of the bits left, a liquid that of what joins it.)
+        let shut = (me & around & every(SOLID)) | ((me & every(PLAIN_WATER | LAVA)) << 2 & around);
+        (me >> DRAWN.trailing_zeros()) & !(shut | shut >> JOINS_WATER.trailing_zeros() | shut >> JOINS_LAVA.trailing_zeros()) & every(1)
+    }
+
     fn fill(&mut self, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], infos: &mut Infos) {
         let end = me.end_section();
         self.low = me.min_section * 16 - 1;
         self.h = (end - me.min_section) * 16 + 2;
         self.ids.clear();
         self.ids.resize(self.h as usize * CELL_LAYER, 0);
-        let mut buf = [0u16; 4096];
+        self.bits.clear();
+        self.bits.resize(self.ids.len(), infos.bits(0));
         for sy in me.min_section..end {
             let Some(sec) = me.section(sy) else { continue };
-            let ids = sec.unpack(&mut buf);
             let first = self.place(0, sy * 16, 0);
-            for (y, layer) in ids.chunks_exact(256).enumerate() {
-                for (z, row) in layer.chunks_exact(16).enumerate() {
-                    let to = first + y * CELL_LAYER + z * CELL_ROW;
-                    self.ids[to..to + 16].copy_from_slice(row);
+            let rows = (0..256).map(|row| first + row / 16 * CELL_LAYER + row % 16 * CELL_ROW);
+            match sec {
+                Section::One(id) => {
+                    let bits = infos.bits(*id);
+                    for to in rows {
+                        self.ids[to..to + 16].fill(*id);
+                        self.bits[to..to + 16].fill(bits);
+                    }
+                }
+                Section::Small { kinds, at } => {
+                    let mut table = [(0u16, 0u8); 256];
+                    for (t, &id) in table.iter_mut().zip(kinds.iter()) {
+                        *t = (id, infos.bits(id));
+                    }
+                    for (to, row) in rows.zip(at.chunks_exact(16)) {
+                        for ((id, bits), &k) in self.ids[to..to + 16].iter_mut().zip(&mut self.bits[to..to + 16]).zip(row) {
+                            (*id, *bits) = table[k as usize];
+                        }
+                    }
+                }
+                Section::Wide(ids) => {
+                    for (to, row) in rows.zip(ids.chunks_exact(16)) {
+                        self.ids[to..to + 16].copy_from_slice(row);
+                        self.bits[to..to + 16].iter_mut().zip(row).for_each(|(bits, &id)| *bits = infos.bits(id));
+                    }
                 }
             }
         }
@@ -2110,19 +2320,12 @@ impl Cells {
                 for y in (0..16).filter(|y| (self.low..self.low + self.h).contains(&(sy * 16 + y))) {
                     let to = self.place(x, sy * 16 + y, z);
                     for k in 0..16 {
-                        self.ids[to + k * along] = sec.get(y as usize * 256 + from + k * step);
+                        let id = sec.get(y as usize * 256 + from + k * step);
+                        (self.ids[to + k * along], self.bits[to + k * along]) = (id, infos.bits(id));
                     }
                 }
             }
         }
-        self.bits.clear();
-        let mut last = (0u16, 0u8);
-        self.bits.extend(self.ids.iter().map(|&id| {
-            if id != last.0 {
-                last = (id, infos.both(id).1);
-            }
-            last.1
-        }));
     }
 }
 
@@ -2134,11 +2337,7 @@ fn water_id() -> u16 {
 
 struct Mesher<'a> {
     atlas: &'a Mutex<Atlas>,
-    infos: &'a std::cell::RefCell<Infos>,
-    slots: &'a mut HashMap<(u16, u8), Option<Slot>>,
-    files: &'a mut HashMap<Arc<str>, Option<(Slot, bool)>>,
-    models: &'a mut Vec<Option<Option<Rc<ChunkModel>>>>,
-    missed: &'a mut bool,
+    pictures: &'a mut Pictures,
     out: MeshData,
     /// The block being meshed; whether what it adds is the top of a liquid; and whether any see-through face so far was
     /// something else (their order matters then, see [`MeshData::spots`]).
@@ -2147,82 +2346,68 @@ struct Mesher<'a> {
     mixed: bool,
 }
 
-/// A block's models as the mesher uses them: the models, the tint of their tinted faces,
-/// and each face's place in the block texture (by model, by face).
+/// A block's models as the mesher uses them: the models, and each one's faces as they go in a mesh.
 struct ChunkModel {
     baked: Arc<crate::models::Baked>,
-    tint: [f32; 3],
-    slots: Vec<Vec<Option<(Slot, bool)>>>,
+    faces: Vec<Vec<Stamp>>,
+    /// Some face's picture could not be had: it is not among them.
+    missed: bool,
+    /// See [`whole_clear`].
+    clear: bool,
+}
+
+/// A face of a model with all of it that is the same wherever the block stands, worked out once: its corners as the GPU takes
+/// them, their places from the block's lowest corner. (Worked out for each block it was half of what a mesh took.)
+struct Stamp {
+    corners: [Vert; 4],
+    lo: f32,
+    hi: f32,
+    see_through: bool,
+    /// The side whose neighbor hides it (a bit for each side), if one does.
+    hidden_by: u8,
+    lit: Lit,
+}
+
+/// Where the light on a face of a model comes from: its own cell; the cell beyond the side it lies on; or that cell, darkened
+/// in its corners: which corner of the side each of its own is nearest to (see [`corner_at`]). `None` for one so near the
+/// middle that rounding decides, by where the block stands.
+enum Lit {
+    Own,
+    Beside(usize),
+    Corners(usize, Option<[usize; 4]>),
+}
+
+impl Stamp {
+    fn new(q: &crate::models::Quad, (s, see_through): (Slot, bool), tint: [f32; 3], ao: bool) -> Self {
+        let uvs = q.uv.map(|[u, v]| egui::pos2(s.uv.min.x + u * s.uv.width(), s.uv.min.y + v * s.uv.height()));
+        let rgb = if q.tint { tint } else { [1.0; 3] }.map(|c| c * q.shade);
+        let lit = match (q.face, q.on_side) {
+            (Some(k), true) if ao => {
+                let sure = |v: f32| (v - 0.5).abs() > 0.05 || (v * 16.0).fract() == 0.0;
+                let sure = q.pos.iter().all(|p| ACROSS[k].iter().all(|&t| sure(p[t])));
+                Lit::Corners(k, sure.then(|| q.pos.map(|p| corner_at(k, p))))
+            }
+            (Some(k), true) => Lit::Beside(k),
+            _ => Lit::Own,
+        };
+        Stamp {
+            corners: face(q.pos, uvs, rgb, 1.0, [[0; 3]; 4]),
+            lo: q.pos.iter().fold(f32::MAX, |lo, p| lo.min(p[1])),
+            hi: q.pos.iter().fold(f32::MIN, |hi, p| hi.max(p[1])),
+            see_through,
+            hidden_by: q.cull.map_or(0, |k| 1 << k),
+            lit,
+        }
+    }
 }
 
 impl Mesher<'_> {
-    fn info(&self, id: u16) -> Info {
-        self.infos.borrow_mut().get(id)
-    }
-
     fn slot(&mut self, id: u16, face: Face) -> Option<Slot> {
-        let k = match face {
-            Face::Top => 0,
-            Face::Side => 1,
-            Face::Under => 2,
-            Face::Extra => 3,
-        };
-        let atlas = self.atlas;
-        *self.slots.entry((id, k)).or_insert_with(|| crate::street_view::slot_shared(atlas, id, face))
+        self.pictures.slot(self.atlas, id, face)
     }
 
-    /// Before a chunk: the kinds of block in it this worker has not met are worked out, with their models and pictures;
-    /// first those no other worker has begun with, then what is left. (A world's first chunks are made by all the workers
-    /// at the same time, and are much alike: met block by block, each worker waited for the same ones.)
-    fn learn(&mut self, me: &Blocks) {
-        let mut new: Vec<u16> = {
-            let infos = self.infos.borrow();
-            me.sections.iter().flatten().flat_map(|s| s.kinds()).copied().filter(|&id| !infos.met(id)).collect()
-        };
-        new.sort_unstable();
-        new.dedup();
-        while !new.is_empty() {
-            let free = self.atlas.lock().ok().and_then(|mut a| new.iter().position(|&id| a.begun.insert(id)));
-            let id = new.swap_remove(free.unwrap_or(0));
-            let info = self.info(id);
-            if info.model {
-                self.model_of(id);
-            } else if matches!(info.shape, Shape::Liquid { .. }) {
-                self.slot(id, Face::Top);
-            }
-        }
-    }
-
-    /// A block's models and the tint of its tinted faces (once a worker: the shared tables are
-    /// locked once per kind of block, not once per block).
-    fn model_of(&mut self, id: u16) -> Option<Rc<ChunkModel>> {
-        if let Some(m) = self.models.get(id as usize).and_then(Option::as_ref) {
-            return m.clone();
-        }
-        let made = baked_of(id).map(|b| {
-            let name = world::block_name(id).unwrap_or_default();
-            let tint = world::block_tint(&name, world::block_props(id).as_deref().unwrap_or(""));
-            // Each face's place in the block texture, worked out here once.
-            let slots = b.alts.iter().map(|(m, _)| m.quads.iter().map(|q| self.file_slot(&q.tex)).collect()).collect();
-            Rc::new(ChunkModel { baked: b, tint, slots })
-        });
-        if self.models.len() <= id as usize {
-            self.models.resize(id as usize + 1, None);
-        }
-        self.models[id as usize] = Some(made.clone());
-        made
-    }
-
-    /// A texture file's place in the block texture, and whether it is partly see-through (once
-    /// looked up).
     fn file_slot(&mut self, file: &str) -> Option<(Slot, bool)> {
-        if let Some(s) = self.files.get(file) {
-            return *s;
-        }
-        let found = crate::street_view::file_slot(self.atlas, file);
-        *self.missed |= found.is_none();
-        self.files.insert(file.into(), found);
-        found
+        self.pictures.file_slot(self.atlas, file)
     }
 
     /// A four-cornered face (corners top-left, top-right, bottom-right, bottom-left as seen),
@@ -2234,17 +2419,33 @@ impl Mesher<'_> {
     /// As [`Mesher::quad`], with each corner's place in the picture given.
     fn quad_uvs(&mut self, p: [[f32; 3]; 4], uvs: [egui::Pos2; 4], rgb: [f32; 3], alpha: f32, water: bool, light: [[u8; 3]; 4]) {
         let corners = face(p, uvs, rgb, alpha, light);
-        for v in &corners {
-            self.out.lo = self.out.lo.min(v.pos[1]);
-            self.out.hi = self.out.hi.max(v.pos[1]);
-        }
+        let (lo, hi) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v.pos[1]), hi.max(v.pos[1])));
+        self.add(&corners, (lo, hi), water);
+    }
+
+    /// Adds a face, solid or see-through, that reaches from one height to another.
+    fn add(&mut self, corners: &[Vert; 4], (lo, hi): (f32, f32), water: bool) {
+        self.out.lo = self.out.lo.min(lo);
+        self.out.hi = self.out.hi.max(hi);
         if water {
-            self.out.water.extend(corners);
+            self.out.water.extend_from_slice(corners);
             self.out.spots.push(self.spot);
             self.mixed |= !self.surface;
         } else {
-            self.out.solid.extend(corners);
+            self.out.solid.extend_from_slice(corners);
         }
+    }
+
+    /// A face of a model of the block standing at `at`, in the sky's light and the glowing blocks', its corners as open as `open`.
+    fn stamp(&mut self, f: &Stamp, at: [f32; 3], (sky, lamp): (u8, u8), open: [u8; 4]) {
+        // (Split along the brighter diagonal, as [`face`] does.)
+        let turned = usize::from(u16::from(open[0]) + u16::from(open[2]) < u16::from(open[1]) + u16::from(open[3]));
+        let corners = [0, 1, 2, 3].map(|k| {
+            let k = (k + turned) % 4;
+            let v = &f.corners[k];
+            Vert { pos: [at[0] + v.pos[0], at[1] + v.pos[1], at[2] + v.pos[2]], light: [sky, lamp, open[k], 0], ..*v }
+        });
+        self.add(&corners, (at[1] + f.lo, at[1] + f.hi), f.see_through);
     }
 
     /// The water a waterlogged block stands in: a box of it, without its sides against water, whole blocks or whole
@@ -2327,88 +2528,76 @@ fn whole_clear(id: u16) -> bool {
 /// the chunks to the west, east, north and south, for the faces at its edges (a chunk not read
 /// yet counts as air there).
 fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &Mutex<Atlas>, known: &mut Known) -> MeshData {
-    known.next_chunk();
-    let Known { infos, slots, files, models, missed, cells } = known;
-    let infos = &*infos;
-    let mut m = Mesher { atlas, infos, slots, files, models, missed, out: MeshData::new(), spot: [0; 3], surface: false, mixed: false };
-    m.learn(me);
-    cells.fill(me, near, &mut infos.borrow_mut());
-    let cells = &*cells;
-    let info = |id: u16| infos.borrow_mut().get(id);
-    let at = |x: i32, y: i32, z: i32| cells.id(x, y, z);
+    known.pictures.next_chunk();
+    known.learn(me, atlas);
+    let Known { infos, pictures, cells, light, solid: list } = known;
+    cells.fill(me, near, infos);
     let lit_at = std::time::Instant::now();
-    let grid = light_grid(me, near, &info);
+    light.fill(me, near, infos);
     profile(2, lit_at);
+    let (infos, cells, grid) = (&*infos, &*cells, &*light);
+    let info = |id: u16| infos.get(id);
+    let at = |x: i32, y: i32, z: i32| cells.id(x, y, z);
     let solid = |x: i32, y: i32, z: i32| cells.solid(x, y, z);
-    let extras = Some(&me.extras).filter(|e| !e.is_empty());
+    // The signs among its block entities, for the words on them.
+    let signs: HashMap<_, _> = me.extras.iter().filter(|(_, e)| e.as_compound().is_some_and(crate::rich_text::is_sign)).collect();
+    // How near the start of the world corners are told apart as exactly as they are here (see [`Stamp::lit`]).
+    let exact = cx.unsigned_abs().max(cz.unsigned_abs()) < (1 << 15) - 1;
+    let mut m = Mesher { atlas, pictures, out: MeshData::new(), spot: [0; 3], surface: false, mixed: false };
+    list.clear();
+    m.out.solid = std::mem::take(list);
     for sy in me.min_section..me.end_section() {
         if me.section(sy).is_none() {
             continue;
         }
-        let first = cells.place(0, sy * 16, 0);
-        for i in 0..4096usize {
-            let c = first + (i / 256) * CELL_LAYER + ((i / 16) % 16) * CELL_ROW + i % 16;
-            let id = cells.ids[c];
-            if id == 0 {
-                continue;
-            }
-            // Most blocks have nothing to show: whole ones shut in by whole ones, and water in water.
-            let bits = cells.bits[c];
-            let around = [c - 1, c + 1, c - CELL_ROW, c + CELL_ROW, c - CELL_LAYER, c + CELL_LAYER].iter().fold(u8::MAX, |a, &j| a & cells.bits[j]);
-            if bits & around & SOLID != 0 || (bits & PLAIN_WATER != 0 && around & JOINS_WATER != 0) || (bits & LAVA != 0 && around & JOINS_LAVA != 0) {
-                continue;
-            }
-            let inf = m.info(id);
-            if inf.shape == Shape::Air {
-                continue;
-            }
-            let (lx, ly, lz) = ((i % 16) as i32, (i / 256) as i32, ((i / 16) % 16) as i32);
+        // Its blocks with something to show, row by row.
+        let shown = (0..256).flat_map(|row| {
+            let (ly, lz) = (row / 16, row % 16);
+            let mut left = cells.showing(cells.place(0, sy * 16 + ly, lz));
+            std::iter::from_fn(move || {
+                let lx = (left.trailing_zeros() / 8) as i32;
+                left &= left.wrapping_sub(1);
+                (lx < 16).then_some((lx, ly, lz))
+            })
+        });
+        for (lx, ly, lz) in shown {
             let y = sy * 16 + ly;
+            let (c, lit) = (cells.place(lx, y, lz), grid.place(lx, y, lz));
+            let id = cells.ids[c];
+            let inf = infos.get(id);
             let (wx, wy, wz) = ((cx * 16 + lx) as f32, y as f32, (cz * 16 + lz) as f32);
-            let b = [lx, y, lz];
-            m.spot = b.map(|v| v as i16);
+            m.spot = [lx, y, lz].map(|v| v as i16);
+            // (The brighter of what comes to a cell and what the block itself gives.)
+            let shine = |(sky, lamp): (u8, u8)| (sky * 17, lamp.max(inf.glow) * 17);
             // The light a face gets is that of the cell it faces; each corner is darkened the
             // more it is tucked in among the blocks around it (the game's smooth shading).
-            let corner_light = |k: usize, c: [f32; 3]| -> [u8; 3] {
-                let nrm = NORMALS[k];
-                let f = [b[0] + nrm[0], b[1] + nrm[1], b[2] + nrm[2]];
-                let (sky, lamp) = grid.at(f[0], f[1], f[2]);
-                let local = [c[0] - (cx * 16) as f32, c[1], c[2] - (cz * 16) as f32];
-                let [t1, t2] = ACROSS[k];
-                let sign = |t: usize| if local[t] - (b[t] as f32) < 0.5 { -1 } else { 1 };
-                let mut p1 = f;
-                p1[t1] += sign(t1);
-                let mut p2 = f;
-                p2[t2] += sign(t2);
-                let mut pc = p1;
-                pc[t2] += sign(t2);
-                let (s1, s2, sc) = (solid(p1[0], p1[1], p1[2]), solid(p2[0], p2[1], p2[2]), solid(pc[0], pc[1], pc[2]));
-                let open = if s1 && s2 { 0 } else { 3 - (s1 as u8 + s2 as u8 + sc as u8) };
-                [sky * 17, lamp.max(inf.glow) * 17, open * 85]
+            let corner = |k: usize, p: [f32; 3]| corner_at(k, [p[0] - (cx * 16) as f32 - lx as f32, p[1] - wy, p[2] - (cz * 16) as f32 - lz as f32]);
+            let corner_light = |k: usize, p: [f32; 3]| -> [u8; 3] {
+                let (sky, lamp) = shine(grid.held(step(lit, LIGHT_STEPS[k])));
+                [sky, lamp, OPEN[cells.around(c, k)][corner(k, p)]]
             };
-            let (sky, lamp) = grid.at(lx, y, lz);
-            let own = [sky * 17, lamp.max(inf.glow) * 17, 255];
+            let (sky, lamp) = shine(grid.held(lit));
+            let own = [sky, lamp, 255];
             // A liquid's faces take the brighter light of its own cell and the one above it (its underside: of the one
             // below and its own), not shaded in the corners: as the game lights them.
             let liquid_light = |k: usize, _: [f32; 3]| -> [u8; 3] {
-                let low = if k == 1 { y - 1 } else { y };
-                let (a, b) = (grid.at(lx, low, lz), grid.at(lx, low + 1, lz));
-                [a.0.max(b.0) * 17, a.1.max(b.1).max(inf.glow) * 17, 255]
+                let low = if k == 1 { lit - LIGHT_LAYER } else { lit };
+                let (a, b) = (grid.held(low), grid.held(low + LIGHT_LAYER));
+                let (sky, lamp) = shine((a.0.max(b.0), a.1.max(b.1)));
+                [sky, lamp, 255]
             };
-            let beside = || NORMALS.map(|d| info(at(lx + d[0], y + d[1], lz + d[2])));
+            let beside = || NORMALS.map(|d| *info(at(lx + d[0], y + d[1], lz + d[2])));
             // The words on a sign (the board comes from its model below).
-            if let Some(extra) = extras.and_then(|e| e.get(&(lx as u8, y, lz as u8))) {
-                if extra.as_compound().is_some_and(crate::rich_text::is_sign) {
-                    let name = world::block_name(id).unwrap_or_default();
-                    let base = name.split(['#', '@']).next().unwrap_or(&name);
-                    let props = world::block_props(id);
-                    for q in crate::entities::sign_text(base, props.as_deref().unwrap_or(""), extra) {
-                        let Some((s, _)) = m.file_slot(&q.tex) else { continue };
-                        let uvs = q.uv.map(|[u, v]| egui::pos2(s.uv.min.x + u * s.uv.width(), s.uv.min.y + v * s.uv.height()));
-                        let p = q.pos.map(|c| [wx + c[0], wy + c[1], wz + c[2]]);
-                        // (Letters have clear pixels round them: blended, not cut out.)
-                        m.quad_uvs(p, uvs, q.tint, 1.0, true, [own; 4]);
-                    }
+            if let Some(extra) = signs.get(&(lx as u8, y, lz as u8)) {
+                let name = world::block_name(id).unwrap_or_default();
+                let base = name.split(['#', '@']).next().unwrap_or(&name);
+                let props = world::block_props(id);
+                for q in crate::entities::sign_text(base, props.as_deref().unwrap_or(""), extra) {
+                    let Some((s, _)) = m.file_slot(&q.tex) else { continue };
+                    let uvs = q.uv.map(|[u, v]| egui::pos2(s.uv.min.x + u * s.uv.width(), s.uv.min.y + v * s.uv.height()));
+                    let p = q.pos.map(|c| [wx + c[0], wy + c[1], wz + c[2]]);
+                    // (Letters have clear pixels round them: blended, not cut out.)
+                    m.quad_uvs(p, uvs, q.tint, 1.0, true, [own; 4]);
                 }
             }
             // Drawn in code as the game does (chests, banners, heads...), lit by its own cell.
@@ -2426,52 +2615,44 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                     }
                 }
                 if inf.wet {
-                    m.water_box([wx, wy, wz], &inf, beside(), &liquid_light);
+                    m.water_box([wx, wy, wz], inf, beside(), &liquid_light);
                 }
                 continue;
             }
             // The game's own model for the block's state.
-            if inf.model {
-                if let Some(cm) = m.model_of(id) {
-                    let tint = cm.tint;
-                    let alt = cm.baked.pick_index(cx * 16 + lx, y, cz * 16 + lz);
-                    let model = &cm.baked.alts[alt].0;
-                    let slots = &cm.slots[alt];
-                    for (q, slot) in model.quads.iter().zip(slots.iter()) {
-                        // Hidden against a whole block (or its own kind of see-through block).
-                        if let Some(c) = q.cull {
-                            let d = NORMALS[c];
-                            let n = info(at(lx + d[0], y + d[1], lz + d[2]));
-                            // (Its underside against water is left out as well: the water's own face is, so no two layers share the plane.)
-                            if n.solid || (inf.group != 0 && n.group == inf.group) || (inf.group > 1 && c == 1 && (n.group == 1 || n.wet)) {
-                                continue;
-                            }
+            if let Some(cm) = inf.model.then(|| m.pictures.model_of(atlas, id)).flatten() {
+                // The sides (a bit each) its faces are hidden on: against a whole block (or its own kind of see-through block).
+                let hidden = (0..6).fold(0u8, |all, k| {
+                    let n = step(c, CELL_STEPS[k]);
+                    let hides = cells.bits[n] & SOLID != 0 || inf.group != 0 && {
+                        let n = info(cells.ids[n]);
+                        // (Its underside against water is left out as well: the water's own face is, so no two layers share the plane.)
+                        n.group == inf.group || (inf.group > 1 && k == 1 && (n.group == 1 || n.wet))
+                    };
+                    all | u8::from(hides) << k
+                });
+                let alt = cm.baked.pick_index(cx * 16 + lx, y, cz * 16 + lz);
+                for f in cm.faces[alt].iter().filter(|f| f.hidden_by & hidden == 0) {
+                    // On the block's side: the light beyond it (shaded in the corners where
+                    // the model is); inside the block: its own.
+                    let (from, open) = match f.lit {
+                        Lit::Own => (lit, [255; 4]),
+                        Lit::Beside(k) => (step(lit, LIGHT_STEPS[k]), [255; 4]),
+                        Lit::Corners(k, corners) => {
+                            let open = &OPEN[cells.around(c, k)];
+                            let there = || f.corners.map(|v| corner(k, [wx + v.pos[0], wy + v.pos[1], wz + v.pos[2]]));
+                            (step(lit, LIGHT_STEPS[k]), corners.filter(|_| exact).unwrap_or_else(there).map(|n| open[n]))
                         }
-                        let Some((s, see_through)) = *slot else { continue };
-                        let uvs = q.uv.map(|[u, v]| egui::pos2(s.uv.min.x + u * s.uv.width(), s.uv.min.y + v * s.uv.height()));
-                        let p = q.pos.map(|c| [wx + c[0], wy + c[1], wz + c[2]]);
-                        // On the block's side: the light beyond it (shaded in the corners where
-                        // the model is); inside the block: its own.
-                        let lights = match (q.face, q.on_side) {
-                            (Some(k), true) if model.ao => p.map(|c| corner_light(k, c)),
-                            (Some(k), true) => {
-                                let d = NORMALS[k];
-                                let (sk, lp) = grid.at(lx + d[0], y + d[1], lz + d[2]);
-                                [[sk * 17, lp.max(inf.glow) * 17, 255]; 4]
-                            }
-                            _ => [own; 4],
-                        };
-                        let rgb = if q.tint { tint } else { [1.0; 3] }.map(|c| c * q.shade);
-                        m.quad_uvs(p, uvs, rgb, 1.0, see_through, lights);
-                    }
-                    // Waterlogged: water around it, where no water or whole block is beside. (Not inside a whole
-                    // see-through block, ice or glass: it cannot hold water, and a water box in it would lie on the
-                    // same planes as its own faces, two see-through layers blending in whatever order.)
-                    if inf.wet && !whole_clear(id) {
-                        m.water_box([wx, wy, wz], &inf, beside(), &liquid_light);
-                    }
-                    continue;
+                    };
+                    m.stamp(f, [wx, wy, wz], shine(grid.held(from)), open);
                 }
+                // Waterlogged: water around it, where no water or whole block is beside. (Not inside a whole
+                // see-through block, ice or glass: it cannot hold water, and a water box in it would lie on the
+                // same planes as its own faces, two see-through layers blending in whatever order.)
+                if inf.wet && !cm.clear {
+                    m.water_box([wx, wy, wz], inf, beside(), &liquid_light);
+                }
+                continue;
             }
             match inf.shape {
                 Shape::Liquid { water } => {
@@ -2599,12 +2780,12 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                     // with more of it above.
                     let h = match inf.shape {
                         Shape::Cube(h) => h,
-                        _ if m.info(at(lx, y + 1, lz)).group == inf.group => 1.0,
+                        _ if info(at(lx, y + 1, lz)).group == inf.group => 1.0,
                         _ => inf.level,
                     };
                     let mut show = [false; 6];
                     for (k, d) in NORMALS.iter().enumerate() {
-                        let n = m.info(at(lx + d[0], y + d[1], lz + d[2]));
+                        let n = info(at(lx + d[0], y + d[1], lz + d[2]));
                         let same = inf.group != 0 && n.group == inf.group;
                         // A lower top (a slab, a liquid's surface) is always seen.
                         show[k] = (k == 0 && h < 1.0 && !same) || !(n.solid || same);
@@ -2713,7 +2894,12 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
     if !m.mixed {
         m.out.spots = Vec::new();
     }
-    m.out
+    // (Made in a list kept from chunk to chunk, and given out in one of its own size: grown step by step, each mesh's was
+    // copied a dozen times, and held twice the room while it waited to be sent.)
+    let mut made = m.out;
+    *list = std::mem::take(&mut made.solid);
+    made.solid = list.as_slice().into();
+    made
 }
 
 /// Whether an entity faces the way its saved `Rotation` says (a mob, a player, an armor stand...), so it can be turned:
@@ -5932,7 +6118,8 @@ mod tests {
         let me = chunk(4, 1, |x, y, _| if y <= 64 || (x == 15 && y <= 72) { stone } else { 0 });
         let east = chunk(4, 1, |x, y, _| if y <= 64 { stone } else if y == 70 && x < 3 { leaves } else { 0 });
         let near = [None, Some(Arc::new(east)), None, None];
-        let grid = light_grid(&me, &near, &|id| info_of(id));
+        let mut grid = LightGrid::default();
+        grid.fill(&me, &near, &mut Infos::default());
         let (sky, _) = grid.at(16, 66, 8);
         println!("light beside the cliff, under the canopy: {sky}");
         assert!(sky >= 10, "the air under a canopy over the border should be lit from the open sky beside it (got {sky})");
