@@ -650,6 +650,7 @@ impl Running {
         raw.viewports = std::iter::once((ViewportId::ROOT, self.info.clone())).collect();
         let closing = raw.viewport().close_requested();
         let (app, frame) = (&mut self.app, &mut self.frame);
+        app.raw_input_hook(&self.ctx, &mut raw);
         let mut out = self.ctx.run(raw, |ctx| app.update(ctx, frame));
         self.info.events.clear();
         let commands = out.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
@@ -672,6 +673,10 @@ impl Running {
             }
         }
 
+        // (Minimized too, when nothing is painted.)
+        if let Some(world) = &mut self.painter.world {
+            world.tidy();
+        }
         let shapes = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         let size = self.window.inner_size();
         if size.width > 0 && size.height > 0 {

@@ -45,7 +45,7 @@ pub struct DxWorld {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     held: Held,
-    /// The pages of meshes (None: the card had no memory for it; what is in it is not drawn).
+    /// The pages of meshes (None: let go of, or the card had no memory for it and what is in it is not drawn).
     pages: Vec<Option<ID3D11Buffer>>,
     quads: ID3D11Buffer,
     quads_room: u32,
@@ -200,6 +200,11 @@ impl DxWorld {
         Ok(world)
     }
 
+    /// Before each frame: a closed world's meshes go from the graphics card.
+    pub fn tidy(&mut self) {
+        self.let_go_closed();
+    }
+
     /// Draws a world's paint callback into the target that is bound (with its depth). What else was bound is
     /// changed. A callback that is not a world's is passed over.
     pub fn draw(&mut self, callback: &egui::PaintCallback, info: &egui::PaintCallbackInfo) -> Made<()> {
@@ -311,10 +316,14 @@ impl Gpu for DxWorld {
         &mut self.held
     }
 
-    fn new_page(&mut self, corners: u32) {
+    fn new_page(&mut self, page: usize, corners: u32) {
         let made = buffer(&self.device, D3D11_BIND_VERTEX_BUFFER, corners as usize * VERT_SIZE as usize, None);
-        let page = self.or_refused(made);
-        self.pages.push(page);
+        let made = self.or_refused(made);
+        put_at(&mut self.pages, page, made);
+    }
+
+    fn drop_page(&mut self, page: usize) {
+        self.pages[page] = None;
     }
 
     fn write_page(&mut self, page: usize, at: u32, corners: &[Vert]) {

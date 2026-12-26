@@ -2620,6 +2620,9 @@ impl MapView {
         if !(three_d || preload) {
             self.blocks_settled = false;
             self.blocks_note = false;
+            if let Some(w) = &self.gpu {
+                w.rest();
+            }
         } else if self.gpu.is_some() {
             if todo == 0 {
                 self.blocks_settled = true;

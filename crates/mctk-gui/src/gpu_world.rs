@@ -110,6 +110,39 @@ pub fn install(cc: &eframe::CreationContext) {
     set_ready(&cc.egui_ctx);
 }
 
+/// Before each frame: a closed world's meshes go from the graphics card (see [`Gpu::let_go_closed`]; what draws with
+/// Direct3D 11 does so itself), and so does what wgpu still has of the pictures no longer shown.
+pub fn tidy(frame: &eframe::Frame) {
+    let Some(rs) = frame.wgpu_render_state() else { return };
+    let mut clear = false;
+    if let Some(res) = rs.renderer.write().callback_resources.get_mut::<Res>() {
+        ByWgpu { res, device: &rs.device, queue: &rs.queue }.let_go_closed();
+        clear = res.clear_up.due(std::time::Instant::now());
+    }
+    // (It keeps a note of every one until it is asked to look, which nothing else does: the map goes through thousands.)
+    if clear {
+        rs.device.poll(wgpu::Maintain::Poll);
+    }
+}
+
+/// When wgpu is asked to clear up: once a second, but only while the frames follow one another. (After a pause the graphics
+/// driver may have been reset meanwhile. That is for the drawing to find out, which can deal with it: this can not.)
+struct ClearUp {
+    frame: std::time::Instant,
+    last: std::time::Instant,
+}
+
+impl ClearUp {
+    fn due(&mut self, now: std::time::Instant) -> bool {
+        let follows = now.duration_since(std::mem::replace(&mut self.frame, now)).as_millis() < 100;
+        let due = follows && now.duration_since(self.last).as_secs() >= 1;
+        if due {
+            self.last = now;
+        }
+        due
+    }
+}
+
 /// Says that what draws the window draws the GPU world too.
 fn set_ready(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("gpu-world"), GpuReady));
@@ -360,15 +393,45 @@ impl Blocks {
     }
 }
 
-/// Region files by place, each read once (`None`: there is none). A worker reads one while the others go on with those
-/// they have: only those that want the same file wait for it.
+/// How many region files are kept. (Chunks are read ring by ring around the view, and the furthest ring there can be goes
+/// through about thirty.)
+const REGIONS_KEPT: usize = 48;
+/// How long a region file nothing is read from is kept once all there is to read is here.
+const REGION_UNUSED: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A region file, once it is read (`None`: there is none).
+type RegionFile = Arc<std::sync::OnceLock<Option<Arc<mctk_anvil::Region>>>>;
+
+/// Region files by place, and when each was last used. A worker reads one while the others go on with those they have: only
+/// those that want the same file wait for it. Only the ones used last are kept. (Each is held whole: with all of them kept,
+/// a flight over a large world took more and more memory.)
 #[derive(Default)]
-struct Regions(Mutex<HashMap<(i32, i32), Arc<std::sync::OnceLock<Option<Arc<mctk_anvil::Region>>>>>>);
+struct Regions(Mutex<HashMap<(i32, i32), (std::time::Instant, RegionFile)>>);
 
 impl Regions {
     fn get(&self, dir: &std::path::Path, x: i32, z: i32) -> Option<Arc<mctk_anvil::Region>> {
-        let cell = self.0.lock().ok()?.entry((x, z)).or_default().clone();
-        cell.get_or_init(|| mctk_anvil::Region::open(dir.join(mctk_anvil::RegionPos { x, z }.file_name())).ok().map(Arc::new)).clone()
+        let (file, gone) = {
+            let mut files = self.0.lock().ok()?;
+            let now = std::time::Instant::now();
+            let there = files.entry((x, z)).or_insert_with(|| (now, RegionFile::default()));
+            there.0 = now;
+            let file = there.1.clone();
+            let oldest = if files.len() > REGIONS_KEPT { files.iter().filter(|(k, _)| **k != (x, z)).min_by_key(|(_, f)| f.0).map(|(k, _)| *k) } else { None };
+            (file, oldest.and_then(|k| files.remove(&k)))
+        };
+        // (With the table free for the others again: giving back the memory of a whole file takes a while.)
+        drop(gone);
+        file.get_or_init(|| mctk_anvil::Region::open(dir.join(mctk_anvil::RegionPos { x, z }.file_name())).ok().map(Arc::new)).clone()
+    }
+
+    /// Lets go of one file that was not used for so long. (One a frame: giving back the memory of many takes longer than
+    /// that.)
+    fn let_go_unused(&self, after: std::time::Duration) {
+        let gone = self.0.lock().ok().and_then(|mut files| {
+            let unused = files.iter().find(|(_, f)| f.0.elapsed() >= after).map(|(k, _)| *k)?;
+            files.remove(&unused)
+        });
+        drop(gone);
     }
 }
 
@@ -3876,6 +3939,8 @@ pub struct World {
     todo: usize,
     /// Chunks waiting to be meshed (until their neighbors are read).
     pending: Places,
+    /// How many meshes were asked for, and which of these was the last of each chunk in range.
+    versions: u32,
     gens: ByPlace<u32>,
     infos: HashMap<u16, Info>,
     /// Barriers shown (by their icon) and pointed at; else passed through as air.
@@ -4041,6 +4106,7 @@ impl World {
             unfinished: true,
             todo: 0,
             pending: Default::default(),
+            versions: 0,
             gens: Default::default(),
             infos: HashMap::new(),
             show_barriers: true,
@@ -4121,7 +4187,8 @@ impl World {
         let Some(p) = &mut self.posed else { return };
         let again = self.reread.contains(&p.key);
         if kept && (again || self.loading.contains(&p.key)) {
-            p.until = Some(self.gens.get(&p.key).copied().unwrap_or(0) + u32::from(again));
+            // (One not asked for yet will have a higher number than all there are.)
+            p.until = Some(if again { self.versions + 1 } else { self.gens.get(&p.key).copied().unwrap_or(0) });
         } else {
             self.posed = None;
         }
@@ -4144,11 +4211,12 @@ impl World {
         BESIDE.map(|(dx, dz)| self.loaded.get(&(key.0 + dx, key.1 + dz)).cloned())
     }
 
-    /// A number for a chunk's next mesh, higher than those before.
+    /// A number for a chunk's next mesh, higher than all before: one still on its way never passes for newer than those after
+    /// it.
     fn next_version(&mut self, key: Key) -> u32 {
-        let version = self.gens.entry(key).or_insert(0);
-        *version += 1;
-        *version
+        self.versions += 1;
+        self.gens.insert(key, self.versions);
+        self.versions
     }
 
     /// Takes in a chunk that was read. Those beside it are to be meshed again where it may change how they look (their
@@ -4212,7 +4280,7 @@ impl World {
             self.absent.remove(k);
             self.pending.remove(k);
             // A mesh of the old chunk still in the works is not taken.
-            *self.gens.entry(*k).or_insert(0) += 1;
+            self.next_version(*k);
         }
         self.looked = None;
     }
@@ -4323,6 +4391,17 @@ impl World {
             ctx.request_repaint();
         } else {
             self.spare.clear();
+            self.rest();
+        }
+    }
+
+    /// For each frame in which nothing is read, as all is here or nobody looks at it: lets go of the region files not used
+    /// for a while.
+    pub fn rest(&self) {
+        let source = self.shared.source.try_lock().ok().and_then(|s| s.clone());
+        if let Some(Ok(Source::Java { regions, ent_regions, .. })) = source.as_deref() {
+            regions.let_go_unused(REGION_UNUSED);
+            ent_regions.let_go_unused(REGION_UNUSED);
         }
     }
 
@@ -4356,7 +4435,6 @@ impl World {
         }
         let mut left = Vec::with_capacity(far.len() * 2);
         for k in far {
-            // (The count of its meshes goes on: one still on its way must not pass for newer than those after it.)
             left.extend(self.loaded.remove(&k));
             left.extend(self.shown_src.remove(&k));
             self.rev += 1;
@@ -4366,6 +4444,7 @@ impl World {
         }
         let_go(left);
         self.absent.retain(|k| within(*k, view, radius + MARGIN));
+        self.gens.retain(|k, _| within(*k, view, radius + MARGIN));
     }
 
     /// Takes in what a worker finished.
@@ -4997,6 +5076,10 @@ impl Drop for World {
         self.jobs.more.notify_all();
         let_go(self.loaded.drain().chain(self.shown_src.drain()).collect());
         let_go(self.lods.drain().collect());
+        // (What it has on the graphics card goes before the next frame: see `Gpu::let_go_closed`.)
+        if let Some(c) = &self.wake {
+            c.request_repaint();
+        }
     }
 }
 
@@ -5118,9 +5201,14 @@ const UPLOAD_CROWD: usize = 24;
 /// About how many corners are sent together, before the time they took is looked at.
 const UPLOAD_BATCH: usize = 1 << 16;
 const VERT_SIZE: u64 = std::mem::size_of::<Vert>() as u64;
-const PAGE_VERTS: u32 = 1 << 20;
+/// The corners there is room for in a page: 32 MB of them. (Vulkan's memory comes in powers of two: of what a page of 24 MB
+/// took, a quarter was never used.)
+const PAGE_VERTS: u32 = ((32 << 20) / VERT_SIZE) as u32 / 4 * 4;
+/// How long a page is kept with nothing in it, for the meshes that may be on their way.
+const PAGE_EMPTY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The free ranges of a page's vertices or indices, by where they start.
+#[derive(Default)]
 struct Free(Vec<(u32, u32)>);
 
 impl Free {
@@ -5155,14 +5243,22 @@ impl Free {
     }
 }
 
+/// The room in a page: what of it is free, how much it has (none: the page was let go of), and since when nothing is in it.
+#[derive(Default)]
 struct PageSpace {
     verts: Free,
+    size: u32,
+    empty: Option<std::time::Instant>,
 }
 
 type Spaces = Arc<Mutex<Vec<PageSpace>>>;
 
-struct Page {
-    vb: wgpu::Buffer,
+/// Puts something in its place in a list, which gets longer for it if need be.
+fn put_at<T: Default>(list: &mut Vec<T>, at: usize, it: T) {
+    if list.len() <= at {
+        list.resize_with(at + 1, T::default);
+    }
+    list[at] = it;
 }
 
 /// A mesh in a page: its corners from `vbase`, the solid faces' then the water's. Its room is given back when it is
@@ -5247,6 +5343,8 @@ struct Held {
     /// Which world's chunks and pictures these are (see `World::id`): one set is kept for all
     /// open worlds, so another world drawing here takes it over.
     owner: u64,
+    /// That world, as long as it is open (its `World::lost`).
+    open: std::sync::Weak<std::sync::atomic::AtomicBool>,
     /// The mob shown otherwise than its chunk was made with: its chunk, and which of [`Placed::parts`] it is.
     posed: Option<(Key, usize)>,
     /// When the last frame began, and how long after the one before it.
@@ -5277,8 +5375,10 @@ impl Held {
 /// What a graphics API does for the world: keeps its meshes and pictures (`Paint::take_on` says which).
 trait Gpu {
     fn held(&mut self) -> &mut Held;
-    /// Adds a page with room for this many corners.
-    fn new_page(&mut self, corners: u32);
+    /// Makes a page with room for this many corners: one more, or in the place of one let go of.
+    fn new_page(&mut self, page: usize, corners: u32);
+    /// Lets go of a page there is nothing in.
+    fn drop_page(&mut self, page: usize);
     fn write_page(&mut self, page: usize, at: u32, corners: &[Vert]);
     /// The same for many, each a page, where in it and the corners.
     fn write_pages(&mut self, parts: &[(usize, u32, &[Vert])]) {
@@ -5304,12 +5404,42 @@ trait Gpu {
         found.unwrap_or_else(|| {
             // (A mesh bigger than a page gets a page of its own size.)
             let size = PAGE_VERTS.max(corners);
-            let mut space = PageSpace { verts: Free::new(size) };
+            let mut space = PageSpace { verts: Free::new(size), size, empty: None };
             let at = space.verts.take(corners).unwrap_or(0);
-            self.new_page(size);
-            spaces.push(space);
-            (spaces.len() - 1, at)
+            let page = spaces.iter().position(|p| p.size == 0).unwrap_or(spaces.len());
+            self.new_page(page, size);
+            put_at(&mut spaces, page, space);
+            (page, at)
         })
+    }
+
+    /// Lets go of the pages that had nothing in them for so long. (The others keep their numbers.)
+    fn let_go_pages(&mut self, after: std::time::Duration) {
+        let spaces = self.held().spaces.clone();
+        let mut spaces = spaces.lock().unwrap_or_else(|e| e.into_inner());
+        for (page, p) in spaces.iter_mut().enumerate() {
+            if p.verts.0 != [(0, p.size)] {
+                p.empty = None;
+            } else if p.empty.get_or_insert_with(std::time::Instant::now).elapsed() >= after {
+                *p = PageSpace::default();
+                self.drop_page(page);
+            }
+        }
+    }
+
+    /// For each frame, before it: once the world whose meshes these are is closed, all of them go. (It is not drawn any more,
+    /// so no drawing would notice: they stayed on the graphics card till another world was drawn.)
+    fn let_go_closed(&mut self) {
+        let held = self.held();
+        if held.owner == 0 || held.open.strong_count() > 0 {
+            return;
+        }
+        (held.owner, held.posed) = (0, None);
+        (held.chunks, held.lods) = Default::default();
+        self.set_ghost(Vec::new());
+        self.set_lines(false, &[]);
+        self.set_lines(true, &[]);
+        self.let_go_pages(std::time::Duration::ZERO);
     }
 
     /// Sends meshes (each its solid faces' corners, then its water's) into pages with room for them, and gives their lists to
@@ -5354,12 +5484,18 @@ impl Gpu for ByWgpu<'_> {
         &mut self.res.held
     }
 
-    fn new_page(&mut self, corners: u32) {
-        self.res.pages.push(Page { vb: self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-vertices"), size: u64::from(corners) * VERT_SIZE, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }) });
+    fn new_page(&mut self, page: usize, corners: u32) {
+        let made = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu-world-vertices"), size: u64::from(corners) * VERT_SIZE, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        put_at(&mut self.res.pages, page, Some(made));
+    }
+
+    fn drop_page(&mut self, page: usize) {
+        self.res.pages[page] = None;
     }
 
     fn write_page(&mut self, page: usize, at: u32, corners: &[Vert]) {
-        self.queue.write_buffer(&self.res.pages[page].vb, u64::from(at) * VERT_SIZE, bytemuck::cast_slice(corners));
+        let Some(vb) = &self.res.pages[page] else { return };
+        self.queue.write_buffer(vb, u64::from(at) * VERT_SIZE, bytemuck::cast_slice(corners));
     }
 
     /// (Those that follow one another in a page go in one write: each write is a buffer of its own to the graphics card, and
@@ -5369,8 +5505,8 @@ impl Gpu for ByWgpu<'_> {
         for run in parts.chunk_by(joined) {
             let (page, at, _) = run[0];
             let corners: usize = run.iter().map(|part| part.2.len()).sum();
-            let Some(size) = wgpu::BufferSize::new(corners as u64 * VERT_SIZE) else { continue };
-            let Some(mut to) = self.queue.write_buffer_with(&self.res.pages[page].vb, u64::from(at) * VERT_SIZE, size) else { continue };
+            let (Some(size), Some(vb)) = (wgpu::BufferSize::new(corners as u64 * VERT_SIZE), &self.res.pages[page]) else { continue };
+            let Some(mut to) = self.queue.write_buffer_with(vb, u64::from(at) * VERT_SIZE, size) else { continue };
             let mut from = 0;
             for (.., corners) in run {
                 let bytes: &[u8] = bytemuck::cast_slice(corners);
@@ -5414,7 +5550,9 @@ impl Gpu for ByWgpu<'_> {
 /// The GPU world's pipelines, block texture and chunk meshes, kept with egui's renderer.
 struct Res {
     held: Held,
-    pages: Vec<Page>,
+    clear_up: ClearUp,
+    /// The pages of meshes (`None`: let go of).
+    pages: Vec<Option<wgpu::Buffer>>,
     /// The indices every mesh is drawn with (see [quad_indices]), and how many faces they reach.
     quads: wgpu::Buffer,
     quads_room: u32,
@@ -5572,7 +5710,8 @@ impl Res {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        Res { held: Held::default(), pages: Vec::new(), quads: quad_buffer(device, PAGE_VERTS / 4), quads_room: PAGE_VERTS / 4, args: None, args_room: 0, direct: (!indirect).then(Vec::new), multi: device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT), solid_runs: Vec::new(), water_runs: Vec::new(), solid, water, lod, lod_water, ghost_pipe, ghost: Vec::new(), line, line_mark, line_invert, lines: None, inverted: None, uniform, texture, bind }
+        let now = std::time::Instant::now();
+        Res { held: Held::default(), clear_up: ClearUp { frame: now, last: now }, pages: Vec::new(), quads: quad_buffer(device, PAGE_VERTS / 4), quads_room: PAGE_VERTS / 4, args: None, args_room: 0, direct: (!indirect).then(Vec::new), multi: device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT), solid_runs: Vec::new(), water_runs: Vec::new(), solid, water, lod, lod_water, ghost_pipe, ghost: Vec::new(), line, line_mark, line_invert, lines: None, inverted: None, uniform, texture, bind }
     }
 }
 
@@ -5811,7 +5950,7 @@ impl Paint {
         if held.owner != self.owner {
             held.chunks.clear();
             held.lods.clear();
-            held.owner = self.owner;
+            (held.owner, held.open) = (self.owner, Arc::downgrade(&self.lost));
             if !first {
                 self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -5861,6 +6000,7 @@ impl Paint {
                 }
             }
         }
+        gpu.let_go_pages(PAGE_EMPTY);
         self.turn(gpu);
         self.put_in_order(gpu);
         // (The workers hold it for a moment at a time: they read the pictures without it.)
@@ -6045,9 +6185,9 @@ impl egui_wgpu::CallbackTrait for Paint {
         // A page's buffers are bound when the drawing moves to it, not for every chunk.
         let mut page = usize::MAX;
         let mut bind = |pass: &mut wgpu::RenderPass<'static>, to: usize| {
-            if page != to {
+            if let (true, Some(vb)) = (page != to, &res.pages[to]) {
                 page = to;
-                pass.set_vertex_buffer(0, res.pages[to].vb.slice(..));
+                pass.set_vertex_buffer(0, vb.slice(..));
             }
         };
         pass.set_pipeline(&res.solid);
@@ -6399,8 +6539,11 @@ mod tests {
         fn held(&mut self) -> &mut Held {
             &mut self.held
         }
-        fn new_page(&mut self, corners: u32) {
-            self.pages.push(vec![bytemuck::Zeroable::zeroed(); corners as usize]);
+        fn new_page(&mut self, page: usize, corners: u32) {
+            put_at(&mut self.pages, page, vec![bytemuck::Zeroable::zeroed(); corners as usize]);
+        }
+        fn drop_page(&mut self, page: usize) {
+            self.pages[page] = Vec::new();
         }
         fn write_page(&mut self, page: usize, at: u32, corners: &[Vert]) {
             self.pages[page][at as usize..at as usize + corners.len()].copy_from_slice(corners);
@@ -6508,6 +6651,85 @@ mod tests {
         }
         one.take_on(&mut paper);
         assert!(lost(&one) && paper.held.chunks.is_empty(), "the other's chunks are drawn as its own");
+    }
+
+    /// A page with nothing in it goes after a while and the next one made takes its place, while the meshes in the others stay
+    /// where they are; once the world is closed they all go. (None ever went: the graphics card held as much as a flight
+    /// had needed at the most till the app was closed.)
+    #[test]
+    fn pages_are_let_go_of_when_empty_and_when_the_world_is_closed() {
+        // (More than half a page each, so none shares one.)
+        let mesh = |n: u8| {
+            let corner = Vert { color: [n; 4], ..bytemuck::Zeroable::zeroed() };
+            MeshData { solid: vec![corner; PAGE_VERTS as usize / 8 * 4 + 4], water: Vec::new(), lo: 0.0, hi: 1.0, spots: Vec::new(), parts: Vec::new() }
+        };
+        let uploads = Arc::new(Mutex::new(Uploads::default()));
+        let mut paper = Paper::default();
+        let paint = Paint { owner: 7, ..frame(&uploads, [8.0, 30.0, 8.0], None) };
+        let send = |paper: &mut Paper, chunks: &[u8]| {
+            chunks.iter().for_each(|&n| uploads.lock().unwrap().put((i32::from(n), 0), mesh(n), false));
+            while !uploads.lock().unwrap().add.is_empty() {
+                paint.take_on(paper);
+            }
+        };
+        let pages = |paper: &Paper| paper.pages.iter().map(|p| !p.is_empty()).collect::<Vec<_>>();
+        let whole = |paper: &Paper, chunks: &[u8]| chunks.iter().all(|&n| paper.chunk((i32::from(n), 0)).0.iter().all(|v| v.color == [n; 4]));
+        send(&mut paper, &[1, 2, 3]);
+        assert_eq!(pages(&paper), [true; 3]);
+        uploads.lock().unwrap().drop_chunk((2, 0));
+        paint.take_on(&mut paper);
+        assert_eq!(pages(&paper), [true; 3], "gone at once, though more may be on its way");
+        paper.let_go_pages(std::time::Duration::ZERO);
+        assert_eq!(pages(&paper), [true, false, true]);
+        assert!(whole(&paper, &[1, 3]));
+        send(&mut paper, &[4]);
+        assert_eq!(pages(&paper), [true; 3]);
+        assert!(whole(&paper, &[1, 3, 4]));
+        paper.let_go_closed();
+        assert_eq!((paper.held.chunks.len(), pages(&paper)), (3, vec![true; 3]), "gone though the world is open");
+        drop(paint);
+        paper.let_go_closed();
+        assert_eq!((paper.held.chunks.len(), pages(&paper)), (0, vec![false; 3]));
+    }
+
+    /// wgpu is asked to clear up once a second while the frames follow one another, never by the first after a pause.
+    #[test]
+    fn wgpu_clears_up_only_while_drawing() {
+        let start = std::time::Instant::now();
+        let mut c = ClearUp { frame: start, last: start };
+        let mut due = |ms: u64| c.due(start + std::time::Duration::from_millis(ms));
+        let drawing: Vec<u64> = (1..=300).map(|n| n * 10).filter(|&ms| due(ms)).collect();
+        assert_eq!(drawing, [1000, 2000, 3000]);
+        assert!(!due(60_000) && due(60_010) && !due(60_020));
+    }
+
+    /// Only the region files used last are held, one in use all the while is not read twice, and at rest they go one by one.
+    #[test]
+    fn region_files_not_used_are_let_go_of() {
+        let dir = std::env::temp_dir().join(format!("mctk-regions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // (An empty file is a region with no chunks.)
+        let last = REGIONS_KEPT as i32 * 3;
+        (0..=last).for_each(|x| std::fs::write(dir.join(format!("r.{x}.0.mca")), b"").unwrap());
+        let regions = Regions::default();
+        let held = || regions.0.lock().unwrap().len();
+        let used = regions.get(&dir, 0, 0).unwrap();
+        let passed = Arc::downgrade(&regions.get(&dir, 1, 0).unwrap());
+        for x in 1..=last {
+            let there = regions.get(&dir, x, 0).unwrap();
+            assert!(Arc::ptr_eq(&there, &regions.get(&dir, x, 0).unwrap()));
+            assert!(Arc::ptr_eq(&used, &regions.get(&dir, 0, 0).unwrap()), "read again though it is in use");
+            assert!(held() <= REGIONS_KEPT);
+        }
+        assert!(passed.upgrade().is_none(), "held long after it was used");
+        assert!(regions.get(&dir, 1, 0).is_some() && regions.get(&dir, 0, 1).is_none());
+        regions.let_go_unused(std::time::Duration::from_secs(600));
+        for left in (0..REGIONS_KEPT).rev() {
+            assert_eq!(held(), left + 1);
+            regions.let_go_unused(std::time::Duration::ZERO);
+        }
+        assert_eq!(held(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// One long gap between frames is a pause, after which no frame may take long sending; where all frames come slowly, a
@@ -6720,7 +6942,7 @@ mod tests {
                 let known = w.loading.contains(&key) || w.absent.contains(&key) || w.loaded.contains_key(&key);
                 assert!(known || !within(key, view, radius), "{key:?} is not asked for, seen from {view:?}");
             }
-            assert!(w.absent.iter().all(|k| within(*k, view, radius + MARGIN)));
+            assert!(w.absent.iter().chain(w.gens.keys()).all(|k| within(*k, view, radius + MARGIN)));
         }
         for _ in 0..6000 {
             let idle = !w.jobs.busy();
@@ -6835,7 +7057,7 @@ mod tests {
         assert!(w.loading.contains(&key), "put back, and not looked for");
         w.take_in(key, Arc::new(chunk(0, 1, |_, _, _| 0)));
         w.update(&ctx, (4000.0, 4000.0), 1);
-        assert!(!w.loaded.contains_key(&key), "kept though far out of range");
+        assert!(!w.loaded.contains_key(&key) && !w.gens.contains_key(&key), "kept though far out of range");
         assert!(w.next_version(key) > first + 1);
     }
 

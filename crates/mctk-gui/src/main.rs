@@ -824,6 +824,7 @@ impl eframe::App for App {
         if ctx.cumulative_pass_nr() >= 2 {
             STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        gpu_world::tidy(frame);
         self.editor.poll_open(ctx, &self.settings);
         theme::follow_language(ctx);
         #[cfg(debug_assertions)]
