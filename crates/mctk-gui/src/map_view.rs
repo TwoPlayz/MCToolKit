@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align2, Color32, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -53,6 +53,8 @@ const ABOVE_FROM: f32 = 4.0;
 /// From this zoom in (looking down) the block under the pointer is outlined; further out the
 /// blocks are too small to be seen as blocks and only the chunk is.
 const OUTLINE_FROM: f32 = 8.0;
+/// The most chunks Open Chunks opens for a box selected, a tab each: a bigger box opens none.
+const OPEN_MOST: i64 = 20_000;
 
 /// The time of day the 3D view is lit for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,7 +194,9 @@ struct FixedView {
 }
 
 mod rule_boxes;
+mod sheets;
 pub use rule_boxes::{Corners, Push, RuleBox, RuleView};
+use sheets::Sheets;
 
 pub struct MapView {
     pub task: Task,
@@ -214,7 +218,7 @@ pub struct MapView {
     pub path: PathBuf,
     pub edition: Edition,
     pub dimension: String,
-    image: Option<(MapImage, egui::TextureHandle)>,
+    image: Option<(MapImage, Sheets)>,
     /// The picture shrunk by whole numbers (2, 3, 4, 6, 8, ... 128) with each pixel the average of
     /// what it covers, built when first wanted: the one whose pixels are nearest a screen pixel is
     /// drawn when zoomed out, so it stays sharp instead of blurring.
@@ -224,8 +228,12 @@ pub struct MapView {
     last_f: usize,
     /// How much smaller the locate bar, dimension buttons and slicer are drawn (narrow window).
     ui_k: f32,
-    job: Option<Job<MapImage>>,
+    job: Option<Job<Option<Arc<world::Overview>>>>,
     progress: Option<Arc<MapProgress>>,
+    /// From the start of a render until the last of its chunks is in the picture and on the graphics card.
+    drawing: bool,
+    /// The chunks a render has done that are not in the picture yet (see `stream`).
+    arriving: std::collections::VecDeque<world::Tile>,
     /// The chunk the picture of a huge world was last drawn around (`None`: the middle).
     window: Option<(i32, i32)>,
     far_since: Option<Instant>,
@@ -235,10 +243,6 @@ pub struct MapView {
     /// cache, and what it is for (path, dimension).
     warm: Option<((PathBuf, String), Arc<MapProgress>)>,
     started: Option<Instant>,
-    /// The parts of the picture (squares of `STREAM_TILE` pixels) filled in since the last
-    /// upload.
-    stream_dirty: std::collections::HashSet<(usize, usize)>,
-    last_upload: Option<Instant>,
     error: Option<String>,
     /// Camera center in block coordinates and scale in pixels per block.
     pub center: Vec2,
@@ -256,19 +260,19 @@ pub struct MapView {
     /// under them shows no hovered chunk.
     over_controls: bool,
     applied_slicer: Option<(i32, i32)>,
-    /// The chunks picked in the World Explorer: click one, Ctrl+click to add or remove, or
-    /// Shift+drag a box.
+    /// The chunks picked on the flat map or in Top-down, for Open Chunks: a click picks one, Shift+click
+    /// adds or takes one away. A block, box or mob selected in 3D lets them go (see `chunks_to_open`).
     pub selected: Vec<(i32, i32)>,
-    /// The Shift+drag box being drawn, in block coordinates (where it began, where it is now).
-    marquee: Option<(Vec2, Vec2)>,
     /// Whether a click picks a chunk: the World Explorer does, the Pruner does not.
     pub selectable: bool,
     /// Whether the flat map and Top-down may be turned (right-drag); the World Explorer's and the
     /// Pruner's stay north-up (only 3D turns).
     pub can_rotate: bool,
-    /// Box Select: clicks pick blocks, the first click one corner and
-    /// the second the other; the box (lowest and highest corner blocks, inclusive) picks the
-    /// chunks it covers. `box_anchor` is the first corner while the second is being chosen.
+    /// Box Select: clicks in 3D make a box of blocks (its lowest and highest corner blocks, inclusive).
+    /// It marks no chunks; Open Chunks opens the ones it covers. `box_anchor` is the first corner
+    /// while the second is being chosen.
+    /// (Every tool is for 3D. On the flat map and in Top-down one in hand waits: hidden, and clicks
+    /// pick chunks.)
     pub box_mode: bool,
     /// What the box is for: Fill, Replace and Biome draw theirs as Box Select does.
     pub box_tool: BoxTool,
@@ -419,8 +423,8 @@ pub struct MapView {
     overview: bool,
     /// How far the Overview is zoomed out from its own fit (the wheel over it).
     overview_zoom: f32,
-    /// Whether the chunk under the pointer is outlined in Top-down and 3D (the user can hide it
-    /// there; back on the flat map it comes back on).
+    /// Whether the chunk under the pointer is outlined in 3D (the user can hide it there; on the flat
+    /// map and in Top-down, where a click picks it, it always is).
     chunk_highlight: bool,
     /// The blocks around the view have all been read since the 3D view was last zoomed into (the
     /// note that they are loading is for that first wait, not for every move after it).
@@ -462,8 +466,6 @@ pub struct MapView {
     detent_out: f32,
     /// The camera was flown while the right button was down: letting it go opens no menu.
     pub flew: bool,
-    /// How far the view has gone from the flat picture into 3D (0 to 1), eased.
-    fade_3d: f32,
     /// How long (seconds) the land under the camera, and the way around its eye, have been
     /// lower than it is at (it steps down only after a moment).
     drop_wait: f32,
@@ -550,11 +552,42 @@ impl MapFrame {
     }
 }
 
-/// Pixels across and down one part of the picture uploaded while it is being drawn.
-const STREAM_TILE: usize = 128;
-
 /// Cells across and down one zoomed-out tile.
 const LOD_TILE: usize = 96;
+
+/// The time a frame has for the picture: chunks put into it as they are drawn, and the tiles of the zoomed-out map built.
+struct FrameTime {
+    began: Instant,
+    /// How long the piece of work done last took.
+    last: Duration,
+}
+
+impl FrameTime {
+    const ALL: Duration = Duration::from_millis(7);
+    /// How much of it goes to the chunks.
+    const CHUNKS: Duration = Duration::from_millis(4);
+
+    fn start() -> Self {
+        FrameTime { began: Instant::now(), last: Duration::ZERO }
+    }
+
+    fn time<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let began = Instant::now();
+        let r = work();
+        self.last = began.elapsed();
+        r
+    }
+
+    /// Whether another piece of work like the last would take the frame too long.
+    fn up(&self) -> bool {
+        self.began.elapsed() + self.last >= Self::ALL
+    }
+}
+
+/// Drops something big on a thread of its own: giving back a few hundred megabytes takes longer than a frame.
+fn drop_elsewhere(big: impl Send + 'static) {
+    std::thread::spawn(move || drop(big));
+}
 
 /// One tile of the picture shrunk by `f` in both directions (tile `tx`, `ty` of `LOD_TILE` cells
 /// square), each pixel standing for a block of columns: their average color and height, lit
@@ -571,21 +604,25 @@ fn lod_tile(ctx: &egui::Context, img: &MapImage, f: usize, tx: usize, ty: usize)
     // Per cell: columns drawn, summed color, summed height, water columns and their summed depth.
     type Cell = ([u32; 3], u32, u64, u32, u32);
     let mut cells: Vec<Cell> = vec![Default::default(); gw * (cy1 - by0)];
-    for sy in by0 * f..(cy1 * f).min(img.height) {
-        for sx in bx0 * f..(cx1 * f).min(img.width) {
-            let i = sy * img.width + sx;
-            if img.blocks[i] == 0 {
-                continue;
-            }
-            let c = &mut cells[(sy / f - by0) * gw + sx / f - bx0];
-            for k in 0..3 {
-                c.0[k] += img.albedo[i * 3 + k] as u32;
-            }
-            c.1 += 1;
-            c.2 = c.2.wrapping_add((img.heights[i] as i64 + 4096) as u64);
-            if img.water[i] > 0 {
-                c.3 += 1;
-                c.4 += img.water[i] as u32;
+    for cy in by0..cy1 {
+        for sy in cy * f..((cy + 1) * f).min(img.height) {
+            let row = sy * img.width;
+            for cx in bx0..cx1 {
+                let c = &mut cells[(cy - by0) * gw + cx - bx0];
+                for i in row + cx * f..row + ((cx + 1) * f).min(img.width) {
+                    if img.blocks[i] == 0 {
+                        continue;
+                    }
+                    for k in 0..3 {
+                        c.0[k] += img.albedo[i * 3 + k] as u32;
+                    }
+                    c.1 += 1;
+                    c.2 = c.2.wrapping_add((img.heights[i] as i64 + 4096) as u64);
+                    if img.water[i] > 0 {
+                        c.3 += 1;
+                        c.4 += img.water[i] as u32;
+                    }
+                }
             }
         }
     }
@@ -759,13 +796,13 @@ impl MapView {
             ui_k: 1.0,
             job: None,
             progress: None,
+            drawing: false,
+            arriving: Default::default(),
             window: None,
             far_since: None,
             world_overview: None,
             warm: None,
             started: None,
-            stream_dirty: Default::default(),
-            last_upload: None,
             error: None,
             center: Vec2::ZERO,
             zoom: 1.0,
@@ -788,7 +825,6 @@ impl MapView {
             over_controls: false,
             applied_slicer: None,
             selected: Vec::new(),
-            marquee: None,
             selectable: true,
             can_rotate: true,
             box_mode: false,
@@ -882,7 +918,6 @@ impl MapView {
             detent_in: TOP_DETENT,
             detent_out: 0.0,
             flew: false,
-            fade_3d: 0.0,
             drop_wait: 0.0,
             lift_wait: 0.0,
             lens: 1.0,
@@ -947,8 +982,6 @@ impl MapView {
         self.pending_zoom = 0.0;
         self.momentum = Vec2::ZERO;
         self.lift = 0.0;
-        // Put straight there, without the fade between the flat map and 3D.
-        self.fade_3d = if self.tilt > 0.0 || self.zoom >= ABOVE_FROM { 1.0 } else { 0.0 };
     }
 
     /// Turns the view to a dimension and puts the camera as `preset` says (see `dev_preset`).
@@ -964,10 +997,10 @@ impl MapView {
         self.dev_preset(preset);
     }
 
-    /// The picture is drawn and no render is running.
+    /// All of the picture is drawn.
     #[cfg(test)]
     pub(crate) fn ready(&self) -> bool {
-        self.image.is_some() && self.job.is_none()
+        self.image.is_some() && !self.drawing
     }
 
     /// How far the street view is tilted (0: the flat map), and how near the camera has come.
@@ -1074,7 +1107,7 @@ impl MapView {
         }
         let Some(began) = self.started else { return };
         let far = self.gpu.as_ref().is_some_and(|w| w.far_left() == 0);
-        let now = [self.job.is_none() && self.image.is_some(), self.blocks_settled, self.blocks_settled && far];
+        let now = [!self.drawing && self.image.is_some(), self.blocks_settled, self.blocks_settled && far];
         let mut said = SAID.get();
         for (k, what) in ["the flat map", "the 3D blocks", "the land further out"].iter().enumerate() {
             if now[k] && !said[k] {
@@ -1087,7 +1120,7 @@ impl MapView {
             crate::dev_shot::SETTLED.store(true, Ordering::Relaxed);
         }
         // (What is still to come, for the log of a run's frames.)
-        let flat = self.progress.as_ref().filter(|_| self.job.is_some()).map_or(0, |p| p.total.load(Ordering::Relaxed).saturating_sub(p.done.load(Ordering::Relaxed)).max(1));
+        let flat = self.progress.as_ref().filter(|_| self.drawing).map_or(0, |p| (p.total.load(Ordering::Relaxed).saturating_sub(p.done.load(Ordering::Relaxed)) + self.arriving.len()).max(1));
         let blocks = self.gpu.as_ref().map_or(0, |w| w.todo());
         for (left, n) in crate::dev_shot::LEFT.iter().zip([flat, blocks]) {
             left.store(n as u32, Ordering::Relaxed);
@@ -1282,7 +1315,10 @@ impl MapView {
         if crate::gpu_world::World::can_paint(&cam) {
             clip.add(egui::Shape::Callback(w.paint_only(&cam, crate::motion::clock(ctx), ready)));
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        // (Blocks that move, water and fire, once they show. While they are only read in, that asks for frames itself.)
+        if look.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
     }
 
     /// The height to look at: the land under the middle of the view, eased toward so the camera
@@ -1307,7 +1343,7 @@ impl MapView {
         // While the picture is filling in, land not drawn yet says nothing about its height.
         let (bx, bz) = (self.center.x.floor() as i32 - img.min_x * 16, self.center.y.floor() as i32 - img.min_z * 16);
         let drawn = bx >= 0 && bz >= 0 && (bx as usize) < img.width && (bz as usize) < img.height && img.blocks[bz as usize * img.width + bx as usize] != 0;
-        if self.job.is_some() && !drawn {
+        if self.drawing && !drawn {
             return self.look_y.unwrap_or(64.0);
         }
         let median = self.street.ground_near(img, self.center.x, self.center.y).unwrap_or(64.0);
@@ -1389,7 +1425,6 @@ impl MapView {
                 self.pitch_hand = v.pitch_hand;
                 self.look_y = v.look_y;
                 self.lift = v.lift;
-                self.fade_3d = if v.tilt > 0.0 || v.zoom >= ABOVE_FROM { 1.0 } else { 0.0 };
                 self.noclip = false;
             } else if self.noclip {
                 self.noclip = false;
@@ -1413,9 +1448,9 @@ impl MapView {
         }
     }
 
-    /// Whether the blocks are shown (Top-down zoomed in, or 3D), not the flat map.
-    pub fn shows_blocks(&self) -> bool {
-        self.camera.is_some()
+    /// Whether the view is in 3D (tilted), where the tools are: not the flat map, nor Top-down.
+    pub fn in_3d(&self) -> bool {
+        self.tilt > 0.0
     }
 
     /// Where Box Select is in making a box, for the toolbar to say what to do next.
@@ -1432,22 +1467,20 @@ impl MapView {
         if self.pick_rider.is_some() {
             return Some(t!("map_view.click_the_mob_that_will_ride_it_esc"));
         }
-        let in_3d = self.camera.is_some() && self.tilt > 0.0;
         match (self.box_anchor.is_some(), self.box_floor.is_some()) {
-            (true, _) if in_3d => Some(t!("map_view.move_to_set_the_width_and_length_then")),
-            (true, _) => Some(t!("map_view.click_the_other_corner")),
+            (true, _) => Some(t!("map_view.move_to_set_the_width_and_length_then")),
             (_, true) => Some(t!("map_view.move_up_or_down_for_the_height_then_click")),
-            _ if self.box_mode && self.sel_box.is_none() => Some(if in_3d { t!("map_view.click_the_first_block_of_the_box") } else { t!("map_view.click_a_corner_or_shift_drag_an_area") }),
+            _ if self.box_mode && self.sel_box.is_none() => Some(t!("map_view.click_the_first_block_of_the_box")),
             _ => None,
         }
     }
 
     /// The selection box changed from outside (its height set in the toolbar, cleared): the
-    /// chunks picked follow it, and a box half made is let go.
+    /// chunks picked are let go, and so is a box half made.
     pub fn box_changed(&mut self) {
         self.box_anchor = None;
         self.box_floor = None;
-        self.sync_box_chunks();
+        self.selected.clear();
     }
 
     /// Puts down whatever tool is in hand, and what it had half done: every tool starts and ends
@@ -1459,13 +1492,11 @@ impl MapView {
         if let Some((own, grown)) = self.box_grown.take() {
             if self.sel_box == Some(grown) {
                 self.sel_box = Some(own);
-                self.sync_box_chunks();
             }
         }
         self.box_mode = false;
         self.box_tool = BoxTool::Select;
         self.box_drag = None;
-        self.marquee = None;
         if let Some(b) = self.brush.take() {
             self.last_brush = b;
         }
@@ -1540,11 +1571,56 @@ impl MapView {
         self.box_changed();
     }
 
-    /// Whether the chunks picked are marked on the map: while selecting, for Open Chunks. With another
-    /// tool in hand they would only be in the way of what it is about to do.
+    /// Whether a tool is in hand that works on what is selected in 3D or puts something in there: not one
+    /// that only selects.
+    fn tool_at_work(&self) -> bool {
+        let puts = self.brush.is_some() || self.place.is_some() || self.cloud.is_some() || self.paste.is_some();
+        puts || self.moving.is_some() || self.pick_rider.is_some() || self.box_mode && self.box_tool != BoxTool::Select
+    }
+
+    /// Whether the chunks picked are marked on the map, for Open Chunks. In 3D with a tool at work they
+    /// would only be in the way of what it is about to do.
     fn marks_chunks(&self) -> bool {
-        let paints = self.brush.is_some() || self.place.is_some() || self.cloud.is_some() || self.paste.is_some();
-        !self.rules_on && !paints && !(self.box_mode && self.box_tool != BoxTool::Select)
+        !self.rules_on && !(self.in_3d() && self.tool_at_work())
+    }
+
+    /// Picks chunks, for Open Chunks: they are what is selected then, and no longer a block, box or mob
+    /// selected in 3D. (A tool at work on that keeps it: it waits for the view to come back.)
+    fn pick_chunks(&mut self, chunks: Vec<(i32, i32)>) {
+        if !self.tool_at_work() && (self.sel_box.is_some() || self.sel_entity.is_some()) {
+            self.clear_selection();
+        }
+        self.selected = chunks;
+    }
+
+    /// The box whose chunks Open Chunks opens: the one selected, once it is whole. (Not a huge one: each
+    /// chunk is a tab.)
+    fn box_to_open(&self) -> Option<([i32; 3], [i32; 3])> {
+        let across = |lo: i32, hi: i32| i64::from(hi.div_euclid(16) - lo.div_euclid(16)) + 1;
+        self.whole_box().filter(|(lo, hi)| across(lo[0], hi[0]) * across(lo[2], hi[2]) <= OPEN_MOST)
+    }
+
+    /// The chunk the selected mob is in (a rider's: the one its mount is saved in, and the rider with it).
+    fn mob_chunk(&self) -> Option<(i32, i32)> {
+        let (at, _) = crate::explorer_ui::saved_at(self.sel_entity.as_ref()?)?;
+        Some(((at[0].floor() as i32).div_euclid(16), (at[2].floor() as i32).div_euclid(16)))
+    }
+
+    /// The chunks Open Chunks opens: the ones picked. In 3D with none picked, those the box selected
+    /// covers, or the selected mob's.
+    pub fn chunks_to_open(&self) -> Vec<(i32, i32)> {
+        if !self.selected.is_empty() || !self.in_3d() {
+            return self.selected.clone();
+        }
+        match self.box_to_open() {
+            Some((lo, hi)) => crate::workspace::box_chunks(lo, hi),
+            None => self.mob_chunk().into_iter().collect(),
+        }
+    }
+
+    /// Whether Open Chunks has any to open (asked every frame: it lists none).
+    pub fn can_open_chunks(&self) -> bool {
+        !self.selected.is_empty() || self.in_3d() && (self.box_to_open().is_some() || self.mob_chunk().is_some())
     }
 
     /// Whether the Biome tool is in hand.
@@ -1576,7 +1652,6 @@ impl MapView {
         let half = self.box_anchor.take().is_some() | self.box_floor.take().is_some();
         if half {
             self.sel_box = self.box_before.take();
-            self.sync_box_chunks();
         }
     }
 
@@ -1875,7 +1950,6 @@ impl MapView {
         self.lift = 0.0;
         self.pitch_hand = Some(30f32.to_radians());
         self.look_y = Some(at[1] as f32 + 1.0);
-        self.fade_3d = 1.0;
         self.locating = Some(7.0);
     }
 
@@ -1884,14 +1958,18 @@ impl MapView {
     fn go_to_found(&mut self, f: &crate::gpu_world::Found) {
         let block = f.entity.is_none();
         let half = if block { 0.5 } else { 0.0 };
-        self.center = vec2(f.pos[0] as f32 + half, f.pos[2] as f32 + half);
-        self.momentum = Vec2::ZERO;
-        self.pending_zoom = 0.0;
-        if self.noclip {
-            self.look_y = Some(f.pos[1] as f32 + half);
-        }
-        if self.camera.is_none() {
-            self.zoom = self.zoom.max(4.0);
+        if self.in_3d() {
+            self.center = vec2(f.pos[0] as f32 + half, f.pos[2] as f32 + half);
+            self.momentum = Vec2::ZERO;
+            self.pending_zoom = 0.0;
+            if self.noclip {
+                self.look_y = Some(f.pos[1] as f32 + half);
+            }
+        } else {
+            // (What is selected shows in 3D only: into 3D right by it, wherever it is under the land. It looks a block over
+            // what is given it.)
+            let half = f64::from(half);
+            self.locate(None, [f.pos[0] + half, f.pos[1] - half, f.pos[2] + half]);
         }
         match &f.entity {
             Some(e) => {
@@ -1961,7 +2039,7 @@ impl MapView {
     }
 
     /// The paste preview in 3D: the copy's blocks, see-through, where a click would put them;
-    /// sent again only when that changes, and taken away when pasting stops.
+    /// sent again only when that changes, and taken away when pasting stops (or the view leaves 3D).
     fn sync_ghost(&mut self) {
         use std::hash::{Hash, Hasher};
         // What is shown: the copy being placed, or the brush's shape (filled with its block;
@@ -1985,7 +2063,7 @@ impl MapView {
             Some(m) if m.kind() == PlaceKind::Block && m.at.is_some() => m.at.map(|at| (at, m.block())),
             _ => None,
         });
-        let key = if self.camera.is_none() {
+        let key = if self.camera.is_none() || !self.in_3d() {
             None
         } else if let Some((at, place, c)) = &paste {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2082,7 +2160,7 @@ impl MapView {
         if let Some(p) = self.progress.take() {
             p.cancel();
         }
-        self.image = None;
+        self.drop_picture();
         self.world_overview = None;
         self.lods.clear();
         self.atlas_tiles.clear();
@@ -2092,71 +2170,97 @@ impl MapView {
         self.job = None;
         self.error = None;
         self.ghost_sent = None;
-        self.stream_dirty.clear();
     }
 
-    /// While a render runs, paints finished chunks into a provisional picture (uploaded at
-    /// most ten times a second) so the map fills in instead of appearing all at once.
-    fn stream(&mut self, ctx: &egui::Context) {
+    /// Where the picture there is sits.
+    fn layout(&self) -> Option<world::Layout> {
+        self.image.as_ref().map(|(i, _)| (i.min_x, i.min_z, i.width, i.height))
+    }
+
+    /// Lets go of the picture, whether or not all of it was drawn.
+    fn drop_picture(&mut self) {
+        if let Some((img, _)) = self.image.take() {
+            drop_elsewhere(img);
+        }
+        if !self.arriving.is_empty() {
+            drop_elsewhere(std::mem::take(&mut self.arriving));
+        }
+        self.drawing = false;
+    }
+
+    /// While a render runs, puts the chunks it has done into the picture, so the map fills in instead of appearing all at
+    /// once: as many as there is time for in the frame, and no more of the picture sent to the graphics card than goes in
+    /// one. (Drawn from the disk cache or after a slow frame, thousands wait at once: together they took a fifth of a
+    /// second.) The render has ended only when the last of them is in.
+    fn stream(&mut self, ctx: &egui::Context, time: &FrameTime) {
         let Some(p) = self.progress.clone() else {
+            self.drawing = false;
             return;
         };
         // What the view is over is drawn first.
         if self.fitted {
             *p.focus.lock().expect("map focus") = Some(((self.center.x / 16.0).floor() as i32, (self.center.y / 16.0).floor() as i32));
         }
-        let Some((min_x, min_z, width, height)) = *p.layout.lock().expect("map layout") else {
+        let soon = Duration::from_millis(30);
+        let ended = self.job.is_none();
+        let Some(layout) = *p.layout.lock().expect("map layout") else {
+            self.drawing = !ended;
+            ctx.request_repaint_after(soon);
             return;
         };
-        let fresh = std::mem::take(&mut *p.fresh.lock().expect("map tiles"));
-        // Drawn around somewhere else: the old picture goes once the new one has something.
-        let stale = self.image.as_ref().is_some_and(|(i, _)| (i.min_x, i.min_z, i.width, i.height) != (min_x, min_z, width, height));
-        if stale && fresh.is_empty() {
-            return;
-        }
-        if stale {
-            self.image = None;
+        self.arriving.extend(std::mem::take(&mut *p.fresh.lock().expect("map tiles")));
+        if self.layout() != Some(layout) {
+            // Drawn around somewhere else: the old picture goes once the new one has something.
+            let wait = self.image.is_some() && self.arriving.is_empty() && !ended;
+            let Some(blank) = p.blank.lock().expect("map picture").take_if(|_| !wait) else {
+                ctx.request_repaint_after(soon);
+                return;
+            };
+            if let Some((old, _)) = self.image.replace((blank, Sheets::default())) {
+                drop_elsewhere(old);
+            }
             self.lods.clear();
             self.atlas_tiles.clear();
+            self.atlas_stale.clear();
             self.street = Street::default();
-            self.stream_dirty.clear();
         }
-        if self.image.is_none() {
-            let img = MapImage::blank(min_x, min_z, width, height);
-            let color = egui::ColorImage::from_rgba_unmultiplied([width, height], &img.rgba);
-            let tex = ctx.load_texture("world-map", color, egui::TextureOptions::NEAREST);
-            self.image = Some((img, tex));
-        }
-        let Some((img, tex)) = &mut self.image else {
-            return;
-        };
-        for (cx, cz, painted) in &fresh {
-            img.put(*cx, *cz, painted);
-            // Atlas tiles that took in this chunk (and the ring of cells around each) are made again.
+        let Some((img, sheets)) = &mut self.image else { return };
+        // The shrinks the Biome Atlas has tiles of.
+        let mut shrinks: Vec<usize> = self.atlas_tiles.keys().map(|k| k.0).collect();
+        shrinks.sort_unstable();
+        shrinks.dedup();
+        let now = Instant::now();
+        let mut put = 0;
+        while let Some((cx, cz, painted)) = self.arriving.pop_front() {
+            img.put(cx, cz, &painted);
             let (px, pz) = ((cx - img.min_x) as usize * 16, (cz - img.min_z) as usize * 16);
-            for &(f, tx, ty) in self.atlas_tiles.keys() {
-                let (x0, z0) = ((tx * atlas::TILE).saturating_sub(1) * f, (ty * atlas::TILE).saturating_sub(1) * f);
-                let (x1, z1) = (((tx + 1) * atlas::TILE + 1) * f, ((ty + 1) * atlas::TILE + 1) * f);
-                if !(px + 16 <= x0 || px >= x1 || pz + 16 <= z0 || pz >= z1) {
-                    self.atlas_stale.entry((f, tx, ty)).or_insert_with(Instant::now);
+            sheets.chunk_in(img, px, pz, now);
+            // Atlas tiles that took in this chunk (and the ring of cells around each) are made again.
+            for &f in &shrinks {
+                let over = |at: usize| (at / f).saturating_sub(1) / atlas::TILE..=((at + 15) / f + 1) / atlas::TILE;
+                for ty in over(pz) {
+                    for tx in over(px) {
+                        if self.atlas_tiles.contains_key(&(f, tx, ty)) {
+                            self.atlas_stale.entry((f, tx, ty)).or_insert(now);
+                        }
+                    }
                 }
             }
-            self.stream_dirty.insert(((cx - img.min_x) as usize * 16 / STREAM_TILE, (cz - img.min_z) as usize * 16 / STREAM_TILE));
+            put += 1;
+            if put % 32 == 0 && time.began.elapsed() >= FrameTime::CHUNKS {
+                break;
+            }
         }
-        // Only the parts that changed are uploaded: the whole of a large picture each time
-        // stalled the interface.
-        if !self.stream_dirty.is_empty() && self.last_upload.is_none_or(|t| t.elapsed().as_millis() >= 100) {
-            for (tx, ty) in self.stream_dirty.drain() {
-                let (x, y) = (tx * STREAM_TILE, ty * STREAM_TILE);
-                let (w, h) = (STREAM_TILE.min(img.width - x), STREAM_TILE.min(img.height - y));
-                let mut rgba = Vec::with_capacity(w * h * 4);
-                for row in y..y + h {
-                    let from = (row * img.width + x) * 4;
-                    rgba.extend_from_slice(&img.rgba[from..from + w * 4]);
-                }
-                tex.set_partial([x, y], egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba), egui::TextureOptions::NEAREST);
-            }
-            self.last_upload = Some(Instant::now());
+        let more = !self.arriving.is_empty();
+        let all_sent = sheets.send(ctx, img, self.center - vec2(img.min_x as f32, img.min_z as f32) * 16.0, ended && !more, time);
+        if more || !all_sent && ended {
+            ctx.request_repaint();
+        } else if !ended {
+            ctx.request_repaint_after(soon);
+        } else {
+            self.drawing = false;
+            self.lods.clear();
+            self.street = Street::default();
         }
     }
 
@@ -2196,8 +2300,7 @@ impl MapView {
                 });
             });
         });
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(100));
+        ui.ctx().request_repaint_after(Duration::from_millis(30));
     }
 
     /// Draws the map and handles pan/zoom. `primary_pans` is false while a drawing tool
@@ -2205,11 +2308,12 @@ impl MapView {
     pub fn show_map(&mut self, ui: &mut Ui, primary_pans: bool) -> MapFrame {
         crate::lap!("show_map");
         let ctx = ui.ctx().clone();
+        let mut time = FrameTime::start();
         if let Some(r) = self.job.as_ref().and_then(Job::take) {
             self.job = None;
             match r {
-                Ok(mut img) => {
-                    if img.overview.is_some() && self.applied_slicer.is_none() {
+                Ok(overview) => {
+                    if overview.is_some() && self.applied_slicer.is_none() {
                         let what = (self.path.clone(), self.dimension.clone());
                         if self.warm.as_ref().is_none_or(|(w, _)| *w != what) {
                             if let Some((_, old)) = self.warm.take() {
@@ -2218,36 +2322,27 @@ impl MapView {
                             self.warm = Some((what, world::warm_cache(&self.path, self.edition, &self.dimension)));
                         }
                     }
-                    if let Some(ov) = img.overview.take() {
+                    if let Some(ov) = overview {
                         let color = egui::ColorImage::from_rgba_unmultiplied([ov.width, ov.height], &ov.rgba);
                         let tex = ctx.load_texture("world-overview", color, egui::TextureOptions::NEAREST);
                         self.world_overview = Some((ov, tex));
                     }
-                    let color = egui::ColorImage::from_rgba_unmultiplied(
-                        [img.width, img.height],
-                        &img.rgba,
-                    );
-                    let tex = ctx.load_texture("world-map", color, egui::TextureOptions::NEAREST);
-                    self.image = Some((img, tex));
-                    self.lods.clear();
-                    self.street = Street::default();
                     self.error = None;
                 }
                 Err(e) => {
-                    self.image = None;
+                    self.drop_picture();
                     self.error = Some(e);
                 }
             }
         }
-        if self.job.is_some() {
+        if self.drawing {
             crate::lap!("stream");
-            self.stream(&ctx);
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            self.stream(&ctx, &time);
         }
         // A world wider than the picture (`MAX_CHUNKS_ACROSS` chunks) is drawn again around the
         // view once it has panned most of the way to the picture's edge.
         let mut restart = false;
-        if self.fitted && self.job.is_none() && self.error.is_none() && self.world_overview.is_some() {
+        if self.fitted && !self.drawing && self.error.is_none() && self.world_overview.is_some() {
             if let Some((img, _)) = &self.image {
                 let across = world::MAX_CHUNKS_ACROSS as usize * 16;
                 let (cx, cz) = ((self.center.x / 16.0).floor() as i32, (self.center.y / 16.0).floor() as i32);
@@ -2273,7 +2368,7 @@ impl MapView {
                 }
             }
         }
-        if (self.image.is_none() || restart) && self.job.is_none() && self.error.is_none() {
+        if (self.image.is_none() || restart) && !self.drawing && self.error.is_none() {
             let (p, e, d, s) = (
                 self.path.clone(),
                 self.edition,
@@ -2282,6 +2377,7 @@ impl MapView {
             );
             let progress = Arc::new(MapProgress::default());
             *progress.around.lock().expect("map around") = self.window;
+            *progress.have.lock().expect("map picture") = self.layout();
             progress.skip_overview.store(self.world_overview.is_some(), std::sync::atomic::Ordering::Relaxed);
             let shared = Arc::clone(&progress);
             self.job = Some(Job::spawn(t!("map_view.rendering_map_2"), &ctx, move || {
@@ -2289,6 +2385,7 @@ impl MapView {
                 world::render_map_with(&p, e, &d, max_y, min_y, &shared)
             }));
             self.progress = Some(progress);
+            self.drawing = true;
             self.started = Some(Instant::now());
         }
 
@@ -2296,11 +2393,22 @@ impl MapView {
         let outer = ui.available_rect_before_wrap();
         // Drawn on the GPU, the 3D views read the world's blocks themselves and are there at
         // once; the software view needs the whole picture first.
-        let can_3d = self.image.is_some() && (self.job.is_none() || crate::gpu_world::ready(&ctx).is_some());
+        let can_3d = self.image.is_some() && (!self.drawing || crate::gpu_world::ready(&ctx).is_some());
         let in_3d = can_3d && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
         // (Looking straight down it is the flat map's view, orthographic, with its rulers and pointer.)
         self.ruler = if in_3d && self.tilt > 0.0 { 0.0 } else { RULER };
         let rect = Rect::from_min_max(outer.min + vec2(self.ruler, self.ruler), outer.max);
+        // All of the world in view to begin with. (Before anything below goes by the zoom: at the one from before, the
+        // blocks of the 3D view were read in for a map that then showed the whole world.)
+        if let (false, Some((img, _))) = (self.fitted, &self.image) {
+            let (w, h) = (img.width as f32, img.height as f32);
+            self.zoom = (rect.width() / w).min(rect.height() / h).clamp(0.05, 8.0);
+            self.center = vec2(
+                img.min_x as f32 * 16.0 + w / 2.0,
+                img.min_z as f32 * 16.0 + h / 2.0,
+            );
+            self.fitted = true;
+        }
         let mut response = ui.allocate_rect(outer, Sense::click_and_drag());
         // (A click on the map that closed a menu does nothing else: it would paint, paste or begin a new box.)
         if self.click_taken && response.clicked_by(egui::PointerButton::Primary) {
@@ -2333,11 +2441,8 @@ impl MapView {
         if self.task != Task::FreeCam {
             self.locating = None;
         }
-        let wants_3d = can_3d && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
-        // Looking straight down, the blocks show over the flat map chunk by chunk (see
-        // `prune_blocks`) instead of a fade, so there is nothing to ease between.
-        self.fade_3d = if wants_3d { 1.0 } else { 0.0 };
-        let three_d = wants_3d || self.fade_3d > 0.0;
+        // (Looking straight down, the blocks show over the flat map chunk by chunk: see `prune_blocks`.)
+        let three_d = can_3d && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
         let look = if three_d {
             Some(self.ease_look_y(&ctx))
         } else {
@@ -2366,16 +2471,7 @@ impl MapView {
             }
         }
 
-        if let Some((img, tex)) = &self.image {
-            if !self.fitted {
-                let (w, h) = (img.width as f32, img.height as f32);
-                self.zoom = (rect.width() / w).min(rect.height() / h).clamp(0.05, 8.0);
-                self.center = vec2(
-                    img.min_x as f32 * 16.0 + w / 2.0,
-                    img.min_z as f32 * 16.0 + h / 2.0,
-                );
-                self.fitted = true;
-            }
+        if let Some((img, sheets)) = &self.image {
             let street = self.tilt > 0.0 && can_3d;
             if street {
                 let mut cam = self.street_camera(rect, look.unwrap_or(64.0));
@@ -2459,13 +2555,13 @@ impl MapView {
             // void, a sky island â€” the map's squares showed through.)
             // (While chunks are still coming in, it stays under them: no holes.)
             // (The Prune tab's map stays under its blocks, chunk by chunk: see `prune_blocks`.)
-            let under_3d = look.is_some() && self.fade_3d >= 1.0 && self.tilt > 0.0 && self.task != Task::Prune &&self.gpu.as_ref().is_some_and(|w| !w.unfinished());
+            let under_3d = look.is_some() && self.tilt > 0.0 && self.task != Task::Prune &&self.gpu.as_ref().is_some_and(|w| !w.unfinished());
             if let Some((ov, otex)) = &self.world_overview {
                 let (a, k) = (vec2(ov.min_x as f32 * 16.0, ov.min_z as f32 * 16.0), ov.scale as f32 * 16.0 / world::OVERVIEW_CELL as f32);
                 draw_turned(&clip, otex.id(), &frame, a, a + vec2(ov.width as f32 * k, ov.height as f32 * k), Color32::WHITE);
             }
             if !under_3d {
-                draw_turned(&clip, tex.id(), &frame, org, org + vec2(img.width as f32, img.height as f32), Color32::WHITE);
+                sheets.draw(&clip, &frame, img);
             }
             let zoom = self.zoom;
             // The spot (in picture pixels) tiles are built outward from: under the pointer if it
@@ -2480,7 +2576,7 @@ impl MapView {
             // (Made already while the biomes are fully shown, once the fade into terrain is near:
             // started only as the fade began, the unshrunk picture showed through meanwhile and
             // shimmered.)
-            if self.zoom < 1.0 && self.job.is_none() && (atlas_w < 1.0 || self.zoom > ATLAS_FULL * 0.6) {
+            if self.zoom < 1.0 && !self.drawing && (atlas_w < 1.0 || self.zoom > ATLAS_FULL * 0.6) {
                 // The shrink whose pixels come nearest to (and not under) one screen pixel, shaded
                 // for the lie of the land at every size (far out, Auto shows the Biome Atlas).
                 const STEPS: [usize; 15] = [2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 48, 64, 128, 256];
@@ -2492,8 +2588,8 @@ impl MapView {
                     self.lods.retain(|(ff, _, _), _| *ff == f || *ff == prev);
                 }
                 let visible = |f: usize| tiles_in_view(img, plo, phi, f, LOD_TILE);
-                // Build the missing tiles at this shrink, the ones nearest the focus first, within
-                // a few milliseconds a frame.
+                // Build the missing tiles at this shrink, the ones nearest the focus first, as many as
+                // there is time for in a frame (one at least).
                 let mut missing: Vec<_> = visible(f).into_iter().filter(|(tx, ty)| !self.lods.contains_key(&(f, *tx, *ty))).collect();
                 let span = (LOD_TILE * f) as f32;
                 missing.sort_by(|a, b| {
@@ -2503,14 +2599,14 @@ impl MapView {
                     };
                     d(a).total_cmp(&d(b))
                 });
-                let started = Instant::now();
                 let mut left = missing.len();
                 for (tx, ty) in missing {
-                    if started.elapsed().as_millis() >= 6 {
+                    let t = time.time(|| lod_tile(&ctx, img, f, tx, ty));
+                    self.lods.insert((f, tx, ty), t);
+                    left -= 1;
+                    if time.up() {
                         break;
                     }
-                    self.lods.insert((f, tx, ty), lod_tile(&ctx, img, f, tx, ty));
-                    left -= 1;
                 }
                 if left > 0 {
                     ctx.request_repaint();
@@ -2560,40 +2656,29 @@ impl MapView {
                     let d = |t: &(usize, usize)| (vec2((t.0 as f32 + 0.5) * span, (t.1 as f32 + 0.5) * span) - focus).length_sq();
                     d(a).total_cmp(&d(b))
                 });
-                let started = Instant::now();
                 let mut left = missing.len();
-                for (tx, ty) in missing {
-                    if started.elapsed().as_millis() >= 8 {
+                // Then the tiles made before more chunks came in under them: made again in place (the
+                // old one showing till then), each once it has been out of date a moment, oldest first,
+                // so the biomes fill in steadily as the map loads.
+                let settle = if self.drawing { 150 } else { 0 };
+                let mut due: Vec<_> = in_view
+                    .iter()
+                    .filter_map(|&(tx, ty)| self.atlas_stale.get(&(f, tx, ty)).map(|t| (*t, (tx, ty))))
+                    .filter(|(t, _)| t.elapsed().as_millis() >= settle)
+                    .collect();
+                due.sort_by_key(|d| d.0);
+                // (As many as there is time for in a frame, one at least.)
+                for (tx, ty) in missing.into_iter().chain(due.into_iter().map(|d| d.1)) {
+                    self.atlas_stale.remove(&(f, tx, ty));
+                    let t = time.time(|| atlas::tile(&ctx, img, &mut self.palette, f, tx, ty));
+                    self.atlas_tiles.insert((f, tx, ty), t);
+                    left = left.saturating_sub(1);
+                    if time.up() {
+                        ctx.request_repaint();
                         break;
                     }
-                    let t = atlas::tile(&ctx, img, &mut self.palette, f, tx, ty);
-                    self.atlas_tiles.insert((f, tx, ty), t);
-                    left -= 1;
                 }
-                // Tiles made before more chunks came in under them: made again in place (the old
-                // one showing till then), each once it has been out of date a moment, oldest first,
-                // so the biomes fill in steadily as the map loads.
-                if !self.atlas_stale.is_empty() {
-                    let settle = if self.job.is_some() { 150 } else { 0 };
-                    let mut due: Vec<_> = in_view
-                        .iter()
-                        .filter_map(|&(tx, ty)| self.atlas_stale.get(&(f, tx, ty)).map(|t| (*t, tx, ty)))
-                        .filter(|(t, _, _)| t.elapsed().as_millis() >= settle)
-                        .collect();
-                    due.sort_by_key(|d| d.0);
-                    for (_, tx, ty) in due {
-                        if started.elapsed().as_millis() >= 8 {
-                            ctx.request_repaint();
-                            break;
-                        }
-                        self.atlas_stale.remove(&(f, tx, ty));
-                        let t = atlas::tile(&ctx, img, &mut self.palette, f, tx, ty);
-                        self.atlas_tiles.insert((f, tx, ty), t);
-                    }
-                    if self.job.is_some() {
-                        ctx.request_repaint_after(std::time::Duration::from_millis(60));
-                    }
-                }                if left > 0 {
+                if left > 0 {
                     ctx.request_repaint();
                 }
                 let tint = Color32::from_white_alpha((atlas_w * 255.0) as u8);
@@ -2653,11 +2738,6 @@ impl MapView {
                     self.dev_save_camera(&cam, y);
                     self.perf_draw(&ctx, &clip, rect);
                 }
-                // Crossing into (or out of) the Top-down view, the flat picture fades over it.
-                if self.fade_3d < 1.0 {
-                    let tint = Color32::from_white_alpha(((1.0 - self.fade_3d) * 255.0) as u8);
-                    draw_turned(&clip, tex.id(), &frame, org, org + vec2(img.width as f32, img.height as f32), tint);
-                }
             }
             }
         } else if let Some(e) = &self.error {
@@ -2673,7 +2753,7 @@ impl MapView {
         }
 
         // A small progress note while the picture is still filling in.
-        if self.job.is_some() && self.image.is_some() {
+        if self.drawing && self.image.is_some() {
             let pct = self
                 .progress
                 .as_ref()
@@ -2715,8 +2795,8 @@ impl MapView {
         }
         #[cfg(debug_assertions)]
         self.note_loading();
-        self.top_note = self.job.is_some() && self.image.is_some();
-        if self.job.is_none() && self.image.is_some() && self.blocks_note {
+        self.top_note = self.drawing && self.image.is_some();
+        if !self.drawing && self.image.is_some() && self.blocks_note {
             self.top_note = true;
             let r = Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(170.0, 26.0));
             painter.rect_filled(r, theme::radius(4), theme::card());
@@ -2724,7 +2804,6 @@ impl MapView {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        let shift = ui.input(|i| i.modifiers.shift);
         let alt = ui.input(|i| i.modifiers.alt);
         let can_tilt = can_3d && self.task != Task::Prune;
         if !ui.input(|i| i.pointer.secondary_down() || i.pointer.secondary_released()) {
@@ -2829,11 +2908,10 @@ impl MapView {
         // (The flat map further out stays north-up: right-drag moves it. With the brush, Alt+drag
         // paints.)
         let alt_drag = alt && !(self.brush.is_some() && self.selectable);
-        let street_now = self.tilt > 0.0;
+        let street_now = self.in_3d();
         let orbits = street_now && alt_drag && response.dragged_by(egui::PointerButton::Primary);
         let looks = street_now && !orbits && response.dragged_by(egui::PointerButton::Secondary);
         let turns = looks || orbits;
-        let boxing = !self.rules_on && !street_now && primary_pans && self.selectable && self.box_mode && (shift || self.marquee.is_some());
         // On the flat map further out, right-drag turns the map (where it may turn; else it moves it).
         let turns_flat = !street_now && self.camera.is_none() && self.can_rotate && response.dragged_by(egui::PointerButton::Secondary);
         // A face of the selection box dragged by its handle (in Box Select): that side moves,
@@ -2842,7 +2920,7 @@ impl MapView {
         if self.rules_on && primary_pans && self.selectable && !orbits {
             grabbing = self.rule_drag_input(&response);
         }
-        if !self.rules_on && self.box_mode && self.selectable && primary_pans && self.box_anchor.is_none() && self.box_floor.is_none() && self.paste.is_none() && self.brush.is_none() {
+        if street_now && !self.rules_on && self.box_mode && self.selectable && primary_pans && self.box_anchor.is_none() && self.box_floor.is_none() && self.paste.is_none() && self.brush.is_none() {
             if response.drag_started_by(egui::PointerButton::Primary) && !orbits {
                 if let (Some(p), Some((lo, hi))) = (response.interact_pointer_pos(), self.sel_box) {
                     let near = self.handles.iter().filter(|h| h.2.distance(p) < 14.0).min_by(|a, b| a.2.distance(p).total_cmp(&b.2.distance(p)));
@@ -2867,21 +2945,21 @@ impl MapView {
                 }
                 if !response.dragged() {
                     self.box_drag = None;
-                    self.sync_box_chunks();
+                    self.selected.clear();
                 }
             }
         }
         // Alt+drag with the brush paints instead of moving the map.
-        let painting = self.brush.is_some() && self.selectable && ui.input(|i| i.modifiers.alt);
+        let painting = street_now && self.brush.is_some() && self.selectable && alt;
         // A drag that begins on the turn handle turns the selected mob or block instead.
         let turning = street_now && !orbits && self.turn_input(&response, primary_pans);
-        // (Zoomed out of 3D with the handle held: it is turned as far as it was.)
+        // (Zoomed out of 3D with a handle held: the box is as big, or the mob turned as far, as it was.)
         if !street_now {
+            self.box_drag = None;
             self.end_turn(true);
         }
         let pans = !turns
             && !turns_flat
-            && !boxing
             && !grabbing
             && !painting
             && !turning
@@ -2960,8 +3038,9 @@ impl MapView {
             }
             ctx.request_repaint();
         }
-        let street = self.tilt > 0.0;
-        let tool_active = self.paste.is_some() || self.brush.is_some() || self.cloud.is_some() || self.place.is_some() || self.box_mode || self.moving.is_some() || self.rules_on;
+        let street = self.in_3d();
+        // (The tools are for 3D: on the flat map and in Top-down one in hand waits.)
+        let tool_active = street && (self.paste.is_some() || self.brush.is_some() || self.cloud.is_some() || self.place.is_some() || self.box_mode || self.moving.is_some()) || self.rules_on;
         // What is under the pointer only changes when the pointer, the camera, the world or what
         // is asked changes: while all stay as they were, the last answer stands.
         let pointer = response.hover_pos().filter(|p| rect.contains(*p));
@@ -3044,21 +3123,23 @@ impl MapView {
                 self.pointed_at = Some(b);
             }
             // (Not with a tool for the game rules' boxes, which puts no block in.)
-            if self.shows_blocks() && !self.rules_on && frame.response.middle_clicked() {
+            if street && !self.rules_on && frame.response.middle_clicked() {
                 self.pick_request = true;
             }
         }
-        if self.moving.is_some() && primary_pans && self.selectable {
+        // The tools take the clicks and keys in 3D only.
+        let tools = street && primary_pans && self.selectable;
+        if self.moving.is_some() && tools {
             self.move_input(ui, &frame);
-        } else if self.pick_rider.is_some() && primary_pans && self.selectable {
+        } else if self.pick_rider.is_some() && tools {
             self.rider_input(ui, &frame);
-        } else if self.cloud.is_some() && primary_pans && self.selectable {
+        } else if self.cloud.is_some() && tools {
             self.cloud_input(ui, &frame);
-        } else if self.place.is_some() && primary_pans && self.selectable {
+        } else if self.place.is_some() && tools {
             self.place_input(ui, &frame);
-        } else if self.paste.is_some() && primary_pans && self.selectable {
+        } else if self.paste.is_some() && tools {
             self.paste_input(ui, &frame);
-        } else if self.brush.is_some() && primary_pans && self.selectable {
+        } else if self.brush.is_some() && tools {
             // The brush: a click paints around the block under the pointer; Esc stops.
             if self.cancelled(ui) {
                 self.put_tools_down();
@@ -3104,23 +3185,21 @@ impl MapView {
             }
         } else if self.rules_on && primary_pans && self.selectable {
             self.rule_input(ui, &frame);
-        } else if self.box_mode && primary_pans && self.selectable {
-            self.box_input(ui, &frame, shift);
-        } else if street || self.camera.is_some() {
-            // With the blocks shown (3D and Top-down) a click selects what it is on: a mob (or
-            // item, minecart...), else the block (plants and flowers too); Shift+click adds the
-            // block clicked to the box. Esc clears the selection.
-            self.marquee = None;
+        } else if self.box_mode && tools {
+            self.box_input(ui, &frame);
+        } else if street {
+            // In 3D a click selects what it is on: a mob (or item, minecart...), else the block
+            // (plants and flowers too); Shift+click adds the block clicked to the box. Esc clears
+            // the selection.
             if self.selectable && self.cancelled(ui) {
                 self.clear_selection();
             }
             if primary_pans && self.selectable && frame.response.clicked() && !self.pointer_on_turn_handle(&frame.response) {
                 let shift = ui.input(|i| i.modifiers.shift);
                 if let Some(e) = self.hover_entity.clone().filter(|_| !shift) {
-                    let at = e.get("Pos").and_then(mctk_nbt::Tag::as_list).map(|l| (0..3).map(|i| l.get(i).and_then(mctk_nbt::Tag::as_f64).unwrap_or(0.0).floor() as i32).collect::<Vec<_>>());
                     self.sel_entity = Some(e);
                     self.sel_box = None;
-                    self.selected = at.map(|p| vec![(p[0].div_euclid(16), p[2].div_euclid(16))]).unwrap_or_default();
+                    self.selected.clear();
                 } else if let Some(h) = self.picked {
                     let b = [h.x, h.y, h.z];
                     self.sel_entity = None;
@@ -3128,30 +3207,27 @@ impl MapView {
                         (true, Some((lo, hi))) => Some(([lo[0].min(b[0]), lo[1].min(b[1]), lo[2].min(b[2])], [hi[0].max(b[0]), hi[1].max(b[1]), hi[2].max(b[2])])),
                         _ => Some((b, b)),
                     };
-                    self.sync_box_chunks();
+                    self.selected.clear();
                 }
             }
         } else {
-            // The flat map: a click picks the chunk it is on (Shift adds or takes away one; Esc
-            // clears), for Open Chunks. (While a Prune shape is being drawn the clicks are the
-            // shape's.) Zoomed in, the block or box selected says which chunks Open Chunks opens.
-            self.marquee = None;
+            // The flat map and Top-down: a click picks the chunk it is on (Shift adds or takes away
+            // one; Esc clears), for Open Chunks. (While a Prune shape is being drawn the clicks are
+            // the shape's.)
             if self.selectable && self.cancelled(ui) {
                 self.selected.clear();
             }
             if primary_pans && self.selectable && frame.response.clicked() {
                 if let Some(h) = frame.hover {
                     let chunk = ((h.x / 16.0).floor() as i32, (h.y / 16.0).floor() as i32);
-                    if ui.input(|i| i.modifiers.shift) {
-                        match self.selected.iter().position(|c| *c == chunk) {
-                            Some(i) => {
-                                self.selected.remove(i);
-                            }
-                            None => self.selected.push(chunk),
+                    let mut picked = if ui.input(|i| i.modifiers.shift) { self.selected.clone() } else { Vec::new() };
+                    match picked.iter().position(|c| *c == chunk) {
+                        Some(i) => {
+                            picked.remove(i);
                         }
-                    } else {
-                        self.selected = vec![chunk];
+                        None => picked.push(chunk),
                     }
+                    self.pick_chunks(picked);
                 }
             }
         }
@@ -3265,11 +3341,9 @@ impl MapView {
                     self.sel_entity = Some(Arc::new(with_pos(e, *to)));
                 }
             }
-            MoveOrder::Block { to, .. } => {
-                self.sel_box = Some((*to, *to));
-                self.sync_box_chunks();
-            }
+            MoveOrder::Block { to, .. } => self.sel_box = Some((*to, *to)),
         }
+        self.selected.clear();
     }
 
     /// Where the moved thing would stand: its outline (a mob's model, a block's cell) in cyan.
@@ -3587,7 +3661,6 @@ impl MapView {
                                 // selection, so the turn goes on.
                                 self.sel_box = Some(crate::edit::tools::turned_box(lo, hi, delta as u8));
                                 self.turn_for = self.turn_key();
-                                self.sync_box_chunks();
                                 drag.applied = true;
                             }
                             drag.sent = Some(q);
@@ -3750,21 +3823,6 @@ impl MapView {
         }
     }
 
-    /// The chunks the selection box covers become the chunks picked.
-    fn sync_box_chunks(&mut self) {
-        self.selected.clear();
-        let Some((lo, hi)) = self.sel_box else { return };
-        let (c0, c1) = ((lo[0].div_euclid(16), lo[2].div_euclid(16)), (hi[0].div_euclid(16), hi[2].div_euclid(16)));
-        if (c1.0 - c0.0 + 1) as i64 * (c1.1 - c0.1 + 1) as i64 > 20_000 {
-            return;
-        }
-        for z in c0.1..=c1.1 {
-            for x in c0.0..=c1.0 {
-                self.selected.push((x, z));
-            }
-        }
-    }
-
     /// The lowest and highest top block of the land in an area (looked at every few columns over a
     /// big one); none where the map has no land.
     pub fn land_between(&self, (x0, z0): (i32, i32), (x1, z1): (i32, i32)) -> Option<(i32, i32)> {
@@ -3781,11 +3839,12 @@ impl MapView {
         (lo <= hi).then_some((lo, hi))
     }
 
-    /// Clicks and drags in Box Select, and in the tools that work on a box. A click sets one
-    /// corner, the next the other (the box follows the pointer in between); Shift+drag on the flat
-    /// map boxes an area as tall as the land in it; the arrow keys and Page Up/Down move a whole
-    /// box. Esc lets go of a box half made, then of the box, then of the tool.
-    fn box_input(&mut self, ui: &Ui, frame: &MapFrame, shift: bool) {
+    /// Clicks in Box Select, and in the tools that work on a box. A box takes three: one sets a corner;
+    /// moving stretches the box across that block's level (width and length) and the next sets them;
+    /// then its height follows the pointer up and down (over air too) and the last sets it. The arrow
+    /// keys and Page Up/Down move a whole box. Esc lets go of a box half made, then of the box, then of
+    /// the tool.
+    fn box_input(&mut self, ui: &Ui, frame: &MapFrame) {
         if self.cancelled(ui) {
             if self.box_anchor.is_some() || self.box_floor.is_some() {
                 self.drop_half_box();
@@ -3812,113 +3871,56 @@ impl MapView {
                 self.set_box((std::array::from_fn(|a| lo[a] + by[a]), std::array::from_fn(|a| hi[a] + by[a])));
             }
         }
-        let hover = self.hover_block(frame);
-        if !frame.street && shift {
-            let at = frame.response.interact_pointer_pos().map(|p| frame.to_block(p));
-            if frame.response.drag_started_by(egui::PointerButton::Primary) {
-                self.marquee = at.map(|a| (a, a));
-            }
-            if let (Some((a, _)), Some(b)) = (self.marquee, at) {
-                if frame.response.dragged() {
-                    self.marquee = Some((a, b));
-                }
-            }
-        }
-        if frame.response.drag_stopped() {
-            if let Some((a, b)) = self.marquee.take() {
-                let (x0, x1) = (a.x.min(b.x).floor() as i32, a.x.max(b.x).floor() as i32);
-                let (z0, z1) = (a.y.min(b.y).floor() as i32, a.y.max(b.y).floor() as i32);
-                // As tall as the land in the area: from its lowest top block to its highest.
-                if let Some((lo, hi)) = self.land_between((x0, z0), (x1, z1)) {
-                    self.set_box(([x0, lo, z0], [x1, hi, z1]));
-                }
-            }
-            return;
-        }
+        // (No camera while the map is being drawn again: what is half made waits.)
+        let Some(cam) = self.camera else { return };
         // (A click on one of the box's own handles is not the first corner of a new box.)
         let on_handle = self.whole_box().is_some() && frame.response.interact_pointer_pos().is_some_and(|p| self.handles.iter().any(|h| h.2.distance(p) < 14.0));
         let clicked = frame.response.clicked() && !on_handle;
-        // In 3D, three steps: a click sets the first corner; moving stretches the box across that
-        // block's level (width and length) and a click sets them; then the box's height follows
-        // the pointer up and down (over air too) and a click sets it.
-        if let Some(cam) = self.camera.filter(|_| frame.street) {
-            let ray = frame.response.hover_pos().filter(|p| frame.rect.contains(*p)).map(|p| cam.ray(p));
-            if let Some((lo, hi)) = self.box_floor {
-                if let Some((eye, dir)) = ray {
-                    let mid = [(lo[0] + hi[0] + 1) as f32 / 2.0, (lo[2] + hi[2] + 1) as f32 / 2.0];
-                    // Above the floor the height pointed at is the box's top face (pointing at the
-                    // floor's own top keeps it one block tall); below, its bottom face.
-                    let h = height_on_line(eye, dir, mid);
-                    let floor = lo[1];
-                    let (y0, y1) = if h >= floor as f32 + 0.5 {
-                        (floor, (h.round() as i32 - 1).max(floor))
-                    } else {
-                        ((h.floor() as i32).min(floor), floor)
-                    };
-                    self.sel_box = Some(self.fitted(([lo[0], y0, lo[2]], [hi[0], y1, hi[2]])));
-                }
-                if clicked {
-                    self.box_floor = None;
-                    self.sync_box_chunks();
-                }
-                return;
-            }
-            if let Some(a) = self.box_anchor {
-                // Where the pointer's ray meets the top of the first block's level.
-                let level = a[1] as f32 + 1.0;
-                let xz = ray
-                    .and_then(|(eye, dir)| {
-                        if dir[1].abs() < 1e-4 {
-                            return None;
-                        }
-                        let t = (level - eye[1]) / dir[1];
-                        (t > 0.0 && t < 2000.0).then(|| [(eye[0] + dir[0] * t).floor() as i32, (eye[2] + dir[2] * t).floor() as i32])
-                    })
-                    .or(hover.map(|h| [h[0], h[2]]));
-                if let Some(b) = xz {
-                    self.sel_box = Some(self.fitted(span(a, [b[0], a[1], b[1]])));
-                }
-                if clicked {
-                    self.box_anchor = None;
-                    // (A biome set on every height has no height to choose.)
-                    if self.biome_tool() && self.biome.every_height() {
-                        self.sync_box_chunks();
-                    } else {
-                        self.box_floor = self.sel_box;
-                    }
-                }
-                return;
+        let ray = frame.response.hover_pos().filter(|p| frame.rect.contains(*p)).map(|p| cam.ray(p));
+        if let Some((lo, hi)) = self.box_floor {
+            if let Some((eye, dir)) = ray {
+                let mid = [(lo[0] + hi[0] + 1) as f32 / 2.0, (lo[2] + hi[2] + 1) as f32 / 2.0];
+                // Above the floor the height pointed at is the box's top face (pointing at the
+                // floor's own top keeps it one block tall); below, its bottom face.
+                let h = height_on_line(eye, dir, mid);
+                let floor = lo[1];
+                let (y0, y1) = if h >= floor as f32 + 0.5 {
+                    (floor, (h.round() as i32 - 1).max(floor))
+                } else {
+                    ((h.floor() as i32).min(floor), floor)
+                };
+                self.sel_box = Some(self.fitted(([lo[0], y0, lo[2]], [hi[0], y1, hi[2]])));
             }
             if clicked {
-                if let Some(b) = hover {
-                    self.start_box(b);
-                }
+                self.box_floor = None;
             }
             return;
         }
-        // (A box whose height was being set when the view went flat is whole as it is.)
-        if self.box_floor.take().is_some() {
-            self.sync_box_chunks();
-        }
-        if clicked {
-            if let Some(b) = hover {
-                match self.box_anchor.take() {
-                    Some(a) => {
-                        let (mut lo, mut hi) = span(a, b);
-                        // A biome from above goes on the land between the corners too, hills and
-                        // all, not only as high as the two blocks clicked.
-                        if let Some((y0, y1)) = self.land_between((lo[0], lo[2]), (hi[0], hi[2])).filter(|_| self.biome_tool()) {
-                            (lo[1], hi[1]) = (y0, y1);
-                        }
-                        self.sel_box = Some(self.fitted((lo, hi)));
-                        self.sync_box_chunks();
+        let hover = self.hover_block(frame);
+        if let Some(a) = self.box_anchor {
+            // Where the pointer's ray meets the top of the first block's level.
+            let level = a[1] as f32 + 1.0;
+            let xz = ray
+                .and_then(|(eye, dir)| {
+                    if dir[1].abs() < 1e-4 {
+                        return None;
                     }
-                    None => self.start_box(b),
+                    let t = (level - eye[1]) / dir[1];
+                    (t > 0.0 && t < 2000.0).then(|| [(eye[0] + dir[0] * t).floor() as i32, (eye[2] + dir[2] * t).floor() as i32])
+                })
+                .or(hover.map(|h| [h[0], h[2]]));
+            if let Some(b) = xz {
+                self.sel_box = Some(self.fitted(span(a, [b[0], a[1], b[1]])));
+            }
+            if clicked {
+                self.box_anchor = None;
+                // (A biome set on every height has no height to choose.)
+                if !(self.biome_tool() && self.biome.every_height()) {
+                    self.box_floor = self.sel_box;
                 }
             }
-        } else if let (Some(a), Some(b)) = (self.box_anchor, hover) {
-            // Choosing the second corner: the box follows the pointer.
-            self.sel_box = Some(self.fitted(span(a, b)));
+        } else if let Some(b) = hover.filter(|_| clicked) {
+            self.start_box(b);
         }
     }
 
@@ -3928,7 +3930,7 @@ impl MapView {
         self.box_anchor = Some(b);
         self.sel_box = Some(self.fitted((b, b)));
         self.sel_entity = None;
-        self.sync_box_chunks();
+        self.selected.clear();
     }
 
     /// Applies `d` zoom steps (positive: in) around the point zoomed at. On the flat map past the
@@ -4097,16 +4099,16 @@ impl MapView {
     }
 
     /// The middle and the radius of what is selected: a mob, a box (of the game rules, with their
-    /// tool in hand), or chunks.
+    /// tool in hand), or chunks. (A mob or box selected in 3D is that in 3D only, where it shows.)
     fn selection_sphere(&self) -> Option<([f32; 3], f32)> {
-        if let Some(p) = self.sel_entity.as_ref().and_then(|e| tag_pos(e)) {
+        if let Some(p) = self.sel_entity.as_ref().filter(|_| self.in_3d()).and_then(|e| tag_pos(e)) {
             return Some(([p[0] as f32, p[1] as f32 + 1.0, p[2] as f32], 2.0));
         }
         let half = |a: [f32; 3], b: [f32; 3]| {
             let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
             (mid, (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f32>().sqrt() / 2.0)
         };
-        if let Some((lo, hi)) = self.rules.pick.as_ref().map(|b| (b.lo, b.hi)).or(self.sel_box) {
+        if let Some((lo, hi)) = self.rules.pick.as_ref().map(|b| (b.lo, b.hi)).or(self.sel_box.filter(|_| self.in_3d())) {
             return Some(half(lo.map(|v| v as f32), hi.map(|v| v as f32 + 1.0)));
         }
         let first = *self.selected.first()?;
@@ -4187,7 +4189,7 @@ impl MapView {
     /// Clicking it moves the camera there. Returns where it was drawn.
     fn overview_inset(&mut self, ui: &mut Ui, frame: &MapFrame, ks: f32) -> Option<Rect> {
         let cam = self.camera?;
-        let (img, tex) = self.image.as_ref()?;
+        let (img, sheets) = self.image.as_ref()?;
         let size = 220.0 * ks;
         // In the corner: it stands in for the compass while it shows.
         let right = frame.rect.right() - 14.0 * ks;
@@ -4226,14 +4228,13 @@ impl MapView {
         let scale = size / (2.0 * radius);
         let to_px = |x: f32, z: f32| r.center() + vec2(x - cx, z - cz) * scale;
 
-        // The map picture under the part of the world shown (clipped to what was drawn).
+        // The map picture under the part of the world shown.
         let (ox, oz) = (img.min_x as f32 * 16.0, img.min_z as f32 * 16.0);
-        let (w, h) = (img.width as f32, img.height as f32);
-        let (x0, x1) = ((cx - radius).max(ox), (cx + radius).min(ox + w));
-        let (z0, z1) = ((cz - radius).max(oz), (cz + radius).min(oz + h));
-        if x1 > x0 && z1 > z0 {
-            let uv = Rect::from_min_max(pos2((x0 - ox) / w, (z0 - oz) / h), pos2((x1 - ox) / w, (z1 - oz) / h));
-            p.image(tex.id(), Rect::from_min_max(to_px(x0, z0), to_px(x1, z1)), uv, Color32::WHITE);
+        for (tex, at) in sheets.each() {
+            let to = Rect::from_min_max(to_px(ox + at.left(), oz + at.top()), to_px(ox + at.right(), oz + at.bottom()));
+            if to.intersects(r) {
+                p.image(tex, to, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
         }
 
         // The ground in view, and the field of view's edges out from the eye.
@@ -4312,9 +4313,9 @@ impl MapView {
         }
         let inside = p.with_clip_rect(frame.rect);
         let green = Color32::from_rgb(0x1A, 0xFB, 0x2F);
-        // In the 3D views (Top-down zoomed in, or tilted) picked chunks are drawn as the game
-        // draws chunk borders, rising from the land; on the flat map as squares (turned with the
-        // map when it is turned).
+        // In 3D picked chunks are drawn as the game draws chunk borders, rising from the land; on the
+        // flat map and in Top-down as squares (turned with the map when it is turned).
+        // (What is selected in 3D and what the tools show are drawn there only.)
         let view3d = match (cam3, &self.image) {
             (Some(cam), Some(_)) => Some(cam),
             _ => None,
@@ -4361,20 +4362,11 @@ impl MapView {
             #[cfg(debug_assertions)]
             crate::gpu_world::mark("c: selected chunk walls");
             // Where the clipboard would be pasted: a cyan box.
-            if let (Some(p), Some(clip)) = (&self.paste, &self.clipboard) {
+            if let (Some(p), Some(clip), Some(cam)) = (&self.paste, &self.clipboard, view3d) {
                 if let Some(at) = p.at {
                     let s = p.place.size(clip.size);
                     let (l3, h3) = ([at[0] as f32, at[1] as f32, at[2] as f32], [(at[0] + s[0]) as f32, (at[1] + s[1]) as f32, (at[2] + s[2]) as f32]);
-                    let cyan = Color32::from_rgb(80, 220, 255);
-                    match view3d {
-                        Some(cam) => Street::selection(&inside, &cam, l3, h3, cyan),
-                        None if !frame.street => {
-                            let pts = square(l3[0], l3[2], h3[0], h3[2]);
-                            inside.add(egui::Shape::convex_polygon(pts.clone(), Color32::from_rgba_unmultiplied(80, 220, 255, 40), Stroke::NONE));
-                            inside.add(egui::Shape::closed_line(pts, Stroke::new(2.0_f32, cyan)));
-                        }
-                        None => {}
-                    }
+                    Street::selection(&inside, &cam, l3, h3, Color32::from_rgb(80, 220, 255));
                 }
             }
             // The mob under the pointer outlined in white, the one selected in yellow: the outline
@@ -4479,36 +4471,19 @@ impl MapView {
             #[cfg(debug_assertions)]
             crate::gpu_world::mark("c: clouds+effects");
             // The brush: the block it would paint around, and how far it reaches (magenta).
-            if let (Some(b), Some(at)) = (&self.brush, self.brush_at) {
+            if let (Some(b), Some(at), Some(cam)) = (&self.brush, self.brush_at, view3d) {
                 let r = b.radius as f32;
                 let (l3, h3) = ([at[0] as f32 - r, at[1] as f32 - r, at[2] as f32 - r], [at[0] as f32 + r + 1.0, at[1] as f32 + r + 1.0, at[2] as f32 + r + 1.0]);
-                let magenta = Color32::from_rgb(240, 90, 220);
-                match view3d {
-                    Some(cam) => Street::selection(&inside, &cam, l3, h3, magenta),
-                    None if !frame.street => {
-                        // (From above, a ball is a circle.)
-                        let pts = if b.sphere {
-                            (0..48).map(|i| {
-                                let a = i as f32 / 48.0 * std::f32::consts::TAU;
-                                frame.to_screen(vec2(at[0] as f32 + 0.5 + a.cos() * (r + 0.5), at[2] as f32 + 0.5 + a.sin() * (r + 0.5)))
-                            }).collect()
-                        } else {
-                            square(l3[0], l3[2], h3[0], h3[2])
-                        };
-                        inside.add(egui::Shape::convex_polygon(pts.clone(), magenta.gamma_multiply(0.18), Stroke::NONE));
-                        inside.add(egui::Shape::closed_line(pts, Stroke::new(2.0_f32, magenta)));
-                    }
-                    None => {}
-                }
+                Street::selection(&inside, &cam, l3, h3, Color32::from_rgb(240, 90, 220));
             }
             {
                 crate::lap!("rule boxes");
                 self.draw_rule_boxes(&inside, frame, view3d, ui);
             }
             // Handles on the selection box's faces, to drag them (in Box Select, once both
-            // corners are set): every face in 3D, the four sides on the flat map.
+            // corners are set).
             self.handles.clear();
-            if let (true, Some((lo, hi)), None) = (!self.rules_on && self.box_mode && self.paste.is_none() && self.brush.is_none() && self.box_floor.is_none(), self.sel_box, self.box_anchor) {
+            if let (true, Some((lo, hi)), None, Some(cam)) = (!self.rules_on && self.box_mode && self.paste.is_none() && self.brush.is_none() && self.box_floor.is_none(), self.sel_box, self.box_anchor, view3d) {
                 let (l, h) = ([lo[0] as f32, lo[1] as f32, lo[2] as f32], [hi[0] as f32 + 1.0, hi[1] as f32 + 1.0, hi[2] as f32 + 1.0]);
                 let mid = [(l[0] + h[0]) / 2.0, (l[1] + h[1]) / 2.0, (l[2] + h[2]) / 2.0];
                 for axis in 0..3 {
@@ -4521,14 +4496,7 @@ impl MapView {
                         c[axis] = if max { h[axis] } else { l[axis] };
                         let mut c1 = c;
                         c1[axis] += 1.0;
-                        let at = match view3d {
-                            Some(cam) => cam.project(c).zip(cam.project(c1)).map(|((a, _), (b, _))| (a, b - a)),
-                            None if !frame.street && axis != 1 => {
-                                let (a, b) = (frame.to_screen(vec2(c[0], c[2])), frame.to_screen(vec2(c1[0], c1[2])));
-                                Some((a, b - a))
-                            }
-                            None => None,
-                        };
+                        let at = cam.project(c).zip(cam.project(c1)).map(|((a, _), (b, _))| (a, b - a));
                         if let Some((p, step)) = at.filter(|(p, _)| frame.rect.contains(*p)) {
                             self.handles.push((axis, max, p, step));
                         }
@@ -4546,19 +4514,11 @@ impl MapView {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                 }
             }
-            if let Some((lo, hi)) = self.sel_box.filter(|_| !self.rules_on) {
+            if let (Some((lo, hi)), Some(cam)) = (self.sel_box.filter(|_| !self.rules_on), view3d) {
                 // (The Biome tool's box is in the color of the biome it sets.)
                 let color = if self.biome_tool() { biome_line(&self.biome.id) } else { Color32::WHITE };
                 let (l3, h3) = ([lo[0] as f32, lo[1] as f32, lo[2] as f32], [hi[0] as f32 + 1.0, hi[1] as f32 + 1.0, hi[2] as f32 + 1.0]);
-                match view3d {
-                    Some(cam) => Street::selection(&inside, &cam, l3, h3, color),
-                    None if !frame.street => {
-                        let pts = square(l3[0], l3[2], h3[0], h3[2]);
-                        inside.add(egui::Shape::convex_polygon(pts.clone(), color.gamma_multiply(if self.biome_tool() { 0.3 } else { 0.11 }), Stroke::NONE));
-                        inside.add(egui::Shape::closed_line(pts, Stroke::new(2.0_f32, color)));
-                    }
-                    None => {}
-                }
+                Street::selection(&inside, &cam, l3, h3, color);
             }
         }
         #[cfg(debug_assertions)]
@@ -4589,13 +4549,6 @@ impl MapView {
                 inside.add(egui::Shape::convex_polygon(pts.clone(), Color32::from_black_alpha(190), Stroke::NONE));
                 inside.line_segment([pts[0], pts[2]], red);
                 inside.line_segment([pts[1], pts[3]], red);
-            }
-        }
-        if self.selectable && !frame.street {
-            if let Some((a, b)) = self.marquee {
-                let pts = square(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y));
-                inside.add(egui::Shape::convex_polygon(pts.clone(), Color32::from_rgba_premultiplied(0, 40, 8, 40), Stroke::NONE));
-                inside.add(egui::Shape::closed_line(pts, Stroke::new(1.0_f32, green)));
             }
         }
         // Rulers: a tick every eighth of a labelled step (16 blocks at
@@ -4734,19 +4687,20 @@ impl MapView {
             // looking down from `OUTLINE_FROM` in.
             let picked = self.picked.filter(|_| self.camera.is_some() && (frame.street || self.zoom >= OUTLINE_FROM));
             let (bx, bz) = picked.map_or((h.x.floor() as i64, h.y.floor() as i64), |k| (k.x as i64, k.z as i64));
-            // (Not while the game rules' boxes are what a click picks; a new one stands on the block.)
-            let boxes_only = self.rules_on && self.rules.new.is_none();
-            if let (Some(cam), Some(k), false) = (self.camera, picked, self.moving_view || boxes_only) {
+            // (Outlined where a click is for it: in 3D. With the game rules' boxes a click is for those, and only a new one,
+            // from above too, stands on the block.)
+            let for_block = if self.rules_on { self.rules.new.is_some() } else { frame.street };
+            if let (Some(cam), Some(k), true) = (self.camera, picked, for_block && !self.moving_view) {
                 Street::outline(&p.with_clip_rect(frame.rect), &cam, &k);
             }
             // The chunk under the pointer's walls: on the GPU drawn inverted over what is behind
             // them (as the game's crosshair), so they show on any ground; else dark.
             let wall = if to_gpu { Stroke::new(2.0_f32, crate::gpu_world::INVERT_LINE) } else { Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(0x14, 0x18, 0x1C, 220)) };
-            // (Not while a box is being made or a face of it dragged, or round one in 3D: the box is what matters. Nor in 3D
-            // with a tool that shows where it works itself.)
-            // (The highlight can be hidden in Top-down and 3D; the flat map always has it.)
+            // (Not round a box being made or selected with its tool in hand: the box is what matters. Nor with a tool that
+            // shows where it works itself.)
+            // (The highlight can be hidden in 3D. From above the chunk is what a click picks: it always shows.)
             let own_outline = self.box_mode && self.sel_box.is_some() || self.place.is_some() || self.brush.is_some() || self.paste.is_some();
-            let show_chunk = !self.moving_view && !self.rules_on && (self.chunk_highlight || self.camera.is_none()) && self.box_anchor.is_none() && self.box_floor.is_none() && self.box_drag.is_none() && !(self.camera.is_some() && own_outline);
+            let show_chunk = !self.moving_view && !self.rules_on && self.chunk_highlight && !own_outline;
             let _pointer = if frame.street {
                 if let (true, Some(cam), Some((img, _))) = (show_chunk, self.camera, &self.image) {
                     let stroke = wall;
@@ -4756,26 +4710,15 @@ impl MapView {
                 }
                 frame.response.hover_pos().unwrap_or(frame.rect.center())
             } else {
-                // The chunk under the pointer: on the land in the 3D view, else a square.
-                let (cx, cz) = ((h.x / 16.0).floor(), (h.y / 16.0).floor());
-                let inside = p.with_clip_rect(frame.rect);
-                match (cam3, &self.image) {
-                    (Some(cam), Some((img, _))) => {
-                        if show_chunk {
-                            self.street.chunk_walls(&inside, img, &cam, cx as i32, cz as i32, wall, 2, 4, world_top(&self.dimension), self.land_outline);
-                        }
-                    }
-                    _ if self.moving_view => {}
-                    _ => {
-                        // Its four corners as they fall on the screen (the map may be turned), a
-                        // light line inside a dark one so it shows on any ground.
-                        let corners: Vec<Pos2> = [(0.0, 0.0), (16.0, 0.0), (16.0, 16.0), (0.0, 16.0)].iter().map(|(dx, dz)| frame.to_screen(vec2(cx * 16.0 + dx, cz * 16.0 + dz))).collect();
-                        inside.add(egui::Shape::convex_polygon(corners.clone(), Color32::from_white_alpha(28), Stroke::NONE));
-                        let mut ring = corners.clone();
-                        ring.push(corners[0]);
-                        inside.add(egui::Shape::line(ring.clone(), Stroke::new(3.5_f32, Color32::from_black_alpha(200))));
-                        inside.add(egui::Shape::line(ring, Stroke::new(1.5_f32, Color32::from_rgb(245, 245, 245))));
-                    }
+                // The chunk under the pointer: a square, its four corners as they fall on the screen
+                // (the map may be turned), a light line inside a dark one so it shows on any ground.
+                if !self.moving_view {
+                    let (cx, cz) = ((h.x / 16.0).floor() * 16.0, (h.y / 16.0).floor() * 16.0);
+                    let inside = p.with_clip_rect(frame.rect);
+                    let corners = square(cx, cz, cx + 16.0, cz + 16.0);
+                    inside.add(egui::Shape::convex_polygon(corners.clone(), Color32::from_white_alpha(28), Stroke::NONE));
+                    inside.add(egui::Shape::closed_line(corners.clone(), Stroke::new(3.5_f32, Color32::from_black_alpha(200))));
+                    inside.add(egui::Shape::closed_line(corners, Stroke::new(1.5_f32, Color32::from_rgb(245, 245, 245))));
                 }
                 // Ruler markers at the pointer (no length, so nothing, without rulers).
                 let s = frame.to_screen(h);
@@ -4845,23 +4788,29 @@ impl MapView {
         let view_open = self.fold_button(ui, 1, view_icon, t!("map_view.view_options"), ks);
         icons::paint(ui.painter(), Rect::from_center_size(view_icon.center(), Vec2::splat(20.0 * ks)), Icon::Gear, theme::text());
         let mut corner_icons = vec![search_icon, view_icon];
-        // Beside View, on the GPU: Lighting (the light and how far blocks reach) and Picking (what the
-        // pointer stops at and shows), each its own button with its own panel.
+        // Beside View, on the GPU: Lighting (the light and how far blocks reach) and in 3D Picking (what
+        // the pointer stops at and shows), each its own button with its own panel.
         let gpu3d = self.gpu.is_some() && self.camera.is_some();
         let light_icon = view_icon.translate(vec2(step, 0.0));
         let pick_icon = light_icon.translate(vec2(step, 0.0));
-        let (light_open, pick_open) = if gpu3d {
-            let light = self.fold_button(ui, 3, light_icon, t!("map_view.lighting_full_bright_the_time_of_day_how"), ks);
+        let light_open = gpu3d && self.fold_button(ui, 3, light_icon, t!("map_view.lighting_full_bright_the_time_of_day_how"), ks);
+        if gpu3d {
             icons::paint(ui.painter(), Rect::from_center_size(light_icon.center(), Vec2::splat(20.0 * ks)), Icon::Sun, theme::text());
-            let pick = self.fold_button(ui, 4, pick_icon, t!("map_view.picking_what_the_pointer_shows_and_stops"), ks);
-            icons::paint(ui.painter(), Rect::from_center_size(pick_icon.center(), Vec2::splat(20.0 * ks)), Icon::Pointer, theme::text());
             corner_icons.push(light_icon);
+        }
+        let picking = gpu3d && frame.street;
+        let pick_open = picking && self.fold_button(ui, 4, pick_icon, t!("map_view.picking_what_the_pointer_shows_and_stops"), ks);
+        if picking {
+            icons::paint(ui.painter(), Rect::from_center_size(pick_icon.center(), Vec2::splat(20.0 * ks)), Icon::Pointer, theme::text());
             corner_icons.push(pick_icon);
-            (light, pick)
+        }
+        let last_icon = if picking {
+            pick_icon
+        } else if gpu3d {
+            light_icon
         } else {
-            (false, false)
+            view_icon
         };
-        let last_icon = if gpu3d { pick_icon } else { view_icon };
         // (A docked panel lies over the tool's settings: clicks on it must not reach them.)
         if let Some(d) = dock.filter(|_| search_open || view_open || light_open || pick_open) {
             ui.interact(Rect::from_min_max(pos2(d.left(), pop_top), pos2(d.right(), d.top() - 6.0)), ui.id().with("pop-block"), Sense::click_and_drag());
@@ -5013,7 +4962,7 @@ impl MapView {
             self.momentum = Vec2::ZERO;
             self.pending_zoom = 0.0;
             if self.chunk_mode {
-                self.selected = vec![(self.locate.0 as i32, self.locate.1 as i32)];
+                self.pick_chunks(vec![(self.locate.0 as i32, self.locate.1 as i32)]);
             }
         }
         }
@@ -5036,7 +4985,7 @@ impl MapView {
         };
         let dims_icon = match dock {
             // (Next in the row: no gap where Lighting and Picking are not offered.)
-            Some(_) => search_icon.translate(vec2(if gpu3d { 4.0 } else { 2.0 } * step, 0.0)),
+            Some(_) => last_icon.translate(vec2(step, 0.0)),
             None => Rect::from_min_size(pos2(slicer_rect.left() - 50.0 * ks, slicer_rect.top()), Vec2::splat(44.0 * ks)),
         };
         let dims_open = self.fold_button(ui, 2, dims_icon, t!("map_view.dimension_overworld_nether_or_the_end"), ks);
@@ -5244,7 +5193,7 @@ impl MapView {
             }
             extra.push(r);
         }
-        if view_open && self.camera.is_some() {
+        if view_open && frame.street {
             let r = place();
             let resp = pill(ui, r, "land-outline", self.land_outline, t!("map_view.also_draw_each_chunks_edge_along_the_top"));
             ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.land_outline"), theme::regular(14.0 * ks), if self.land_outline { theme::text() } else { theme::text_muted() });
@@ -5254,7 +5203,7 @@ impl MapView {
             extra.push(r);
         }
         // Picking: the cards of what mobs and containers hold, and mobs' name tags.
-        if pick_open && frame.street && self.gpu.is_some() {
+        if pick_open {
             let r = place();
             let resp = pill(ui, r, "show-details", self.show_details, t!("map_view.show_what_mobs_and_containers_hold_when"));
             ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.show_details"), theme::regular(14.0 * ks), if self.show_details { theme::text() } else { theme::text_muted() });
@@ -5264,7 +5213,7 @@ impl MapView {
             extra.push(r);
         }
         // Lighting: the light (Full Bright to see into dark places) and how far the blocks reach.
-        if light_open && gpu3d {
+        if light_open {
             let r = place();
             let resp = pill(ui, r, "full-bright", self.full_bright, t!("map_view.draw_everything_evenly_lit_to_see_into"));
             ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.full_bright"), theme::regular(14.0 * ks), if self.full_bright { theme::text() } else { theme::text_muted() });
@@ -5299,7 +5248,7 @@ impl MapView {
             extra.push(r);
         }
         // Picking: the pointer stops at water and lava too, to select them.
-        if pick_open && frame.street && self.gpu.is_some() {
+        if pick_open {
             let r = place();
             let resp = pill(ui, r, "pick-liquids", self.pick_liquids, t!("map_view.let_the_pointer_stop_at_water_and_lava_to"));
             ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.water_lava"), theme::regular(14.0 * ks), if self.pick_liquids { theme::text() } else { theme::text_muted() });
@@ -5309,7 +5258,7 @@ impl MapView {
             extra.push(r);
         }
         // Picking: barriers (by their icon, as the game shows them), or not.
-        if pick_open && gpu3d {
+        if pick_open {
             let r = place();
             let resp = pill(ui, r, "barriers", self.show_barriers, t!("map_view.show_barrier_blocks_by_their_icon_and_let"));
             ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.barriers"), theme::regular(14.0 * ks), if self.show_barriers { theme::text() } else { theme::text_muted() });
@@ -5318,7 +5267,7 @@ impl MapView {
             }
             extra.push(r);
         }
-        if view_open && self.camera.is_some() {
+        if view_open && frame.street {
             let r = place();
             let resp = pill(ui, r, "chunk-highlight", self.chunk_highlight, t!("map_view.outline_the_chunk_under_the_pointer_the"));
             ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.chunk_highlight"), theme::regular(14.0 * ks), if self.chunk_highlight { theme::text() } else { theme::text_muted() });
@@ -5326,6 +5275,8 @@ impl MapView {
                 self.chunk_highlight = !self.chunk_highlight;
             }
             extra.push(r);
+        }
+        if view_open && self.camera.is_some() {
             let r = place();
             let resp = pill(ui, r, "overview", self.overview, t!("map_view.a_small_map_from_above_showing_where_the"));
             ui.painter().text(r.center(), Align2::CENTER_CENTER, t!("map_view.overview"), theme::regular(14.0 * ks), if self.overview { theme::text() } else { theme::text_muted() });
@@ -6561,7 +6512,7 @@ mod tool_tests {
         m.sel_box = Some(there);
         m.turn_drag = Some(TurnDrag { yaw: 90.0, sent: Some(1), value: None, applied: true, who: None, refused: false });
         m.box_turned(from, 1, false);
-        assert_eq!((m.sel_box, m.selected.as_slice()), (Some(from), [(0, 0), (1, 0)].as_slice()));
+        assert_eq!(m.sel_box, Some(from));
         assert!(m.turn_drag.as_ref().is_some_and(|d| d.refused) && m.turn_for == m.turn_key());
         // One that was is where it went.
         m.turn_drag = None;
@@ -6580,6 +6531,44 @@ mod tool_tests {
         assert!(m.whole_box().is_none() && m.sel_box != old);
         m.put_tools_down();
         assert_eq!((m.whole_box(), m.box_mode), (old, false));
+    }
+
+    /// A box is of blocks: it picks no chunks (so none is marked on the map), and lets go of the ones picked. Open Chunks
+    /// opens those it covers, in 3D, where it shows.
+    #[test]
+    fn a_box_picks_no_chunks() {
+        let mut m = view();
+        m.tilt = 1.0;
+        m.selected = vec![(9, 9)];
+        m.start_box_tool(BoxTool::Select);
+        assert_eq!(m.chunks_to_open(), [(9, 9)], "picked from above");
+        m.start_box([1, 64, 1]);
+        assert!(m.selected.is_empty() && !m.can_open_chunks(), "half a box opens nothing");
+        m.set_box(([1, 64, 1], [40, 70, 20]));
+        assert!(m.selected.is_empty() && m.can_open_chunks());
+        assert_eq!(m.chunks_to_open(), [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)]);
+        m.tilt = 0.0;
+        assert!(!m.can_open_chunks() && m.chunks_to_open().is_empty(), "it does not show from above");
+        m.tilt = 1.0;
+        m.set_box(([0, 0, 0], [16 * 200, 0, 16 * 200]));
+        assert!(!m.can_open_chunks() && m.chunks_to_open().is_empty(), "too many to open a tab each");
+    }
+
+    /// Chunks picked are what is selected, and no longer what was selected in 3D. A tool at work on that keeps it.
+    #[test]
+    fn chunks_picked_take_the_place_of_a_selection() {
+        let mut m = view();
+        let b = Some(([0, 60, 0], [5, 65, 5]));
+        m.sel_box = b;
+        m.pick_chunks(vec![(1, 2)]);
+        m.pick_chunks(vec![(1, 2), (3, 4)]);
+        assert_eq!((m.sel_box, m.selected.as_slice()), (None, [(1, 2), (3, 4)].as_slice()));
+        m.sel_box = b;
+        m.start_box_tool(BoxTool::Fill);
+        m.pick_chunks(vec![(1, 2)]);
+        assert!(m.sel_box == b && m.marks_chunks(), "Fill waits for 3D with its box");
+        m.tilt = 1.0;
+        assert!(!m.marks_chunks(), "and is not in the way of its marks there");
     }
 
     /// R turns what can be turned: a log lies down, a furnace faces the next way, stone stays.

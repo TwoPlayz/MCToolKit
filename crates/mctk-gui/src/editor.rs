@@ -1199,6 +1199,7 @@ impl EditorPage {
                             // The world's settings and game rules as switches (Java and Bedrock; a console save has its game rules file).
                             if ws.console.is_none() {
                                 let rules = file_row_img(ui, 1, None, Icon::Level, t!("rules_view.row"), None);
+                                row_ctx(ui, ws, &rules, "rules");
                                 if rules.clicked() {
                                     let modern = ws.path.join("data/minecraft/game_rules.dat");
                                     let source = if ws.edition == crate::world_picker::UiEdition::Java && modern.is_file() { DocSource::File(modern) } else { ws.level_source() };
@@ -1255,8 +1256,10 @@ impl EditorPage {
                         _ => clicked = all_files(ui, ws, settings),
                     }
                     if let Some(src) = clicked {
-                        if let Err(e) = ws.open_doc(src) {
-                            self.status = e;
+                        match ws.open_doc(src.clone()) {
+                            // (A file's row shows its tags: the settings screen over them has a row of its own.)
+                            Ok(()) => ws.docs.iter_mut().filter(|d| d.source == src).for_each(|d| d.tree.close_rules_editor()),
+                            Err(e) => self.status = e,
                         }
                     }
                 }
@@ -1485,9 +1488,9 @@ fn console_rows(
                     .map(|s| workspace::console_region_chunks(s, name))
                     .unwrap_or_default();
                 for (x, z) in chunks {
-                    if file_row(ui, depth + 2, Icon::File, &t!("common.chunk", x = x, z = z), None)
-                        .clicked()
-                    {
+                    let resp = file_row(ui, depth + 2, Icon::File, &t!("common.chunk", x = x, z = z), None);
+                    row_ctx(ui, ws, &resp, &format!("{key}:{x}:{z}"));
+                    if resp.clicked() {
                         out = Some(DocSource::ConsoleChunk { entry: name.clone(), x, z });
                     }
                 }
@@ -1596,14 +1599,10 @@ fn dir_rows(
                     }
                 } else {
                     for (x, z) in workspace::region_chunks(&path) {
-                        if file_row(ui, depth + 2, Icon::File, &t!("common.chunk", x = x, z = z), None)
-                            .clicked()
-                        {
-                            out = Some(DocSource::JavaChunk {
-                                region: path.clone(),
-                                x,
-                                z,
-                            });
+                        let resp = file_row(ui, depth + 2, Icon::File, &t!("common.chunk", x = x, z = z), None);
+                        row_ctx(ui, ws, &resp, &format!("{key}:{x}:{z}"));
+                        if resp.clicked() {
+                            out = Some(DocSource::JavaChunk { region: path.clone(), x, z });
                         }
                     }
                 }
@@ -1688,6 +1687,20 @@ fn pick_file(ws: &mut Workspace, path: &Path, command: bool, shift: bool, second
     ws.selected_file = Some(path.to_path_buf());
 }
 
+/// Selection and highlight of a side-panel row that is neither a file nor a record, known by `key`: a click picks it
+/// alone, and the panel's shortcuts no longer act on what was picked before.
+fn row_ctx(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, key: &str) {
+    if resp.clicked() {
+        (ws.selected_file, ws.selected_entry) = (None, None);
+        ws.selected_files.clear();
+        ws.selected_entries.clear();
+        ws.selected_row = Some(key.to_string());
+    }
+    if ws.selected_row.as_deref() == Some(key) {
+        ui.painter().rect_filled(resp.rect, 0.0, theme::accent_alpha(40));
+    }
+}
+
 /// Starts renaming a file or folder, with its name ready to be replaced.
 fn start_rename(ws: &mut Workspace, path: &Path) {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
@@ -1703,6 +1716,7 @@ fn file_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, path: &Path,
         pick_file(ws, path, command, shift, resp.secondary_clicked());
         ws.selected_entry = None;
         ws.selected_entries.clear();
+        ws.selected_row = None;
     }
     let source = DocSource::File(path.to_path_buf());
     let gone = ws.is_gone(&source);
@@ -1870,6 +1884,7 @@ fn file_select(ui: &Ui, ws: &mut Workspace, area: Rect, top: egui::Pos2) {
         m.active = true;
     }
     if m.active {
+        ws.selected_row = None;
         let rect = Rect::from_two_pos(start, cur);
         let mut picked = m.base.clone();
         for (p, _) in ws.file_rows.iter().filter(|(_, r)| r.intersects(rect)) {
@@ -1877,9 +1892,9 @@ fn file_select(ui: &Ui, ws: &mut Workspace, area: Rect, top: egui::Pos2) {
                 picked.push(p.clone());
             }
         }
-        if let Some(first) = ws.file_rows.iter().find(|(_, r)| r.intersects(rect)) {
-            ws.selected_file = Some(first.0.clone());
-        }
+        // (What was picked before the drag is let go of, unless Ctrl keeps it.)
+        let kept = ws.selected_file.take().filter(|p| picked.contains(p));
+        ws.selected_file = ws.file_rows.iter().find(|(_, r)| r.intersects(rect)).map(|(p, _)| p.clone()).or(kept);
         ws.selected_files = picked;
         let mut entries = m.base_entries.clone();
         for (s, _) in ws.entry_rows.iter().filter(|(_, r)| r.intersects(rect)) {
@@ -1887,9 +1902,8 @@ fn file_select(ui: &Ui, ws: &mut Workspace, area: Rect, top: egui::Pos2) {
                 entries.push(s.clone());
             }
         }
-        if let Some((s, _)) = ws.entry_rows.iter().find(|(_, r)| r.intersects(rect)) {
-            ws.selected_entry = Some(s.clone());
-        }
+        let kept = ws.selected_entry.take().filter(|s| entries.contains(s));
+        ws.selected_entry = ws.entry_rows.iter().find(|(_, r)| r.intersects(rect)).map(|(s, _)| s.clone()).or(kept);
         ws.selected_entries = entries;
         ui.painter().with_clip_rect(area).rect(
             rect,
@@ -1995,6 +2009,7 @@ fn entry_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, source: &Do
         ws.selected_entry = ws.selected_entries.last().cloned().or_else(|| Some(source.clone()));
         ws.selected_file = None;
         ws.selected_files.clear();
+        ws.selected_row = None;
     }
     if ws.selected_entries.contains(source) || ws.selected_entry.as_ref() == Some(source) {
         ui.painter().rect_filled(
@@ -2213,8 +2228,8 @@ fn sidebar_shortcuts(ui: &Ui, ws: &mut Workspace) {
         }
         return;
     };
-    // (With the World Explorer open and something to copy or paste there, the clipboard is its.)
-    if ws.show_explorer && ui.input(|i| i.events.iter().any(|e| match e {
+    // (With the World Explorer open in 3D and something to copy or paste there, the clipboard is its.)
+    if ws.show_explorer && ws.map.in_3d() && ui.input(|i| i.events.iter().any(|e| match e {
         egui::Event::Copy | egui::Event::Cut => ws.map.sel_box.is_some(),
         egui::Event::Paste(_) => ws.map.clipboard.is_some(),
         _ => false,
@@ -2731,6 +2746,66 @@ mod tests {
         }
     }
 
+    /// Settings and game rules clicked in the side panel is the row picked, and level.dat no longer is: neither highlighted
+    /// nor what Delete deletes. Then level.dat clicked is, and shows its tags. So too for a row picked by a drag.
+    #[test]
+    fn the_settings_row_is_picked_like_any_other() {
+        use mctk_nbt::{Compound, NamedTag, Tag};
+        let dir = std::env::temp_dir().join(format!("mctk-settings-row-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let level = dir.join("level.dat");
+        let mut rules = Compound::new();
+        rules.insert("keepInventory".into(), Tag::String("false".into()));
+        let mut data = Compound::new();
+        data.insert("DataVersion".into(), Tag::Int(3465));
+        data.insert("LevelName".into(), Tag::String("settings row".into()));
+        data.insert("GameRules".into(), Tag::Compound(rules));
+        let mut root = Compound::new();
+        root.insert("Data".into(), Tag::Compound(data));
+        std::fs::write(&level, mctk_nbt::to_bytes(&NamedTag { name: String::new(), tag: Tag::Compound(root) }, mctk_nbt::Flavor::Java).unwrap()).unwrap();
+        let mut ws = Workspace::for_file(&level, "settings row");
+        ws.expanded = ["level".to_string()].into();
+        let mut page = EditorPage { workspaces: vec![ws], ..Default::default() };
+        let (ctx, mut settings, mut time) = (egui::Context::default(), Settings::default(), 0.0);
+        crate::theme::install(&ctx);
+        let mut frames = |page: &mut EditorPage, frames: Vec<Vec<egui::Event>>| {
+            for events in frames {
+                time += 0.1;
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0))), time: Some(time), events, ..Default::default() };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| page.left_panel(ui, &mut settings));
+                });
+            }
+        };
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        // (Long enough after the click before it not to be the second of a double click.)
+        let click = |p: egui::Pos2| vec![vec![egui::Event::PointerMoved(p)], vec![], vec![], vec![], vec![], vec![button(p, true)], vec![button(p, false)], vec![]];
+        frames(&mut page, click(pos2(1000.0, 700.0)));
+        let row = page.workspaces[0].file_rows.iter().find(|(p, _)| *p == level).expect("level.dat has a row").1;
+        let below = row.center() + vec2(0.0, row.height());
+        let picked = |page: &EditorPage| {
+            let ws = &page.workspaces[0];
+            assert_eq!(ws.selected_file.is_some(), !ws.selected_files.is_empty());
+            (ws.selected_file.is_some(), ws.selected_row.is_some())
+        };
+        frames(&mut page, click(row.center()));
+        assert_eq!(picked(&page), (true, false));
+        frames(&mut page, click(below));
+        assert_eq!(picked(&page), (false, true), "the settings row instead: {}", page.status);
+        assert!(page.workspaces[0].docs[0].tree.shows_rules());
+        let delete = |pressed| vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat: false, modifiers: Default::default() }];
+        frames(&mut page, vec![delete(true), delete(false), vec![]]);
+        assert!(page.workspaces[0].gone.is_empty(), "Delete is not for level.dat");
+        frames(&mut page, click(row.center()));
+        assert_eq!(picked(&page), (true, false));
+        assert!(!page.workspaces[0].docs[0].tree.shows_rules(), "its tags show");
+        // A drag over nothing that can be deleted lets go of it as well.
+        let to = below + vec2(20.0, 4.0);
+        frames(&mut page, vec![vec![egui::Event::PointerMoved(below)], vec![button(below, true)], vec![egui::Event::PointerMoved(to)], vec![], vec![button(to, false)], vec![]]);
+        assert_eq!(picked(&page).0, false, "not under the drag");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// In the smallest window, too low for the list of blocks to be shown in the panel, the button
     /// there opens one tall enough to see many.
     #[test]
@@ -2738,7 +2813,7 @@ mod tests {
         let Ok(world) = std::env::var("MCTK_SNAPSHOT_WORLD") else { return };
         let mut ws = Workspace::open(std::path::Path::new(&world), UiEdition::Java, &crate::settings::Settings::default(), false, false).expect("opens");
         ws.show_explorer = true;
-        ws.map.dev_preset("x=24;z=8;zoom=8;tilt=0;yaw=0;pitch=0;dolly=1");
+        ws.map.dev_preset("x=24;z=8;zoom=16;tilt=1;yaw=0;pitch=0;dolly=1");
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let mut status = String::new();
@@ -2749,18 +2824,11 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| explorer(ui, &mut ws, &mut status));
             });
-            ws.map.shows_blocks()
         };
-        // (Until the map is read and the view shows blocks, with the block tools.)
-        let mut blocks = false;
-        for _ in 0..300 {
-            if frame(vec![]) {
-                blocks = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        // (The block tools are there with 3D, whether the map is read yet or not.)
+        for _ in 0..3 {
+            frame(vec![]);
         }
-        assert!(blocks, "the view shows blocks");
         let menu = || ctx.memory(|m| m.area_rect(egui::Id::new("mctk-ctx-menu").with("area")));
         let click = |p: egui::Pos2| {
             let b = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };

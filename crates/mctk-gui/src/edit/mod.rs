@@ -534,9 +534,9 @@ mod tests {
                 ws.run_edit(EditTool::Ride(q, "minecraft:chicken".into())).unwrap();
                 assert_eq!(mobs(&ws).len(), before.len(), "{label}: a rider is part of its mount");
             }
-            // A lingering potion cloud: placed in a Java world, and said not to be in the others.
+            // A lingering potion cloud.
             let said = ws.run_edit(EditTool::PlaceCloud { at: [q[0], q[1] + 1.0, q[2]], cloud: Default::default() }).unwrap();
-            assert_eq!(said.starts_with("Placed a potion cloud"), ed == UiEdition::Java, "{label}: {said}");
+            assert!(said.starts_with("Placed a potion cloud"), "{label}: {said}");
             if ed == UiEdition::Java {
                 // A mob and an item put down by hand: each is another entity in the world.
                 let n = mobs(&ws).len();

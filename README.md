@@ -58,12 +58,16 @@ The app's shortcuts are listed by pressing `?` and can be changed in Settings, K
 ### World Explorer
 
 The **Edit** tab changes the world, the **Prune** tab removes chunks. **Fixed Cam** follows the
-land and **Free Cam** goes anywhere; drop back to the flat map with **Top-down**. The tools are down
-the left of the view and the chosen tool's settings on the right, with what it puts in always below
-them: the blocks (one, or a mix), the item or mob, the biome or the effects, each in a list to
+land and **Free Cam** goes anywhere; drop back to the flat map with **Top-down**. In 3D the tools are
+down the left of the view and the chosen tool's settings on the right, with what it puts in always
+below them: the blocks (one, or a mix), the item or mob, the biome or the effects, each in a list to
 search. Every tool goes the same way: choose, see what will happen, then do it (its button, or
 Enter); Esc puts it down. Every change can be undone (Ctrl+Z, or right-click Undo for the list of
 steps) and is written back, with a backup, when you save.
+
+On the flat map and in Top-down a click picks a chunk instead (Shift+click: one more), for **Open
+Chunks** to open in the NBT Editor. A tool in hand, and what is selected with it, waits until you are
+back in 3D.
 
 Both cameras are controlled like a 3D editor's scene view:
 

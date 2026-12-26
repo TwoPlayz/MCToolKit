@@ -715,8 +715,6 @@ pub struct MapImage {
     pub ground: Vec<i16>,
     pub top: Vec<i16>,
     pub biome: Vec<u16>,
-    /// All of a world wider than this picture, coarsely (see [`Overview`]).
-    pub overview: Option<std::sync::Arc<Overview>>,
 }
 
 impl MapImage {
@@ -737,11 +735,33 @@ impl MapImage {
             ground: vec![0; n],
             top: vec![0; n],
             biome: vec![0; n],
-            overview: None,
         }
     }
 
-    /// Copies a drawn chunk into the picture.
+    /// The same with all of its memory there already. (The system hands it out a page at a time as each is first written to,
+    /// and for a large picture that takes longer than putting the chunks in.)
+    fn ready(min_x: i32, min_z: i32, width: usize, height: usize) -> Self {
+        fn touch<T: Default>(v: &mut [T]) {
+            for i in (0..v.len()).step_by(4096 / size_of::<T>()) {
+                v[i] = std::hint::black_box(T::default());
+            }
+        }
+        let mut img = MapImage::blank(min_x, min_z, width, height);
+        for v in [&mut img.rgba, &mut img.albedo, &mut img.water] {
+            touch(v);
+        }
+        for v in [&mut img.blocks, &mut img.over, &mut img.biome] {
+            touch(v);
+        }
+        for v in [&mut img.heights, &mut img.ground, &mut img.top] {
+            touch(v);
+        }
+        img
+    }
+
+    /// Copies a drawn chunk into the picture, and lights where it meets the chunks beside it: each was lit by its own
+    /// columns alone, and the slopes are to carry across the borders without seams. (Whatever order the chunks come in,
+    /// the picture is in the end as if it had been lit all at once.)
     pub fn put(&mut self, cx: i32, cz: i32, p: &Painted) {
         let w = self.width;
         let (gx, gz) = ((cx - self.min_x) as usize * 16, (cz - self.min_z) as usize * 16);
@@ -759,6 +779,35 @@ impl MapImage {
             self.top[b..b + 16].copy_from_slice(&p.top[r.clone()]);
             self.biome[b..b + 16].copy_from_slice(&p.biome[r]);
         }
+        // Its own first row and column (lit as they are to be where nothing is beside them), and those of the chunks south
+        // and east of it.
+        for k in 0..16 {
+            if gz > 0 && self.blocks[(gz - 1) * w + gx + k] != 0 {
+                self.relight(gx + k, gz);
+            }
+            if gx > 0 && self.blocks[(gz + k) * w + gx - 1] != 0 {
+                self.relight(gx, gz + k);
+            }
+            if gz + 16 < self.height {
+                self.relight(gx + k, gz + 16);
+            }
+            if gx + 16 < w {
+                self.relight(gx + 16, gz + k);
+            }
+        }
+    }
+
+    /// Lights a column by the ones north and west of it, as they are in the picture now.
+    fn relight(&mut self, x: usize, z: usize) {
+        let (w, i) = (self.width, z * self.width + x);
+        if self.blocks[i] == 0 {
+            return;
+        }
+        let north = (z > 0 && self.blocks[i - w] != 0).then(|| self.heights[i - w] as i32);
+        let west = (x > 0 && self.blocks[i - 1] != 0).then(|| self.heights[i - 1] as i32);
+        let albedo = [self.albedo[i * 3], self.albedo[i * 3 + 1], self.albedo[i * 3 + 2]];
+        let rgb = lit(albedo, self.heights[i] as i32, self.water[i] as i32, north, west, 1.0);
+        self.rgba[i * 4..i * 4 + 3].copy_from_slice(&rgb);
     }
 }
 
@@ -816,6 +865,10 @@ fn average_cell(p: &Painted) -> Option<Vec<Option<[u8; 3]>>> {
     }
     any.then_some(out)
 }
+
+/// Where a picture sits: its first chunk (x, z), and its width and height in pixels.
+pub type Layout = (i32, i32, usize, usize);
+
 /// Progress of a map render, read by the UI while worker threads fill it in.
 #[derive(Default)]
 pub struct MapProgress {
@@ -823,9 +876,14 @@ pub struct MapProgress {
     /// Chunks to draw; 0 while the world is still being scanned.
     pub total: AtomicUsize,
     cancelled: AtomicBool,
-    /// Where the picture sits (min chunk x, min chunk z, width, height), once known.
-    pub layout: Mutex<Option<(i32, i32, usize, usize)>>,
-    /// Chunks drawn since the UI last looked, so the map can fill in while it renders.
+    /// Where the picture sits, once known.
+    pub layout: Mutex<Option<Layout>>,
+    /// Where the picture the UI has already sits: its chunks are drawn over when they are the same.
+    pub have: Mutex<Option<Layout>>,
+    /// Else the picture to put the chunks in, made empty while the first of them are drawn.
+    pub blank: Mutex<Option<MapImage>>,
+    /// The chunks of the picture drawn since the UI last took them: it puts them in as they come, so the map fills in
+    /// while it renders.
     pub fresh: Mutex<Vec<Tile>>,
     /// The chunk the view is over: the chunks nearest it are drawn first (set by the UI, so it
     /// follows panning; the middle of the world until then).
@@ -836,7 +894,7 @@ pub struct MapProgress {
     /// Set when the overview of a big world is already made (drawing the picture around a new
     /// place does not read the rest of the world again).
     pub skip_overview: AtomicBool,
-    /// Draws every chunk of the world only to fill the disk cache (no picture), on 	hreads cores
+    /// Draws every chunk of the world only to fill the disk cache (no picture), on `threads` cores
     /// (0: all of them).
     pub cache_only: AtomicBool,
     pub threads: AtomicUsize,
@@ -926,8 +984,26 @@ pub fn render_map(
     dimension: &str,
     max_y: Option<i32>,
 ) -> Result<MapImage, String> {
-    render_map_with(path, edition, dimension, max_y, i32::MIN, &MapProgress::default())
+    let progress = MapProgress::default();
+    render_map_with(path, edition, dimension, max_y, i32::MIN, &progress)?;
+    Ok(picture(&progress))
 }
+
+/// The picture of the chunks a render has handed over (the map view puts them in as they come).
+#[cfg(test)]
+fn picture(progress: &MapProgress) -> MapImage {
+    let (min_x, min_z, width, height) = progress.layout.lock().unwrap().expect("where the picture is");
+    let mut img = progress.blank.lock().unwrap().take().expect("a picture to put them in");
+    assert_eq!((img.min_x, img.min_z, img.width, img.height), (min_x, min_z, width, height));
+    for (cx, cz, p) in progress.fresh.lock().unwrap().drain(..) {
+        img.put(cx, cz, &p);
+    }
+    img
+}
+
+/// How a render ends: with the overview of a world wider than the picture. (The picture's chunks are handed over one by
+/// one before that, in [`MapProgress::fresh`].)
+type Drawn = Result<Option<std::sync::Arc<Overview>>, String>;
 
 /// A chunk from the disk cache if it is there, else drawn by `make` (and put in the cache).
 fn through(shards: &Option<crate::tile_cache::Shards>, shard: (i32, i32), chunk: (i32, i32), make: impl FnOnce() -> Option<Painted>) -> Option<Painted> {
@@ -958,7 +1034,7 @@ fn grid_shards(base: &crate::tile_cache::Key, coords: impl Iterator<Item = (i32,
 }
 
 /// A save whose chunks are all in the disk cache, drawn without opening it at all.
-fn from_manifest(base: &Option<crate::tile_cache::Key>, dimension: &str, progress: &MapProgress, console: bool) -> Option<Result<MapImage, String>> {
+fn from_manifest(base: &Option<crate::tile_cache::Key>, dimension: &str, progress: &MapProgress, console: bool) -> Option<Drawn> {
     let base = base.as_ref()?;
     let (extra, chunks) = crate::tile_cache::load_manifest(base)?;
     let shards = grid_shards(base, chunks.iter().copied());
@@ -993,7 +1069,7 @@ fn draw_chunks<T: Sync>(
     dimension: &str,
     progress: &MapProgress,
     draw: impl Fn(&T) -> Option<Painted> + Sync,
-) -> Result<MapImage, String> {
+) -> Drawn {
     if all.is_empty() {
         return Err(t!("world.no_chunks_in", dimension = dimension));
     }
@@ -1022,7 +1098,7 @@ fn draw_chunks<T: Sync>(
                 });
             }
         });
-        return if progress.is_cancelled() { Err(t!("world.cancelled").into()) } else { Ok(MapImage::blank(0, 0, 1, 1)) };
+        return if progress.is_cancelled() { Err(t!("world.cancelled").into()) } else { Ok(None) };
     }
     let (mut xs, mut zs): (Vec<i32>, Vec<i32>) = all.iter().map(|c| (c.0, c.1)).unzip();
     xs.sort_unstable();
@@ -1085,7 +1161,11 @@ fn draw_chunks<T: Sync>(
         q.0.pop()
     };
     let threads: Vec<usize> = (0..std::thread::available_parallelism().map_or(4, |n| n.get())).collect();
-    let drawn: Vec<(i32, i32, Option<Painted>, Option<Vec<Option<[u8; 3]>>>)> = par_map(&threads, |&thread| {
+    let make_blank = || {
+        let blank = MapImage::ready(min_x, min_z, w, h);
+        *progress.blank.lock().expect("map picture") = Some(blank);
+    };
+    let work = |&thread: &usize| {
         let mut out = Vec::new();
         while !progress.is_cancelled() {
             // While the 3D view waits for its chunks one thread goes on with the picture under it, the rest stand by
@@ -1097,62 +1177,45 @@ fn draw_chunks<T: Sync>(
             let Some(i) = take() else { break };
             let c = jobs[i];
             if let Some(p) = draw(&c.2) {
-                let color = want_overview.then(|| average_cell(&p)).flatten();
+                if let Some(px) = want_overview.then(|| average_cell(&p)).flatten() {
+                    out.push((c.0, c.1, px));
+                }
                 if i < in_picture {
-                    progress.fresh.lock().expect("map tiles").push((c.0, c.1, p.clone()));
-                    out.push((c.0, c.1, Some(p), color));
-                } else {
-                    out.push((c.0, c.1, None, color));
+                    progress.fresh.lock().expect("map tiles").push((c.0, c.1, p));
                 }
             }
             progress.done.fetch_add(1, Ordering::Relaxed);
         }
         out
+    };
+    let cells: Vec<(i32, i32, Vec<Option<[u8; 3]>>)> = std::thread::scope(|s| {
+        if *progress.have.lock().expect("map picture") != Some((min_x, min_z, w, h)) {
+            s.spawn(make_blank);
+        }
+        par_map(&threads, work)
     });
     if progress.is_cancelled() {
         return Err(t!("world.cancelled").into());
     }
-    let mut img = MapImage::blank(min_x, min_z, w, h);
-    for (cx, cz, p, _) in &drawn {
-        if let Some(p) = p {
-            img.put(*cx, *cz, p);
+    if !want_overview {
+        return Ok(None);
+    }
+    let (ow, oh) = (
+        ((xs[xs.len() - 1] - x0) / scale + 1) as usize * OVERVIEW_CELL,
+        ((zs[zs.len() - 1] - z0) / scale + 1) as usize * OVERVIEW_CELL,
+    );
+    let mut rgba = vec![0u8; ow * oh * 4];
+    for (cx, cz, px) in &cells {
+        let (ox, oz) = cell(*cx, *cz);
+        for (n, rgb) in px.iter().enumerate() {
+            let Some(rgb) = rgb else { continue };
+            let (x, z) = (ox as usize * OVERVIEW_CELL + n % OVERVIEW_CELL, oz as usize * OVERVIEW_CELL + n / OVERVIEW_CELL);
+            let i = (z * ow + x) * 4;
+            rgba[i..i + 3].copy_from_slice(rgb);
+            rgba[i + 3] = 255;
         }
     }
-    if want_overview {
-        let (ow, oh) = (
-            ((xs[xs.len() - 1] - x0) / scale + 1) as usize * OVERVIEW_CELL,
-            ((zs[zs.len() - 1] - z0) / scale + 1) as usize * OVERVIEW_CELL,
-        );
-        let mut rgba = vec![0u8; ow * oh * 4];
-        for (cx, cz, _, color) in &drawn {
-            if let Some(px) = color {
-                let (ox, oz) = cell(*cx, *cz);
-                for (n, rgb) in px.iter().enumerate() {
-                    let Some(rgb) = rgb else { continue };
-                    let (x, z) = (ox as usize * OVERVIEW_CELL + n % OVERVIEW_CELL, oz as usize * OVERVIEW_CELL + n / OVERVIEW_CELL);
-                    let i = (z * ow + x) * 4;
-                    rgba[i..i + 3].copy_from_slice(rgb);
-                    rgba[i + 3] = 255;
-                }
-            }
-        }
-        img.overview = Some(std::sync::Arc::new(Overview { min_x: x0, min_z: z0, scale, width: ow, height: oh, rgba }));
-    }
-    // Lit again over the whole picture, so the slopes carry across chunk borders without seams.
-    let MapImage { rgba, blocks, albedo, heights, water, .. } = &mut img;
-    for z in 0..h {
-        for x in 0..w {
-            let i = z * w + x;
-            if blocks[i] == 0 {
-                continue;
-            }
-            let n = (z > 0 && blocks[i - w] != 0).then(|| heights[i - w] as i32);
-            let we = (x > 0 && blocks[i - 1] != 0).then(|| heights[i - 1] as i32);
-            let rgb = lit([albedo[i * 3], albedo[i * 3 + 1], albedo[i * 3 + 2]], heights[i] as i32, water[i] as i32, n, we, 1.0);
-            rgba[i * 4..i * 4 + 3].copy_from_slice(&rgb);
-        }
-    }
-    Ok(img)
+    Ok(Some(std::sync::Arc::new(Overview { min_x: x0, min_z: z0, scale, width: ow, height: oh, rgba })))
 }
 
 /// Draws all of a world in the background, only to fill the disk cache (so the next time it is opened
@@ -1170,8 +1233,8 @@ pub fn warm_cache(path: &Path, edition: Edition, dimension: &str) -> std::sync::
     progress
 }
 
-/// [`render_map`] on all cores, reporting through `progress` and stopping when it is cancelled.
-/// The Slicer keeps only the blocks from `min_y` up to `max_y`.
+/// Draws the top block of every column on all cores, handing the chunks over through `progress` as they are done and
+/// stopping when it is cancelled. The Slicer keeps only the blocks from `min_y` up to `max_y`.
 pub fn render_map_with(
     path: &Path,
     edition: Edition,
@@ -1179,7 +1242,7 @@ pub fn render_map_with(
     max_y: Option<i32>,
     min_y: i32,
     progress: &MapProgress,
-) -> Result<MapImage, String> {
+) -> Drawn {
     let max_y = max_y.unwrap_or(i32::MAX);
     progress.done.store(0, Ordering::Relaxed);
     progress.total.store(0, Ordering::Relaxed);
@@ -1741,22 +1804,71 @@ mod huge_world_window {
     #[test]
     fn the_picture_follows_the_chunk_asked_for() {
         let all = world();
-        let p = MapProgress::default();
-        let near = draw_chunks(&all, "minecraft:overworld", &p, |_| Some(tile())).unwrap();
+        let around = |at: Option<(i32, i32)>| {
+            let p = MapProgress { around: std::sync::Mutex::new(at), ..Default::default() };
+            let overview = draw_chunks(&all, "minecraft:overworld", &p, |_| Some(tile())).unwrap();
+            (picture(&p), overview)
+        };
+        let (near, overview) = around(None);
         assert!(near.width <= MAX_CHUNKS_ACROSS as usize * 16);
         // Far out east: the picture sits there and holds chunks the first one could not.
-        *p.around.lock().unwrap() = Some((450, 0));
-        let far = draw_chunks(&all, "minecraft:overworld", &MapProgress { around: std::sync::Mutex::new(Some((450, 0))), ..Default::default() }, |_| Some(tile())).unwrap();
+        let (far, far_overview) = around(Some((450, 0)));
         assert!(far.min_x >= 450 - 128 && far.min_x + (far.width / 16) as i32 > 450);
         let at = |img: &MapImage, cx: i32| img.blocks[(0 - img.min_z) as usize * 16 * img.width + (cx - img.min_x) as usize * 16] != 0;
         assert!(at(&far, 450) && !near.blocks.is_empty() && (near.min_x + (near.width / 16) as i32) < 450);
         // Asked for beyond the world: held to its edge, never an empty or negative picture.
-        let edge = draw_chunks(&all, "minecraft:overworld", &MapProgress { around: std::sync::Mutex::new(Some((9999, 0))), ..Default::default() }, |_| Some(tile())).unwrap();
+        let (edge, edge_overview) = around(Some((9999, 0)));
         assert!(edge.width > 0 && edge.height > 0 && at(&edge, 499));
         // The whole 1000-chunk world is there, coarsely, whatever the picture holds.
-        let ov = near.overview.as_ref().expect("overview");
+        let ov = overview.expect("overview");
         assert!((ov.width / OVERVIEW_CELL) as i32 * ov.scale >= 1000 && ov.width <= 4096 && ov.rgba.chunks(4).any(|p| p[3] == 255));
-        assert!(far.overview.is_some() && edge.overview.is_some());
+        assert!(far_overview.is_some() && edge_overview.is_some());
+    }
+
+    /// Put in one by one, in whatever order they come, the chunks are lit as the whole picture is lit at once: there is
+    /// no seam where two meet, and none is left where one came in late.
+    #[test]
+    fn chunks_put_in_in_any_order_leave_no_seams() {
+        let mut seed = 7u32;
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % below
+        };
+        let (min_x, min_z, across) = (-3, 5, 6);
+        // Rough land with water, a hole here and there, and a chunk that was never made.
+        let mut chunks: Vec<Tile> = Vec::new();
+        for i in (0..across * across).filter(|i| *i != 14) {
+            let mut cols: [Option<Column>; 256] = [None; 256];
+            for c in &mut cols {
+                let y = 60 + random(30) as i32;
+                let water = if random(4) == 0 { 1 + random(20) as i32 } else { 0 };
+                let rgb = [random(256) as u8, random(256) as u8, random(256) as u8];
+                *c = (random(20) > 0).then(|| Column { rgb, y, water, base: intern("stone"), over: 0, gy: y, oy: y });
+            }
+            chunks.push((min_x + i % across, min_z + i / across, paint(&cols, |_, _, _| 0)));
+        }
+        for _ in 0..4 {
+            for i in (1..chunks.len()).rev() {
+                chunks.swap(i, random(i as u32 + 1) as usize);
+            }
+            let size = across as usize * 16;
+            let mut img = MapImage::blank(min_x, min_z, size, size);
+            for (cx, cz, p) in &chunks {
+                img.put(*cx, *cz, p);
+            }
+            for i in 0..size * size {
+                let (x, z) = (i % size, i / size);
+                let there = |i: usize| (img.blocks[i] != 0).then(|| img.heights[i] as i32);
+                let albedo = [img.albedo[i * 3], img.albedo[i * 3 + 1], img.albedo[i * 3 + 2]];
+                let north = (z > 0).then(|| there(i - size)).flatten();
+                let west = (x > 0).then(|| there(i - 1)).flatten();
+                let want = there(i).map_or([0; 4], |y| {
+                    let [r, g, b] = lit(albedo, y, img.water[i] as i32, north, west, 1.0);
+                    [r, g, b, 255]
+                });
+                assert_eq!(img.rgba[i * 4..i * 4 + 4], want, "column {x}, {z}");
+            }
+        }
     }
 
     #[test]
@@ -1797,10 +1909,12 @@ mod huge_world_window {
         // Opened again (with the manifest): nothing is drawn, anywhere in the world.
         crate::tile_cache::store_manifest(&base, i64::MIN, &coords);
         draws.store(0, Ordering::Relaxed);
-        let img = from_manifest(&Some(base.clone()), "test", &MapProgress::default(), false).expect("cached").unwrap();
-        assert!(img.width > 0);
+        let near = MapProgress::default();
+        from_manifest(&Some(base.clone()), "test", &near, false).expect("cached").unwrap();
+        assert!(picture(&near).width > 0);
         let far = MapProgress { around: std::sync::Mutex::new(Some((2400, 0))), ..Default::default() };
-        let img = from_manifest(&Some(base), "test", &far, false).expect("cached").unwrap();
+        from_manifest(&Some(base), "test", &far, false).expect("cached").unwrap();
+        let img = picture(&far);
         assert!(img.min_x >= 2400 - 128 && img.blocks.iter().any(|b| *b != 0));
         assert_eq!(draws.load(Ordering::Relaxed), 0);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1815,8 +1929,8 @@ mod big_world_probe {
         let path = std::path::PathBuf::from(p);
         let t = std::time::Instant::now();
         let prog = super::MapProgress::default();
-        let img = super::render_map_with(&path, super::Edition::Bedrock, "minecraft:overworld", None, i32::MIN, &prog).expect("renders");
-        println!("render {:?}: picture {}x{} px, overview {:?}, layout {:?}, total chunks {}", t.elapsed(), img.width, img.height, img.overview.as_ref().map(|o| (o.width, o.height)), prog.layout.lock().unwrap(), prog.total.load(std::sync::atomic::Ordering::Relaxed));
+        let overview = super::render_map_with(&path, super::Edition::Bedrock, "minecraft:overworld", None, i32::MIN, &prog).expect("renders");
+        println!("render {:?}: overview {:?}, layout {:?}, total chunks {}", t.elapsed(), overview.as_ref().map(|o| (o.width, o.height)), prog.layout.lock().unwrap(), prog.total.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
 

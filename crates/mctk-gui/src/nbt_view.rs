@@ -4396,6 +4396,16 @@ impl NbtTree {
         true
     }
 
+    /// Back to the tags, if the world settings screen is over them.
+    pub fn close_rules_editor(&mut self) {
+        self.rules = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shows_rules(&self) -> bool {
+        self.rules.is_some()
+    }
+
     /// Draws the world settings screen and keeps what it changes as undo steps: a drag, or the
     /// typing in one box, is one step.
     fn rules_screen(&mut self, ui: &mut Ui) {
@@ -5941,10 +5951,13 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut tex = crate::snapshot::Textures::default();
-        let mut render = |t: &mut NbtTree, name: &str, click: Option<egui::Pos2>, hover: &[egui::Pos2]| {
+        // (`rows`: how the words of the menu rows clicked begin, one after another, each opening its sub-menu.)
+        let mut render = |t: &mut NbtTree, name: &str, click: Option<egui::Pos2>, rows: &[&str]| {
             let (w, h) = (760.0, 760.0);
             let mut last = Vec::new();
-            for frame in 0..(6 + hover.len() * 3) {
+            let mut words: Vec<(String, egui::Pos2)> = Vec::new();
+            let mut at = egui::Pos2::ZERO;
+            for frame in 0..(6 + rows.len() * 3) {
                 let mut events = Vec::new();
                 // The menu left open by the last picture is closed first.
                 if frame == 0 {
@@ -5956,16 +5969,15 @@ mod tests {
                         events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
                     }
                 }
-                // Then a click on rows of the menus, one after another, opening each sub-menu.
-                if frame >= 4 {
-                    let k = (frame - 4) / 3;
-                    if let Some(at) = hover.get(k.min(hover.len().saturating_sub(1))) {
-                        events.push(egui::Event::PointerMoved(*at));
-                        if (frame - 4) % 3 == 0 && k < hover.len() {
-                            for pressed in [true, false] {
-                                events.push(egui::Event::PointerButton { pos: *at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
-                            }
-                        }
+                if frame >= 4 && !rows.is_empty() {
+                    let row = rows.get((frame - 4) / 3).filter(|_| (frame - 4) % 3 == 0);
+                    if let Some(row) = row {
+                        // (The menu in front is drawn last.)
+                        at = words.iter().rfind(|w| w.0.starts_with(row)).unwrap_or_else(|| panic!("{name}: no row {row}")).1;
+                    }
+                    events.push(egui::Event::PointerMoved(at));
+                    for pressed in [true, false].into_iter().filter(|_| row.is_some()) {
+                        events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
                     }
                 }
                 let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))), events, ..Default::default() };
@@ -5973,16 +5985,24 @@ mod tests {
                     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(theme::bg())).show(ctx, |ui| t.ui(ui, false));
                 });
                 tex.apply(&o.textures_delta);
+                words = o
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0)),
+                        _ => None,
+                    })
+                    .collect();
                 last = ctx.tessellate(o.shapes, o.pixels_per_point);
             }
             let img = crate::snapshot::rasterize(&last, &tex, w as usize, h as usize);
             crate::snapshot::save(&img, w as usize, h as usize, &std::path::Path::new(&out).join(name));
         };
         // Its row: below the root and the `Entities` row, one row (18) per entity before it.
-        render(&mut t, "villager_menu.png", Some(egui::pos2(200.0, 123.0 + 18.0 * villager as f32)), &[]);
-        let row = 123.0 + 18.0 * villager as f32;
-        render(&mut t, "villager_group.png", Some(egui::pos2(200.0, row)), &[egui::pos2(290.0, row + 92.0)]);
-        render(&mut t, "villager_equipment.png", Some(egui::pos2(200.0, row)), &[egui::pos2(290.0, row + 92.0), egui::pos2(480.0, row + 153.0)]);
+        let row = egui::pos2(200.0, 123.0 + 18.0 * villager as f32);
+        render(&mut t, "villager_menu.png", Some(row), &[]);
+        render(&mut t, "villager_group.png", Some(row), &["Villager"]);
+        render(&mut t, "villager_equipment.png", Some(row), &["Villager", "Equipment"]);
         // A slot's own menu: its item, removing it, and what the stack has (kept when the item
         // changes).
         t.apply(Action::EditMob(at.clone(), crate::mob_edit::MobEdit::Equip(crate::mob_edit::Slot::Head, Some(("minecraft:diamond_helmet".into(), 1)))));
@@ -5992,16 +6012,15 @@ mod tests {
         let mob = get_ref(&t.root.tag, &at).and_then(Tag::as_compound).unwrap();
         let head_stack = crate::mob_edit::slot_stack(mob, crate::mob_edit::Slot::Head, None).unwrap();
         assert_eq!(crate::enchant::read(head_stack).len(), 1, "{head_stack:?}");
-        let head = (row + 153.0 - 6.0).min(760.0 - 20.0 - 6.0 * 32.0 - 16.0 - 8.0) + 6.0 + 13.0;
-        render(&mut t, "villager_slot.png", Some(egui::pos2(200.0, row)), &[egui::pos2(290.0, row + 92.0), egui::pos2(480.0, row + 153.0), egui::pos2(250.0, head)]);
-        render(&mut t, "villager_drops.png", Some(egui::pos2(200.0, row)), &[egui::pos2(290.0, row + 92.0), egui::pos2(480.0, row + 185.0)]);
-        render(&mut t, "villager_loot.png", Some(egui::pos2(200.0, row)), &[egui::pos2(290.0, row + 92.0), egui::pos2(480.0, row + 185.0), egui::pos2(200.0, row + 229.0)]);
+        render(&mut t, "villager_slot.png", Some(row), &["Villager", "Equipment", "Head"]);
+        render(&mut t, "villager_drops.png", Some(row), &["Villager", "Drops"]);
+        render(&mut t, "villager_loot.png", Some(row), &["Villager", "Drops", "Loot"]);
         // Its status effects, and one effect's own menu.
         t.frame_start = Some(t.snap());
         t.apply(Action::EditMob(at.clone(), crate::mob_edit::MobEdit::Effect(crate::effects::EffectEdit::Add("speed".into()))));
         t.apply(Action::EditMob(at.clone(), crate::mob_edit::MobEdit::Effect(crate::effects::EffectEdit::Amplifier(0, 1))));
-        render(&mut t, "villager_effects.png", Some(egui::pos2(200.0, row)), &[egui::pos2(290.0, row + 92.0), egui::pos2(480.0, row + 217.0)]);
-        render(&mut t, "villager_effect.png", Some(egui::pos2(200.0, row)), &[egui::pos2(290.0, row + 92.0), egui::pos2(480.0, row + 217.0), egui::pos2(200.0, row + 218.0)]);
+        render(&mut t, "villager_effects.png", Some(row), &["Villager", "Status Effects"]);
+        render(&mut t, "villager_effect.png", Some(row), &["Villager", "Status Effects", "Speed"]);
         t.apply(Action::OpenTrades(at.clone()));
         render(&mut t, "villager_trades.png", None, &[]);
         // A sold stack's menu: its count, enchantments, name and the rest.

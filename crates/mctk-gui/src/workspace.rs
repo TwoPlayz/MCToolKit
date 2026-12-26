@@ -465,6 +465,9 @@ pub struct Workspace {
     pub selected_entries: Vec<DocSource>,
     pub entry_rows: Vec<(DocSource, Rect)>,
     pub entry_rows_prev: Vec<(DocSource, Rect)>,
+    /// The row picked in the side panel when it is neither a file nor a record, by a key of its own (Settings and game
+    /// rules, a chunk under its region). Nothing else is picked then, so the panel's shortcuts have nothing to act on.
+    pub selected_row: Option<String>,
     /// Deletions made together are one step to undo.
     batch_open: bool,
     /// Records or entries were removed and the database or archive must be rewritten on save.
@@ -652,6 +655,7 @@ impl Workspace {
             tab_seen: (None, 0),
             selected_entry: None,
             selected_entries: Vec::new(),
+            selected_row: None,
             entry_rows: Vec::new(),
             entry_rows_prev: Vec::new(),
             batch_open: false,
@@ -762,6 +766,7 @@ impl Workspace {
             tab_seen: (None, 0),
             selected_entry: None,
             selected_entries: Vec::new(),
+            selected_row: None,
             entry_rows: Vec::new(),
             entry_rows_prev: Vec::new(),
             batch_open: false,

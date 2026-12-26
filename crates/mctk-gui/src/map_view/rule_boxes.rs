@@ -350,7 +350,6 @@ impl MapView {
     /// The pointer while a game rule tool is in hand: a new box follows it and a click puts it
     /// down; else a click picks the box it is on, or on bare ground lets the picked one go.
     pub(super) fn rule_input(&mut self, ui: &Ui, frame: &MapFrame) {
-        self.marquee = None;
         self.rules.over = None;
         if std::mem::take(&mut self.rules.focus) {
             self.focus(frame.rect);
