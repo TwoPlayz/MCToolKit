@@ -31,16 +31,40 @@ pub fn ensure(pack: &Path) {
 
 /// The files fetched ahead of use (see [`ensure`]), after [`prepare`].
 pub fn fetch_rest() {
-    // What the 3D view draws every block and item with, ahead of first use (not in tests,
-    // which fetch only what they draw).
+    // (Not in tests, which fetch only what they draw.)
     #[cfg(not(test))]
-    crate::assets::prefetch(&[
-        "assets/minecraft/blockstates",
-        "assets/minecraft/models/block",
-        "assets/minecraft/models/item",
-        "assets/minecraft/items",
-        "assets/minecraft/textures/block",
-        "assets/minecraft/textures/item",
-    ]);
+    {
+        // What the chests, heads and the like and the effects are drawn with in the lists to choose from: a few files,
+        // which are not to wait for the thousands below. (Each folder by itself, for the ones in it are not looked into.)
+        std::thread::spawn(|| {
+            crate::assets::prefetch(&[
+                "assets/minecraft/textures/mob_effect",
+                "assets/minecraft/textures/entity",
+                "assets/minecraft/textures/entity/chest",
+                "assets/minecraft/textures/entity/shulker",
+                "assets/minecraft/textures/entity/banner",
+                "assets/minecraft/textures/entity/bell",
+                "assets/minecraft/textures/entity/conduit",
+                "assets/minecraft/textures/entity/decorated_pot",
+                "assets/minecraft/textures/entity/copper_golem",
+                "assets/minecraft/textures/entity/skeleton",
+                "assets/minecraft/textures/entity/zombie",
+                "assets/minecraft/textures/entity/creeper",
+                "assets/minecraft/textures/entity/piglin",
+                "assets/minecraft/textures/entity/enderdragon",
+                "assets/minecraft/textures/entity/player/wide",
+                "assets/minecraft/textures/entity/shield",
+            ]);
+        });
+        // What the 3D view draws every block and item with.
+        crate::assets::prefetch(&[
+            "assets/minecraft/blockstates",
+            "assets/minecraft/models/block",
+            "assets/minecraft/models/item",
+            "assets/minecraft/items",
+            "assets/minecraft/textures/block",
+            "assets/minecraft/textures/item",
+        ]);
+    }
     crate::assets::fetch(WORLD_ICON);
 }

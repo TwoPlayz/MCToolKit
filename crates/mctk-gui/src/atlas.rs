@@ -4,10 +4,8 @@
 
 use eframe::egui;
 
+use crate::map_view::shrunk::{TILE, columns};
 use crate::world::{self, MapImage};
-
-/// Cells across and down one atlas tile.
-pub const TILE: usize = 96;
 
 /// A biome's color on the atlas.
 pub fn biome_color(name: &str) -> [u8; 3] {
@@ -197,43 +195,35 @@ fn key(img: &MapImage, i: usize) -> u32 {
     0x8000_0000 | (img.blocks[i] as u32) << 14 | (over & 0xFFF) << 2 | depth
 }
 
-/// One atlas tile of the picture shrunk by `f` (tile `tx`, `ty`): each cell takes the color of
+/// One square of the map shrunk by `f` (see [`crate::map_view::shrunk`]) as the atlas has it: each cell takes the color of
 /// the biome most of its columns are in, and cells on a border between biomes are darkened a
 /// little (less the further out, as the borders would otherwise crowd the picture).
-pub fn tile(ctx: &egui::Context, img: &MapImage, palette: &mut Palette, f: usize, tx: usize, ty: usize) -> egui::TextureHandle {
-    let (nw, nh) = (img.width.div_ceil(f), img.height.div_ceil(f));
-    let (cx0, cy0) = (tx * TILE, ty * TILE);
-    let (cx1, cy1) = ((cx0 + TILE).min(nw), (cy0 + TILE).min(nh));
+pub fn tile(ctx: &egui::Context, img: &MapImage, palette: &mut Palette, f: usize, tx: i32, tz: i32) -> egui::TextureHandle {
+    const N: usize = TILE as usize;
     // A ring of cells around the tile, so its border cells know their neighbors.
-    let (bx0, by0) = (cx0.saturating_sub(1), cy0.saturating_sub(1));
-    let (bx1, by1) = ((cx1 + 1).min(nw), (cy1 + 1).min(nh));
-    let gw = bx1 - bx0;
+    const G: usize = N + 2;
     // Far out a cell covers thousands of columns: a grid of samples is enough to find its biome.
     let step = (f / 12).max(1);
-    let mut cells: Vec<Option<(u32, usize)>> = vec![None; gw * (by1 - by0)];
+    let samples = |t: i32, org: i32, len: usize| -> Vec<_> {
+        let cells = (0..G as i32).map(|c| columns(t * TILE - 1 + c, f, org * 16, len));
+        cells.map(|r| ((r.start + step / 2).min(r.end.saturating_sub(1)).max(r.start)..r.end).step_by(step)).collect()
+    };
+    let (across, down) = (samples(tx, img.min_x, img.width), samples(tz, img.min_z, img.height));
+    let mut cells: Vec<Option<(u32, usize)>> = Vec::with_capacity(G * G);
     let mut tally: Vec<(u32, u32, usize)> = Vec::new();
-    for cy in by0..by1 {
-        for cx in bx0..bx1 {
+    for rows in &down {
+        for over in &across {
             tally.clear();
-            let (sx0, sy0) = (cx * f, cy * f);
-            let (sx1, sy1) = ((sx0 + f).min(img.width), (sy0 + f).min(img.height));
-            let mut sy = sy0 + (step / 2).min(sy1 - sy0 - 1);
-            while sy < sy1 {
-                let mut sx = sx0 + (step / 2).min(sx1 - sx0 - 1);
-                while sx < sx1 {
-                    let i = sy * img.width + sx;
-                    if img.blocks[i] != 0 {
-                        let k = key(img, i);
-                        match tally.iter_mut().find(|t| t.0 == k) {
-                            Some(t) => t.1 += 1,
-                            None => tally.push((k, 1, i)),
-                        }
+            for z in rows.clone() {
+                for i in over.clone().map(|x| z * img.width + x).filter(|i| img.blocks[*i] != 0) {
+                    let k = key(img, i);
+                    match tally.iter_mut().find(|t| t.0 == k) {
+                        Some(t) => t.1 += 1,
+                        None => tally.push((k, 1, i)),
                     }
-                    sx += step;
                 }
-                sy += step;
             }
-            cells[(cy - by0) * gw + (cx - bx0)] = tally.iter().max_by_key(|t| t.1).map(|t| (t.0, t.2));
+            cells.push(tally.iter().max_by_key(|t| t.1).map(|t| (t.0, t.2)));
         }
     }
     // Borders show plainly up close and fade out as each cell covers more ground.
@@ -244,29 +234,22 @@ pub fn tile(ctx: &egui::Context, img: &MapImage, palette: &mut Palette, f: usize
         9..=16 => 0.92,
         _ => 1.0,
     };
-    let (w, h) = (cx1 - cx0, cy1 - cy0);
-    let mut out = vec![0u8; w * h * 4];
-    let at = |cx: usize, cy: usize| cells[(cy - by0) * gw + (cx - bx0)].map(|c| c.0);
-    for cy in cy0..cy1 {
-        for cx in cx0..cx1 {
-            let Some((k, sample)) = cells[(cy - by0) * gw + (cx - bx0)] else { continue };
+    let mut out = vec![0u8; N * N * 4];
+    for z in 0..N {
+        for x in 0..N {
+            let i = (z + 1) * G + x + 1;
+            let Some((k, sample)) = cells[i] else { continue };
             let mut rgb = palette.color(k, img, sample);
-            let border = [(cx > bx0, cx.wrapping_sub(1), cy), (cx + 1 < bx1, cx + 1, cy), (cy > by0, cx, cy.wrapping_sub(1)), (cy + 1 < by1, cx, cy + 1)]
-                .iter()
-                .any(|(ok, x, y)| *ok && at(*x, *y).is_some_and(|o| o != k));
+            let border = [i - 1, i + 1, i - G, i + G].iter().any(|n| cells[*n].is_some_and(|c| c.0 != k));
             if border && edge < 1.0 {
                 rgb = rgb.map(|c| (c as f32 * edge) as u8);
             }
-            let o = ((cy - cy0) * w + (cx - cx0)) * 4;
+            let o = (z * N + x) * 4;
             out[o..o + 3].copy_from_slice(&rgb);
             out[o + 3] = 255;
         }
     }
-    ctx.load_texture(
-        format!("world-atlas{f}-{tx}-{ty}"),
-        egui::ColorImage::from_rgba_unmultiplied([w, h], &out),
-        egui::TextureOptions::NEAREST,
-    )
+    ctx.load_texture(format!("world-atlas{f}-{tx}-{tz}"), egui::ColorImage::from_rgba_unmultiplied([N, N], &out), egui::TextureOptions::NEAREST)
 }
 
 /// The name of the biome under a block, for the tooltip.

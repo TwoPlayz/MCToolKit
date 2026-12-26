@@ -1003,6 +1003,27 @@ pub fn progress_bar(ui: &mut Ui, fraction: f32, width: f32) {
     }
 }
 
+/// In place of a picture that is still being made (`id` tells it from others): a small spinner, but only after a
+/// moment, so that nothing flickers where the picture comes at once.
+pub fn waiting(ui: &Ui, r: Rect, id: &str) {
+    const MOMENT: f64 = 0.12;
+    #[cfg(debug_assertions)]
+    crate::dev_shot::LEFT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ctx = ui.ctx();
+    let (key, now, pass) = (Id::new(("picture-wait", id)), ctx.input(|i| i.time), ctx.cumulative_pass_nr());
+    // Since when it has been missing on screen, and the pass it was last missing in.
+    let (since, last) = ctx.data(|d| d.get_temp::<(f64, u64)>(key)).unwrap_or((now, pass));
+    let since = if last + 1 < pass { now } else { since };
+    ctx.data_mut(|d| d.insert_temp(key, (since, pass)));
+    let rest = MOMENT - (now - since);
+    if rest > 0.0 {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(rest));
+        return;
+    }
+    let side = (r.size().min_elem() * 0.75).clamp(12.0, 16.0);
+    motion::spinner(ui, Rect::from_center_size(r.center(), vec2(side, side)), theme::text_muted());
+}
+
 /// Dark single-line text field.
 pub fn text_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
     ui.add_sized(
@@ -1011,4 +1032,28 @@ pub fn text_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
             .background_color(theme::deep())
             .margin(egui::Margin::symmetric(8, 6)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture that is missing gets its spinner after a moment, and again after a moment when it was out of sight.
+    #[test]
+    fn a_spinner_comes_after_a_moment() {
+        let ctx = egui::Context::default();
+        let spinners = |time: f64, on_screen: bool| {
+            let out = ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if on_screen {
+                        waiting(ui, Rect::from_min_size(egui::pos2(20.0, 20.0), vec2(24.0, 24.0)), "stone");
+                    }
+                });
+            });
+            out.shapes.iter().filter(|s| matches!(s.shape, Shape::Path(_))).count()
+        };
+        assert_eq!([0.0, 0.1, 0.2, 0.3].map(|t| spinners(t, true)), [0, 0, 1, 1]);
+        assert_eq!(spinners(0.4, false), 0);
+        assert_eq!([5.0, 5.1, 5.2].map(|t| spinners(t, true)), [0, 0, 1]);
+    }
 }

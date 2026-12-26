@@ -40,8 +40,8 @@ pub fn title(ui: &mut Ui, ws: &Workspace, name: &str, closes: bool) -> bool {
     let font = theme::bold(16.0);
     let name = widgets::elide(ui, name, &font, right - r.left());
     let used = ui.painter().text(r.left_center(), Align2::LEFT_CENTER, name, font, theme::strong());
-    // (The tools with a button of their own say it there.)
-    if let (Some(b), Act::Select | Act::BoxSelect) = (ws.map.whole_box(), mode(ws)) {
+    // (The tools with a button of their own say it there. From above no box shows.)
+    if let (Some(b), Act::Select | Act::BoxSelect) = (ws.map.whole_box().filter(|_| ws.map.in_3d()), mode(ws)) {
         let small = theme::regular(12.0);
         let count = crate::i18n::counted(volume(b), "block");
         if ui.painter().layout_no_wrap(count.clone(), small.clone(), theme::text()).size().x + 10.0 < right - used.right() {

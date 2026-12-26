@@ -69,10 +69,10 @@ pub(crate) fn mode(ws: &Workspace) -> Act {
     }
 }
 
-/// Whether the tools that change blocks are there: with the blocks (Top-down, 3D), and on the far-out
-/// map while one is in hand still, so it can be used and put down there.
+/// Whether the tools that select and change blocks are there: in 3D. (On the flat map and in Top-down one
+/// in hand waits, with its settings, for the view to come back to 3D.)
 fn edits_blocks(ws: &Workspace) -> bool {
-    ws.map.shows_blocks() || !matches!(mode(ws), Act::Select | Act::GameRules | Act::Glide)
+    ws.map.in_3d()
 }
 
 /// A toolbar button: an icon, and its name when there is room (`text` empty: the icon alone);
@@ -103,18 +103,18 @@ fn tools(ws: &Workspace) -> Vec<Vec<Tool>> {
         return Vec::new();
     }
     let mut all = block_tools(ws);
-    // On the flat map only chunks are picked: the block tools come with the blocks (Top-down,
-    // 3D). (One in hand stays, to be put down. The game rules' boxes show on it too.)
-    if !ws.map.shows_blocks() {
+    // On the flat map and in Top-down only chunks are picked: the block tools come with 3D. (The
+    // game rules' boxes show there too.)
+    if !edits_blocks(ws) {
         for group in &mut all {
-            group.retain(|t| matches!(t.act, Act::OpenChunks | Act::GameRules | Act::Glide) || (t.on && t.act != Act::Select));
+            group.retain(|t| matches!(t.act, Act::OpenChunks | Act::GameRules | Act::Glide));
         }
         all.retain(|group| !group.is_empty());
     }
     all
 }
 
-/// Every tool there is while the blocks show, in groups.
+/// Every tool there is in 3D, in groups.
 fn block_tools(ws: &Workspace) -> Vec<Vec<Tool>> {
     let boxed = ws.map.whole_box().is_some();
     let m = mode(ws);
@@ -130,7 +130,7 @@ fn block_tools(ws: &Workspace) -> Vec<Vec<Tool>> {
     }
     vec![
         vec![
-            t(Act::OpenChunks, Icon::Folder, t!("common.open_chunks"), !ws.map.selected.is_empty(), t!("explorer_ui.open_the_selected_chunks_data_in_tabs")),
+            t(Act::OpenChunks, Icon::Folder, t!("common.open_chunks"), ws.map.can_open_chunks(), t!("explorer_ui.open_the_selected_chunks_data_in_tabs")),
             t(Act::Import, Icon::File, t!("explorer_ui.schematic"), true, t!("explorer_ui.import_a_schematic_to_paste_or_export_the")),
         ],
         select,
@@ -290,8 +290,8 @@ fn run(ws: &mut Workspace, act: Act, status: &mut String) {
             }
         }
         Act::OpenChunks => {
-            let sel = ws.map.selected.clone();
-            crate::editor::open_chunks(ws, &sel, status);
+            let chunks = ws.map.chunks_to_open();
+            crate::editor::open_chunks(ws, &chunks, status);
         }
         Act::DeleteEntities => say(status, ws.run_edit(EditTool::DeleteEntities)),
         Act::Copy => say(status, ws.copy_box(false)),
@@ -657,7 +657,7 @@ fn edit_label(e: &mctk_nbt::Tag) -> &'static str {
 
 /// Where an entity of the 3D view is saved: the place it stands at, or, for a rider, that of the mount at the bottom of
 /// its stack and the seats that lead from it to the rider.
-fn saved_at(e: &mctk_nbt::Tag) -> Option<([f64; 3], Vec<usize>)> {
+pub(crate) fn saved_at(e: &mctk_nbt::Tag) -> Option<([f64; 3], Vec<usize>)> {
     let place = |k: &str| {
         let l = e.get(k)?.as_list()?;
         let n = |i: usize| l.get(i).and_then(mctk_nbt::Tag::as_f64);
@@ -799,14 +799,14 @@ pub(crate) fn capitalized(s: &str) -> String {
     c.next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + c.as_str()).replace('_', " ")
 }
 
-/// The right-click menu in the blocks' views (Top-down and 3D). A block's: move it, set its states, make it another,
+/// The right-click menu in 3D. A block's: move it, set its states, make it another,
 /// open its chunk, delete it. A mob's: edit it (all its options are in the NBT editor, which opens at it), move it, put
 /// a rider on it or take one off, delete it. A player's: edit it.
 fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut String) {
     use crate::map_view::MenuTarget;
     if resp.secondary_clicked() {
-        // (No menu in the Prune tab, or on letting go of the button the camera was flown with.)
-        let menu = ws.map.shows_blocks() && !ws.map.flew && ws.map.task != crate::map_view::Task::Prune;
+        // (No menu on letting go of the button the camera was flown with.)
+        let menu = edits_blocks(ws) && !ws.map.flew;
         ws.map.menu_target = if menu { ws.map.pointed() } else { None };
         // The menu is for what is selected: a right-click selects what it is on (a block already
         // inside the box selected keeps the box).
@@ -814,6 +814,7 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
             Some(MenuTarget::Entity(e, _)) => {
                 ws.map.sel_box = None;
                 ws.map.sel_entity = Some(e);
+                ws.map.selected.clear();
             }
             Some(MenuTarget::Block(p, ..)) => {
                 // (The menu is for the block, or the box selected: the Biome tool's is of whole cells.)
@@ -1155,8 +1156,9 @@ fn key_acts(ui: &Ui, ws: &Workspace) -> (Vec<Act>, Option<Act>) {
         let has = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
         (has(|e| matches!(e, egui::Event::Copy)), has(|e| matches!(e, egui::Event::Cut)), has(|e| matches!(e, egui::Event::Paste(_))))
     });
-    // (Held down it counts once: a copy's mobs would be pasted again and again.)
-    if crate::keys::pressed_once(ctx, Cmd::Confirm) {
+    // (Held down it counts once: a copy's mobs would be pasted again and again. Nor does a tool that waits for 3D do
+    // anything.)
+    if edits_blocks(ws) && crate::keys::pressed_once(ctx, Cmd::Confirm) {
         acts.push(Act::Go);
     }
     for t in tools.iter().flatten().filter(|t| t.enabled) {
@@ -1189,7 +1191,7 @@ fn click_hint(ws: &Workspace) -> &'static str {
     if let Some(hint) = crate::grf_boxes::hint(ws) {
         return hint;
     }
-    if !ws.map.shows_blocks() {
+    if !edits_blocks(ws) {
         return t!("explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to");
     }
     match mode(ws) {
@@ -1202,13 +1204,13 @@ fn click_hint(ws: &Workspace) -> &'static str {
     }
 }
 
-/// The status bar: what is under the pointer on the left; what is selected and what a click does
-/// on the right.
+/// The status bar: what is under the pointer on the left; what is selected (a box in 3D, where it shows) and
+/// what a click does on the right.
 fn status_bar(ui: &Ui, ws: &Workspace, r: Rect) {
     let p = ui.painter_at(r);
     p.rect_filled(r, 0.0, theme::deep());
     let font = theme::regular(12.5 * theme::ui_scale());
-    let chosen = match (ws.map.sel_box, ws.map.selected.len()) {
+    let chosen = match (ws.map.sel_box.filter(|_| edits_blocks(ws)), ws.map.selected.len()) {
         _ if ws.map.task == Task::Prune => String::new(),
         (Some((lo, hi)), _) => t!("explorer_ui.selection", value = hi[0] - lo[0] + 1, value2 = hi[1] - lo[1] + 1, value3 = hi[2] - lo[2] + 1),
         (None, 0) => String::new(),
@@ -1242,7 +1244,7 @@ fn properties(ui: &mut Ui, ws: &mut Workspace, r: Rect, name: &str, status: &mut
     child.set_clip_rect(inner);
     egui::ScrollArea::vertical().id_salt("explorer-properties").auto_shrink(false).show(&mut child, |ui| {
         ui.set_width(inner.width() - 6.0);
-        let closes = mode(ws) != Act::Select;
+        let closes = mode(ws) != Act::Select && (blocks || ws.grf_boxes.tool.is_some());
         if crate::tool_panel::title(ui, ws, name, closes) {
             asked = Some(Act::Done);
         }
@@ -1338,6 +1340,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     ws.map.click_taken = ui.ctx().data(|d| d.get_temp(press_id)).unwrap_or(false);
     // The sky follows the biome the camera is in.
     ws.update_sky_biome();
+    ws.read_map_biomes(ui.ctx());
     let full = ui.max_rect();
     let k = theme::ui_scale();
     let row_h = 40.0;
@@ -1939,7 +1942,8 @@ mod tests {
     /// there it answers the dialog.
     #[test]
     fn enter_is_for_the_tool_once_and_never_under_a_dialog() {
-        let ws = world("dialog");
+        let mut ws = world("dialog");
+        ws.map.dev_preset("tilt=1");
         let ctx = egui::Context::default();
         let enter = |pressed| vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() }];
         for dialog in [false, true] {
@@ -1955,6 +1959,49 @@ mod tests {
             }
             assert_eq!(asked, usize::from(!dialog));
         }
+        done(&ws);
+    }
+
+    /// On the flat map and in Top-down only chunks are picked: no tool for blocks is offered there, and one in hand waits
+    /// (neither its keys nor Enter nor Esc do anything to it, or to its box) for the view to be in 3D again.
+    #[test]
+    fn the_tools_are_there_in_3d_only() {
+        let (mut ws, mut said) = (world("from-above"), String::new());
+        let b = Some(([0, 0, 0], [3, 3, 3]));
+        ws.map.sel_box = b;
+        run(&mut ws, Act::Fill, &mut said);
+        ws.map.choose_block(mctk_java::BlockState::new("minecraft:gold_block"));
+        let offered = |ws: &Workspace| tools(ws).into_iter().flatten().map(|t| t.act).collect::<Vec<_>>();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut press = |ws: &mut Workspace, key: egui::Key| {
+            let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            for events in [Vec::new(), vec![event(true)], vec![event(false)]] {
+                time += 0.05;
+                let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 700.0)));
+                let _ = ctx.run(egui::RawInput { events, screen_rect, time: Some(time), ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| show(ui, ws, &mut String::new(), &mut Default::default()));
+                });
+            }
+        };
+        for above in ["x=8;z=8;zoom=0.5;tilt=0", "x=8;z=8;zoom=12;tilt=0"] {
+            ws.map.dev_preset(above);
+            assert_eq!(offered(&ws), [Act::OpenChunks], "{above}");
+            ws.map.selected = vec![(0, 0)];
+            // (B is the Brush's key.)
+            for key in [egui::Key::B, egui::Key::Enter, egui::Key::Escape, egui::Key::Escape, egui::Key::Escape] {
+                press(&mut ws, key);
+            }
+            assert_eq!((mode(&ws), ws.map.sel_box, steps(&ws)), (Act::Fill, b, 0), "{above}: it waits");
+            assert!(ws.map.selected.is_empty(), "{above}: Esc is for the chunks picked");
+        }
+        ws.map.dev_preset("x=8;z=8;zoom=16;tilt=1");
+        assert_eq!(offered(&ws), block_tools(&ws).into_iter().flatten().map(|t| t.act).collect::<Vec<_>>());
+        press(&mut ws, egui::Key::Enter);
+        assert_eq!((mode(&ws), ws.map.sel_box, steps(&ws)), (Act::Fill, b, 1), "and goes on in 3D");
+        press(&mut ws, egui::Key::Escape);
+        assert_eq!((mode(&ws), ws.map.sel_box), (Act::Fill, None), "Esc lets go of the box");
         done(&ws);
     }
 

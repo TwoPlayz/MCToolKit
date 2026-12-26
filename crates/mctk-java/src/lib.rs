@@ -12,12 +12,14 @@ mod block;
 mod chunk;
 mod level;
 mod palette;
+mod scan;
 mod world;
 
 pub use block::BlockState;
 pub use chunk::{BlockStorage, Chunk, ChunkEra, PaletteStyle, Section, block_index};
 pub use level::{LevelInfo, Spawn};
 pub use palette::{PalettedContainer, bits_for};
+pub use scan::{ChunkScan, PaletteEntry, PaletteScan, ScanBuffer, SectionScan};
 pub use world::{Dimension, JavaWorld};
 
 #[derive(Debug, thiserror::Error)]

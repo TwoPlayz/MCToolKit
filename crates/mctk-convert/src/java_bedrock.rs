@@ -67,9 +67,7 @@ impl BedrockReplacements {
 
 /// The registry of the Java version Bedrock worlds are converted to.
 fn java_registry() -> Option<&'static Registry> {
-    static R: std::sync::OnceLock<Option<Registry>> = std::sync::OnceLock::new();
-    R.get_or_init(|| mctk_registry::builtin::java_versions().first().and_then(|v| mctk_registry::builtin::java(v)))
-        .as_ref()
+    mctk_mapping::newest_java()
 }
 
 /// The user's replacement choices for a Bedrock to Java conversion, with the Bedrock-side view of

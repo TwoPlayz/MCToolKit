@@ -56,6 +56,11 @@ impl Textures {
             self.0.remove(id);
         }
     }
+
+    /// A texture as it is by now: its width, its height and its pixels.
+    pub(crate) fn get(&self, id: egui::TextureId) -> Option<&(usize, usize, Vec<Color32>)> {
+        self.0.get(&id)
+    }
 }
 
 /// Draws egui's output into an RGBA picture (blending premultiplied colors as egui does).
@@ -371,23 +376,28 @@ fn snapshot_map_stages() {
     h.shot(&out, "20_grid_street");
     h.view.chunk_grid = false;
 
-    // Box Select: click one corner and then the other in the street view.
+    // Box Select: click one corner and then the other in the street view, and then its height.
     h.view.box_mode = true;
     h.settle(5, vec![hover(pos2(500.0, 330.0))]);
     h.frame(click(pos2(500.0, 330.0)));
     h.settle(3, vec![hover(pos2(820.0, 470.0))]);
     h.frame(click(pos2(820.0, 470.0)));
+    h.frame(click(pos2(820.0, 470.0)));
     h.settle(5, vec![hover(pos2(W - 200.0, H - 160.0))]);
     let sel = h.view.sel_box;
     println!("box selected: {sel:?}");
-    let (lo, hi) = sel.expect("two clicks in Box Select should make a box");
+    let (lo, hi) = sel.expect("three clicks in Box Select should make a box");
     assert!(hi[0] > lo[0] || hi[2] > lo[2], "the box should span the two corners clicked");
     h.shot(&out, "21_box_street");
-    // The same box seen from above.
+    // From above the box and its tool wait: a click there picks a chunk, and the box is still selected in 3D.
     h.view.dev_preset("x=8.5;z=8.5;zoom=10;tilt=0;yaw=0;pitch=0;dolly=1");
     h.settle(20, vec![hover(pos2(W - 200.0, H - 160.0))]);
     h.shot(&out, "22_box_above");
+    assert_eq!(h.view.whole_box(), sel, "the box is as it was");
     h.view.box_mode = false;
+    h.frame(click(pos2(W - 200.0, H - 160.0)));
+    assert!(h.view.selected.len() == 1 && h.view.sel_box.is_none(), "a chunk is selected instead");
+    h.view.clear_selection();
 
     // Scrolling in at full tilt brings the camera nearer, and once it is as near as it may come,
     // zooms the lens.
@@ -409,10 +419,10 @@ fn snapshot_map_stages() {
     h.settle(40, vec![hover(mid)]);
     assert!((h.view.camera_fov().unwrap_or(FOV) - FOV).abs() < 1e-3, "scrolling out should undo the lens");
 
-    // Right-drag in the Top-down view turns it into 3D from where it is; the Top-down button
-    // eases back to the same zoom.
+    // Right-drag in the Top-down view moves the map and never tilts it (scrolling in is the way into 3D).
     h.view.dev_preset("x=8.5;z=8.5;zoom=8;tilt=0;yaw=0;pitch=0;dolly=1");
     h.settle(10, vec![hover(mid)]);
+    let from = h.view.center;
     let right = |pressed: bool, at: Pos2| Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
     h.frame(vec![right(true, mid)]);
     let mut at = mid;
@@ -423,10 +433,12 @@ fn snapshot_map_stages() {
     h.frame(vec![right(false, at)]);
     h.settle(10, vec![hover(mid)]);
     let (tilt, _) = h.view.street_state();
-    let pitch = h.view.camera_pitch().unwrap_or(std::f32::consts::FRAC_PI_2);
-    println!("right-drag in Top-down: tilt {tilt:.3}, pitch {:.0} degrees", pitch.to_degrees());
-    assert!(tilt > 0.0 && pitch.to_degrees() < 80.0, "right-drag in the Top-down view should turn it into 3D");
-    h.shot(&out, "26_orbit_from_top_down");
+    println!("right-drag in Top-down: tilt {tilt:.3}, moved {:?} blocks", h.view.center - from);
+    assert!(tilt == 0.0 && (h.view.center - from).length() > 5.0, "right-drag in the Top-down view should move the map, and only that");
+    // The Top-down button eases back from 3D to the zoom that shows as much as the camera did.
+    h.view.dev_preset("x=8.5;z=8.5;zoom=16;tilt=1;yaw=0.6;pitch=0;dolly=2");
+    h.settle(10, vec![hover(mid)]);
+    h.shot(&out, "26_from_further_off");
     h.view.go_top_down();
     for _ in 0..120 {
         h.frame(vec![hover(mid)]);
@@ -434,7 +446,7 @@ fn snapshot_map_stages() {
     let (tilt, _) = h.view.street_state();
     println!("after Top-down: tilt {tilt:.3}, zoom {:.2}", h.view.zoom);
     assert_eq!(tilt, 0.0, "the Top-down button should come back to the Top-down view");
-    assert!((h.view.zoom - 8.0).abs() < 0.5, "and to the zoom it was turned from");
+    assert!((h.view.zoom - 8.0).abs() < 0.5, "and to the zoom that matches (it came back at {:.2})", h.view.zoom);
 
     // From deep in 3D (lens zoomed, camera near) one press of Top-down gets all the way back,
     // and quickly.
@@ -652,10 +664,8 @@ fn snapshot_map_stages() {
     h.view.dev_preset(&format!("x={x};z={z};zoom=16;tilt=0;yaw=0;pitch=0;dolly=1"));
     h.settle(10, vec![hover(mid), scroll(-60.0)]);
     h.settle(30, vec![hover(mid), scroll(60.0)]);
-    for _ in 0..3 {
-        h.settle(20, vec![hover(mid), scroll(40.0)]);
-    }
-    assert_eq!(h.view.street_state().0, 0.0, "a few notches at Top-down should not tilt into 3D");
+    h.settle(20, vec![hover(mid), scroll(40.0)]);
+    assert_eq!(h.view.street_state().0, 0.0, "one notch at Top-down should not tilt into 3D");
     for _ in 0..6 {
         h.settle(20, vec![hover(mid), scroll(40.0)]);
     }
@@ -664,6 +674,8 @@ fn snapshot_map_stages() {
     // The usual camera in 3D: right-drag and Alt+drag turn about the point looked at,
     // middle-drag moves, WASD switches to the free camera.
     let dist3 = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
+    // (The whole camera rises over what is in its way: a point looked at is held to its place on the ground.)
+    let apart = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[2] - b[2]);
     let at_start = format!("x={x};z={z};zoom=16;tilt=1;yaw=0.5;pitch=0;dolly=0.6;noclip=0");
     let cams = |h: &Harness| (h.view.camera_eye().expect("3D"), h.view.camera_target().expect("3D"));
     let drag = |h: &mut Harness, button: egui::PointerButton, mods: egui::Modifiers| {
@@ -681,10 +693,10 @@ fn snapshot_map_stages() {
     let (eye0, at0) = cams(&h);
     drag(&mut h, egui::PointerButton::Secondary, egui::Modifiers::NONE);
     let (eye1, at1) = cams(&h);
-    assert!(dist3(at0, at1) < 0.5 && dist3(eye0, eye1) > 3.0, "right-drag should turn about the point looked at");
+    assert!(apart(at0, at1) < 0.5 && dist3(eye0, eye1) > 3.0, "right-drag should turn about the point looked at ({at0:?} -> {at1:?}, from {eye0:?} -> {eye1:?})");
     drag(&mut h, egui::PointerButton::Primary, egui::Modifiers::ALT);
     let (eye2, at2) = cams(&h);
-    assert!(dist3(at1, at2) < 0.5 && dist3(eye1, eye2) > 3.0, "Alt+drag should orbit the point looked at");
+    assert!(apart(at1, at2) < 0.5 && dist3(eye1, eye2) > 3.0, "Alt+drag should orbit the point looked at ({at1:?} -> {at2:?}, from {eye1:?} -> {eye2:?})");
     drag(&mut h, egui::PointerButton::Middle, egui::Modifiers::NONE);
     let (eye3, at3) = cams(&h);
     assert!(dist3(at2, at3) > 1.0 && dist3(eye2, eye3) > 1.0, "middle-drag should move the view");

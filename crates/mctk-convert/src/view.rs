@@ -12,16 +12,11 @@ use crate::java_bedrock::EditionReport;
 /// block entities and entities upgraded), with its entities. `dimension` is the console
 /// dimension number (0, -1 the Nether, 1 the End).
 pub fn console_chunk(chunk: &ConsoleChunk, dimension: i32) -> Option<(NamedTag, Vec<Tag>)> {
-    let reg = newest_java()?;
+    let reg = mctk_mapping::newest_java()?;
     let dv = reg.data_version?;
     let mut notes = crate::java_items::Notes::default();
     let c = crate::legacy_up::chunk_with(chunk, dimension, dv, reg, &mut notes, true).ok()?;
     Some((c.chunk, c.entities))
-}
-
-fn newest_java() -> Option<&'static mctk_registry::Registry> {
-    static REG: std::sync::OnceLock<Option<mctk_registry::Registry>> = std::sync::OnceLock::new();
-    REG.get_or_init(|| mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0])).as_ref()
 }
 
 /// The name a console block without a Java one goes by, before its number.
@@ -31,7 +26,7 @@ const NAMELESS: &str = "console:block_";
 /// [`ConsoleChunk::extended`]), as a Java state. One that no Java block is known for goes by its number: it is a block, not
 /// air, and [`console_extended_value`] makes the same value of it again.
 pub fn console_extended_state(value: u16) -> BlockState {
-    newest_java().and_then(|reg| crate::console_out::state_from_extended(value, reg)).unwrap_or_else(|| {
+    mctk_mapping::newest_java().and_then(|reg| crate::console_out::state_from_extended(value, reg)).unwrap_or_else(|| {
         let state = BlockState::new(format!("{NAMELESS}{}", (value & !mctk_console::V12_IN_WATER) >> 4)).with("data", (value & 15).to_string());
         if value & mctk_console::V12_IN_WATER != 0 { state.with("waterlogged", "true") } else { state }
     })

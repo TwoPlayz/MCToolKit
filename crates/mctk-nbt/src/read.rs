@@ -23,6 +23,16 @@ pub fn from_bytes(bytes: &[u8], flavor: Flavor) -> Result<NamedTag, Error> {
     read_root(&mut &bytes[..], flavor)
 }
 
+/// Reads one value of type `ty` (with no type or name before it), such as one a
+/// [`Walker`](crate::Walker) went over.
+pub fn value_from_bytes(ty: TagType, bytes: &[u8], flavor: Flavor) -> Result<Tag, Error> {
+    Reader {
+        inner: &mut &bytes[..],
+        flavor,
+    }
+    .payload(ty, 0)
+}
+
 struct Reader<'a, R> {
     inner: &'a mut R,
     flavor: Flavor,

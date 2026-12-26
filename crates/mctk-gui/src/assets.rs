@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BASE: &str = "https://assets.mcasset.cloud/latest";
 
@@ -19,6 +19,8 @@ struct State {
     checked: Option<PathBuf>,
     /// Files the server does not have (so they are not asked for again).
     missing: HashSet<String>,
+    /// Files that could not be had, and when that was: they are left alone for a moment (see [`AGAIN_AFTER`]).
+    failed: std::collections::HashMap<String, Instant>,
     /// The server could not be reached: only what is kept is used.
     offline: bool,
     /// Each folder's files, from its listing (`_list.json`, kept beside them), so a file the
@@ -26,10 +28,14 @@ struct State {
     lists: std::collections::HashMap<String, Option<std::sync::Arc<HashSet<String>>>>,
 }
 
+/// How long a file that could not be had is not asked for again. (Each time costs some seconds, and a menu asks for its
+/// pictures at every frame. Those of the lists are made again after `icons::RETRY`, which is longer.)
+const AGAIN_AFTER: Duration = Duration::from_secs(8);
+
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     // (Tests share one folder, whichever runs first.)
     let root = if cfg!(test) { Some(std::env::temp_dir().join("mctk-snapshot-pack")) } else { None };
-    Mutex::new(State { root, checked: None, missing: HashSet::new(), offline: false, lists: Default::default() })
+    Mutex::new(State { root, checked: None, missing: HashSet::new(), failed: Default::default(), offline: false, lists: Default::default() })
 });
 
 /// The files in a folder of the assets (`assets/minecraft/textures/item`), from its listing.
@@ -42,7 +48,7 @@ fn listing(root: &Path, dir: &str, offline: bool) -> Option<std::sync::Arc<HashS
         if offline {
             return None;
         }
-        let t = agent().get(&format!("{BASE}/{dir}/_list.json")).call().ok()?.into_string().ok()?;
+        let t = ask(&format!("{dir}/_list.json")).ok()??.into_string().ok()?;
         let _ = std::fs::create_dir_all(root.join(dir));
         let _ = std::fs::write(&kept, &t);
         Some(t)
@@ -69,8 +75,27 @@ pub fn list(dir: &str) -> Vec<String> {
     listing(&root, dir.trim_end_matches('/'), offline).map_or(Vec::new(), |l| l.iter().cloned().collect())
 }
 
+/// The one agent for every request: a connection is used for file after file (as many are kept open as `prefetch` has
+/// threads), where a new one for each cost longer than the file itself.
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout(Duration::from_secs(20)).build()
+    static AGENT: LazyLock<ureq::Agent> =
+        LazyLock::new(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout(Duration::from_secs(20)).max_idle_connections_per_host(16).build());
+    AGENT.clone()
+}
+
+thread_local! {
+    /// How many files this thread could not get, though the game may well have them (see [`unreached`]).
+    static UNREACHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many files this thread could not get for want of an answer from the server (or of room to keep them), not
+/// because the game has no such file. What was made while it grew is worth making again later.
+pub fn unreached() -> u64 {
+    UNREACHED.get()
+}
+
+fn note_unreached() {
+    UNREACHED.set(UNREACHED.get() + 1);
 }
 
 /// Sets the folder the assets are kept in.
@@ -80,6 +105,7 @@ pub fn set_root(root: PathBuf) {
             s.root = Some(root);
             s.checked = None;
             s.missing.clear();
+            s.failed.clear();
             s.lists.clear();
             s.offline = false;
         }
@@ -192,15 +218,32 @@ pub fn version() -> Option<String> {
     std::fs::read_to_string(root.join("mcasset_version.txt")).ok().and_then(|v| v.lines().next().map(|l| l.trim().to_string()))
 }
 
+/// Asks the server for a file: its answer, `None` if it has no such file. A failure that is not that (a dropped
+/// connection, too many at once) is tried again a few times.
+fn ask(rel: &str) -> Result<Option<ureq::Response>, String> {
+    let mut tries = 0;
+    loop {
+        match agent().get(&format!("{BASE}/{rel}")).call() {
+            Ok(r) => return Ok(Some(r)),
+            Err(ureq::Error::Status(404, _)) => return Ok(None),
+            Err(e) if tries >= 3 => return Err(e.to_string()),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(250 << tries));
+            }
+        }
+    }
+}
+
 /// A file of the assets by its path in a resource pack (`assets/minecraft/textures/block/stone.png`):
 /// the kept copy, downloaded first if need be. `None` if the game has no such file (or it
 /// cannot be fetched now).
 pub fn fetch(rel: &str) -> Option<PathBuf> {
-    let (root, lacking) = {
+    let (root, lacking, failed) = {
         let mut s = STATE.lock().ok()?;
         let root = s.root.clone()?;
         check(&mut s, &root);
-        (root, s.offline || s.missing.contains(rel) || rel.contains(".."))
+        (root, s.offline || s.missing.contains(rel) || rel.contains(".."), s.failed.get(rel).is_some_and(|t| t.elapsed() < AGAIN_AFTER))
     };
     // (Looked for with nothing locked: many threads ask for many files while a world comes in.)
     let kept = root.join(rel);
@@ -210,47 +253,22 @@ pub fn fetch(rel: &str) -> Option<PathBuf> {
     if lacking {
         return None;
     }
+    if failed {
+        note_unreached();
+        return None;
+    }
     // Not in its folder's listing: the game has no such file.
     if let Some((dir, name)) = rel.rsplit_once('/') {
         if listing(&root, dir, false).is_some_and(|l| !l.contains(name)) {
             return None;
         }
     }
-    let p = root.join(rel);
-    // A failure that is not "no such file" (a dropped connection, too many at once) is tried
-    // again a few times.
-    let mut tries = 0;
-    let got = loop {
-        let r = agent().get(&format!("{BASE}/{rel}")).call();
-        match r {
-            Err(ureq::Error::Status(404, _)) | Ok(_) => break r,
-            Err(e) if tries >= 3 => {
-                eprintln!("assets: could not fetch {rel}: {e}");
-                break Err(e);
-            }
-            Err(_) => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(250 << tries));
-            }
-        }
-    };
-    match got {
-        Ok(resp) => {
-            let mut bytes = Vec::new();
-            resp.into_reader().take(64 << 20).read_to_end(&mut bytes).ok()?;
-            std::fs::create_dir_all(p.parent()?).ok()?;
-            // Written beside it first (under a name of its own: two threads may fetch the same
-            // file at once), so a half-written file is never read.
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp = p.with_extension(format!("part{}-{n}", std::process::id()));
-            std::fs::write(&tmp, &bytes).ok()?;
-            if std::fs::rename(&tmp, &p).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            p.is_file().then_some(p)
-        }
-        Err(ureq::Error::Status(404, _)) => {
+    let why = match ask(rel) {
+        Ok(Some(resp)) => match keep(resp, kept) {
+            Some(kept) => return Some(kept),
+            None => "it broke off, or could not be written".to_string(),
+        },
+        Ok(None) => {
             if let Ok(mut s) = STATE.lock() {
                 if s.missing.insert(rel.to_string()) {
                     use std::io::Write;
@@ -259,8 +277,31 @@ pub fn fetch(rel: &str) -> Option<PathBuf> {
                     }
                 }
             }
-            None
+            return None;
         }
-        Err(_) => None,
+        Err(e) => e,
+    };
+    eprintln!("assets: could not fetch {rel}: {why}");
+    if let Ok(mut s) = STATE.lock() {
+        s.failed.insert(rel.to_string(), Instant::now());
     }
+    note_unreached();
+    None
+}
+
+/// Keeps a file the server gave as `p`.
+fn keep(resp: ureq::Response, p: PathBuf) -> Option<PathBuf> {
+    let mut bytes = Vec::new();
+    resp.into_reader().take(64 << 20).read_to_end(&mut bytes).ok()?;
+    std::fs::create_dir_all(p.parent()?).ok()?;
+    // Written beside it first (under a name of its own: two threads may fetch the same
+    // file at once), so a half-written file is never read.
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = p.with_extension(format!("part{}-{n}", std::process::id()));
+    std::fs::write(&tmp, &bytes).ok()?;
+    if std::fs::rename(&tmp, &p).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    p.is_file().then_some(p)
 }

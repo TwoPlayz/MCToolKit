@@ -4,13 +4,15 @@
 //! games themselves; see `data/NOTICE.md` for provenance.
 
 pub mod legacy;
+mod tags;
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::io::Read;
 use std::sync::OnceLock;
 
 use mctk_java::BlockState;
-use mctk_nbt::{Compound, Flavor, NamedTag, Tag};
+use mctk_nbt::{Compound, NamedTag, Tag, TagType};
 
 static DATA: &[u8] = include_bytes!("../data/mappings.nbt.gz");
 
@@ -188,9 +190,48 @@ fn normalised(name: &str, states: &Compound) -> Option<Compound> {
 
 /// Canonical text key for a Bedrock state: name plus sorted, typed states.
 fn bedrock_key(name: &str, states: &Compound) -> String {
-    let mut parts: Vec<String> = states.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
-    parts.sort();
-    format!("{name}|{}", parts.join(","))
+    let mut parts: Vec<(&String, &Tag)> = states.iter().collect();
+    parts.sort_unstable_by_key(|(k, _)| *k);
+    let mut key = format!("{name}|");
+    for (k, v) in parts {
+        let _ = write!(key, "{k}={v:?},");
+    }
+    key
+}
+
+/// A Bedrock block's states from the table's bytes.
+fn bedrock_states(mut bytes: &[u8]) -> Option<Compound> {
+    let mut states = Compound::new();
+    while let Some((name, kind, value)) = tags::next(&mut bytes)? {
+        let value = match kind {
+            TagType::Byte => Tag::Byte(tags::number(value)? as i8),
+            TagType::Int => Tag::Int(tags::number(value)? as i32),
+            TagType::String => Tag::String(tags::text(value)?),
+            _ => return None,
+        };
+        states.insert(tags::text(name)?, value);
+    }
+    Some(states)
+}
+
+/// Adds an id to those of a name (which is copied only for its first).
+fn add_id(ids: &mut HashMap<String, Vec<u32>>, name: &str, id: u32) {
+    match ids.get_mut(name) {
+        Some(ids) => ids.push(id),
+        None => {
+            ids.insert(name.to_string(), vec![id]);
+        }
+    }
+}
+
+/// The Bedrock blocks of the table while it is read.
+#[derive(Default)]
+struct Shared<'a> {
+    /// Each with the Java state it turns back into so far: the one of the lowest rank, and of several the first.
+    blocks: Vec<(std::sync::Arc<BedrockBlock>, (u8, u32))>,
+    /// Their places there by their bytes in the table: most Java states have one that another had, and it need not be
+    /// made again.
+    by_bytes: HashMap<(&'a [u8], &'a [u8]), u32>,
 }
 
 pub struct Mappings {
@@ -327,6 +368,12 @@ pub fn bedrock_entity_definitions(identifier: &str, baby: bool) -> Option<Vec<St
     Some(out)
 }
 
+/// The registry of the newest Java version, read once and kept: several lists and tables are made from it.
+pub fn newest_java() -> Option<&'static mctk_registry::Registry> {
+    static NEWEST: OnceLock<Option<mctk_registry::Registry>> = OnceLock::new();
+    NEWEST.get_or_init(|| mctk_registry::builtin::java(mctk_registry::builtin::java_versions().first()?)).as_ref()
+}
+
 /// The built-in tables, decoded on first use.
 pub fn mappings() -> &'static Mappings {
     static M: OnceLock<Mappings> = OnceLock::new();
@@ -339,12 +386,22 @@ impl Mappings {
         flate2::read::GzDecoder::new(gz)
             .read_to_end(&mut raw)
             .ok()?;
-        let root = mctk_nbt::from_bytes(&raw, Flavor::Java).ok()?;
+        let (mut blocks, mut biomes) = (None, None);
+        let (_, _, mut root) = tags::next(&mut &raw[..])??;
+        while let Some((name, kind, value)) = tags::next(&mut root)? {
+            match (name, kind) {
+                (b"blocks", TagType::List) => blocks = Some(value),
+                (b"biomes", TagType::List) => biomes = Some(value),
+                _ => {}
+            }
+        }
+        let (mut blocks, mut biomes) = (blocks?, biomes?);
+        let count = tags::compounds(&mut blocks)?;
         let mut m = Mappings {
-            java: Vec::new(),
-            bedrock: Vec::new(),
-            rank: Vec::new(),
-            java_index: HashMap::new(),
+            java: Vec::with_capacity(count),
+            bedrock: Vec::with_capacity(count),
+            rank: Vec::with_capacity(count),
+            java_index: HashMap::with_capacity(count),
             java_index_more: Vec::new(),
             java_by_name: HashMap::new(),
             java_default: HashMap::new(),
@@ -353,66 +410,86 @@ impl Mappings {
             biome_j2b: HashMap::new(),
             biome_b2j: HashMap::new(),
         };
-        let mut shared: HashMap<String, std::sync::Arc<BedrockBlock>> = HashMap::new();
-        let mut back_rank: Vec<u8> = Vec::new();
-        for (id, e) in root.tag.get("blocks")?.as_list()?.iter().enumerate() {
-            let id = id as u32;
-            let mut state = BlockState::new(e.get("j")?.as_str()?);
-            if let Some(p) = e.get("p").and_then(Tag::as_compound) {
-                for (k, v) in p {
-                    state.properties.insert(k.clone(), v.as_str()?.to_string());
-                }
-            }
-            let b = BedrockBlock {
-                name: e
-                    .get("b")
-                    .and_then(Tag::as_str)
-                    .unwrap_or(&state.name)
-                    .to_string(),
-                states: e
-                    .get("s")
-                    .and_then(Tag::as_compound)
-                    .cloned()
-                    .unwrap_or_default(),
-            };
-            let b = corrected(&state).unwrap_or(b);
-            let rank = e.get("r").and_then(Tag::as_i64).unwrap_or(0) as u8;
-            // Which of the Java states sharing a Bedrock state it turns back into (lower wins): the
-            // rank, unless the table names the one the game itself would hold (`w`).
-            let back = e.get("w").and_then(Tag::as_i64).map_or(rank, |w| w as u8);
-            m.index_java(&state, id);
-            m.java_by_name
-                .entry(state.name.clone())
-                .or_default()
-                .push(id);
-            if rank == 0 {
-                m.java_default.insert(state.name.clone(), id);
-            }
-            // Several Java states can share one Bedrock state; prefer the closest to default.
-            let key = bedrock_key(&b.name, &b.states);
-            let b = shared.entry(key.clone()).or_insert_with(|| std::sync::Arc::new(b)).clone();
-            match m.bedrock_index.get(&key) {
-                Some(&prev) if back_rank[prev as usize] <= back => {}
-                _ => {
-                    m.bedrock_index.insert(key, id);
-                }
-            }
-            m.bedrock_by_name
-                .entry(b.name.clone())
-                .or_default()
-                .push(id);
-            m.java.push(state);
-            m.bedrock.push(b);
-            m.rank.push(rank);
-            back_rank.push(back);
+        let mut shared = Shared::default();
+        for _ in 0..count {
+            m.read_state(&mut blocks, &mut shared)?;
         }
-        for e in root.tag.get("biomes")?.as_list()?.iter() {
-            let name = e.get("j")?.as_str()?.to_string();
-            let id = e.get("b")?.as_i64()? as i32;
+        for of in m.bedrock_index.values_mut() {
+            let (_, (_, id)) = &shared.blocks[*of as usize];
+            *of = *id;
+        }
+        for _ in 0..tags::compounds(&mut biomes)? {
+            let (mut java, mut bedrock) = (None, None);
+            while let Some((name, _, value)) = tags::next(&mut biomes)? {
+                match name {
+                    b"j" => java = Some(tags::text(value)?),
+                    b"b" => bedrock = Some(tags::number(value)? as i32),
+                    _ => {}
+                }
+            }
+            let (name, id) = (java?, bedrock?);
             m.biome_b2j.entry(id).or_insert_with(|| name.clone());
             m.biome_j2b.insert(name, id);
         }
         Some(m)
+    }
+
+    /// Reads the table's next Java state, with its Bedrock one. (Until all are read, `bedrock_index` holds each Bedrock
+    /// state's place in `shared`.)
+    fn read_state<'a>(&mut self, row: &mut &'a [u8], shared: &mut Shared<'a>) -> Option<()> {
+        let id = self.java.len() as u32;
+        // (A single byte, the end of a compound, is an empty one.)
+        let (mut java, mut properties, mut bedrock, mut states, mut rank, mut back) = (None, &[0u8][..], None, &[0u8][..], 0, None);
+        while let Some((name, _, value)) = tags::next(row)? {
+            match name {
+                b"j" => java = Some(value),
+                b"p" => properties = value,
+                b"b" => bedrock = Some(value),
+                b"s" => states = value,
+                b"r" => rank = tags::number(value)? as u8,
+                b"w" => back = Some(tags::number(value)? as u8),
+                _ => {}
+            }
+        }
+        let mut state = BlockState::new(tags::text(java?)?);
+        while let Some((k, _, v)) = tags::next(&mut properties)? {
+            state.properties.insert(tags::text(k)?, tags::text(v)?);
+        }
+        // Which of the Java states sharing a Bedrock state it turns back into (lower wins): the
+        // rank, unless the table names the one the game itself would hold (`w`).
+        let back = (back.unwrap_or(rank), id);
+        let bytes = (bedrock.or(java)?, states);
+        let place = match (corrected(&state), shared.by_bytes.get(&bytes).copied()) {
+            (None, Some(place)) => place,
+            (corrected, _) => {
+                let as_read = corrected.is_none();
+                let b = match corrected {
+                    Some(b) => b,
+                    None => BedrockBlock { name: tags::text(bytes.0)?, states: bedrock_states(states)? },
+                };
+                let place = *self.bedrock_index.entry(bedrock_key(&b.name, &b.states)).or_insert_with(|| {
+                    shared.blocks.push((std::sync::Arc::new(b), back));
+                    shared.blocks.len() as u32 - 1
+                });
+                if as_read {
+                    shared.by_bytes.insert(bytes, place);
+                }
+                place
+            }
+        };
+        // Several Java states can share one Bedrock state; prefer the closest to default.
+        let (b, best) = &mut shared.blocks[place as usize];
+        *best = back.min(*best);
+        self.index_java(&state, id);
+        add_id(&mut self.java_by_name, &state.name, id);
+        add_id(&mut self.bedrock_by_name, &b.name, id);
+        if rank == 0 {
+            self.java_default.insert(state.name.clone(), id);
+        }
+        self.java.push(state);
+        self.bedrock.push(b.clone());
+        self.rank.push(rank);
+        Some(())
     }
 
     /// Records that the Java state state has id id (a later id for the same state replaces an earlier one).
@@ -577,6 +654,41 @@ mod tests {
         assert_eq!(name(BlockState::new("minecraft:stone_slab").with("type", "double")).as_deref(), Some("minecraft:normal_stone_double_slab"));
         assert_eq!(name(BlockState::new("minecraft:smooth_stone_slab").with("type", "double")).as_deref(), Some("minecraft:smooth_stone_double_slab"));
         assert_eq!(name(BlockState::new("minecraft:end_gateway")).as_deref(), Some("minecraft:end_gateway"));
+    }
+
+    /// The newest registry is read once: whoever asks gets the same one.
+    #[test]
+    fn the_newest_registry_is_kept() {
+        let newest = newest_java().expect("a Java version");
+        assert_eq!(newest.version, mctk_registry::builtin::java_versions()[0]);
+        assert!(newest.has_block("minecraft:stone") && newest.has_item("minecraft:stone"));
+        assert!(std::ptr::eq(newest, newest_java().expect("a Java version")));
+    }
+
+    /// The table is read from its bytes as a tree of its tags has it, every state in its order.
+    #[test]
+    fn the_table_is_read_as_its_tags_say() {
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(DATA).read_to_end(&mut raw).unwrap();
+        let root = mctk_nbt::from_bytes(&raw, mctk_nbt::Flavor::Java).unwrap();
+        let m = Mappings::decode(DATA).unwrap();
+        let rows = root.tag.get("blocks").and_then(Tag::as_list).unwrap();
+        assert_eq!(rows.len(), m.java.len());
+        for (row, (java, bedrock)) in rows.iter().zip(m.java.iter().zip(&m.bedrock)) {
+            let text = |k: &str| row.get(k).and_then(Tag::as_str);
+            let tags = |k: &str| row.get(k).and_then(Tag::as_compound).cloned().unwrap_or_default();
+            assert_eq!(text("j"), Some(java.name.as_str()));
+            assert!(tags("p").iter().map(|(k, v)| (k.as_str(), v.as_str().unwrap())).eq(java.properties.iter().map(|(k, v)| (k.as_str(), v.as_str()))), "{java}");
+            if corrected(java).is_none() {
+                assert_eq!(text("b").unwrap_or(&java.name), bedrock.name);
+                assert_eq!(tags("s"), bedrock.states, "{java}");
+            }
+        }
+        let biomes = root.tag.get("biomes").and_then(Tag::as_list).unwrap();
+        assert_eq!(biomes.len(), m.biome_j2b.len());
+        for row in biomes.iter() {
+            assert_eq!(m.biome_j2b[row.get("j").and_then(Tag::as_str).unwrap()], row.get("b").and_then(Tag::as_i64).unwrap() as i32);
+        }
     }
 
     #[test]

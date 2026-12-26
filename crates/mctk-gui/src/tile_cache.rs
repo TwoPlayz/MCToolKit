@@ -1,12 +1,14 @@
-﻿//! A disk cache of the map's drawn chunks (one file per Java region; one per dimension for the other
+//! A disk cache of the map's drawn chunks (one file per Java region; one per dimension for the other
 //! editions): opening a world again reads these instead of decoding every chunk. A file is used only
 //! while the save file(s) it was made from have the same size and modified time (an edit or a prune
 //! makes it again) and the map would be drawn the same (same app version, same resource pack, no
 //! Slicer).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, Once, PoisonError, RwLock, RwLockReadGuard, TryLockError};
 
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
@@ -15,8 +17,8 @@ use flate2::write::DeflateEncoder;
 use crate::world::Painted;
 
 const MAGIC: u32 = 0x4D54_4331; // "MTC1"
-/// Raised when the drawing of a chunk changes.
-const VERSION: u32 = 1;
+/// Raised when the drawing of a chunk changes, or what the chunks are called in the files.
+const VERSION: u32 = 2;
 /// The cache is trimmed to this size (oldest files first).
 const MAX_BYTES: u64 = 2 << 30;
 
@@ -65,8 +67,7 @@ impl Key {
         if sliced {
             return None;
         }
-        let (mut names, mut times, mut n) = (Fnv::default(), Fnv::default(), 0usize);
-        walk(save, 0, &mut names, &mut times, &mut n)?;
+        let stamp = save_stamp(save)?;
         let pack = crate::icons::pack_texture("block/stone.png");
         let mut h = Fnv::default();
         for part in [
@@ -79,7 +80,7 @@ impl Key {
             h.write(part.as_bytes());
             h.write(&[0]);
         }
-        Some(Key { file: folder().join(format!("{:016x}.mtc", h.0)), stamp: (names.0, times.0), id: h.0 })
+        Some(Key { file: folder().join(format!("{:016x}.mtc", h.0)), stamp, id: h.0 })
     }
 }
 
@@ -120,10 +121,7 @@ pub fn store_manifest(key: &Key, extra: i64, chunks: &[(i32, i32)]) {
     if file.parent().is_none_or(|dir| std::fs::create_dir_all(dir).is_err()) {
         return;
     }
-    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, packed).is_ok() && std::fs::rename(&tmp, &file).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    write_whole(&file, &packed);
 }
 
 /// What [`store_manifest`] wrote, if it is there and the save is as it was.
@@ -132,9 +130,7 @@ pub fn load_manifest(key: &Key) -> Option<(i64, Vec<(i32, i32)>)> {
     let mut body = Vec::with_capacity(packed.len() * 4);
     DeflateDecoder::new(&packed[..]).read_to_end(&mut body).ok()?;
     let mut r = Reader(&body);
-    if r.u32()? != MAGIC || r.u32()? != VERSION || (r.u64()?, r.u64()?) != key.stamp {
-        return None;
-    }
+    r.valid_for(key)?;
     let extra = i64::from_le_bytes(r.take(8)?.try_into().ok()?);
     let n = r.u32()? as usize;
     let mut chunks = Vec::with_capacity(n.min(1 << 24));
@@ -149,15 +145,25 @@ pub fn drop_manifest(key: &Key) {
     let _ = std::fs::remove_file(key.manifest_file());
 }
 
+#[derive(Default)]
 enum Slot {
+    #[default]
     Unread,
     /// Cached chunks not taken yet.
-    Hit(HashMap<(i32, i32), Painted>),
-    /// Not cached: chunks drawn so far, written once there are all of them.
-    Miss(Vec<(i32, i32, Painted)>),
-    /// Written.
+    Hit(HashMap<(i32, i32), Box<Painted>>),
+    /// The same, unpacked by [`Shards::fetch`] and not come to yet.
+    Ahead(HashMap<(i32, i32), Box<Painted>>),
+    /// Not cached: which chunks were drawn so far, and their records (see [`record`]). Written once there are all of them.
+    Miss(HashSet<(i32, i32)>, Vec<Vec<u8>>),
+    /// Written, or all taken.
     Done,
 }
+
+/// The most shards unpacked before a chunk of them is asked for: a full one takes 5 MB.
+const MOST_AHEAD: usize = 8;
+
+/// Held while a map is drawn, so that [`trim`] does not take the files it is drawn from away.
+static IN_USE: RwLock<()> = RwLock::new(());
 
 /// The cache of a save by shard (a region, a block of chunks): chunks are taken from it where it
 /// has them, and what is drawn instead is written to it once a shard is whole.
@@ -165,20 +171,34 @@ pub struct Shards {
     index: HashMap<(i32, i32), usize>,
     keys: Vec<Key>,
     expected: Vec<usize>,
-    slots: Vec<std::sync::Mutex<Slot>>,
-    unreadable: std::sync::atomic::AtomicBool,
+    slots: Vec<Mutex<Slot>>,
+    /// Which of the slots a file is read for right now.
+    reading: Vec<AtomicBool>,
+    /// How many of the slots are `Slot::Ahead`.
+    ahead: AtomicUsize,
+    _in_use: RwLockReadGuard<'static, ()>,
 }
 
 impl Shards {
     /// `shards`: each shard's coordinates, its key and how many chunks it has.
     pub fn new(shards: Vec<((i32, i32), Key, usize)>) -> Shards {
-        let mut s = Shards { index: HashMap::new(), keys: Vec::new(), expected: Vec::new(), slots: Vec::new(), unreadable: Default::default() };
+        let mut s = Shards {
+            index: HashMap::new(),
+            keys: Vec::new(),
+            expected: Vec::new(),
+            slots: Vec::new(),
+            reading: Vec::new(),
+            ahead: Default::default(),
+            _in_use: IN_USE.read().unwrap_or_else(PoisonError::into_inner),
+        };
         for (at, key, n) in shards {
             s.index.insert(at, s.keys.len());
             s.keys.push(key);
             s.expected.push(n);
-            s.slots.push(std::sync::Mutex::new(Slot::Unread));
+            s.slots.push(Mutex::default());
+            s.reading.push(AtomicBool::new(false));
         }
+        trim_once();
         s
     }
 
@@ -187,42 +207,84 @@ impl Shards {
         self.keys.iter().all(|k| k.file.is_file())
     }
 
-    /// A chunk from the cache, if its shard is cached and has it.
-    pub fn take(&self, shard: (i32, i32), chunk: (i32, i32)) -> Option<Painted> {
+    /// Whether a shard is in the cache. (Only the beginning of its file is read.)
+    pub fn on_disk(&self, shard: (i32, i32)) -> bool {
+        let valid = |key: &Key| {
+            let mut start = [0; 24];
+            DeflateDecoder::new(std::fs::File::open(&key.file).ok()?).read_exact(&mut start).ok()?;
+            Reader(&start).valid_for(key)
+        };
+        self.index.get(&shard).is_some_and(|&i| valid(&self.keys[i]).is_some())
+    }
+
+    /// Reads the file of a shard (which the caller has locked): what `hit` makes of its chunks if it is there.
+    fn read(&self, i: usize, hit: fn(HashMap<(i32, i32), Box<Painted>>) -> Slot) -> Slot {
+        self.reading[i].store(true, Ordering::Relaxed);
+        let found = load(&self.keys[i]);
+        self.reading[i].store(false, Ordering::Relaxed);
+        found.map_or_else(|| Slot::Miss(HashSet::new(), Vec::new()), |(_, map)| hit(map))
+    }
+
+    /// A chunk from the cache, if its shard is cached and has it. While another thread reads the shard, `meanwhile` is
+    /// called again and again for as long as it finds something to do.
+    pub fn take(&self, shard: (i32, i32), chunk: (i32, i32), meanwhile: &dyn Fn() -> bool) -> Option<Box<Painted>> {
         let i = *self.index.get(&shard)?;
+        while self.reading[i].load(Ordering::Relaxed) && meanwhile() {}
         let mut slot = self.slots[i].lock().ok()?;
         if matches!(*slot, Slot::Unread) {
-            *slot = match load(&self.keys[i]) {
-                Some((_, map)) => Slot::Hit(map),
-                None => Slot::Miss(Vec::new()),
-            };
+            *slot = self.read(i, Slot::Hit);
         }
-        match &mut *slot {
-            Slot::Hit(map) => {
-                let p = map.remove(&chunk);
-                if p.is_none() {
-                    self.unreadable.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                p
+        if let Slot::Ahead(map) = &mut *slot {
+            *slot = Slot::Hit(std::mem::take(map));
+            self.ahead.fetch_sub(1, Ordering::Relaxed);
+        }
+        let p = match &mut *slot {
+            Slot::Hit(map) => map.remove(&chunk),
+            _ => return None,
+        };
+        // (The room the chunks had goes with the last of them.)
+        if matches!(&*slot, Slot::Hit(map) if map.is_empty()) {
+            *slot = Slot::Done;
+        }
+        p
+    }
+
+    /// Unpacks a shard before a chunk of it is asked for. Gives whether it is in the cache (or being looked for there by
+    /// another thread); `None` when enough of them are unpacked already, to be asked again a little later.
+    pub fn fetch(&self, shard: (i32, i32)) -> Option<bool> {
+        let Some(&i) = self.index.get(&shard) else { return Some(false) };
+        // (Counted before it is read, as several threads are at this.)
+        let enough = self.ahead.fetch_add(1, Ordering::Relaxed) >= MOST_AHEAD;
+        let (mut cached, mut unpacked) = ((!enough).then_some(true), false);
+        if let Some(mut slot) = cached.and_then(|_| self.slots[i].try_lock().ok()) {
+            if matches!(*slot, Slot::Unread) {
+                *slot = self.read(i, Slot::Ahead);
+                unpacked = matches!(*slot, Slot::Ahead(_));
             }
-            _ => None,
+            cached = Some(!matches!(*slot, Slot::Miss(..)));
         }
+        if !unpacked {
+            self.ahead.fetch_sub(1, Ordering::Relaxed);
+        }
+        cached
     }
 
     /// A chunk drawn because the cache did not have it.
     pub fn put(&self, shard: (i32, i32), chunk: (i32, i32), p: &Painted) {
         let Some(&i) = self.index.get(&shard) else { return };
+        // (Made before the shard is locked: the other threads are at chunks of the same one.)
+        let record = record(chunk, p);
         let Ok(mut slot) = self.slots[i].lock() else { return };
         if matches!(*slot, Slot::Unread) {
-            *slot = Slot::Miss(Vec::new());
+            *slot = Slot::Miss(HashSet::new(), Vec::new());
         }
-        if let Slot::Miss(v) = &mut *slot {
-            if v.iter().any(|c| (c.0, c.1) == chunk) {
+        if let Slot::Miss(drawn, records) = &mut *slot {
+            if !drawn.insert(chunk) {
                 return;
             }
-            v.push((chunk.0, chunk.1, p.clone()));
-            if v.len() == self.expected[i] {
-                let all = std::mem::take(v);
+            records.push(record);
+            if records.len() == self.expected[i] {
+                let all = std::mem::take(records);
                 *slot = Slot::Done;
                 drop(slot);
                 store(&self.keys[i], 0, &all);
@@ -230,15 +292,29 @@ impl Shards {
         }
     }
 
-    /// Whether every shard is in the cache now (so the save's manifest can be written).
-    pub fn complete(&self) -> bool {
-        self.slots.iter().all(|s| s.lock().is_ok_and(|s| matches!(*s, Slot::Hit(_) | Slot::Done)))
+    /// Lets go of what there is of a shard, once no more of it is wanted: chunks nobody asked for, and those drawn of one that
+    /// did not get whole (a chunk of it cannot be drawn, or it goes on beyond the picture). They take 5 MB a shard.
+    pub fn leave(&self, shard: (i32, i32)) {
+        let Some(mut slot) = self.index.get(&shard).and_then(|&i| self.slots[i].lock().ok()) else { return };
+        match &mut *slot {
+            Slot::Miss(_, records) => *records = Vec::new(),
+            Slot::Hit(_) => *slot = Slot::Done,
+            _ => {}
+        }
     }
 
-    /// Whether a chunk a manifest listed was not where its shard said (the cache is stale).
-    pub fn broken(&self) -> bool {
-        self.unreadable.load(std::sync::atomic::Ordering::Relaxed)
+    /// Whether every shard is in the cache now (so the save's manifest can be written).
+    pub fn complete(&self) -> bool {
+        self.slots.iter().all(|s| s.lock().is_ok_and(|s| matches!(*s, Slot::Hit(_) | Slot::Ahead(_) | Slot::Done)))
     }
+}
+
+/// Two numbers that change with any file of a save: one of their names and sizes, one of their times. `None` when something
+/// cannot be read or the save has too many files.
+pub fn save_stamp(save: &Path) -> Option<(u64, u64)> {
+    let (mut names, mut times, mut n) = (Fnv::default(), Fnv::default(), 0usize);
+    walk(save, 0, &mut names, &mut times, &mut n)?;
+    Some((names.0, times.0))
 }
 
 /// Folds the names, sizes and modified times of the files under `p` (a few folders deep) into the
@@ -295,21 +371,36 @@ fn put_names(out: &mut Vec<u8>, names: &[String]) {
     }
 }
 
-fn put_u16s(out: &mut Vec<u8>, v: &[u16]) {
-    for x in v {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
+/// Adds numbers of two bytes each, given as their bytes.
+fn put_pairs(out: &mut Vec<u8>, v: impl ExactSizeIterator<Item = [u8; 2]>) {
+    let at = out.len();
+    out.resize(at + v.len() * 2, 0);
+    out[at..].chunks_exact_mut(2).zip(v).for_each(|(to, x)| to.copy_from_slice(&x));
 }
 
-fn put_i16s(out: &mut Vec<u8>, v: &[i16]) {
-    for x in v {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
+/// The length of a [`record`].
+const RECORD: usize = 5128;
+
+/// A drawn chunk as it is in a cache file.
+fn record((cx, cz): (i32, i32), p: &Painted) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RECORD);
+    out.extend_from_slice(&cx.to_le_bytes());
+    out.extend_from_slice(&cz.to_le_bytes());
+    out.extend_from_slice(&p.px);
+    put_pairs(&mut out, p.base.iter().map(|x| x.to_le_bytes()));
+    put_pairs(&mut out, p.over.iter().map(|x| x.to_le_bytes()));
+    out.extend_from_slice(&p.albedo);
+    put_pairs(&mut out, p.y.iter().map(|x| x.to_le_bytes()));
+    out.extend_from_slice(&p.water);
+    put_pairs(&mut out, p.ground.iter().map(|x| x.to_le_bytes()));
+    put_pairs(&mut out, p.top.iter().map(|x| x.to_le_bytes()));
+    put_pairs(&mut out, p.biome.iter().map(|x| x.to_le_bytes()));
+    out
 }
 
-/// Writes drawn chunks (chunk x, chunk z, drawn chunk) with one number of the caller's, best effort.
-pub fn store(key: &Key, extra: i64, chunks: &[(i32, i32, Painted)]) {
-    let mut body = Vec::with_capacity(chunks.len() * 5200 + 4096);
+/// Writes the [`record`]s of drawn chunks with one number of the caller's, best effort.
+fn store(key: &Key, extra: i64, records: &[Vec<u8>]) {
+    let mut body = Vec::with_capacity(records.len() * RECORD + (64 << 10));
     put_u32(&mut body, MAGIC);
     put_u32(&mut body, VERSION);
     body.extend_from_slice(&key.stamp.0.to_le_bytes());
@@ -318,20 +409,8 @@ pub fn store(key: &Key, extra: i64, chunks: &[(i32, i32, Painted)]) {
     put_names(&mut body, &blocks);
     put_names(&mut body, &biomes);
     body.extend_from_slice(&extra.to_le_bytes());
-    put_u32(&mut body, chunks.len() as u32);
-    for (cx, cz, p) in chunks {
-        body.extend_from_slice(&cx.to_le_bytes());
-        body.extend_from_slice(&cz.to_le_bytes());
-        body.extend_from_slice(&p.px);
-        put_u16s(&mut body, &p.base);
-        put_u16s(&mut body, &p.over);
-        body.extend_from_slice(&p.albedo);
-        put_i16s(&mut body, &p.y);
-        body.extend_from_slice(&p.water);
-        put_i16s(&mut body, &p.ground);
-        put_i16s(&mut body, &p.top);
-        put_u16s(&mut body, &p.biome);
-    }
+    put_u32(&mut body, records.len() as u32);
+    records.iter().for_each(|r| body.extend_from_slice(r));
     let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
     if enc.write_all(&body).is_err() {
         return;
@@ -340,9 +419,15 @@ pub fn store(key: &Key, extra: i64, chunks: &[(i32, i32, Painted)]) {
     if key.file.parent().is_none_or(|dir| std::fs::create_dir_all(dir).is_err()) {
         return;
     }
-    // Written aside and renamed, so a file is never read half written.
-    let tmp = key.file.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, packed).is_ok() && std::fs::rename(&tmp, &key.file).is_err() {
+    write_whole(&key.file, &packed);
+}
+
+/// Writes a file aside and renames it, so that it is never read half written. (Each time under another name: the picture of
+/// a world and the overview of it can come to the same chunks at once.)
+fn write_whole(file: &Path, bytes: &[u8]) {
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+    let tmp = file.with_extension(format!("tmp{}-{}", std::process::id(), WRITTEN.fetch_add(1, Ordering::Relaxed)));
+    if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, file).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
 }
@@ -361,6 +446,10 @@ impl<'a> Reader<'a> {
     fn u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
+    /// Reads what a file begins with: `None` when it is not one of the save as it is now.
+    fn valid_for(&mut self, key: &Key) -> Option<()> {
+        (self.u32()? == MAGIC && self.u32()? == VERSION && (self.u64()?, self.u64()?) == key.stamp).then_some(())
+    }
     fn names(&mut self) -> Option<Vec<String>> {
         let n = self.u32()? as usize;
         let mut v = Vec::with_capacity(n.min(1 << 16));
@@ -370,51 +459,64 @@ impl<'a> Reader<'a> {
         }
         Some(v)
     }
-    fn u16s(&mut self, n: usize) -> Option<Vec<u16>> {
-        Some(self.take(n * 2)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
-    }
-    fn i16s(&mut self, n: usize) -> Option<Vec<i16>> {
-        Some(self.take(n * 2)?.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect())
+    /// Fills `out` with numbers of two bytes each; `read` makes each one of its bytes.
+    fn pairs<T>(&mut self, out: &mut [T], read: impl Fn([u8; 2]) -> Option<T>) -> Option<()> {
+        let bytes = self.take(out.len() * 2)?;
+        for (to, b) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+            *to = read([b[0], b[1]])?;
+        }
+        Some(())
     }
 }
 
 /// The cached chunks (by chunk x, chunk z) and the caller's number, if the file is there and still valid.
-pub fn load(key: &Key) -> Option<(i64, HashMap<(i32, i32), Painted>)> {
+fn load(key: &Key) -> Option<(i64, HashMap<(i32, i32), Box<Painted>>)> {
     let packed = std::fs::read(&key.file).ok()?;
-    let mut body = Vec::with_capacity(packed.len() * 6);
+    // (Most shards come to 8 to 14 times that, a full one to its 1024 records. Moving it into more room half way took as
+    // long as a third of the unpacking.)
+    let mut body = Vec::with_capacity((packed.len() * 16).min(1024 * RECORD + (64 << 10)));
     DeflateDecoder::new(&packed[..]).read_to_end(&mut body).ok()?;
     let mut r = Reader(&body);
-    if r.u32()? != MAGIC || r.u32()? != VERSION || (r.u64()?, r.u64()?) != key.stamp {
-        return None;
-    }
+    r.valid_for(key)?;
     // The numbers the names had when written; this run may number them otherwise.
     let blocks = r.names()?;
     let biomes = r.names()?;
     let block_map: Vec<u16> = std::iter::once(0).chain(blocks.iter().map(|n| crate::world::intern(n))).collect();
     let biome_map: Vec<u16> = std::iter::once(0).chain(biomes.iter().map(|n| crate::world::intern_biome(n))).collect();
-    let remap = |v: Vec<u16>, map: &[u16]| -> Option<Vec<u16>> { v.into_iter().map(|i| map.get(i as usize).copied()).collect() };
+    let block = |b: [u8; 2]| block_map.get(u16::from_le_bytes(b) as usize).copied();
+    let biome = |b: [u8; 2]| biome_map.get(u16::from_le_bytes(b) as usize).copied();
+    let height = |b: [u8; 2]| Some(i16::from_le_bytes(b));
     let extra = i64::from_le_bytes(r.take(8)?.try_into().ok()?);
     let count = r.u32()? as usize;
-    let mut out = HashMap::with_capacity(count);
+    // (What a damaged file says there may be anything.)
+    let mut out = HashMap::with_capacity(count.min(1024));
     for _ in 0..count {
-        let (cx, cz) = (r.u32()? as i32, r.u32()? as i32);
-        let px = r.take(1024)?.to_vec();
-        let base = remap(r.u16s(256)?, &block_map)?;
-        let over = remap(r.u16s(256)?, &block_map)?;
-        let albedo = r.take(768)?.to_vec();
-        let y = r.i16s(256)?;
-        let water = r.take(256)?.to_vec();
-        let ground = r.i16s(256)?;
-        let top = r.i16s(256)?;
-        let biome = remap(r.u16s(256)?, &biome_map)?;
-        out.insert((cx, cz), Painted { px, base, over, albedo, y, water, ground, top, biome });
+        let at = (r.u32()? as i32, r.u32()? as i32);
+        let mut p = Painted::empty();
+        p.px.copy_from_slice(r.take(1024)?);
+        r.pairs(&mut p.base, block)?;
+        r.pairs(&mut p.over, block)?;
+        p.albedo.copy_from_slice(r.take(768)?);
+        r.pairs(&mut p.y, height)?;
+        p.water.copy_from_slice(r.take(256)?);
+        r.pairs(&mut p.ground, height)?;
+        r.pairs(&mut p.top, height)?;
+        r.pairs(&mut p.biome, biome)?;
+        out.insert(at, p);
     }
     Some((extra, out))
 }
 
-/// Deletes the oldest cache files while the folder is over its limit.
-pub fn trim() {
-    let Ok(rd) = std::fs::read_dir(folder()) else { return };
+/// Has [`trim`] run once a session, in the background: it looks at every file there is, which no map has to wait for.
+fn trim_once() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| drop(std::thread::spawn(|| trim(&folder(), MAX_BYTES))));
+}
+
+/// Deletes the oldest cache files while the folder is over its limit, none of them while a map is being drawn.
+fn trim(folder: &Path, most: u64) {
+    drop(nothing_drawn());
+    let Ok(rd) = std::fs::read_dir(folder) else { return };
     let mut files: Vec<_> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| {
@@ -423,35 +525,48 @@ pub fn trim() {
         })
         .collect();
     let mut total: u64 = files.iter().map(|f| f.1).sum();
-    if total <= MAX_BYTES {
+    if total <= most {
         return;
     }
     files.sort();
     for (_, len, path) in files {
-        if total <= MAX_BYTES * 3 / 4 {
+        if total <= most * 3 / 4 {
             break;
         }
+        let _quiet = nothing_drawn();
         if std::fs::remove_file(path).is_ok() {
             total -= len;
         }
     }
 }
 
+/// Waits until no map is being drawn; none begins to be while what it gives is held.
+fn nothing_drawn() -> std::sync::RwLockWriteGuard<'static, ()> {
+    loop {
+        match IN_USE.try_write() {
+            Ok(quiet) => return quiet,
+            Err(TryLockError::Poisoned(e)) => return e.into_inner(),
+            // (Looked at now and then: a lock waited for would hold up the next map.)
+            Err(TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(200)),
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn chunk(seed: u8) -> Painted {
         Painted {
-            px: (0..1024).map(|i| (i as u8).wrapping_add(seed)).collect(),
-            base: vec![0; 256],
-            over: vec![0; 256],
-            albedo: vec![seed; 768],
-            y: (0..256).map(|i| i as i16 - 64).collect(),
-            water: vec![seed; 256],
-            ground: vec![-60; 256],
-            top: vec![70; 256],
-            biome: vec![0; 256],
+            px: std::array::from_fn(|i| (i as u8).wrapping_add(seed)),
+            base: [0; 256],
+            over: [0; 256],
+            albedo: [seed; 768],
+            y: std::array::from_fn(|i| i as i16 - 64),
+            water: [seed; 256],
+            ground: [-60; 256],
+            top: [70; 256],
+            biome: [0; 256],
         }
     }
 
@@ -459,15 +574,193 @@ mod tests {
     fn chunks_come_back_as_they_went_and_only_while_the_save_is_unchanged() {
         let dir = std::env::temp_dir().join(format!("mctk-cache-test-{}", std::process::id()));
         let key = Key { file: dir.join("a.mtc"), stamp: (10, 20), id: 1 };
-        store(&key, 42, &[(-3, 7, chunk(1)), (5, -9, chunk(2))]);
+        store(&key, 42, &[record((-3, 7), &chunk(1)), record((5, -9), &chunk(2))]);
         let (extra, map) = load(&key).expect("cached");
         assert_eq!(extra, 42);
         let (a, b) = (&map[&(-3, 7)], &map[&(5, -9)]);
         assert_eq!((&a.px, &a.y, &a.water), (&chunk(1).px, &chunk(1).y, &chunk(1).water));
         assert_eq!((&b.albedo, &b.ground, &b.top), (&chunk(2).albedo, &chunk(2).ground, &chunk(2).top));
         // The save changed (another size or time): not used.
-        assert!(load(&Key { file: key.file.clone(), stamp: (11, 20), id: 1 }).is_none());
-        assert!(load(&Key { file: key.file.clone(), stamp: (10, 21), id: 1 }).is_none());
+        let there = |key: &Key| Shards::new(vec![((0, 0), key.clone(), 2)]).on_disk((0, 0));
+        assert!(there(&key));
+        for stamp in [(11, 20), (10, 21)] {
+            let key = Key { stamp, ..key.clone() };
+            assert!(load(&key).is_none() && !there(&key));
+        }
+        assert!(!there(&Key { file: dir.join("b.mtc"), ..key }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shard_fetched_ahead_has_the_same_chunks() {
+        let dir = std::env::temp_dir().join(format!("mctk-cache-ahead-{}", std::process::id()));
+        let shards = |n: i32| {
+            let key = |i: i32| Key { file: dir.join(format!("{i}.mtc")), stamp: (1, 2), id: i as u64 };
+            Shards::new((0..n).map(|i| ((i, 0), key(i), 2)).collect())
+        };
+        let n = MOST_AHEAD as i32 + 2;
+        let take = |s: &Shards, i: i32, z: i32| s.take((i, 0), (i, z), &|| panic!("no other thread is at it"));
+        // Not cached: said so, and drawn and written as if it had not been asked about.
+        let s = shards(n);
+        for i in 0..n {
+            assert_eq!(s.fetch((i, 0)), Some(false));
+            assert!(take(&s, i, 1).is_none());
+            for z in [1, 1, 2] {
+                assert!(!s.complete());
+                s.put((i, 0), (i, z), &chunk(z as u8));
+            }
+        }
+        assert!(s.complete());
+        // Cached: as many as may be are unpacked, and more once a chunk of one is asked for.
+        let s = shards(n);
+        for i in 0..n {
+            assert_eq!(s.fetch((i, 0)), (i < MOST_AHEAD as i32).then_some(true));
+        }
+        assert!(take(&s, 0, 1).is_some_and(|p| *p == chunk(1)));
+        assert_eq!((s.fetch((n - 1, 0)), s.fetch((n - 2, 0))), (Some(true), None));
+        for i in 0..n {
+            assert!((i == 0 || take(&s, i, 1).is_some()) && take(&s, i, 2).is_some_and(|p| *p == chunk(2)));
+        }
+        assert!(s.complete() && s.fetch((0, 0)) == Some(true));
+        // (Each is there once.)
+        assert!(take(&s, 0, 1).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_there_is_of_a_shard_goes_once_no_more_of_it_is_wanted() {
+        let dir = std::env::temp_dir().join(format!("mctk-cache-leave-{}", std::process::id()));
+        let key = |i: i32| Key { file: dir.join(format!("{i}.mtc")), stamp: (1, 2), id: i as u64 };
+        let shards = |all: &[i32]| Shards::new(all.iter().map(|&i| ((i, 0), key(i), 2)).collect());
+        // Of the first only one chunk of two can be drawn.
+        let s = shards(&[0, 1]);
+        for (shard, z) in [(0, 1), (1, 1), (1, 2)] {
+            s.put((shard, 0), (shard, z), &chunk(z as u8));
+        }
+        s.leave((0, 0));
+        s.leave((1, 0));
+        assert!(matches!(&*s.slots[0].lock().unwrap(), Slot::Miss(_, records) if records.capacity() == 0));
+        assert!(!s.complete() && load(&key(0)).is_none());
+        // The other is in the cache whole. One chunk of it is asked for, and then no more.
+        let s = shards(&[1]);
+        assert!(s.take((1, 0), (1, 2), &|| false).is_some_and(|p| *p == chunk(2)));
+        s.leave((1, 0));
+        assert!(matches!(*s.slots[0].lock().unwrap(), Slot::Done) && s.complete());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Damages the file of a shard.
+    pub(crate) fn damage(key: &Key) {
+        std::fs::write(&key.file, b"no longer what it was").unwrap();
+    }
+
+    #[test]
+    fn the_time_another_thread_needs_for_a_shard_is_used() {
+        use std::cell::Cell;
+        let dir = std::env::temp_dir().join(format!("mctk-cache-meanwhile-{}", std::process::id()));
+        let key = Key { file: dir.join("a.mtc"), stamp: (1, 2), id: 1 };
+        store(&key, 0, &[record((0, 1), &chunk(1))]);
+        // The shard is there after `read` calls; there is something to do for `useful` of them.
+        for (read, useful) in [(3, 5), (5, 3)] {
+            let s = Shards::new(vec![((0, 0), key.clone(), 1)]);
+            let (held, calls) = (Cell::new(Some(s.slots[0].lock().unwrap())), Cell::new(0));
+            s.reading[0].store(true, Ordering::Relaxed);
+            let meanwhile = || {
+                calls.set(calls.get() + 1);
+                if calls.get() == read.min(useful) {
+                    drop(held.take());
+                    s.reading[0].store(calls.get() < read, Ordering::Relaxed);
+                }
+                calls.get() < useful
+            };
+            assert!(s.take((0, 0), (0, 1), &meanwhile).is_some_and(|p| *p == chunk(1)));
+            assert_eq!(calls.get(), read.min(useful));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_oldest_files_go_once_there_is_too_much_and_no_map_is_drawn() {
+        let dir = std::env::temp_dir().join(format!("mctk-cache-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // (The names are in another order than the times.)
+        for (name, age) in [("c", 5), ("a", 4), ("e", 3), ("b", 2), ("d", 1)] {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_len(100).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age * 1000)).unwrap();
+        }
+        let there = || ["a", "b", "c", "d", "e"].into_iter().filter(|n| dir.join(n).exists()).collect::<String>();
+        trim(&dir, 500);
+        assert_eq!(there(), "abcde");
+        let drawn = Shards::new(Vec::new());
+        std::thread::scope(|s| {
+            let trimmed = s.spawn(|| trim(&dir, 400));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(there(), "abcde");
+            drop(drawn);
+            trimmed.join().unwrap();
+        });
+        assert_eq!(there(), "bde");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Makes a Java world of these regions, a forest, every chunk of it another way: how high it is, and the block on it.
+    /// Gives where they are.
+    pub(crate) fn java_world(dir: &Path, regions: &[(i32, i32)]) -> Vec<(i32, i32)> {
+        use mctk_anvil::{ChunkCompression, RawChunk, RegionBuilder, RegionPos};
+        use mctk_java::{BlockState, BlockStorage, Chunk, PaletteStyle, PalettedContainer, Section};
+        use mctk_nbt::{Compound, Flavor, NamedTag, Tag};
+        std::fs::create_dir_all(dir.join("region")).unwrap();
+        let level = NamedTag { name: String::new(), tag: Tag::Compound(Compound::new()) };
+        std::fs::write(dir.join("level.dat"), mctk_nbt::to_bytes(&level, Flavor::Java).unwrap()).unwrap();
+        let mut all = Vec::new();
+        for &(x, z) in regions {
+            let mut b = RegionBuilder::new();
+            for i in 0..90 {
+                let (lx, lz) = (i % 32, i * 7 % 32);
+                let at = RegionPos { x, z }.chunk(lx, lz);
+                let blocks = PalettedContainer::filled(BlockState::new(format!("test:b{}", (at.x * 5 + at.z).rem_euclid(9))), 4096);
+                let biomes = PalettedContainer::filled("minecraft:forest".to_string(), 64);
+                let section = Section::new((at.x + at.z).rem_euclid(7) as i8, Some(BlockStorage::Palette(blocks)), Some(biomes));
+                let chunk = Chunk::new_modern(at.x, at.z, 5023, PaletteStyle::IdString, Compound::new(), vec![section]);
+                b.set(lx, lz, Some(RawChunk::encode(&chunk.to_nbt(), ChunkCompression::Zlib, 0).unwrap()));
+                all.push((at.x, at.z));
+            }
+            let pos = RegionPos { x, z };
+            std::fs::write(dir.join("region").join(pos.file_name()), b.build(pos, None).unwrap()).unwrap();
+        }
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    #[test]
+    fn a_java_world_is_drawn_from_the_cache_as_from_its_files() {
+        use crate::world::{MapProgress, block_name, picture, render_map_with};
+        let dir = std::env::temp_dir().join(format!("mctk-cache-java-{}", std::process::id()));
+        let regions = [(0, 0), (-1, 0), (1, -2), (-2, -1)];
+        let chunks = java_world(&dir, &regions);
+        let draw = |max_y| {
+            let p = MapProgress::default();
+            render_map_with(&dir, crate::world::Edition::Java, "minecraft:overworld", max_y, i32::MIN, &p).unwrap();
+            assert_eq!((p.done.load(Ordering::Relaxed), p.fresh.lock().unwrap().len()), (chunks.len(), chunks.len()));
+            picture(&p)
+        };
+        let files = regions.map(|(x, z)| Key::new(&dir, "minecraft:overworld", &dir.join("region").join(format!("r.{x}.{z}.mca")), false).unwrap().file);
+        // From the region files (the Slicer uses no cache), then the same and into the cache, then out of it.
+        let (sliced, first) = (draw(Some(1000)), draw(None));
+        assert!(files.iter().all(|f| f.is_file()));
+        let again = draw(None);
+        for img in [&sliced, &again] {
+            assert!((img.min_x, img.min_z, img.width, img.height) == (first.min_x, first.min_z, first.width, first.height));
+            assert!(img.rgba == first.rgba && img.blocks == first.blocks && img.heights == first.heights && img.albedo == first.albedo);
+        }
+        for (x, z) in chunks {
+            let i = (z - first.min_z) as usize * 16 * first.width + (x - first.min_x) as usize * 16;
+            assert_eq!(block_name(first.blocks[i]), Some(format!("test:b{}", (x * 5 + z).rem_euclid(9))));
+            assert_eq!(first.heights[i] as i32, (x + z).rem_euclid(7) * 16 + 15);
+        }
+        files.iter().for_each(|f| std::fs::remove_file(f).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

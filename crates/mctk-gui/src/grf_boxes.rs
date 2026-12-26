@@ -640,8 +640,9 @@ fn start(ws: &mut Workspace, i: usize, new: New) {
     if again {
         return;
     }
-    // (In another dimension than theirs the blocks say nothing about where it is to be.)
-    let here = ws.grf_boxes.kept.as_ref().is_some_and(|k| k.dimension == ws.map.dimension);
+    // (In another dimension than theirs the blocks say nothing about where it is to be. Nor from above, where they did not
+    // show: it would be made out of sight.)
+    let here = ws.map.in_3d() && ws.grf_boxes.kept.as_ref().is_some_and(|k| k.dimension == ws.map.dimension);
     if let Some(at) = ws.grf_boxes.blocks.take_if(|_| here) {
         add(ws, i, new, at);
     } else {
@@ -1255,7 +1256,7 @@ mod tests {
         assert!(app.ws.grf_boxes.placing.is_none() && app.picked() == Some((lo, hi)));
     }
 
-    /// A new box takes the place of the blocks that were selected, in the dimension they are in.
+    /// A new box takes the place of the blocks that were selected, in 3D and in the dimension they are in.
     #[test]
     fn a_new_box_takes_the_place_of_the_selected_blocks() {
         let mut app = App::new(world(vec![]));
@@ -1263,6 +1264,9 @@ mod tests {
         app.ws.map.sel_box = Some(at);
         app.key(Key::U);
         let (i, _) = read(&mut app.ws).unwrap();
+        start(&mut app.ws, i, New::Area);
+        assert!(boxes(&mut app.ws).is_empty() && app.ws.grf_boxes.placing == Some(New::Area), "from above they do not show");
+        app.ws.map.dev_preset("x=5;z=-5;zoom=16;tilt=1");
         app.ws.map.dimension = "minecraft:the_nether".into();
         start(&mut app.ws, i, New::KillZone);
         assert!(boxes(&mut app.ws).is_empty() && app.ws.grf_boxes.placing == Some(New::KillZone), "the Nether has no such blocks");

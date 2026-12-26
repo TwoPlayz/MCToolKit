@@ -6,7 +6,8 @@
 use crate::{Error, bad};
 
 pub fn rle_decode(input: &[u8], expected_len: Option<usize>) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::with_capacity(expected_len.unwrap_or(input.len() * 4));
+    // (Of a damaged chunk the length may be anything.)
+    let mut out = Vec::with_capacity(expected_len.unwrap_or(input.len() * 4).min(1 << 20));
     let mut i = 0;
     while i < input.len() {
         let b = input[i];

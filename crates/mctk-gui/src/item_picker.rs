@@ -2,7 +2,8 @@
 //! has, with its picture, its name and its id (right-aligned), and a search box on top that
 //! finds by name or id. Worlds that name items by number show and search that number.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Once, OnceLock};
 
 use eframe::egui::{self, Align2, Color32, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 
@@ -63,8 +64,8 @@ pub fn display_name(id: &str) -> String {
 pub fn items() -> &'static [Item] {
     static ITEMS: OnceLock<Vec<Item>> = OnceLock::new();
     ITEMS.get_or_init(|| {
-        let newest = mctk_registry::builtin::java_versions()[0];
-        let mut ids: Vec<String> = mctk_registry::builtin::java(newest)
+        let newest = mctk_mapping::newest_java();
+        let mut ids: Vec<String> = newest
             .map(|r| r.items.iter().map(|i| if i.contains(':') { i.clone() } else { format!("minecraft:{i}") }).collect())
             .unwrap_or_default();
         // In the game's order, then the blocks that are no item (fire, lava, water ...).
@@ -82,7 +83,7 @@ pub fn items() -> &'static [Item] {
             seen.insert(id.clone());
             ids.push(id);
         }
-        if let Some(r) = mctk_registry::builtin::java(newest) {
+        if let Some(r) = newest {
             for b in r.blocks.keys() {
                 let id = if b.contains(':') { b.clone() } else { format!("minecraft:{b}") };
                 let n = id.rsplit(':').next().unwrap_or("");
@@ -128,11 +129,58 @@ pub fn show_blocks(ui: &mut Ui, current: &str) -> Option<String> {
 /// Whether an id is a block of the newest Java version.
 pub fn is_block(id: &str) -> bool {
     static BLOCKS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    let blocks = BLOCKS.get_or_init(|| {
-        let newest = mctk_registry::builtin::java_versions()[0];
-        mctk_registry::builtin::java(newest).map(|r| r.blocks.keys().map(|b| b.trim_start_matches("minecraft:").to_string()).collect()).unwrap_or_default()
-    });
+    let blocks = BLOCKS.get_or_init(|| mctk_mapping::newest_java().map(|r| r.blocks.keys().map(|b| b.trim_start_matches("minecraft:").to_string()).collect()).unwrap_or_default());
     blocks.contains(id.trim_start_matches("minecraft:"))
+}
+
+/// Whether [`prepare`] is done.
+static PREPARED: AtomicBool = AtomicBool::new(false);
+
+/// Makes the lists here and the tables they and the tools' settings are read from. That takes a moment, so it is for a
+/// background thread, once it is settled which tables are used (see `mctk_registry::updates::use_folder`).
+pub fn prepare() {
+    // (First the blocks' states, which take longest and which the tools' settings wait for.)
+    let _ = crate::edit::states::properties("stone");
+    let _ = (blocks(), things(), mobs(), biomes());
+    PREPARED.store(true, SeqCst);
+}
+
+/// Whether the lists are there. If not, they are made in the background, and the window is drawn again once they are.
+pub fn prepared(ctx: &egui::Context) -> bool {
+    static ASKED: Once = Once::new();
+    if PREPARED.load(SeqCst) {
+        return true;
+    }
+    ASKED.call_once(|| {
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            // (Should it fail, the window makes them itself, and fails as it would have.)
+            let _ = std::panic::catch_unwind(prepare);
+            PREPARED.store(true, SeqCst);
+            ctx.request_repaint();
+        });
+    });
+    false
+}
+
+/// Has the pictures of a list that opens made ahead, after those seen first (not in tests, which fetch only what they
+/// draw).
+pub fn pictures_ahead<S: AsRef<str>>(of: impl IntoIterator<Item = S>) {
+    if !cfg!(test) {
+        icons::prefetch(of);
+    }
+}
+
+/// The picture at the left of a row, or an empty box where the game has none.
+fn picture(ui: &Ui, row: Rect, id: &str) {
+    let r = Rect::from_center_size(pos2(row.left() + 20.0, row.center().y), vec2(22.0, 22.0));
+    match icons::item_icon_ready(ui.painter(), r, id, Color32::WHITE) {
+        None => widgets::waiting(ui, r, id),
+        Some(true) => {}
+        Some(false) => {
+            ui.painter().rect_stroke(r.shrink(3.0), theme::radius(3), Stroke::new(1.0_f32, theme::text_dim()), egui::StrokeKind::Inside);
+        }
+    }
 }
 
 fn show_list(ui: &mut Ui, current: &str, numeric: bool, blocks_only: bool, count: Option<(i64, i64)>) -> Option<(Option<String>, i64)> {
@@ -230,11 +278,7 @@ fn show_list(ui: &mut Ui, current: &str, numeric: bool, blocks_only: bool, count
                 } else if item.id == current {
                     p.rect_filled(rect, theme::radius(3), theme::wash(14));
                 }
-                let icon = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(22.0, 22.0));
-                let drawn = icons::item_icon(p, icon, &item.id, Color32::WHITE);
-                if !drawn {
-                    p.rect_stroke(icon.shrink(3.0), theme::radius(3), Stroke::new(1.0_f32, theme::text_dim()), egui::StrokeKind::Inside);
-                }
+                picture(ui, rect, &item.id);
                 // The id on the right (a number in a world that uses numbers), the name before it.
                 let id_text = if numeric { item.number.map(|n| n.to_string()).unwrap_or_default() } else { item.id.clone() };
                 let id_font = theme::regular(11.5);
@@ -254,6 +298,9 @@ fn show_list(ui: &mut Ui, current: &str, numeric: bool, blocks_only: bool, count
                 }
             }
         });
+    if fresh {
+        pictures_ahead(shown.iter().map(|i| &i.id));
+    }
     if picked.is_some() {
         crate::ctx_menu::chosen(ui);
     }
@@ -408,8 +455,7 @@ pub fn things() -> &'static [Choice] {
 pub fn biomes() -> &'static [Choice] {
     static ALL: OnceLock<Vec<Choice>> = OnceLock::new();
     ALL.get_or_init(|| {
-        let newest = mctk_registry::builtin::java_versions()[0];
-        let mut biomes: Vec<String> = mctk_registry::builtin::java(newest).map(|r| r.biomes.clone()).unwrap_or_default();
+        let mut biomes: Vec<String> = mctk_mapping::newest_java().map(|r| r.biomes.clone()).unwrap_or_default();
         biomes.sort();
         biomes
             .into_iter()
@@ -565,10 +611,7 @@ fn show_choices(ui: &mut Ui, key: &str, current: Option<&str>, entries: &[(&str,
             } else if now {
                 p.rect_filled(rect, theme::radius(3), theme::wash(14));
             }
-            let icon_rect = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(22.0, 22.0));
-            if !icons::item_icon(p, icon_rect, icon, Color32::WHITE) {
-                p.rect_stroke(icon_rect.shrink(3.0), theme::radius(3), Stroke::new(1.0_f32, theme::text_dim()), egui::StrokeKind::Inside);
-            }
+            picture(ui, rect, icon);
             let id_font = theme::regular(11.5);
             let id_text = widgets::elide(ui, id.trim_start_matches("minecraft:"), &id_font, rect.width() * 0.5);
             let id_galley = ui.painter().layout_no_wrap(id_text, id_font, theme::text_dim());
@@ -582,6 +625,9 @@ fn show_choices(ui: &mut Ui, key: &str, current: Option<&str>, entries: &[(&str,
             }
         }
     });
+    if fresh {
+        pictures_ahead(entries.iter().map(|t| t.2));
+    }
     if picked.is_some() {
         crate::ctx_menu::chosen(ui);
     }

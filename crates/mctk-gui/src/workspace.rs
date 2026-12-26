@@ -15,7 +15,7 @@ use mctk_bedrock::{BedrockWorld, ChunkKey, ChunkTag, Key};
 use mctk_console::{ConsoleRegion, ConsoleRegionBuilder, ConsoleSave, RawConsoleChunk};
 use mctk_nbt::{Compound, Compression, Flavor, List, NamedTag, Tag, TagType};
 
-use eframe::egui::{Rect, Vec2};
+use eframe::egui::{Context, Rect, Vec2};
 
 use crate::map_view::MapView;
 use crate::nbt_view::{self, Format, NbtTree};
@@ -465,6 +465,9 @@ pub struct Workspace {
     pub selected_entries: Vec<DocSource>,
     pub entry_rows: Vec<(DocSource, Rect)>,
     pub entry_rows_prev: Vec<(DocSource, Rect)>,
+    /// The row picked in the side panel when it is neither a file nor a record, by a key of its own (Settings and game
+    /// rules, a chunk under its region). Nothing else is picked then, so the panel's shortcuts have nothing to act on.
+    pub selected_row: Option<String>,
     /// Deletions made together are one step to undo.
     batch_open: bool,
     /// Records or entries were removed and the database or archive must be rewritten on save.
@@ -652,6 +655,7 @@ impl Workspace {
             tab_seen: (None, 0),
             selected_entry: None,
             selected_entries: Vec::new(),
+            selected_row: None,
             entry_rows: Vec::new(),
             entry_rows_prev: Vec::new(),
             batch_open: false,
@@ -762,6 +766,7 @@ impl Workspace {
             tab_seen: (None, 0),
             selected_entry: None,
             selected_entries: Vec::new(),
+            selected_row: None,
             entry_rows: Vec::new(),
             entry_rows_prev: Vec::new(),
             batch_open: false,
@@ -1189,9 +1194,10 @@ impl Workspace {
         self.fresh_files.iter().any(|f| path.starts_with(f))
     }
 
-    /// Carries out the deletions that were waiting for a save; tabs open on them close.
+    /// Carries out the deletions that were waiting for a save; tabs open on them close. (When one cannot be, it and those
+    /// after it go on waiting.)
     fn apply_deletions(&mut self) -> Result<(), String> {
-        for source in std::mem::take(&mut self.gone) {
+        while let Some(source) = self.gone.first().cloned() {
             while let Some(i) = self.docs.iter().position(|d| match (&d.source, &source) {
                 (DocSource::File(p), DocSource::File(folder)) => p.starts_with(folder),
                 (a, b) => a == b,
@@ -1199,6 +1205,7 @@ impl Workspace {
                 self.close_doc(i);
             }
             self.delete_source(&source)?;
+            self.gone.remove(0);
         }
         Ok(())
     }
@@ -1811,13 +1818,18 @@ impl Workspace {
     /// Deletes a file or folder from the world on disk.
     pub fn delete_file(&mut self, path: &Path) -> Result<String, String> {
         self.close_docs_under(path)?;
-        remove_any(path).map_err(|e| e.to_string())?;
+        // (One that is no longer there is as good as deleted.)
+        match remove_any(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
         if self.file_clip.as_ref().is_some_and(|(p, _)| p.iter().any(|f| f.starts_with(path))) {
             self.file_clip = None;
         }
         if self.selected_file.as_deref().is_some_and(|p| p.starts_with(path)) {
             self.selected_file = None;
         }
+        self.selected_files.retain(|p| !p.starts_with(path));
         self.world_changed = true;
         Ok(t!("common.deleted", value = file_label(path)))
     }
@@ -1868,22 +1880,48 @@ impl Workspace {
             let dim = &self.map.dimension;
             chunks.iter().copied().filter(|(x, z)| layer.biomes.contains(&(dim.clone(), *x, *z))).collect()
         };
-        if chunks.is_empty() || chunks.len() > 96 {
-            return;
+        match chunks.len() {
+            0 => {}
+            1..=96 => self.put_map_biomes(&chunks),
+            // (So many at once would hold the window up: a few in each of the next frames.)
+            _ => chunks.into_iter().for_each(|(cx, cz)| self.map.biomes_unread(cx, cz)),
         }
+    }
+
+    /// Reads the biomes of some chunks and puts them into the flat map; those its picture does not have are read later.
+    fn put_map_biomes(&mut self, chunks: &[(i32, i32)]) {
         let Ok(base) = self.edit_base(&self.map.dimension) else { return };
         let edits = self.map.edits.clone();
         let Ok(mut layer) = edits.write() else { return };
         let ed = crate::edit::chunks::Editor { layer: &mut layer, base, dim: self.map.dimension.clone(), notes: Vec::new() };
-        let mut found = Vec::new();
-        for (cx, cz) in chunks {
-            if let Some(h) = self.map.chunk_surface(cx, cz) {
-                found.push((cx, cz, crate::edit::tools::biome_columns(&ed, cx, cz, &h)));
+        let (mut found, mut away) = (Vec::new(), Vec::new());
+        for &(cx, cz) in chunks {
+            match self.map.chunk_surface(cx, cz) {
+                Some(h) => found.push((cx, cz, crate::edit::tools::biome_columns(&ed, cx, cz, &h))),
+                None => away.push((cx, cz)),
             }
         }
         drop(layer);
         for (cx, cz, names) in found {
             self.map.put_chunk_biomes(cx, cz, &names);
+        }
+        away.into_iter().for_each(|(cx, cz)| self.map.biomes_unread(cx, cz));
+    }
+
+    /// The same for those that changed while the flat map's picture did not have them, now that it does: as many as can be
+    /// read without holding the window up, the rest in the next frames.
+    pub fn read_map_biomes(&mut self, ctx: &Context) {
+        let began = std::time::Instant::now();
+        loop {
+            let chunks = self.map.to_read();
+            if chunks.is_empty() {
+                return;
+            }
+            self.put_map_biomes(&chunks);
+            if began.elapsed() > std::time::Duration::from_millis(4) {
+                ctx.request_repaint();
+                return;
+            }
         }
     }
 
@@ -1900,7 +1938,6 @@ impl Workspace {
             return;
         }
         let edited = painted && self.sky_key.is_some_and(|(_, g)| g != generation);
-        self.sky_key = Some(key);
         // Moving, the biome comes from the picture of the map (a look-up in a list): reading the
         // chunk itself decodes it from the save, which stalled every frame that crossed into a new cell.
         // Only after a change to a chunk a biome was painted in is the chunk read.
@@ -1908,7 +1945,11 @@ impl Workspace {
             self.map.sky_biome = self.biome_at(eye);
         } else if let Some(b) = self.map.image_biome(eye[0], eye[2]) {
             self.map.sky_biome = Some(b);
+        } else {
+            // (The picture is not there yet: looked up again till it is.)
+            return;
         }
+        self.sky_key = Some(key);
     }
 
     /// The biome (a Java id) at a block as the world is now, with the explorer's unsaved changes (any edition).

@@ -999,18 +999,7 @@ pub(crate) fn chunk_with(c: &ConsoleChunk, dimension: i32, dv: i32, reg: &Regist
     let t = LegacyTables::get();
     let level = c.to_nbt().tag.get("Level").and_then(Tag::as_compound).ok_or_else(|| Error::Invalid("chunk without Level".into()))?;
     let height = c.height;
-    let mut ids = vec![0u8; 16 * 16 * height];
-    let mut datas = vec![0u8; 16 * 16 * height];
-    for y in 0..height {
-        for z in 0..16 {
-            for x in 0..16 {
-                let (id, d) = c.block(x, y, z).unwrap_or((0, 0));
-                let i = (y * 16 + z) * 16 + x;
-                ids[i] = id;
-                datas[i] = d;
-            }
-        }
-    }
+    let (ids, datas) = c.blocks();
     let distances = leaf_distances(&ids, height);
     let at = |x: i32, y: i32, z: i32| -> (u8, u8) {
         // Beyond the chunk nothing is known (id 255); above and below the world is air.

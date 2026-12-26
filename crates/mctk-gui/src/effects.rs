@@ -343,10 +343,15 @@ fn display(id: &str) -> String {
     crate::item_picker::display_name(id)
 }
 
-/// The game's picture of an effect (fatal poison is drawn as poison).
-pub fn icon_file(id: &str) -> Option<std::path::PathBuf> {
+/// What the game's picture of an effect is called among its textures (fatal poison is drawn as poison).
+pub fn icon_texture(id: &str) -> String {
     let id = if id == "fatal_poison" { "poison" } else { id };
-    crate::icons::pack_texture(&format!("mob_effect/{id}.png"))
+    format!("mob_effect/{id}.png")
+}
+
+/// The game's picture of an effect.
+pub fn icon_file(id: &str) -> Option<std::path::PathBuf> {
+    crate::icons::pack_texture(&icon_texture(id))
 }
 
 // ---------------------------------------------------------------------------------------------
