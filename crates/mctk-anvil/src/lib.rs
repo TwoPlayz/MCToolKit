@@ -6,11 +6,13 @@
 //! 4-byte length, a compression byte and the compressed NBT. Chunks too large for the
 //! 255-sector limit set bit 0x80 of the compression byte and live in `c.<x>.<z>.mcc`.
 
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::{GzEncoder, ZlibEncoder};
+use flate2::{Decompress, FlushDecompress, Status};
 use mctk_nbt::{Flavor, NamedTag};
 
 pub const SECTOR: usize = 4096;
@@ -117,21 +119,77 @@ pub struct RawChunk {
     pub timestamp: u32,
 }
 
+fn decompress(compression: ChunkCompression, data: &[u8]) -> Result<Vec<u8>, Error> {
+    // Chunk NBT inflates to several times its stored size.
+    let mut out = Vec::with_capacity(data.len() * 6);
+    match compression {
+        ChunkCompression::Gzip => {
+            GzDecoder::new(data).read_to_end(&mut out)?;
+        }
+        ChunkCompression::Zlib => {
+            ZlibDecoder::new(data).read_to_end(&mut out)?;
+        }
+        ChunkCompression::None => out.extend_from_slice(data),
+        other => return Err(Error::UnsupportedCompression(other.id())),
+    }
+    Ok(out)
+}
+
+/// A chunk as stored, its bytes left where they lie in the [`Region`] (a [`RawChunk`] has a copy).
+#[derive(Debug, Clone)]
+pub struct StoredChunk<'a> {
+    pub compression: ChunkCompression,
+    pub data: Cow<'a, [u8]>,
+    pub timestamp: u32,
+}
+
+/// Decompresses one chunk after another into memory it keeps, for code that reads many: making a
+/// decoder and room for the result takes a good part of a small chunk's time.
+pub struct Unpacker {
+    zlib: Decompress,
+    out: Vec<u8>,
+}
+
+impl Default for Unpacker {
+    fn default() -> Self {
+        Unpacker {
+            zlib: Decompress::new(true),
+            out: Vec::new(),
+        }
+    }
+}
+
+impl Unpacker {
+    /// The chunk's NBT bytes, as [`RawChunk::decompress`] gives them.
+    pub fn unpack(&mut self, chunk: &StoredChunk<'_>) -> Result<&[u8], Error> {
+        // Whatever does not go smoothly is left to the usual decoders, which say what is wrong.
+        if chunk.compression != ChunkCompression::Zlib || !self.inflate(&chunk.data) {
+            self.out = decompress(chunk.compression, &chunk.data)?;
+        }
+        Ok(&self.out)
+    }
+
+    /// Whether the whole of a zlib stream came out, into `out`.
+    fn inflate(&mut self, data: &[u8]) -> bool {
+        self.zlib.reset(true);
+        self.out.clear();
+        self.out.reserve((data.len() * 8).clamp(SECTOR, 256 * SECTOR));
+        loop {
+            let rest = &data[self.zlib.total_in() as usize..];
+            let step = self.zlib.decompress_vec(rest, &mut self.out, FlushDecompress::Finish);
+            match step {
+                Ok(Status::StreamEnd) => return true,
+                // Full: the rest goes on after it.
+                Ok(_) if self.out.len() == self.out.capacity() => self.out.reserve(self.out.len()),
+                _ => return false,
+            }
+        }
+    }
+}
+
 impl RawChunk {
     pub fn decompress(&self) -> Result<Vec<u8>, Error> {
-        // Chunk NBT inflates to several times its stored size.
-        let mut out = Vec::with_capacity(self.data.len() * 6);
-        match self.compression {
-            ChunkCompression::Gzip => {
-                GzDecoder::new(&self.data[..]).read_to_end(&mut out)?;
-            }
-            ChunkCompression::Zlib => {
-                ZlibDecoder::new(&self.data[..]).read_to_end(&mut out)?;
-            }
-            ChunkCompression::None => out.extend_from_slice(&self.data),
-            other => return Err(Error::UnsupportedCompression(other.id())),
-        }
-        Ok(out)
+        decompress(self.compression, &self.data)
     }
 
     pub fn nbt(&self) -> Result<NamedTag, Error> {
@@ -240,6 +298,15 @@ impl Region {
 
     /// Reads a stored chunk without decompressing it.
     pub fn raw_chunk(&self, lx: usize, lz: usize) -> Result<Option<RawChunk>, Error> {
+        Ok(self.stored_chunk(lx, lz)?.map(|c| RawChunk {
+            compression: c.compression,
+            data: c.data.into_owned(),
+            timestamp: c.timestamp,
+        }))
+    }
+
+    /// Finds a stored chunk without decompressing or copying it.
+    pub fn stored_chunk(&self, lx: usize, lz: usize) -> Result<Option<StoredChunk<'_>>, Error> {
         assert!(
             lx < 32 && lz < 32,
             "local chunk coordinates must be below 32"
@@ -263,11 +330,13 @@ impl Region {
         let data = if id & EXTERNAL_FLAG != 0 {
             let dir = self.dir.as_ref().ok_or(Error::NoExternalDir(lx, lz))?;
             let pos = self.pos.ok_or(Error::NoExternalDir(lx, lz))?.chunk(lx, lz);
-            std::fs::read(dir.join(format!("c.{}.{}.mcc", pos.x, pos.z)))?
+            Cow::Owned(std::fs::read(
+                dir.join(format!("c.{}.{}.mcc", pos.x, pos.z)),
+            )?)
         } else {
-            self.data[offset + 5..offset + 4 + len].to_vec()
+            Cow::Borrowed(&self.data[offset + 5..offset + 4 + len])
         };
-        Ok(Some(RawChunk {
+        Ok(Some(StoredChunk {
             compression,
             data,
             timestamp,

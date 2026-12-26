@@ -1,4 +1,6 @@
-use mctk_anvil::{ChunkCompression, ChunkPos, RawChunk, Region, RegionBuilder, RegionPos};
+use mctk_anvil::{
+    ChunkCompression, ChunkPos, RawChunk, Region, RegionBuilder, RegionPos, StoredChunk, Unpacker,
+};
 use mctk_nbt::{Compound, NamedTag, Tag};
 
 fn chunk_nbt(x: i32, z: i32, filler: usize) -> NamedTag {
@@ -150,6 +152,51 @@ fn lz4_is_reported_as_unsupported() {
         timestamp: 0,
     };
     assert!(raw.decompress().is_err());
+}
+
+#[test]
+fn an_unpacker_gives_what_decompressing_gives() {
+    // One for all of them, as it is used: nothing of one chunk may be left in the next.
+    let mut unpacker = Unpacker::default();
+    let mut check = |compression, data: &[u8]| {
+        let raw = RawChunk {
+            compression,
+            data: data.to_vec(),
+            timestamp: 0,
+        };
+        let stored = StoredChunk {
+            compression,
+            data: data.into(),
+            timestamp: 0,
+        };
+        match (unpacker.unpack(&stored), raw.decompress()) {
+            (Ok(a), Ok(b)) => assert!(a == b, "{compression:?}, {} bytes", data.len()),
+            (a, b) => assert!(a.is_err() && b.is_err(), "{compression:?}, {} bytes", data.len()),
+        }
+    };
+    let packed = |filler, compression| {
+        RawChunk::encode(&chunk_nbt(1, 2, filler), compression, 0).unwrap().data
+    };
+    let zlib = ChunkCompression::Zlib;
+    for filler in [0, 9000, 3_000_000, 20] {
+        for compression in [zlib, ChunkCompression::Gzip, ChunkCompression::None] {
+            check(compression, &packed(filler, compression));
+        }
+    }
+    // Far more in it than there is room for at first.
+    let mut zeros = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut zeros, &vec![0; 20 << 20]).unwrap();
+    check(zlib, &zeros.finish().unwrap());
+    // Cut off, with a byte wrong, and with more after its end.
+    let whole = packed(900, zlib);
+    for at in 0..whole.len() {
+        check(zlib, &whole[..at]);
+        let mut wrong = whole.clone();
+        wrong[at] ^= 0x55;
+        check(zlib, &wrong);
+    }
+    check(zlib, &[&whole[..], &[1, 2, 3]].concat());
+    check(zlib, &whole);
 }
 
 #[test]

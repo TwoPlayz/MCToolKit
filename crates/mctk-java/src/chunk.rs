@@ -7,8 +7,8 @@ const DV_MODERN: i32 = 2844;
 /// First data version whose packed indices no longer span longs (20w17a, 1.16).
 const DV_NO_SPANNING: i32 = 2527;
 
-const SECTION_BLOCKS: usize = 4096;
-const SECTION_BIOMES: usize = 64;
+pub(crate) const SECTION_BLOCKS: usize = 4096;
+pub(crate) const SECTION_BIOMES: usize = 64;
 
 /// Chunk storage layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,14 +537,19 @@ fn decode_biomes(b: &Compound) -> Result<PalettedContainer<String>, Error> {
         .ok_or_else(|| bad("biomes without palette"))?;
     let palette = list
         .iter()
-        .map(|t| match t {
-            Tag::String(s) => Some(s.clone()),
-            Tag::Compound(c) => c.get("").and_then(Tag::as_str).map(str::to_string),
-            _ => None,
-        })
+        .map(biome_name)
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| bad("bad biome palette entry"))?;
     PalettedContainer::decode(palette, long_array(b.get("data")), SECTION_BIOMES, 1, false)
+}
+
+/// The biome a palette entry names: a string, or one wrapped in a compound inside a mixed list.
+pub(crate) fn biome_name(entry: &Tag) -> Option<String> {
+    match entry {
+        Tag::String(s) => Some(s.clone()),
+        Tag::Compound(c) => c.get("").and_then(Tag::as_str).map(str::to_string),
+        _ => None,
+    }
 }
 
 fn encode_biomes(b: &PalettedContainer<String>) -> Compound {

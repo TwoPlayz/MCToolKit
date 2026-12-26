@@ -195,8 +195,12 @@ struct FixedView {
 
 mod rule_boxes;
 mod sheets;
+pub(crate) mod shrunk;
+mod whole;
 pub use rule_boxes::{Corners, Push, RuleBox, RuleView};
-use sheets::Sheets;
+use sheets::{Pixels, Sheets};
+use shrunk::{Show, Shrunk};
+use whole::Whole;
 
 pub struct MapView {
     pub task: Task,
@@ -218,30 +222,29 @@ pub struct MapView {
     pub path: PathBuf,
     pub edition: Edition,
     pub dimension: String,
-    image: Option<(MapImage, Sheets)>,
-    /// The picture shrunk by whole numbers (2, 3, 4, 6, 8, ... 128) with each pixel the average of
-    /// what it covers, built when first wanted: the one whose pixels are nearest a screen pixel is
-    /// drawn when zoomed out, so it stays sharp instead of blurring.
-    /// Zoomed-out tiles already built, by shrink and tile position (see `lod_tile`), and the shrink
-    /// last drawn (its tiles stand in while the new ones are built).
-    lods: std::collections::HashMap<(usize, usize, usize), egui::TextureHandle>,
-    last_f: usize,
+    /// The picture of the world, a pixel a block, and as the graphics card has it. (Shared only while the next one is made
+    /// from it: the picture of a world too large for one moves on with the view.)
+    image: Option<(Arc<MapImage>, Sheets)>,
+    /// The picture zoomed out (see `shrunk`): shaded for the lie of the land, and in the flat colors of the Biome Atlas.
+    terrain: Shrunk,
+    biomes: Shrunk,
+    /// All of a world too large for one picture, coarsely (see `whole`).
+    whole: Option<Whole>,
+    /// The biomes painted in each chunk since the map was first drawn (0 for a column left as it was): a picture is drawn
+    /// from the save, which does not have them yet.
+    painted: std::collections::HashMap<(i32, i32), Vec<u16>>,
     /// How much smaller the locate bar, dimension buttons and slicer are drawn (narrow window).
     ui_k: f32,
-    job: Option<Job<Option<Arc<world::Overview>>>>,
-    progress: Option<Arc<MapProgress>>,
+    job: Option<Job<()>>,
+    progress: Option<world::Wanted>,
     /// From the start of a render until the last of its chunks is in the picture and on the graphics card.
     drawing: bool,
+    /// The picture that render puts its chunks in is still to come.
+    awaited: bool,
     /// The chunks a render has done that are not in the picture yet (see `stream`).
     arriving: std::collections::VecDeque<world::Tile>,
-    /// The chunk the picture of a huge world was last drawn around (`None`: the middle).
-    window: Option<(i32, i32)>,
-    far_since: Option<Instant>,
-    /// The coarse picture of the whole of a world wider than the one drawn block by block.
-    world_overview: Option<(Arc<world::Overview>, egui::TextureHandle)>,
-    /// The background pass that draws the rest of a world wider than the picture into the disk
-    /// cache, and what it is for (path, dimension).
-    warm: Option<((PathBuf, String), Arc<MapProgress>)>,
+    /// Since when the view has been near a side of the picture that the world goes on beyond (see `moves_on`).
+    near_side: Option<Instant>,
     started: Option<Instant>,
     error: Option<String>,
     /// Camera center in block coordinates and scale in pixels per block.
@@ -400,12 +403,6 @@ pub struct MapView {
     pub land_outline: bool,
     /// Set by a tool that has the pointer on one of its handles: no chunk is outlined under it.
     pub hide_hover: bool,
-    /// The Biome Atlas tiles built (as `lods`).
-    atlas_tiles: std::collections::HashMap<(usize, usize, usize), egui::TextureHandle>,
-    /// Atlas tiles made before more chunks came in under them: kept on screen, and made again
-    /// (in place, so nothing blinks) every so often while the map loads.
-    atlas_stale: std::collections::HashMap<(usize, usize, usize), Instant>,
-    last_atlas_f: usize,
     palette: atlas::Palette,
     /// The street view: how far it is tilted from top-down (0, the flat map, to 1), turned from
     /// north, tilted further by hand, how much nearer than its start the camera has come, and
@@ -552,9 +549,6 @@ impl MapFrame {
     }
 }
 
-/// Cells across and down one zoomed-out tile.
-const LOD_TILE: usize = 96;
-
 /// The time a frame has for the picture: chunks put into it as they are drawn, and the tiles of the zoomed-out map built.
 struct FrameTime {
     began: Instant,
@@ -584,85 +578,21 @@ impl FrameTime {
     }
 }
 
+/// The pixels of the picture, for the graphics card: a pixel is where its block is in the world.
+fn pixels(img: &MapImage) -> Pixels<'_> {
+    Pixels { at: (img.min_x * 16, img.min_z * 16), width: img.width, height: img.height, rgba: &img.rgba }
+}
+
 /// Drops something big on a thread of its own: giving back a few hundred megabytes takes longer than a frame.
 fn drop_elsewhere(big: impl Send + 'static) {
     std::thread::spawn(move || drop(big));
 }
 
-/// One tile of the picture shrunk by `f` in both directions (tile `tx`, `ty` of `LOD_TILE` cells
-/// square), each pixel standing for a block of columns: their average color and height, lit
-/// again from the heights so the lie of the land stays readable (and not left to average out), as
-/// a texture that is not smoothed further. Tiles are built a few at a time, nearest the view
-/// first, so zooming never stalls.
-fn lod_tile(ctx: &egui::Context, img: &MapImage, f: usize, tx: usize, ty: usize) -> egui::TextureHandle {
-    let (nw, nh) = (img.width.div_ceil(f), img.height.div_ceil(f));
-    let (cx0, cy0) = (tx * LOD_TILE, ty * LOD_TILE);
-    let (cx1, cy1) = ((cx0 + LOD_TILE).min(nw), (cy0 + LOD_TILE).min(nh));
-    // One cell more above and to the left, for the lighting of the first row and column.
-    let (bx0, by0) = (cx0.saturating_sub(1), cy0.saturating_sub(1));
-    let gw = cx1 - bx0;
-    // Per cell: columns drawn, summed color, summed height, water columns and their summed depth.
-    type Cell = ([u32; 3], u32, u64, u32, u32);
-    let mut cells: Vec<Cell> = vec![Default::default(); gw * (cy1 - by0)];
-    for cy in by0..cy1 {
-        for sy in cy * f..((cy + 1) * f).min(img.height) {
-            let row = sy * img.width;
-            for cx in bx0..cx1 {
-                let c = &mut cells[(cy - by0) * gw + cx - bx0];
-                for i in row + cx * f..row + ((cx + 1) * f).min(img.width) {
-                    if img.blocks[i] == 0 {
-                        continue;
-                    }
-                    for k in 0..3 {
-                        c.0[k] += img.albedo[i * 3 + k] as u32;
-                    }
-                    c.1 += 1;
-                    c.2 = c.2.wrapping_add((img.heights[i] as i64 + 4096) as u64);
-                    if img.water[i] > 0 {
-                        c.3 += 1;
-                        c.4 += img.water[i] as u32;
-                    }
-                }
-            }
-        }
-    }
-    let avg_y = |c: &Cell| (c.2 / c.1 as u64) as i32 - 4096;
-    // A slope's step between cells grows with the cells' size; softened so the relief deepens only
-    // gently going out (and the half-size shrink is not much more contrasted than the picture
-    // itself, which looked like losing detail zooming in).
-    let soften = 1.0 / (f as f32).sqrt();
-    let (w, h) = (cx1 - cx0, cy1 - cy0);
-    let mut out = vec![0u8; w * h * 4];
-    for y in cy0..cy1 {
-        for x in cx0..cx1 {
-            let c = &cells[(y - by0) * gw + (x - bx0)];
-            if c.1 == 0 {
-                continue;
-            }
-            let alb = [0, 1, 2].map(|k| (c.0[k] / c.1) as u8);
-            let hy = avg_y(c);
-            let n = (y > 0 && cells[(y - 1 - by0) * gw + (x - bx0)].1 > 0).then(|| avg_y(&cells[(y - 1 - by0) * gw + (x - bx0)]));
-            let wst = (x > 0 && cells[(y - by0) * gw + (x - 1 - bx0)].1 > 0).then(|| avg_y(&cells[(y - by0) * gw + (x - 1 - bx0)]));
-            let land = world::lit(alb, hy, 0, n, wst, soften);
-            // The more of the cell is water, the more it takes the color of water of that depth.
-            let share = c.3 as f32 / c.1 as f32;
-            let wet = match c.4.checked_div(c.3) {
-                Some(q) => world::lit(alb, hy, q as i32, None, None, 1.0),
-                None => land,
-            };
-            let o = ((y - cy0) * w + (x - cx0)) * 4;
-            for k in 0..3 {
-                out[o + k] = (land[k] as f32 + (wet[k] as f32 - land[k] as f32) * share) as u8;
-            }
-            out[o + 3] = 255;
-        }
-    }
-    ctx.load_texture(
-        format!("world-map-lod{f}-{tx}-{ty}"),
-        egui::ColorImage::from_rgba_unmultiplied([w, h], &out),
-        egui::TextureOptions::NEAREST,
-    )
+/// The chunk a spot of the world is in.
+fn chunk_at(at: Vec2) -> (i32, i32) {
+    ((at.x / 16.0).floor() as i32, (at.y / 16.0).floor() as i32)
 }
+
 /// The height chunk borders rise to: the top of the world (320 in the overworld, 256 elsewhere).
 fn world_top(dimension: &str) -> f32 {
     if dimension == "minecraft:overworld" { 320.0 } else { 256.0 }
@@ -700,21 +630,6 @@ fn draw_turned(p: &egui::Painter, tex: egui::TextureId, frame: &MapFrame, lo: Ve
     }
     m.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     p.add(egui::Shape::mesh(m));
-}
-
-/// The tiles of `tile` cells (each `f` columns square) over the part of the picture from `lo` to
-/// `hi` (in its pixels).
-fn tiles_in_view(img: &MapImage, lo: Vec2, hi: Vec2, f: usize, tile: usize) -> Vec<(usize, usize)> {
-    let span = (tile * f) as f32;
-    let (nx, ny) = (img.width.div_ceil(tile * f), img.height.div_ceil(tile * f));
-    let range = |a: f32, b: f32, n: usize| ((a / span).floor().max(0.0) as usize)..=((b / span).floor().max(0.0) as usize).min(n.saturating_sub(1));
-    let mut v = Vec::new();
-    for ty in range(lo.y, hi.y, ny) {
-        for tx in range(lo.x, hi.x, nx) {
-            v.push((tx, ty));
-        }
-    }
-    v
 }
 
 pub(crate) fn dim_tile(p: &egui::Painter, r: Rect, dim: usize) {
@@ -791,17 +706,17 @@ impl MapView {
             edition,
             dimension: DIMS[0].to_string(),
             image: None,
-            lods: Default::default(),
-            last_f: 0,
+            terrain: Shrunk::default(),
+            biomes: Shrunk::default(),
+            whole: None,
+            painted: Default::default(),
             ui_k: 1.0,
             job: None,
             progress: None,
             drawing: false,
+            awaited: false,
             arriving: Default::default(),
-            window: None,
-            far_since: None,
-            world_overview: None,
-            warm: None,
+            near_side: None,
             started: None,
             error: None,
             center: Vec2::ZERO,
@@ -888,9 +803,6 @@ impl MapView {
             rotate_request: None,
             land_outline: false,
             hide_hover: false,
-            atlas_tiles: Default::default(),
-            atlas_stale: Default::default(),
-            last_atlas_f: 0,
             palette: Default::default(),
             street: Street::default(),
             tilt: 0.0,
@@ -988,7 +900,6 @@ impl MapView {
     pub(crate) fn show_at(&mut self, dimension: &str, preset: &str) {
         if self.dimension != dimension {
             self.dimension = dimension.to_string();
-            self.window = None;
             self.invalidate();
             self.error = None;
             self.selected.clear();
@@ -1340,10 +1251,12 @@ impl MapView {
             }
         }
         let Some((img, _)) = &self.image else { return 64.0 };
-        // While the picture is filling in, land not drawn yet says nothing about its height.
-        let (bx, bz) = (self.center.x.floor() as i32 - img.min_x * 16, self.center.y.floor() as i32 - img.min_z * 16);
-        let drawn = bx >= 0 && bz >= 0 && (bx as usize) < img.width && (bz as usize) < img.height && img.blocks[bz as usize * img.width + bx as usize] != 0;
-        if self.drawing && !drawn {
+        // While the picture is filling in, land not drawn yet says nothing about its height. (Nor before the picture of a
+        // world too large for one has come there.)
+        let (cx, cz) = chunk_at(self.center);
+        let drawn = self.surface_y(self.center.x.floor() as i32, self.center.y.floor() as i32).is_some();
+        let to_come = || !img.extent().holds(cx, cz) && self.world_extent().is_some_and(|w| w.holds(cx, cz));
+        if !drawn && (self.drawing || to_come()) {
             return self.look_y.unwrap_or(64.0);
         }
         let median = self.street.ground_near(img, self.center.x, self.center.y).unwrap_or(64.0);
@@ -1925,7 +1838,6 @@ impl MapView {
         let dimension = dimension.map(|d| if d.contains(':') { d.to_string() } else { format!("minecraft:{d}") });
         if let Some(d) = dimension.filter(|d| *d != self.dimension) {
             self.dimension = d;
-            self.window = None;
             self.invalidate();
             self.error = None;
             // (What was selected or half done was in the other one.)
@@ -2131,20 +2043,13 @@ impl MapView {
 
     /// Puts the biomes now in a chunk (a name for each column, row by row) into the flat map, so its Biomes view shows them.
     pub fn put_chunk_biomes(&mut self, cx: i32, cz: i32, names: &[Option<String>]) {
-        let Some((img, _)) = self.image.as_mut() else { return };
-        if cx < img.min_x || cz < img.min_z {
-            return;
+        let ids: Vec<u16> = names.iter().map(|n| n.as_deref().map_or(0, world::map_biome)).collect();
+        // (A picture the next one is being made from stays as it is: that one gets them too.)
+        if let Some(img) = self.image.as_mut().and_then(|(img, _)| Arc::get_mut(img)) {
+            img.put_biomes(cx, cz, &ids);
         }
-        let (gx, gz) = ((cx - img.min_x) as usize * 16, (cz - img.min_z) as usize * 16);
-        if gx + 16 > img.width || gz + 16 > img.height {
-            return;
-        }
-        for (i, n) in names.iter().enumerate().take(256) {
-            if let Some(n) = n {
-                img.biome[(gz + i / 16) * img.width + gx + i % 16] = crate::world::map_biome(n);
-            }
-        }
-        self.atlas_tiles.clear();
+        self.biomes.chunk_in(cx, cz, Instant::now());
+        self.painted.insert((cx, cz), ids);
     }
 
     /// After the editing tools (or undo) changed chunks in memory: the 3D view draws them again
@@ -2157,24 +2062,19 @@ impl MapView {
 
     /// Drops the picture and stops any render in flight, so the next frame starts a new one.
     fn invalidate(&mut self) {
-        if let Some(p) = self.progress.take() {
-            p.cancel();
-        }
+        // (Both stop once they are let go of.)
+        self.progress = None;
+        self.whole = None;
         self.drop_picture();
-        self.world_overview = None;
-        self.lods.clear();
-        self.atlas_tiles.clear();
+        self.terrain.clear();
+        self.biomes.clear();
+        self.painted.clear();
         self.palette = Default::default();
         self.street = Street::default();
         self.gpu = None;
         self.job = None;
         self.error = None;
         self.ghost_sent = None;
-    }
-
-    /// Where the picture there is sits.
-    fn layout(&self) -> Option<world::Layout> {
-        self.image.as_ref().map(|(i, _)| (i.min_x, i.min_z, i.width, i.height))
     }
 
     /// Lets go of the picture, whether or not all of it was drawn.
@@ -2188,78 +2088,125 @@ impl MapView {
         self.drawing = false;
     }
 
+    /// Draws the map as `progress` says, on threads of their own.
+    fn render(&self, ctx: &egui::Context, progress: MapProgress) -> (world::Wanted, Job<()>) {
+        let (path, edition, dimension) = (self.path.clone(), self.edition, self.dimension.clone());
+        let (min_y, max_y) = self.applied_slicer.map_or((i32::MIN, None), |(lo, hi)| (lo, Some(hi)));
+        let progress = world::Wanted(Arc::new(progress));
+        let shared = Arc::clone(&progress.0);
+        let job = Job::spawn(t!("map_view.rendering_map_2"), ctx, move || world::render_map_with(&path, edition, &dimension, max_y, min_y, &shared));
+        (progress, job)
+    }
+
+    /// The box the chunks of this dimension are in, once known.
+    fn world_extent(&self) -> Option<world::Extent> {
+        *self.progress.as_ref()?.world.lock().ok()?
+    }
+
+    /// The chunk to draw the picture of a world too large for one around next: that under the view, once it is near a side
+    /// of the picture that the world goes on beyond.
+    fn moves_on(&mut self, ctx: &egui::Context, view: Vec2) -> Option<(i32, i32)> {
+        let at = chunk_at(self.center);
+        let near = || -> Option<bool> {
+            let picture = (*self.progress.as_ref()?.picture.lock().ok()?)?;
+            let world = self.world_extent()?;
+            // Near enough that the view would soon see past it. (One still being drawn is not left till the view is outside of
+            // it. The next one has more room than this on every side.)
+            let room = if self.drawing { 0 } else { ((view.max_elem() / self.zoom / 32.0) as i32 + 16).clamp(48, 96) };
+            let near = |at: i32, lo: i32, hi: i32, first: i32, last: i32| (lo > first && at - lo < room) || (hi < last && hi - at < room);
+            let near = near(at.0, picture.min_x, picture.max_x, world.min_x, world.max_x) || near(at.1, picture.min_z, picture.max_z, world.min_z, world.max_z);
+            Some(near && world.picture(at) != picture)
+        };
+        // Only once it has been there a moment, zoomed in far enough for the blocks to matter: zooming out about the pointer
+        // swings the view across the world, and drawing the picture again at each swing made the map jump.
+        if !self.fitted || self.zoom < 0.25 || self.pending_zoom != 0.0 || self.error.is_some() || near() != Some(true) {
+            self.near_side = None;
+            return None;
+        }
+        let since = *self.near_side.get_or_insert_with(Instant::now);
+        let left = Duration::from_millis(150).saturating_sub(since.elapsed());
+        if !left.is_zero() {
+            ctx.request_repaint_after(left);
+            return None;
+        }
+        self.near_side = None;
+        Some(at)
+    }
+
+    /// Puts up the picture a render has begun. What was made of the one before stays, where the new one is the same.
+    fn put_up(&mut self, mut img: MapImage) {
+        let (picture, now) = (img.extent(), Instant::now());
+        self.arriving.retain(|c| picture.holds(c.0, c.1));
+        let (old, mut sheets) = self.image.take().unzip();
+        if let Some(old) = old {
+            drop_elsewhere(old);
+        }
+        if let Some(sheets) = &mut sheets {
+            sheets.moved(&pixels(&img));
+        }
+        self.terrain.moved();
+        self.biomes.moved();
+        for (&(cx, cz), ids) in &self.painted {
+            img.put_biomes(cx, cz, ids);
+            self.biomes.chunk_in(cx, cz, now);
+        }
+        self.street = Street::default();
+        self.image = Some((Arc::new(img), sheets.unwrap_or_default()));
+    }
+
     /// While a render runs, puts the chunks it has done into the picture, so the map fills in instead of appearing all at
     /// once: as many as there is time for in the frame, and no more of the picture sent to the graphics card than goes in
     /// one. (Drawn from the disk cache or after a slow frame, thousands wait at once: together they took a fifth of a
     /// second.) The render has ended only when the last of them is in.
     fn stream(&mut self, ctx: &egui::Context, time: &FrameTime) {
-        let Some(p) = self.progress.clone() else {
+        let Some(p) = &self.progress else {
             self.drawing = false;
             return;
         };
         // What the view is over is drawn first.
         if self.fitted {
-            *p.focus.lock().expect("map focus") = Some(((self.center.x / 16.0).floor() as i32, (self.center.y / 16.0).floor() as i32));
+            *p.focus.lock().expect("map focus") = Some(chunk_at(self.center));
         }
         let soon = Duration::from_millis(30);
         let ended = self.job.is_none();
-        let Some(layout) = *p.layout.lock().expect("map layout") else {
-            self.drawing = !ended;
-            ctx.request_repaint_after(soon);
-            return;
-        };
         self.arriving.extend(std::mem::take(&mut *p.fresh.lock().expect("map tiles")));
-        if self.layout() != Some(layout) {
-            // Drawn around somewhere else: the old picture goes once the new one has something.
-            let wait = self.image.is_some() && self.arriving.is_empty() && !ended;
-            let Some(blank) = p.blank.lock().expect("map picture").take_if(|_| !wait) else {
+        if self.awaited {
+            // (The one there was stays up till then.)
+            let Some(img) = p.blank.lock().expect("map picture").take() else {
+                self.drawing = !ended;
                 ctx.request_repaint_after(soon);
                 return;
             };
-            if let Some((old, _)) = self.image.replace((blank, Sheets::default())) {
-                drop_elsewhere(old);
-            }
-            self.lods.clear();
-            self.atlas_tiles.clear();
-            self.atlas_stale.clear();
-            self.street = Street::default();
+            self.awaited = false;
+            self.put_up(img);
         }
         let Some((img, sheets)) = &mut self.image else { return };
-        // The shrinks the Biome Atlas has tiles of.
-        let mut shrinks: Vec<usize> = self.atlas_tiles.keys().map(|k| k.0).collect();
-        shrinks.sort_unstable();
-        shrinks.dedup();
-        let now = Instant::now();
+        let Some(img) = Arc::get_mut(img) else { return };
+        let (now, picture) = (Instant::now(), img.extent());
         let mut put = 0;
         while let Some((cx, cz, painted)) = self.arriving.pop_front() {
             img.put(cx, cz, &painted);
-            let (px, pz) = ((cx - img.min_x) as usize * 16, (cz - img.min_z) as usize * 16);
-            sheets.chunk_in(img, px, pz, now);
-            // Atlas tiles that took in this chunk (and the ring of cells around each) are made again.
-            for &f in &shrinks {
-                let over = |at: usize| (at / f).saturating_sub(1) / atlas::TILE..=((at + 15) / f + 1) / atlas::TILE;
-                for ty in over(pz) {
-                    for tx in over(px) {
-                        if self.atlas_tiles.contains_key(&(f, tx, ty)) {
-                            self.atlas_stale.entry((f, tx, ty)).or_insert(now);
-                        }
-                    }
-                }
+            if let Some(ids) = self.painted.get(&(cx, cz)) {
+                img.put_biomes(cx, cz, ids);
             }
+            // (Where it meets the chunks south and east of it, those are lit again.)
+            let size = |c: i32, last: i32| if c < last { 17 } else { 16 };
+            sheets.changed((cx * 16, cz * 16), (size(cx, picture.max_x), size(cz, picture.max_z)), now);
+            self.terrain.chunk_in(cx, cz, now);
+            self.biomes.chunk_in(cx, cz, now);
             put += 1;
             if put % 32 == 0 && time.began.elapsed() >= FrameTime::CHUNKS {
                 break;
             }
         }
         let more = !self.arriving.is_empty();
-        let all_sent = sheets.send(ctx, img, self.center - vec2(img.min_x as f32, img.min_z as f32) * 16.0, ended && !more, time);
+        let all_sent = sheets.send(ctx, &pixels(img), self.center, ended && !more, time);
         if more || !all_sent && ended {
             ctx.request_repaint();
         } else if !ended {
             ctx.request_repaint_after(soon);
         } else {
             self.drawing = false;
-            self.lods.clear();
             self.street = Street::default();
         }
     }
@@ -2311,89 +2258,43 @@ impl MapView {
         let mut time = FrameTime::start();
         if let Some(r) = self.job.as_ref().and_then(Job::take) {
             self.job = None;
-            match r {
-                Ok(overview) => {
-                    if overview.is_some() && self.applied_slicer.is_none() {
-                        let what = (self.path.clone(), self.dimension.clone());
-                        if self.warm.as_ref().is_none_or(|(w, _)| *w != what) {
-                            if let Some((_, old)) = self.warm.take() {
-                                old.cancel();
-                            }
-                            self.warm = Some((what, world::warm_cache(&self.path, self.edition, &self.dimension)));
-                        }
-                    }
-                    if let Some(ov) = overview {
-                        let color = egui::ColorImage::from_rgba_unmultiplied([ov.width, ov.height], &ov.rgba);
-                        let tex = ctx.load_texture("world-overview", color, egui::TextureOptions::NEAREST);
-                        self.world_overview = Some((ov, tex));
-                    }
-                    self.error = None;
-                }
-                Err(e) => {
-                    self.drop_picture();
-                    self.error = Some(e);
-                }
+            self.error = r.err();
+            if self.error.is_some() {
+                self.drop_picture();
             }
         }
         if self.drawing {
             crate::lap!("stream");
             self.stream(&ctx, &time);
         }
-        // A world wider than the picture (`MAX_CHUNKS_ACROSS` chunks) is drawn again around the
-        // view once it has panned most of the way to the picture's edge.
-        let mut restart = false;
-        if self.fitted && !self.drawing && self.error.is_none() && self.world_overview.is_some() {
-            if let Some((img, _)) = &self.image {
-                let across = world::MAX_CHUNKS_ACROSS as usize * 16;
-                let (cx, cz) = ((self.center.x / 16.0).floor() as i32, (self.center.y / 16.0).floor() as i32);
-                let base = self.window.unwrap_or((img.min_x + img.width as i32 / 32, img.min_z + img.height as i32 / 32));
-                let far = (img.width >= across && (cx - base.0).abs() > 80) || (img.height >= across && (cz - base.1).abs() > 80);
-                // Only once it has stayed there a moment, zoomed in far enough for the blocks to matter:
-                // zooming out about the pointer swings the view across the world (the overview is
-                // what shows then), and drawing the picture again at each swing made the map jump.
-                let settled = far && self.zoom >= 0.25 && self.pending_zoom == 0.0 && !ctx.input(|i| i.pointer.any_down());
-                if !settled {
-                    self.far_since = None;
-                } else if self.far_since.get_or_insert_with(Instant::now).elapsed().as_millis() < 300 {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                }
-                if settled && self.far_since.is_some_and(|t| t.elapsed().as_millis() >= 300) {
-                    self.far_since = None;
-                    // (The old picture stays up, for the 3D view too, till the new one has chunks.)
-                    if let Some(p) = self.progress.take() {
-                        p.cancel();
-                    }
-                    self.window = Some((cx, cz));
-                    restart = true;
-                }
-            }
-        }
-        if (self.image.is_none() || restart) && !self.drawing && self.error.is_none() {
-            let (p, e, d, s) = (
-                self.path.clone(),
-                self.edition,
-                self.dimension.clone(),
-                self.applied_slicer,
-            );
-            let progress = Arc::new(MapProgress::default());
-            *progress.around.lock().expect("map around") = self.window;
-            *progress.have.lock().expect("map picture") = self.layout();
-            progress.skip_overview.store(self.world_overview.is_some(), std::sync::atomic::Ordering::Relaxed);
-            let shared = Arc::clone(&progress);
-            self.job = Some(Job::spawn(t!("map_view.rendering_map_2"), &ctx, move || {
-                let (min_y, max_y) = s.map_or((i32::MIN, None), |(lo, hi)| (lo, Some(hi)));
-                world::render_map_with(&p, e, &d, max_y, min_y, &shared)
-            }));
-            self.progress = Some(progress);
-            self.drawing = true;
+        let around = self.moves_on(&ctx, ui.available_size_before_wrap());
+        if around.is_some() || self.image.is_none() && !self.drawing && self.error.is_none() {
+            let (progress, job) = self.render(&ctx, MapProgress {
+                // (Drawn again after a change, around where the view is.)
+                around: self.fitted.then(|| chunk_at(self.center)),
+                have: std::sync::Mutex::new(self.image.as_ref().map(|(img, _)| Arc::clone(img))),
+                ..Default::default()
+            });
+            (self.progress, self.job) = (Some(progress), Some(job));
+            (self.drawing, self.awaited) = (true, true);
             self.started = Some(Instant::now());
+        }
+        // The rest of a world too large for one picture, as soon as it is known to be. (It waits till the picture is drawn.)
+        let picture = self.progress.as_ref().and_then(|p| *p.picture.lock().expect("map picture"));
+        if self.whole.is_none() && self.error.is_none() && picture.is_some() && picture != self.world_extent() {
+            self.whole = Some(Whole::new(self.render(&ctx, MapProgress { whole: true, ..Default::default() })));
+        }
+        if let Some(w) = &mut self.whole {
+            crate::lap!("whole world");
+            w.take(&ctx, self.center, &time);
         }
 
         self.info = None;
         let outer = ui.available_rect_before_wrap();
         // Drawn on the GPU, the 3D views read the world's blocks themselves and are there at
-        // once; the software view needs the whole picture first.
-        let can_3d = self.image.is_some() && (!self.drawing || crate::gpu_world::ready(&ctx).is_some());
+        // once; the software view needs the whole picture first. (It stays while that moves on with it, in a world too
+        // large for one picture.)
+        let can_3d = self.image.is_some() && (!self.drawing || self.camera.is_some() || crate::gpu_world::ready(&ctx).is_some());
         let in_3d = can_3d && (self.tilt > 0.0 || self.zoom >= ABOVE_FROM);
         // (Looking straight down it is the flat map's view, orthographic, with its rulers and pointer.)
         self.ruler = if in_3d && self.tilt > 0.0 { 0.0 } else { RULER };
@@ -2544,11 +2445,6 @@ impl MapView {
             };
             // Far out the Biome Atlas, fading into the shaded terrain closer in.
             let atlas_w = ((ATLAS_END - self.zoom) / (ATLAS_END - ATLAS_FULL)).clamp(0.0, 1.0);
-            // Where the picture's first pixel is in the world, and the part of the picture in view
-            // (in its pixels; around the whole screen when the map is turned).
-            let org = vec2(img.min_x as f32 * 16.0, img.min_z as f32 * 16.0);
-            let (wlo, whi) = frame.world_bounds();
-            let (plo, phi) = (wlo - org, whi - org);
             let clip = painter.with_clip_rect(rect);
             // The picture itself underneath, for whatever the zoomed-out tiles have not reached yet.
             // (Not under the 3D view once it is fully in: where nothing is below the blocks â€” the
@@ -2556,155 +2452,35 @@ impl MapView {
             // (While chunks are still coming in, it stays under them: no holes.)
             // (The Prune tab's map stays under its blocks, chunk by chunk: see `prune_blocks`.)
             let under_3d = look.is_some() && self.tilt > 0.0 && self.task != Task::Prune &&self.gpu.as_ref().is_some_and(|w| !w.unfinished());
-            if let Some((ov, otex)) = &self.world_overview {
-                let (a, k) = (vec2(ov.min_x as f32 * 16.0, ov.min_z as f32 * 16.0), ov.scale as f32 * 16.0 / world::OVERVIEW_CELL as f32);
-                draw_turned(&clip, otex.id(), &frame, a, a + vec2(ov.width as f32 * k, ov.height as f32 * k), Color32::WHITE);
+            if let Some(w) = &self.whole {
+                sheets::draw(&clip, &frame, w.each());
             }
             if !under_3d {
-                sheets.draw(&clip, &frame, img);
+                sheets::draw(&clip, &frame, sheets.each());
             }
-            let zoom = self.zoom;
-            // The spot (in picture pixels) tiles are built outward from: under the pointer if it
-            // is on the map, else the middle.
+            // The shrink whose pixels come nearest to (and not under) one screen pixel.
+            let nearest = |steps: &[usize]| steps.iter().copied().find(|f| *f as f32 * self.zoom >= 1.0).unwrap_or(256);
+            // The spot its squares are built outward from: under the pointer if it is on the map, else the middle.
             let focus = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).unwrap_or(rect.center());
-            let focus = frame.to_block(focus) - org;
-            // A tile's place in the world: `tile` cells across of `f` columns each.
-            let tile_at = |tx: usize, ty: usize, f: usize, tile: usize, size: [usize; 2]| {
-                let a = org + vec2((tx * tile * f) as f32, (ty * tile * f) as f32);
-                (a, a + vec2((size[0] * f) as f32, (size[1] * f) as f32))
-            };
-            // (Made already while the biomes are fully shown, once the fade into terrain is near:
+            let focus = frame.to_block(focus);
+            // Shaded for the lie of the land at every size, fading into the full picture (underneath) as the zoom nears a
+            // block a pixel. (Made already while the biomes are fully shown, once the fade into terrain is near:
             // started only as the fade began, the unshrunk picture showed through meanwhile and
             // shimmered.)
-            if self.zoom < 1.0 && !self.drawing && (atlas_w < 1.0 || self.zoom > ATLAS_FULL * 0.6) {
-                // The shrink whose pixels come nearest to (and not under) one screen pixel, shaded
-                // for the lie of the land at every size (far out, Auto shows the Biome Atlas).
-                const STEPS: [usize; 15] = [2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 48, 64, 128, 256];
-                let f = STEPS.iter().copied().find(|f| *f as f32 * self.zoom >= 1.0).unwrap_or(256);
-                let prev = self.last_f;
-                // Other shrinks are kept (drawn under this one while it is made, so zooming fast
-                // never leaves a gap) until there are too many.
-                if self.lods.len() > 600 {
-                    self.lods.retain(|(ff, _, _), _| *ff == f || *ff == prev);
-                }
-                let visible = |f: usize| tiles_in_view(img, plo, phi, f, LOD_TILE);
-                // Build the missing tiles at this shrink, the ones nearest the focus first, as many as
-                // there is time for in a frame (one at least).
-                let mut missing: Vec<_> = visible(f).into_iter().filter(|(tx, ty)| !self.lods.contains_key(&(f, *tx, *ty))).collect();
-                let span = (LOD_TILE * f) as f32;
-                missing.sort_by(|a, b| {
-                    let d = |t: &(usize, usize)| {
-                        let c = vec2((t.0 as f32 + 0.5) * span, (t.1 as f32 + 0.5) * span);
-                        (c - focus).length_sq()
-                    };
-                    d(a).total_cmp(&d(b))
-                });
-                let mut left = missing.len();
-                for (tx, ty) in missing {
-                    let t = time.time(|| lod_tile(&ctx, img, f, tx, ty));
-                    self.lods.insert((f, tx, ty), t);
-                    left -= 1;
-                    if time.up() {
-                        break;
-                    }
-                }
-                if left > 0 {
-                    ctx.request_repaint();
-                }
-                // The previous shrink's tiles (still held) first, then this one's over them; fading
-                // into the full picture (underneath) as the zoom nears a block a pixel.
-                let fade = ((1.0 - self.zoom) / 0.3).clamp(0.0, 1.0);
-                let tint = Color32::from_white_alpha((fade * 255.0) as u8);
-                // Every shrink at hand, coarsest first, this one last (on top).
-                let mut levels: Vec<usize> = self.lods.keys().map(|k| k.0).filter(|ff| *ff != f).collect();
-                levels.sort_unstable_by(|a, b| b.cmp(a));
-                levels.dedup();
-                levels.push(f);
-                // (Once this shrink is all made, it alone: the faded layers would add up otherwise.)
-                if left == 0 {
-                    levels = vec![f];
-                }
-                let _ = prev;
-                for ff in levels {
-                    if ff == 0 {
-                        continue;
-                    }
-                    for (tx, ty) in visible(ff) {
-                        if let Some(t) = self.lods.get(&(ff, tx, ty)) {
-                            let (a, b) = tile_at(tx, ty, ff, LOD_TILE, t.size());
-                            draw_turned(&clip, t.id(), &frame, a, b, tint);
-                        }
-                    }
-                }
-                if left == 0 {
-                    self.last_f = f;
-                }
+            if self.zoom < 1.0 && (atlas_w < 1.0 || self.zoom > ATLAS_FULL * 0.6) {
+                let f = nearest(&[2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 48, 64, 128, 256]);
+                let tint = Color32::from_white_alpha((((1.0 - self.zoom) / 0.3).clamp(0.0, 1.0) * 255.0) as u8);
+                // (None are made while chunks come in: each would be again and again.)
+                let how = Show { f, focus, tint, settle: (!self.drawing).then_some(Duration::ZERO), time: &mut time };
+                self.terrain.show(&clip, &frame, img, how, |tx, tz| shrunk::terrain(&ctx, img, f, tx, tz));
             }
             // The Biome Atlas over the terrain, fading in as the map is zoomed out.
             // (Also while the map is still loading: the biomes show as the chunks come in.)
             if atlas_w > 0.0 {
-                const STEPS: [usize; 15] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 48, 64, 128];
-                let f = STEPS.iter().copied().find(|f| *f as f32 * zoom >= 1.0).unwrap_or(256);
-                let prev = self.last_atlas_f;
-                if self.atlas_tiles.len() > 600 {
-                    self.atlas_tiles.retain(|(ff, _, _), _| *ff == f || *ff == prev);
-                }
-                let span = (atlas::TILE * f) as f32;
-                let in_view = tiles_in_view(img, plo, phi, f, atlas::TILE);
-                let mut missing: Vec<_> = in_view.iter().copied().filter(|(tx, ty)| !self.atlas_tiles.contains_key(&(f, *tx, *ty))).collect();
-                missing.sort_by(|a, b| {
-                    let d = |t: &(usize, usize)| (vec2((t.0 as f32 + 0.5) * span, (t.1 as f32 + 0.5) * span) - focus).length_sq();
-                    d(a).total_cmp(&d(b))
-                });
-                let mut left = missing.len();
-                // Then the tiles made before more chunks came in under them: made again in place (the
-                // old one showing till then), each once it has been out of date a moment, oldest first,
-                // so the biomes fill in steadily as the map loads.
-                let settle = if self.drawing { 150 } else { 0 };
-                let mut due: Vec<_> = in_view
-                    .iter()
-                    .filter_map(|&(tx, ty)| self.atlas_stale.get(&(f, tx, ty)).map(|t| (*t, (tx, ty))))
-                    .filter(|(t, _)| t.elapsed().as_millis() >= settle)
-                    .collect();
-                due.sort_by_key(|d| d.0);
-                // (As many as there is time for in a frame, one at least.)
-                for (tx, ty) in missing.into_iter().chain(due.into_iter().map(|d| d.1)) {
-                    self.atlas_stale.remove(&(f, tx, ty));
-                    let t = time.time(|| atlas::tile(&ctx, img, &mut self.palette, f, tx, ty));
-                    self.atlas_tiles.insert((f, tx, ty), t);
-                    left = left.saturating_sub(1);
-                    if time.up() {
-                        ctx.request_repaint();
-                        break;
-                    }
-                }
-                if left > 0 {
-                    ctx.request_repaint();
-                }
+                let f = nearest(&[1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 48, 64, 128]);
                 let tint = Color32::from_white_alpha((atlas_w * 255.0) as u8);
-                let mut levels: Vec<usize> = self.atlas_tiles.keys().map(|k| k.0).filter(|ff| *ff != f).collect();
-                levels.sort_unstable_by(|a, b| b.cmp(a));
-                levels.dedup();
-                levels.push(f);
-                // (Once this shrink is all made, it alone: the faded layers would add up otherwise.)
-                if left == 0 {
-                    levels = vec![f];
-                }
-                let _ = prev;
-                for ff in levels {
-                    if ff == 0 {
-                        continue;
-                    }
-                    for (tx, ty) in tiles_in_view(img, plo, phi, ff, atlas::TILE) {
-                        if let Some(t) = self.atlas_tiles.get(&(ff, tx, ty)) {
-                            let (a, b) = tile_at(tx, ty, ff, atlas::TILE, t.size());
-                            draw_turned(&clip, t.id(), &frame, a, b, tint);
-                        }
-                    }
-                }
-                if left == 0 {
-                    self.last_atlas_f = f;
-                }
+                let how = Show { f, focus, tint, settle: Some(Duration::from_millis(if self.drawing { 150 } else { 0 })), time: &mut time };
+                self.biomes.show(&clip, &frame, img, how, |tx, tz| atlas::tile(&ctx, img, &mut self.palette, f, tx, tz));
             }
             // Zoomed in far enough, the land in 3D seen straight down: cliffs and trees stand,
             // and at the height looked at it lines up with the flat map exactly.
@@ -2752,8 +2528,10 @@ impl MapView {
             self.loading_card(ui, rect);
         }
 
-        // A small progress note while the picture is still filling in.
-        if self.drawing && self.image.is_some() {
+        // A small progress note while the picture is still filling in. (Not for a moment only: where the picture moves on
+        // with the view, that is nearly always all it takes.)
+        let filling = self.drawing && self.image.is_some() && self.started.is_some_and(|s| s.elapsed() >= Duration::from_millis(400));
+        if filling {
             let pct = self
                 .progress
                 .as_ref()
@@ -2795,7 +2573,7 @@ impl MapView {
         }
         #[cfg(debug_assertions)]
         self.note_loading();
-        self.top_note = self.drawing && self.image.is_some();
+        self.top_note = filling;
         if !self.drawing && self.image.is_some() && self.blocks_note {
             self.top_note = true;
             let r = Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(170.0, 26.0));
@@ -4189,7 +3967,7 @@ impl MapView {
     /// Clicking it moves the camera there. Returns where it was drawn.
     fn overview_inset(&mut self, ui: &mut Ui, frame: &MapFrame, ks: f32) -> Option<Rect> {
         let cam = self.camera?;
-        let (img, sheets) = self.image.as_ref()?;
+        let (_, sheets) = self.image.as_ref()?;
         let size = 220.0 * ks;
         // In the corner: it stands in for the compass while it shows.
         let right = frame.rect.right() - 14.0 * ks;
@@ -4229,9 +4007,8 @@ impl MapView {
         let to_px = |x: f32, z: f32| r.center() + vec2(x - cx, z - cz) * scale;
 
         // The map picture under the part of the world shown.
-        let (ox, oz) = (img.min_x as f32 * 16.0, img.min_z as f32 * 16.0);
-        for (tex, at) in sheets.each() {
-            let to = Rect::from_min_max(to_px(ox + at.left(), oz + at.top()), to_px(ox + at.right(), oz + at.bottom()));
+        for (tex, at) in self.whole.iter().flat_map(Whole::each).chain(sheets.each()) {
+            let to = Rect::from_min_max(to_px(at.left(), at.top()), to_px(at.right(), at.bottom()));
             if to.intersects(r) {
                 p.image(tex, to, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             }
@@ -5042,7 +4819,6 @@ impl MapView {
             );
             if resp.clicked() && !selected {
                 self.dimension = d.to_string();
-                self.window = None;
                 self.invalidate();
                 self.error = None;
                 self.fitted = false;
