@@ -3062,7 +3062,8 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
     // (With the riders, which are saved inside their mounts, each drawn standing on its own.)
     for e in with_riders(&me.entities).iter() {
         let Some((quads, at)) = crate::entities::entity(e, origin) else { continue };
-        let (lx, ly, lz) = (at[0].floor() as i32 - cx * 16, at[1].floor() as i32, at[2].floor() as i32 - cz * 16);
+        // (One saved far out of its chunk, in a damaged world, is lit as the chunk's side is.)
+        let (lx, ly, lz) = ((at[0].floor() as i32).saturating_sub(cx * 16), at[1].floor() as i32, (at[2].floor() as i32).saturating_sub(cz * 16));
         let (sky, lamp) = grid.at(lx, ly, lz);
         let light = [sky * 17, lamp * 17, 255];
         let slots: Vec<_> = quads.iter().map(|q| m.file_slot(&q.tex)).collect();
@@ -3639,10 +3640,13 @@ impl Jobs {
         }
     }
 
-    /// Puts a tile back that is not finished, unless it was asked for again meanwhile.
+    /// Puts a tile back that is not finished, unless it was asked for again meanwhile. (Two workers can be at the same tile,
+    /// as it was asked for first and last: whichever puts it back sooner, the last is the one waited for. With the other in
+    /// its place it never came, and nor did any of the land behind it.)
     fn put_back(&self, tile: FarTile) {
         let mut w = self.waiting();
-        if !w.jobs.contains_key(&(Kind::Far, tile.key)) {
+        let newer = matches!(w.jobs.get(&(Kind::Far, tile.key)), Some(Job::Far(there)) if there.number > tile.number);
+        if !newer {
             w.put(Job::Far(tile));
         }
     }
@@ -4345,7 +4349,8 @@ impl World {
                 Kind::Ghost | Kind::Mesh => {}
             }
         }
-        let far: Vec<Key> = self.loaded.keys().copied().filter(|k| !within(*k, view, radius + MARGIN)).collect();
+        // (One saved just now is not loaded, but still drawn as it was.)
+        let far: Places = self.loaded.keys().chain(self.shown.keys()).copied().filter(|k| !within(*k, view, radius + MARGIN)).collect();
         if let (false, Ok(mut up)) = (far.is_empty(), self.uploads.lock()) {
             far.iter().for_each(|k| up.drop_chunk(*k));
         }
@@ -6664,6 +6669,12 @@ mod tests {
         jobs.add([Job::Far(tile(2))]);
         jobs.put_back(tile(1));
         assert_eq!(next(), "far (0, 0) 2");
+        for order in [[1, 2], [2, 1]] {
+            for number in order {
+                jobs.put_back(tile(number));
+            }
+            assert_eq!(next(), "far (0, 0) 2", "put back in the order {order:?}");
+        }
         assert!(jobs.waiting().jobs.is_empty());
         // On the flat map the land further out waits, and asks for no frames, till it is looked at again.
         jobs.add([Job::Far(tile(3)), Job::Load((1, 1))]);
