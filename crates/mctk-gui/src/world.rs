@@ -1414,10 +1414,13 @@ fn draw_chunks<T: Sync>(all: &[Stored<T>], dimension: &str, progress: &MapProgre
 /// Draws the picture on every core, the chunks nearest the view first.
 fn draw_picture<T: Sync>(all: &[Stored<T>], world: &Extent, progress: &MapProgress, shards: Option<&Shards>, save: &impl Save<T>) {
     let _drawing = Drawing::begin();
-    // Around the chunk asked for (else the median chunk).
+    // Around the chunk asked for (else the one nearest the middle of them all: of a world in a few places far apart, there may
+    // be nothing in the middle itself).
     let middle = progress.around.unwrap_or_else(|| {
         let median = |mut v: Vec<i32>| *v.select_nth_unstable(all.len() / 2).1;
-        (median(all.iter().map(|c| c.0).collect()), median(all.iter().map(|c| c.1).collect()))
+        let (x, z) = (median(all.iter().map(|c| c.0).collect()), median(all.iter().map(|c| c.1).collect()));
+        let off = |a: i32, b: i32| u64::from(a.abs_diff(b)).pow(2);
+        all.iter().map(|c| (c.0, c.1)).min_by_key(|c| off(c.0, x).saturating_add(off(c.1, z))).unwrap_or((x, z))
     });
     let picture = world.picture(middle);
     let have = progress.have.lock().expect("map picture").take();

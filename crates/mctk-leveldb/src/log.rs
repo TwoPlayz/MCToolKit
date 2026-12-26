@@ -109,7 +109,7 @@ pub fn parse_write_batch(batch: &[u8]) -> Result<Vec<BatchOp>, Error> {
     let mut r = Reader::new(batch);
     let seq = r.u64_le()?;
     let count = r.u32_le()?;
-    let mut out = Vec::with_capacity(count as usize);
+    let mut out = Vec::with_capacity(count.min(4096) as usize);
     for i in 0..count as u64 {
         let kind = r.bytes(1)?[0];
         let key = r.length_prefixed()?.to_vec();

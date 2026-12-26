@@ -596,6 +596,12 @@ fn chunk_at(at: Vec2) -> (i32, i32) {
     ((at.x / 16.0).floor() as i32, (at.y / 16.0).floor() as i32)
 }
 
+/// Where the chunk borders from one place to another are, along either axis. (Counted: so far out that a chunk more is lost
+/// in the rounding, adding them up went on for ever.)
+fn chunk_borders(from: f32, to: f32) -> impl Iterator<Item = f32> {
+    ((from / 16.0).floor() as i32..=(to / 16.0).floor() as i32).map(|c| c as f32 * 16.0)
+}
+
 /// The height chunk borders rise to: the top of the world (320 in the overworld, 256 elsewhere).
 fn world_top(dimension: &str) -> f32 {
     if dimension == "minecraft:overworld" { 320.0 } else { 256.0 }
@@ -2330,6 +2336,9 @@ impl MapView {
             (self.progress, self.job) = (Some(progress), Some(job));
             (self.drawing, self.awaited) = (true, true);
             self.started = Some(Instant::now());
+            // (The frames after the next are asked for by `stream`: with none, what is drawn showed only at the end, or once
+            // the mouse moved.)
+            ctx.request_repaint();
         }
         // The rest of a world too large for one picture, as soon as it is known to be. (It waits till the picture is drawn.)
         let picture = self.progress.as_ref().and_then(|p| *p.picture.lock().expect("map picture"));
@@ -4168,15 +4177,11 @@ impl MapView {
                 (false, ..) if frame.zoom * 16.0 >= 6.0 => {
                     let stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 220, 60, 150));
                     let (lo, hi) = frame.world_bounds();
-                    let mut x = (lo.x / 16.0).floor() * 16.0;
-                    while x <= hi.x {
+                    for x in chunk_borders(lo.x, hi.x) {
                         inside.line_segment([frame.to_screen(vec2(x, lo.y)), frame.to_screen(vec2(x, hi.y))], stroke);
-                        x += 16.0;
                     }
-                    let mut z = (lo.y / 16.0).floor() * 16.0;
-                    while z <= hi.y {
+                    for z in chunk_borders(lo.y, hi.y) {
                         inside.line_segment([frame.to_screen(vec2(lo.x, z)), frame.to_screen(vec2(hi.x, z))], stroke);
-                        z += 16.0;
                     }
                 }
                 _ => {}
@@ -4796,6 +4801,8 @@ impl MapView {
             self.zoom = self.zoom.max(2.0);
             self.momentum = Vec2::ZERO;
             self.pending_zoom = 0.0;
+            // (Not fitted to the whole map when its picture arrives: this is where it is to be.)
+            self.fitted = true;
             if self.chunk_mode {
                 self.pick_chunks(vec![(self.locate.0 as i32, self.locate.1 as i32)]);
             }
@@ -6449,16 +6456,19 @@ mod tool_tests {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         crate::icons::install_textures(&ctx);
+        let frame = |ws: &mut Workspace| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ws.map.show_map(ui, true);
+                });
+            });
+        };
         let draw = |ws: &mut Workspace| {
             let began = Instant::now();
             while ws.map.image.is_none() || ws.map.drawing {
                 assert!(began.elapsed() < Duration::from_secs(60), "it is never drawn");
-                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
-                let _ = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        ws.map.show_map(ui, true);
-                    });
-                });
+                frame(ws);
                 std::thread::sleep(Duration::from_millis(3));
             }
         };
@@ -6490,6 +6500,15 @@ mod tool_tests {
         ws.save().unwrap();
         ws.read_map_biomes(&ctx);
         assert_eq!(shown(&ws), "desert", "read from the save");
+        // The sky goes by it too, also when the camera was there before the picture.
+        ws.map.dev_preset(&format!("x={};z={};zoom=8", cx * 16 + 8, cz * 16 + 8));
+        frame(&mut ws);
+        let picture = ws.map.image.take();
+        ws.update_sky_biome();
+        assert_eq!(ws.map.sky_biome, None);
+        ws.map.image = picture;
+        ws.update_sky_biome();
+        assert_eq!(ws.map.sky_biome.as_deref(), Some("desert"));
         // A chunk still to be drawn has no ground yet; an empty one has, at 0.
         let img = ws.map.image.as_mut().and_then(|(img, _)| Arc::get_mut(img)).expect("a picture nothing else uses");
         let first = (cz - img.min_z) as usize * 16 * img.width + (cx - img.min_x) as usize * 16;
@@ -6498,6 +6517,15 @@ mod tool_tests {
         ws.map.drawing = true;
         assert_eq!(ws.map.chunk_surface(cx, cz), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every border in view, and an end to them however far out it is.
+    #[test]
+    fn the_chunk_grid_comes_to_an_end() {
+        assert_eq!(chunk_borders(-20.0, 33.0).collect::<Vec<_>>(), [-32.0, -16.0, 0.0, 16.0, 32.0]);
+        for far in [3e7, 3e8, 3e12, f32::INFINITY] {
+            assert!(chunk_borders(far, far + 900.0).count() < 100 && chunk_borders(-far - 900.0, -far).count() < 100);
+        }
     }
 
     /// R turns what can be turned: a log lies down, a furnace faces the next way, stone stays.

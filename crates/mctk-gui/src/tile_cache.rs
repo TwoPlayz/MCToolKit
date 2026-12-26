@@ -488,7 +488,8 @@ fn load(key: &Key) -> Option<(i64, HashMap<(i32, i32), Box<Painted>>)> {
     let height = |b: [u8; 2]| Some(i16::from_le_bytes(b));
     let extra = i64::from_le_bytes(r.take(8)?.try_into().ok()?);
     let count = r.u32()? as usize;
-    let mut out = HashMap::with_capacity(count);
+    // (What a damaged file says there may be anything.)
+    let mut out = HashMap::with_capacity(count.min(1024));
     for _ in 0..count {
         let at = (r.u32()? as i32, r.u32()? as i32);
         let mut p = Painted::empty();

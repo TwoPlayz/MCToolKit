@@ -79,6 +79,9 @@ mod tests {
             });
             card.apply(&out.textures_delta);
             assert!(m.error.is_none() && (m.image.is_some() || !had));
+            // (Nobody moves the mouse here: there are only the frames the map asks for.)
+            let next = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(!m.drawing || next < Duration::from_secs(1), "no frame is asked for while it is drawn");
             std::thread::sleep(Duration::from_millis(3));
         }
     }

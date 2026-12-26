@@ -90,7 +90,7 @@ impl RawConsoleChunk {
                     .get(..4)
                     .map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize)
                     .ok_or_else(|| bad("chunk payload too short"))?;
-                let mut out = Vec::with_capacity(len);
+                let mut out = Vec::with_capacity(len.min(1 << 20));
                 flate2::read::DeflateDecoder::new(&self.payload[4..]).read_to_end(&mut out)?;
                 if out.len() != len {
                     return Err(bad(format!(
