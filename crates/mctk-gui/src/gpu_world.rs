@@ -2234,6 +2234,38 @@ struct Known {
     cells: Cells,
     light: LightGrid,
     solid: Vec<Vert>,
+    spare: Arc<Spare>,
+}
+
+/// Lists of corners the GPU has taken a copy of, for the next meshes: every new one is memory the system must clear first,
+/// and giving one back took the window's thread longer than sending what was in it.
+#[derive(Default)]
+struct Spare(Mutex<Vec<Vec<Vert>>>);
+
+impl Spare {
+    /// A list of its own of these corners.
+    fn copy(&self, corners: &[Vert]) -> Vec<Vert> {
+        let mut list = self.0.lock().ok().and_then(|mut lists| lists.pop()).unwrap_or_default();
+        list.clear();
+        list.extend_from_slice(corners);
+        list
+    }
+
+    /// Takes back a list no longer needed (only as many, and as big ones, as come in handy).
+    fn give(&self, list: Vec<Vert>) {
+        if let Ok(mut lists) = self.0.lock() {
+            if lists.len() < 48 && (1..1 << 16).contains(&list.capacity()) {
+                lists.push(list);
+            }
+        }
+    }
+
+    /// Lets go of them all.
+    fn clear(&self) {
+        if let Ok(mut lists) = self.0.lock() {
+            lists.clear();
+        }
+    }
 }
 
 impl Known {
@@ -2686,7 +2718,7 @@ fn whole_clear(id: u16) -> bool {
 fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &Mutex<Atlas>, known: &mut Known) -> MeshData {
     known.pictures.next_chunk();
     known.learn(me, atlas);
-    let Known { infos, pictures, cells, light, solid: list } = known;
+    let Known { infos, pictures, cells, light, solid: list, spare } = known;
     cells.fill(me, near, infos);
     let lit_at = std::time::Instant::now();
     light.fill(me, near, infos);
@@ -3054,7 +3086,7 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
     // copied a dozen times, and held twice the room while it waited to be sent.)
     let mut made = m.out;
     *list = std::mem::take(&mut made.solid);
-    made.solid = list.as_slice().into();
+    made.solid = spare.copy(list);
     made
 }
 
@@ -3104,6 +3136,40 @@ fn lod_cell(past: f32) -> usize {
     } else {
         8
     }
+}
+
+/// How far out the low-detail land goes (in chunks) around blocks that reach `radius` chunks out.
+fn lod_reach(radius: i32) -> i32 {
+    LOD_REACH.max(radius + 48)
+}
+
+/// The low-detail tile a chunk is in, and its place in it.
+fn tile_of(chunk: Key) -> (Key, usize) {
+    let place = chunk.1.rem_euclid(LOD_TILE) * LOD_TILE + chunk.0.rem_euclid(LOD_TILE);
+    ((chunk.0.div_euclid(LOD_TILE), chunk.1.div_euclid(LOD_TILE)), place as usize)
+}
+
+/// The chunk at a place in a low-detail tile.
+fn chunk_in(tile: Key, place: usize) -> Key {
+    let place = place as i32;
+    (tile.0 * LOD_TILE + place % LOD_TILE, tile.1 * LOD_TILE + place / LOD_TILE)
+}
+
+/// The chunk at the middle of a low-detail tile.
+fn mid_chunk(tile: Key) -> Key {
+    (tile.0 * LOD_TILE + LOD_TILE / 2, tile.1 * LOD_TILE + LOD_TILE / 2)
+}
+
+/// How far the middle of a low-detail tile is from a chunk (in chunks).
+fn tile_off(tile: Key, from: Key) -> f32 {
+    let mid = mid_chunk(tile);
+    let (x, z) = ((mid.0 - from.0) as f32, (mid.1 - from.1) as f32);
+    (x * x + z * z).sqrt()
+}
+
+/// Whether a low-detail tile `off` chunks away is wanted: in reach, and not wholly inside the circle of the real blocks.
+fn tile_wanted(off: f32, radius: i32) -> bool {
+    off + LOD_TILE as f32 * 0.75 >= radius as f32 && off <= lod_reach(radius) as f32
 }
 
 /// One run of blocks up a low-detail column, from `lo` up to (not including) `hi`: its color,
@@ -3171,24 +3237,44 @@ fn lod_kind(id: u16) -> Option<([u8; 3], bool)> {
     made
 }
 
-/// Reduces a chunk read from the save to its low-detail columns, `cell` blocks across.
-fn lod_chunk(b: &Blocks, cell: usize) -> LodChunk {
-    let top_y = b.end_section() * 16 - 1;
-    let bottom_y = b.min_section * 16;
-    // Each column's surface (its highest block that shows).
-    let mut surface = [bottom_y - 1; 256];
-    for z in 0..16 {
-        for x in 0..16 {
-            let mut y = top_y;
-            while y >= bottom_y {
-                if lod_kind(b.get(x, y, z)).is_some() {
-                    break;
+/// The highest block that shows in each column of a chunk (one below its lowest where none does). Looked for a section at a
+/// time from the top: most of them have nothing that shows, and are passed over whole.
+fn surface_of(b: &Blocks) -> [i32; 256] {
+    let mut surface = [b.min_section * 16 - 1; 256];
+    let mut open: Vec<u8> = (0..=255).collect();
+    for (s, section) in b.sections.iter().enumerate().rev() {
+        let Some(section) = section else { continue };
+        let shows: Vec<bool> = section.kinds().iter().map(|&id| lod_kind(id).is_some()).collect();
+        if !shows.contains(&true) {
+            continue;
+        }
+        for ly in (0..16usize).rev() {
+            let y = (b.min_section + s as i32) * 16 + ly as i32;
+            open.retain(|&c| {
+                let at = ly * 256 + usize::from(c);
+                let kind = match section {
+                    Section::One(_) => 0,
+                    Section::Small { at: kinds, .. } => usize::from(kinds[at]),
+                    // (Its list of kinds is that of its blocks.)
+                    Section::Wide(_) => at,
+                };
+                if shows[kind] {
+                    surface[usize::from(c)] = y;
                 }
-                y -= 1;
-            }
-            surface[z * 16 + x] = y;
+                !shows[kind]
+            });
+        }
+        if open.is_empty() {
+            break;
         }
     }
+    surface
+}
+
+/// Reduces a chunk read from the save to its low-detail columns, `cell` blocks across.
+fn lod_chunk(b: &Blocks, cell: usize) -> LodChunk {
+    let bottom_y = b.min_section * 16;
+    let surface = surface_of(b);
     let n = 16 / cell;
     let (mut starts, mut runs) = (Vec::with_capacity(n * n + 1), Vec::new());
     let mut pick: Vec<(i32, usize, usize)> = Vec::with_capacity(cell * cell);
@@ -3348,51 +3434,124 @@ type Key = (i32, i32);
 /// The chunks beside one, in the order they are always listed: west, east, north, south.
 const BESIDE: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 
+/// How far out of range (in chunks) a chunk is still kept, so moving back and forth does not read it again.
+const MARGIN: i32 = 3;
+
+/// The chunk a place (in blocks) is in.
+fn chunk_at(at: (f32, f32)) -> Key {
+    ((at.0 / 16.0).floor() as i32, (at.1 / 16.0).floor() as i32)
+}
+
+/// How far one chunk is from another (squared, in chunks).
+fn apart(a: Key, b: Key) -> i64 {
+    (i64::from(a.0) - i64::from(b.0)).pow(2) + (i64::from(a.1) - i64::from(b.1)).pow(2)
+}
+
+/// Whether a chunk is no more than `reach` chunks from another.
+fn within(chunk: Key, from: Key, reach: i32) -> bool {
+    apart(chunk, from) <= i64::from(reach).pow(2)
+}
+
+/// The hasher of the tables by chunk or tile: some thousand places are looked up in every frame, and the standard one, made
+/// to withstand keys chosen to slow it down, takes several times as long.
+#[derive(Default)]
+struct PlaceHash(u64);
+
+impl std::hash::Hasher for PlaceHash {
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_i32(i32::from(b)));
+    }
+
+    fn write_i32(&mut self, v: i32) {
+        self.0 = (self.0.rotate_left(26) ^ u64::from(v as u32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn finish(&self) -> u64 {
+        // (A table goes by the lowest bits, which the multiplying mixes least.)
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+type ByPlace<V, K = Key> = HashMap<K, V, std::hash::BuildHasherDefault<PlaceHash>>;
+type Places = HashSet<Key, std::hash::BuildHasherDefault<PlaceHash>>;
+
 enum Job {
     Load(Key),
     Mesh { key: Key, version: u32, me: Arc<Blocks>, near: [Option<Arc<Blocks>>; 4] },
     /// A chunk already here that an edit changed: read again and made into its mesh in one go, so the edit shows a frame
     /// or two sooner.
     Again { key: Key, version: u32, near: [Option<Arc<Blocks>>; 4] },
-    /// A chunk boiled down for the low-detail land, `usize` blocks a cell: from its blocks where they are here already,
-    /// else read.
-    LodRead(Key, usize, Option<Arc<Blocks>>),
-    /// A low-detail tile made into a mesh from its chunks.
-    Lod(Key, usize, Vec<Option<Arc<LodChunk>>>),
+    /// A tile of the low-detail land: its chunks boiled down and made into a mesh.
+    Far(FarTile),
     /// The blocks a paste would put down, made into see-through meshes (by its version).
     Ghost(u64, Vec<(Key, Arc<Blocks>)>),
 }
 
+/// What a job does, the soonest wanted first: what the user is changing, the meshes of chunks already read, chunks to read,
+/// and last the land further out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Kind {
+    Ghost,
+    Again,
+    Mesh,
+    Load,
+    Far,
+}
+
+/// A job by what it does and its chunk or tile: no two that are the same wait, a newer one takes the older one's place.
+type JobId = (Kind, Key);
+
 impl Job {
-    /// How soon it is wanted, lowest first: what the user is changing, the meshes of chunks already read, chunks to read,
-    /// and last the land further out.
-    fn rank(&self) -> u8 {
+    fn id(&self) -> JobId {
         match self {
-            Job::Again { .. } | Job::Ghost(..) => 0,
-            Job::Mesh { .. } => 1,
-            Job::Load(_) => 2,
-            Job::Lod(..) => 3,
-            Job::LodRead(..) => 4,
+            Job::Ghost(..) => (Kind::Ghost, (0, 0)),
+            Job::Again { key, .. } => (Kind::Again, *key),
+            Job::Mesh { key, .. } => (Kind::Mesh, *key),
+            Job::Load(key) => (Kind::Load, *key),
+            Job::Far(tile) => (Kind::Far, tile.key),
         }
     }
+}
 
-    /// How far it is from the chunk `at` (squared, in chunks).
-    fn far(&self, at: Key) -> i64 {
-        let (x, z) = match self {
-            Job::Load(k) | Job::Mesh { key: k, .. } | Job::Again { key: k, .. } | Job::LodRead(k, ..) => *k,
-            Job::Lod(t, ..) => (t.0 * LOD_TILE + LOD_TILE / 2, t.1 * LOD_TILE + LOD_TILE / 2),
-            Job::Ghost(..) => at,
-        };
-        (i64::from(x) - i64::from(at.0)).pow(2) + (i64::from(z) - i64::from(at.1)).pow(2)
+/// The chunks of a low-detail tile boiled down, by place in it: `None` for one that is not yet, `Some(None)` where nothing
+/// is saved.
+type LodParts = Vec<Option<Option<Arc<LodChunk>>>>;
+
+/// A low-detail tile on its way to be made into a mesh.
+struct FarTile {
+    key: Key,
+    /// Which asking for a tile this is (counted): what comes of an older one for the same tile is not taken.
+    number: u64,
+    /// The blocks across its cells.
+    cell: usize,
+    parts: LodParts,
+    /// The blocks of its chunks that are here already, by place in it (empty when none are).
+    here: Vec<Option<Arc<Blocks>>>,
+}
+
+impl FarTile {
+    /// Boils its chunks down one by one, from their blocks where these are here already, else read, till all are (true) or
+    /// there is something else to do first.
+    fn boil_down(&mut self, shared: &Shared, stop: impl Fn() -> bool) -> bool {
+        for i in 0..self.parts.len() {
+            if self.parts[i].is_some() {
+                continue;
+            }
+            if stop() {
+                return false;
+            }
+            let started = std::time::Instant::now();
+            let here = self.here.get_mut(i).and_then(Option::take);
+            let blocks = here.or_else(|| shared.load(chunk_in(self.key, i), true).map(Arc::new));
+            self.parts[i] = Some(blocks.map(|b| Arc::new(lod_chunk(&b, self.cell))));
+            profile(3, started);
+        }
+        true
     }
 
-    /// Whether it makes `older` pointless: a newer mesh of the same chunk, or a newer paste preview.
-    fn replaces(&self, older: &Job) -> bool {
-        match (self, older) {
-            (Job::Mesh { key: a, .. } | Job::Again { key: a, .. }, Job::Mesh { key: b, .. }) => a == b,
-            (Job::Ghost(..), Job::Ghost(..)) => true,
-            _ => false,
-        }
+    fn mesh(&self) -> MeshData {
+        let chunks: Vec<_> = self.parts.iter().flatten().cloned().collect();
+        lod_mesh(self.key, self.cell, &chunks)
     }
 }
 
@@ -3405,13 +3564,62 @@ struct Jobs {
     more: std::sync::Condvar,
 }
 
+/// When a job is taken: by its kind, then by how far it is from the view.
+type Turn = std::cmp::Reverse<(Kind, i64, Key)>;
+
+/// How long after a view was last on the screen the workers stand by. (Longer than a slow frame takes.)
+const LEFT_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[derive(Default)]
 struct Waiting {
-    list: Vec<Job>,
+    jobs: ByPlace<Job, JobId>,
+    /// The next one is on top. (One given up is still in here, and passed over.)
+    order: std::collections::BinaryHeap<Turn>,
     /// The chunk the view is at.
     at: Key,
+    /// How many jobs the workers are at.
+    in_hand: usize,
     /// The world is closed: the workers end.
     closed: bool,
+    /// When the view was last on the screen, and when with the land further out (see [`Jobs::looked_at`]).
+    seen: [Option<std::time::Instant>; 2],
+}
+
+impl Waiting {
+    /// Whether the jobs of a kind are to be done now: only while what they are for is looked at.
+    fn wanted(&self, kind: Kind) -> bool {
+        self.seen[usize::from(kind == Kind::Far)].is_some_and(|t| t.elapsed() < LEFT_AFTER)
+    }
+
+    fn turn_of(&self, (kind, key): JobId) -> Turn {
+        let at = if kind == Kind::Far { mid_chunk(key) } else { key };
+        std::cmp::Reverse((kind, apart(at, self.at), key))
+    }
+
+    fn put(&mut self, job: Job) {
+        let id = job.id();
+        // (A chunk read again after an edit gets its new mesh with that.)
+        if id.0 == Kind::Again {
+            self.jobs.remove(&(Kind::Mesh, id.1));
+        }
+        if self.jobs.insert(id, job).is_none() {
+            let turn = self.turn_of(id);
+            self.order.push(turn);
+        }
+    }
+
+    fn next(&mut self) -> Option<Job> {
+        while let Some(&std::cmp::Reverse((kind, _, key))) = self.order.peek() {
+            if !self.wanted(kind) {
+                return None;
+            }
+            self.order.pop();
+            if let Some(job) = self.jobs.remove(&(kind, key)) {
+                return Some(job);
+            }
+        }
+        None
+    }
 }
 
 impl Jobs {
@@ -3419,42 +3627,93 @@ impl Jobs {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Adds a job; true when it took the place of one it makes pointless.
-    fn add(&self, job: Job) -> bool {
+    /// Adds jobs, each in place of an older one it makes pointless.
+    fn add(&self, jobs: impl IntoIterator<Item = Job>) {
         let mut w = self.waiting();
-        let older = w.list.iter().position(|j| job.replaces(j));
-        match older {
-            Some(i) => w.list[i] = job,
-            None => w.list.push(job),
-        }
+        let n = jobs.into_iter().map(|job| w.put(job)).count();
         drop(w);
-        self.more.notify_one();
-        older.is_some()
+        match n {
+            0 => {}
+            1 => self.more.notify_one(),
+            _ => self.more.notify_all(),
+        }
     }
 
-    /// The next job, once there is one; `None` when the world is closed.
-    fn take(&self) -> Option<Job> {
+    /// Puts a tile back that is not finished, unless it was asked for again meanwhile.
+    fn put_back(&self, tile: FarTile) {
         let mut w = self.waiting();
+        if !w.jobs.contains_key(&(Kind::Far, tile.key)) {
+            w.put(Job::Far(tile));
+        }
+    }
+
+    /// The view is on the screen, with the land further out when `far`: the jobs for it go on. (All there is to do is asked
+    /// for at once: the workers went on with thousands of chunks after the view was left for the flat map, another page or
+    /// another world, and kept those waiting.)
+    fn looked_at(&self, far: bool) {
+        let mut w = self.waiting();
+        let on = w.wanted(if far { Kind::Far } else { Kind::Load });
+        w.seen[usize::from(far)] = Some(std::time::Instant::now());
+        drop(w);
+        if !on {
+            self.more.notify_all();
+        }
+    }
+
+    /// The next job, once there is one to be done; `None` when the world is closed. `done` says that the one taken before is
+    /// finished.
+    fn take(&self, done: bool) -> Option<Job> {
+        let mut w = self.waiting();
+        w.in_hand -= usize::from(done);
         loop {
             if w.closed {
                 return None;
             }
-            let at = w.at;
-            if let Some((i, _)) = w.list.iter().enumerate().min_by_key(|(_, j)| (j.rank(), j.far(at))) {
-                return Some(w.list.swap_remove(i));
+            if let Some(job) = w.next() {
+                w.in_hand += 1;
+                return Some(job);
             }
             w = self.more.wait(w).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Whether any job is worked at, or waits to be done now. (A job's result is sent before it counts as done: when none
+    /// is, all the results are there. The land further out that waits till it is looked at again does not count: the flat map
+    /// asked for a frame after every frame for it.)
+    fn busy(&self) -> bool {
+        let w = self.waiting();
+        let far = w.wanted(Kind::Far);
+        w.in_hand > 0 || w.jobs.keys().any(|id| far || id.0 != Kind::Far)
+    }
+
+    /// Whether the land further out is to be left for now: something waits that goes before it, or nobody looks at it.
+    fn sooner_than_far(&self) -> bool {
+        let w = self.waiting();
+        w.closed || !w.wanted(Kind::Far) || w.order.peek().is_some_and(|turn| turn.0.0 < Kind::Far)
+    }
+
+    /// The view is at the chunk `at` now: the jobs not `wanted` there any more are given up, and those left are taken by how
+    /// near it they are. Gives those given up.
+    fn look_from(&self, at: Key, wanted: impl Fn(JobId) -> bool) -> Vec<JobId> {
+        let mut w = self.waiting();
+        w.at = at;
+        let gone: Vec<JobId> = w.jobs.keys().copied().filter(|&id| !wanted(id)).collect();
+        for id in &gone {
+            w.jobs.remove(id);
+        }
+        let order = w.jobs.keys().map(|&id| w.turn_of(id)).collect();
+        w.order = order;
+        gone
     }
 }
 
 enum Done {
     Loaded(Key, Option<Blocks>),
-    Meshed(Key, u32, MeshData),
+    /// A chunk's mesh, and the blocks it was made from.
+    Meshed(Key, u32, Arc<Blocks>, MeshData),
     /// A chunk read again after an edit, with its new mesh.
     Again(Key, u32, Arc<Blocks>, MeshData),
-    LodRead(Key, usize, Option<LodChunk>),
-    Lod(Key, usize, MeshData),
+    Far(FarTile, MeshData),
     Ghost(u64, Vec<(Key, MeshData)>),
 }
 
@@ -3463,13 +3722,16 @@ enum Done {
 #[derive(Default)]
 pub struct Uploads {
     clear: bool,
-    add: Vec<(Key, MeshData)>,
-    remove: Vec<Key>,
+    /// The chunks' new meshes, and whether an edit is waited for on one.
+    add: ByPlace<(bool, MeshData)>,
+    remove: Places,
     /// The low-detail land further out (by tile of `LOD_TILE` chunks).
-    lod_add: Vec<(Key, MeshData)>,
-    lod_remove: Vec<Key>,
+    lod_add: ByPlace<MeshData>,
+    lod_remove: Places,
     /// The paste preview's meshes, all at once (Some(empty): none any more).
     ghost: Option<Vec<(Key, MeshData)>>,
+    /// Where the lists of the meshes sent go.
+    spare: Arc<Spare>,
 }
 
 impl Uploads {
@@ -3477,27 +3739,36 @@ impl Uploads {
     /// is drawn both lists fill up, and a chunk gone and back again was taken away for good.)
     /// With `soon` it goes before the others waiting.
     fn put(&mut self, key: Key, mesh: MeshData, soon: bool) {
-        self.remove.retain(|k| *k != key);
-        self.add.retain(|(k, _)| *k != key);
-        self.add.insert(if soon { 0 } else { self.add.len() }, (key, mesh));
+        self.remove.remove(&key);
+        let soon = soon || self.add.get(&key).is_some_and(|(soon, _)| *soon);
+        self.add.insert(key, (soon, mesh));
     }
 
     /// A chunk to be drawn no more.
     fn drop_chunk(&mut self, key: Key) {
-        self.add.retain(|(k, _)| *k != key);
-        self.remove.push(key);
+        self.add.remove(&key);
+        self.remove.insert(key);
     }
 
     /// As [`Uploads::put`] and [`Uploads::drop_chunk`], for a tile of the land further out.
     fn put_tile(&mut self, key: Key, mesh: MeshData) {
-        self.lod_remove.retain(|k| *k != key);
-        self.lod_add.retain(|(k, _)| *k != key);
-        self.lod_add.push((key, mesh));
+        self.lod_remove.remove(&key);
+        self.lod_add.insert(key, mesh);
     }
 
     fn drop_tile(&mut self, key: Key) {
-        self.lod_add.retain(|(k, _)| *k != key);
-        self.lod_remove.push(key);
+        self.lod_add.remove(&key);
+        self.lod_remove.insert(key);
+    }
+
+    /// The chunks (false) and tiles (true) whose meshes wait, in the order they are to go: those an edit is waited for on,
+    /// then by how `far` they are, the real blocks before the land further out.
+    fn in_order(&self, far: impl Fn(Key) -> i64) -> Vec<(bool, Key)> {
+        let mut chunks: Vec<_> = self.add.iter().map(|(&k, (soon, _))| (!soon, far(k), k)).collect();
+        let mut tiles: Vec<_> = self.lod_add.keys().map(|&k| (far(mid_chunk(k)), k)).collect();
+        chunks.sort_unstable();
+        tiles.sort_unstable();
+        chunks.into_iter().map(|(.., k)| (false, k)).chain(tiles.into_iter().map(|(_, k)| (true, k))).collect()
     }
 }
 
@@ -3585,34 +3856,37 @@ pub struct World {
     shared: Arc<Shared>,
     jobs: Arc<Jobs>,
     rx: Receiver<Done>,
-    loaded: HashMap<Key, Arc<Blocks>>,
+    loaded: ByPlace<Arc<Blocks>>,
     /// Counts every change to the chunks loaded (so what was worked out from them can be kept
     /// while it stays the same).
     pub rev: u64,
-    absent: HashSet<Key>,
-    loading: HashSet<Key>,
+    absent: Places,
+    /// The chunks asked for and not back yet.
+    loading: Places,
+    /// The chunk the view was at last and how far it reached: only when that changes, or a chunk was let go of (`None`),
+    /// are the chunks in range gone through for those to ask for.
+    looked: Option<(Key, i32)>,
     /// Some chunk in range is not drawn yet (see [`World::unfinished`]).
     unfinished: bool,
     /// How many chunks in range are still to be read or meshed.
     todo: usize,
     /// Chunks waiting to be meshed (until their neighbors are read).
-    pending: HashSet<Key>,
-    gens: HashMap<Key, u32>,
-    /// How many jobs the workers have in hand, and how many of those are for the land further out.
-    busy: usize,
-    far_busy: usize,
-    workers: usize,
+    pending: Places,
+    gens: ByPlace<u32>,
     infos: HashMap<u16, Info>,
     /// Barriers shown (by their icon) and pointed at; else passed through as air.
     pub show_barriers: bool,
     /// The box around each block's shape, for pointing at it (see `shape_box`).
     shapes: HashMap<u16, Option<([f32; 3], [f32; 3])>>,
-    /// The low-detail tiles asked for, with the blocks across their cells.
-    lods: HashMap<Key, usize>,
-    /// Chunks boiled down for the low-detail land, at the blocks a cell they were read for
-    /// (`None`: nothing saved there); and those being read.
-    lod_chunks: HashMap<Key, (usize, Option<Arc<LodChunk>>)>,
-    lod_reading: HashSet<Key>,
+    /// The low-detail tiles asked for, and how many ever were.
+    lods: ByPlace<Tile>,
+    asked: u64,
+    /// As `looked`, for the low-detail land.
+    lod_looked: Option<(Key, i32)>,
+    /// The tiles wanted that are not asked for yet (with the blocks across their cells), and all those nothing is drawn of
+    /// yet, both nearest first.
+    lod_wanted: Vec<(Key, usize)>,
+    lod_bare: std::collections::VecDeque<Key>,
     /// How many low-detail tiles are still to come (as of the last `update_lod`).
     far_left: usize,
     /// The chunk the real blocks are centerd on and how far they reach (chunks), for the GPU to
@@ -3630,16 +3904,51 @@ pub struct World {
     /// The paste preview asked for last (older meshes coming in are not taken).
     ghost_version: u64,
     /// Chunks changed by the editing tools, to be read again (see refresh_chunks).
-    reread: HashSet<Key>,
+    reread: Places,
     /// The window's context, to ask for a frame when an edit has chunks to read again.
     wake: Option<egui::Context>,
     /// The chunk data each mesh handed on was made from (so the mob outlined is the mob as drawn, not as just edited).
-    mesh_src: HashMap<(Key, u32), Arc<Blocks>>,
-    shown_src: HashMap<Key, Arc<Blocks>>,
+    shown_src: ByPlace<Arc<Blocks>>,
     /// The mesh version on the GPU for each chunk (a newer one is taken as it comes).
-    shown: HashMap<Key, u32>,
+    shown: ByPlace<u32>,
     /// The mob being turned (see [`World::pose`]).
     posed: Option<Posed>,
+    spare: Arc<Spare>,
+}
+
+/// A tile of the low-detail land, as far as the world has it.
+#[derive(Default)]
+struct Tile {
+    /// The blocks across the cells of what is drawn of it (0: nothing is).
+    drawn: usize,
+    /// Which asking for it is still to be answered (see [`FarTile::number`]), and the blocks across its cells.
+    asked: Option<(u64, usize)>,
+    /// Its first mesh, while one of a nearer tile is still to come, and the blocks across its cells.
+    made: Option<(usize, MeshData)>,
+    /// Its chunks boiled down, and the blocks across their cells: only what changed is read again.
+    parts: LodParts,
+    cell: usize,
+}
+
+impl Tile {
+    /// The blocks across its cells once all of it asked for is there (0: nothing was).
+    fn coming(&self) -> usize {
+        self.asked.map(|a| a.1).or(self.made.as_ref().map(|m| m.0)).unwrap_or(self.drawn)
+    }
+
+    /// All of it is to be sent to the GPU anew.
+    fn start_again(&mut self) {
+        (self.drawn, self.asked, self.made) = (0, None, None);
+    }
+}
+
+/// Lets go of what a view left behind, on a thread of its own when that is much: giving back the memory of a whole view
+/// took the window longer than a frame.
+fn let_go<T: Send + 'static>(left: Vec<T>) {
+    if left.len() > 256 {
+        // (Where no thread is to be had it goes here.)
+        let _ = std::thread::Builder::new().spawn(move || drop(left));
+    }
 }
 
 /// A mob shown another way than its chunk's mesh has it: the mob as it is shown, the chunk it is saved in, and, once the
@@ -3660,7 +3969,7 @@ impl World {
             a
         }));
         let shared = Arc::new(Shared { path, edition, dimension: dimension.to_string(), slicer, source: Mutex::new(None), atlas: atlas.clone(), edits });
-        let jobs = Arc::new(Jobs::default());
+        let (jobs, spare) = (Arc::new(Jobs::default()), Arc::new(Spare::default()));
         let (done, rx) = channel::<Done>();
         // Three quarters of the logical processors: the rest are the drawing's (which goes before them, see
         // `world::window_thread`) and the driver's.
@@ -3668,10 +3977,11 @@ impl World {
         #[cfg(debug_assertions)]
         let workers = std::env::var("MCTK_DEV_WORKERS").ok().and_then(|n| n.parse().ok()).unwrap_or(workers);
         for _ in 0..workers {
-            let (jobs, done, shared) = (jobs.clone(), done.clone(), shared.clone());
+            let (jobs, done, shared, spare) = (jobs.clone(), done.clone(), shared.clone(), spare.clone());
             std::thread::spawn(move || {
-                let mut known = Known::default();
-                while let Some(job) = jobs.take() {
+                let mut known = Known { spare, ..Default::default() };
+                let mut before = false;
+                while let Some(job) = jobs.take(std::mem::replace(&mut before, true)) {
                     let started = std::time::Instant::now();
                     let result = match job {
                         Job::Load(key) => {
@@ -3687,7 +3997,7 @@ impl World {
                         Job::Mesh { key, version, me, near } => {
                             let m = mesh(key.0, key.1, &me, &near, &shared.atlas, &mut known);
                             profile(1, started);
-                            Done::Meshed(key, version, m)
+                            Done::Meshed(key, version, me, m)
                         }
                         Job::Again { key, version, near } => match shared.load(key, false).map(Arc::new) {
                             Some(me) => {
@@ -3697,15 +4007,15 @@ impl World {
                             }
                             None => Done::Loaded(key, None),
                         },
-                        Job::LodRead(key, cell, blocks) => {
-                            let made = match blocks {
-                                Some(b) => Some(lod_chunk(&b, cell)),
-                                None => shared.load(key, true).map(|b| lod_chunk(&b, cell)),
-                            };
-                            profile(3, started);
-                            Done::LodRead(key, cell, made)
+                        // (A chunk at a time: the real blocks never wait for a whole tile.)
+                        Job::Far(mut tile) => {
+                            if !tile.boil_down(&shared, || jobs.sooner_than_far()) {
+                                jobs.put_back(tile);
+                                continue;
+                            }
+                            let m = tile.mesh();
+                            Done::Far(tile, m)
                         }
-                        Job::Lod(key, cell, chunks) => Done::Lod(key, cell, lod_mesh(key, cell, &chunks)),
                         Job::Ghost(version, chunks) => Done::Ghost(version, ghost_meshes(&chunks, &shared.atlas, &mut known)),
                     };
                     if done.send(result).is_err() {
@@ -3714,28 +4024,28 @@ impl World {
                 }
             });
         }
-        let uploads = Arc::new(Mutex::new(Uploads { clear: true, ..Default::default() }));
+        let uploads = Arc::new(Mutex::new(Uploads { clear: true, spare: spare.clone(), ..Default::default() }));
         World {
             shared,
             jobs,
             rx,
-            loaded: HashMap::new(),
+            loaded: Default::default(),
             rev: 0,
-            absent: HashSet::new(),
-            loading: HashSet::new(),
+            absent: Default::default(),
+            loading: Default::default(),
+            looked: None,
             unfinished: true,
             todo: 0,
-            pending: HashSet::new(),
-            gens: HashMap::new(),
-            busy: 0,
-            far_busy: 0,
-            workers,
+            pending: Default::default(),
+            gens: Default::default(),
             infos: HashMap::new(),
             show_barriers: true,
             shapes: HashMap::new(),
-            lods: HashMap::new(),
-            lod_chunks: HashMap::new(),
-            lod_reading: HashSet::new(),
+            lods: Default::default(),
+            asked: 0,
+            lod_looked: None,
+            lod_wanted: Vec::new(),
+            lod_bare: Default::default(),
             far_left: 0,
             near_center: (0.0, 0.0, 0.0),
             lines: Arc::new(Mutex::new(Vec::new())),
@@ -3747,12 +4057,12 @@ impl World {
             },
             lost: Arc::default(),
             ghost_version: 0,
-            reread: HashSet::new(),
+            reread: Default::default(),
             wake: None,
-            mesh_src: HashMap::new(),
-            shown_src: HashMap::new(),
-            shown: HashMap::new(),
+            shown_src: Default::default(),
+            shown: Default::default(),
             posed: None,
+            spare,
         }
     }
 
@@ -3772,11 +4082,10 @@ impl World {
         }
         self.shown.clear();
         let keys: Vec<Key> = self.loaded.keys().copied().collect();
-        for k in keys {
-            self.remesh(k);
-        }
+        self.remesh(&keys);
         // Asked for again by `update_lod` (their chunks are still at hand).
-        self.lods.clear();
+        self.lods.values_mut().for_each(Tile::start_again);
+        self.lod_looked = None;
     }
 
     /// The entity standing at `pos` as it is drawn now (one changed a moment ago is drawn as it was till its chunk's new
@@ -3826,14 +4135,6 @@ impl World {
         self.shared.path == path && self.shared.dimension == dimension && self.shared.slicer == slicer
     }
 
-    fn send(&mut self, job: Job) {
-        let far = matches!(job, Job::Lod(..) | Job::LodRead(..));
-        if !self.jobs.add(job) {
-            self.busy += 1;
-            self.far_busy += usize::from(far);
-        }
-    }
-
     /// The chunks beside one, those that are here.
     fn beside(&self, key: Key) -> [Option<Arc<Blocks>>; 4] {
         BESIDE.map(|(dx, dz)| self.loaded.get(&(key.0 + dx, key.1 + dz)).cloned())
@@ -3862,16 +4163,14 @@ impl World {
 
     /// A chunk's new mesh, made from `src`, on to the GPU (unless a newer one went before it).
     /// `soon`: one an edit is waited for on.
-    fn hand_on(&mut self, key: Key, version: u32, data: MeshData, src: Option<Arc<Blocks>>, soon: bool) {
+    fn hand_on(&mut self, key: Key, version: u32, data: MeshData, src: Arc<Blocks>, soon: bool) {
         if !self.loaded.contains_key(&key) || self.shown.get(&key).is_some_and(|v| version <= *v) {
             return;
         }
         self.shown.insert(key, version);
         // (Its mob turned is as it is shown now: the two change places in one frame.)
         self.posed = self.posed.take().filter(|p| p.key != key || p.until.is_none_or(|until| version < until));
-        if let Some(src) = src {
-            self.shown_src.insert(key, src);
-        }
+        self.shown_src.insert(key, src);
         if let Ok(mut up) = self.uploads.lock() {
             up.put(key, data, soon);
         }
@@ -3890,7 +4189,9 @@ impl World {
                 self.pending.remove(&key);
                 let version = self.next_version(key);
                 let near = self.beside(key);
-                self.send(Job::Again { key, version, near });
+                self.jobs.add([Job::Again { key, version, near }]);
+            } else {
+                self.looked = None;
             }
         }
     }
@@ -3909,6 +4210,7 @@ impl World {
             // A mesh of the old chunk still in the works is not taken.
             *self.gens.entry(*k).or_insert(0) += 1;
         }
+        self.looked = None;
     }
 
     /// Shows (or, with none, takes away) the paste preview: these blocks, see-through. Made into
@@ -3922,7 +4224,7 @@ impl World {
             return;
         }
         let chunks = chunks.into_iter().map(|(k, b)| (k, Arc::new(b))).collect();
-        self.send(Job::Ghost(self.ghost_version, chunks));
+        self.jobs.add([Job::Ghost(self.ghost_version, chunks)]);
     }
 
     /// After the World Explorer changed chunks in memory: those chunks read again through its
@@ -3934,31 +4236,33 @@ impl World {
         for k in keys {
             self.absent.remove(k);
             self.reread.insert(*k);
-            self.lod_chunks.remove(k);
-        }
-        for job in &mut self.jobs.waiting().list {
-            if let Job::LodRead(k, _, here) = job {
-                if keys.contains(k) {
-                    *here = None;
+            // The tile holding it is asked for again, with only this chunk of it to be read.
+            let (tile, place) = tile_of(*k);
+            if let Some(t) = self.lods.get_mut(&tile) {
+                t.start_again();
+                if let Some(part) = t.parts.get_mut(place) {
+                    *part = None;
                 }
             }
         }
+        (self.looked, self.lod_looked) = (None, None);
         self.read_again();
         self.unfinished = true;
         // (Nothing else may draw a frame after an edit, and the chunks are read again in one.)
         if let Some(c) = &self.wake {
             c.request_repaint();
         }
-        // The tiles holding them are asked for again.
-        self.lods.retain(|tile, _| !keys.iter().any(|k| (k.0.div_euclid(LOD_TILE), k.1.div_euclid(LOD_TILE)) == *tile));
     }
 
-    fn remesh(&mut self, key: Key) {
-        let Some(me) = self.loaded.get(&key).cloned() else { return };
-        let version = self.next_version(key);
-        self.mesh_src.insert((key, version), me.clone());
-        let near = self.beside(key);
-        self.send(Job::Mesh { key, version, me, near });
+    /// Asks for new meshes of these chunks, as they are now.
+    fn remesh(&mut self, keys: &[Key]) {
+        let mut jobs = Vec::with_capacity(keys.len());
+        for &key in keys {
+            let Some(me) = self.loaded.get(&key).cloned() else { continue };
+            let version = self.next_version(key);
+            jobs.push(Job::Mesh { key, version, me, near: self.beside(key) });
+        }
+        self.jobs.add(jobs);
     }
 
     /// Some chunk in range is still to be read or meshed (the flat map is left under the view
@@ -3982,8 +4286,7 @@ impl World {
     /// The chunks whose blocks are meshed and on the GPU already (not waiting to be sent).
     pub fn on_gpu(&self) -> std::collections::HashSet<Key> {
         let Ok(up) = self.uploads.lock() else { return Default::default() };
-        let waiting: std::collections::HashSet<Key> = up.add.iter().map(|a| a.0).collect();
-        self.shown.keys().copied().filter(|k| !waiting.contains(k)).collect()
+        self.shown.keys().copied().filter(|k| !up.add.contains_key(k)).collect()
     }
 
     /// Takes in what the workers finished and asks for the chunks within `radius` of `at` (in
@@ -3992,138 +4295,161 @@ impl World {
     pub fn update(&mut self, ctx: &egui::Context, at: (f32, f32), radius: i32) {
         self.wake.get_or_insert_with(|| ctx.clone());
         self.resend_if_lost();
-        while let Ok(done) = self.rx.try_recv() {
-            self.busy = self.busy.saturating_sub(1);
-            match done {
-                Done::Loaded(key, Some(blocks)) => {
-                    self.loading.remove(&key);
-                    self.take_in(key, Arc::new(blocks));
-                    self.pending.insert(key);
-                }
-                Done::Again(key, version, blocks, mesh) => {
-                    self.loading.remove(&key);
-                    // (Gone out of range and wanted again meanwhile: the chunks beside it may have changed unseen.)
-                    let dropped = !self.loaded.contains_key(&key);
-                    self.take_in(key, blocks.clone());
-                    // (A mesh asked for meanwhile is of the chunk as it was.)
-                    if dropped || self.gens.get(&key) != Some(&version) {
-                        self.pending.insert(key);
-                    }
-                    self.hand_on(key, version, mesh, Some(blocks), true);
-                }
-                Done::Loaded(key, None) => {
-                    self.loading.remove(&key);
-                    self.absent.insert(key);
-                    // A chunk that was drawn and is gone now (deleted): its mesh goes, and its
-                    // neighbors' faces toward it show again.
-                    self.rev += 1;
-                    let (shown, here) = (self.shown.remove(&key), self.loaded.remove(&key));
-                    self.shown_src.remove(&key);
-                    if shown.is_some() || here.is_some() {
-                        if let Ok(mut up) = self.uploads.lock() {
-                            up.drop_chunk(key);
-                        }
-                        for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                            let k = (key.0 + dx, key.1 + dz);
-                            if self.loaded.contains_key(&k) {
-                                self.pending.insert(k);
-                            }
-                        }
-                    }
-                }
-                Done::LodRead(key, cell, data) => {
-                    self.far_busy = self.far_busy.saturating_sub(1);
-                    self.lod_reading.remove(&key);
-                    self.lod_chunks.insert(key, (cell, data.map(Arc::new)));
-                }
-                Done::Ghost(version, meshes) => {
-                    if version == self.ghost_version {
-                        if let Ok(mut up) = self.uploads.lock() {
-                            up.ghost = Some(meshes);
-                        }
-                    }
-                }
-                Done::Lod(key, cell, data) => {
-                    self.far_busy = self.far_busy.saturating_sub(1);
-                    if self.lods.get(&key) == Some(&cell) {
-                        if let Ok(mut up) = self.uploads.lock() {
-                            up.put_tile(key, data);
-                        }
-                    }
-                }
-                Done::Meshed(key, version, data) => {
-                    let src = self.mesh_src.remove(&(key, version));
-                    self.mesh_src.retain(|(k, v), _| *k != key || *v > version);
-                    self.hand_on(key, version, data, src, false);
-                }
-            }
+        let view = chunk_at(at);
+        if self.looked != Some((view, radius)) {
+            self.leave_behind(view, radius);
         }
-        let (ccx, ccz) = ((at.0 / 16.0).floor() as i32, (at.1 / 16.0).floor() as i32);
-        self.jobs.waiting().at = (ccx, ccz);
+        self.jobs.looked_at(false);
+        // (Asked before the results are taken in: what is finished after that brings another frame.)
+        let busy = self.jobs.busy();
+        while let Ok(done) = self.rx.try_recv() {
+            self.take_result(done, view, radius);
+        }
         // Chunks the editing tools changed: read again.
         self.read_again();
-        // Chunks to mesh (again): each once all its neighbors that will be read have been
-        // (read, found empty, or out of range), so a chunk is meshed about once rather than
-        // again as each neighbor comes in. (One being read again gets its new mesh with that.)
-        if !self.pending.is_empty() {
-            let settled = |k: Key| self.loaded.contains_key(&k) || self.absent.contains(&k) || (k.0 - ccx).pow(2) + (k.1 - ccz).pow(2) > radius * radius;
-            let ready: Vec<Key> = self.pending.iter().copied().filter(|k| !self.loading.contains(k) && BESIDE.iter().all(|(dx, dz)| settled((k.0 + dx, k.1 + dz)))).collect();
-            for k in ready {
-                self.pending.remove(&k);
-                self.remesh(k);
-            }
-            self.pending.retain(|k| self.loaded.contains_key(k));
+        self.mesh_settled(view, radius);
+        if self.looked.replace((view, radius)) != Some((view, radius)) {
+            self.ask_for_chunks(view, radius);
         }
-        let mut wanted: Vec<(i32, Key)> = Vec::new();
-        for dz in -radius..=radius {
-            for dx in -radius..=radius {
-                let d = dx * dx + dz * dz;
-                if d > radius * radius {
-                    continue;
-                }
-                let key = (ccx + dx, ccz + dz);
-                if !self.loaded.contains_key(&key) && !self.absent.contains(&key) && !self.loading.contains(&key) {
-                    wanted.push((d, key));
-                }
-            }
-        }
-        wanted.sort_unstable();
-        self.todo = wanted.len() + self.loading.len() + self.pending.len() + self.loaded.keys().filter(|k| !self.shown.contains_key(k)).count();
-        self.unfinished = !wanted.is_empty()
-            || !self.loading.is_empty()
-            || !self.pending.is_empty()
-            || self.loaded.keys().any(|k| !self.shown.contains_key(k));
-        // Enough in hand that no worker runs dry before the next frame hands out more, a slow one too (they take the
-        // nearest first, wherever the view has gone meanwhile).
-        let room = (self.workers * 32).saturating_sub(self.busy - self.far_busy.min(self.busy));
-        for (_, key) in wanted.into_iter().take(room) {
-            self.loading.insert(key);
-            self.send(Job::Load(key));
-        }
-        // Out of range (with a margin, so moving back and forth does not read them again).
-        let keep = (radius + 3) * (radius + 3);
-        let far: Vec<Key> = self.loaded.keys().copied().filter(|k| (k.0 - ccx).pow(2) + (k.1 - ccz).pow(2) > keep).collect();
-        if !far.is_empty() {
-            if let Ok(mut up) = self.uploads.lock() {
-                for k in &far {
-                    up.drop_chunk(*k);
-                }
-            }
-            for k in far {
-                // (The count of its meshes goes on: one still on its way must not pass for newer than those after it.)
-                self.loaded.remove(&k);
-                self.rev += 1;
-                self.shown.remove(&k);
-                self.shown_src.remove(&k);
-                self.posed = self.posed.take().filter(|p| p.key != k);
-            }
-        }
-        self.absent.retain(|k| (k.0 - ccx).pow(2) + (k.1 - ccz).pow(2) <= keep);
+        self.todo = self.loading.len() + self.pending.len() + self.loaded.keys().filter(|k| !self.shown.contains_key(k)).count();
+        self.unfinished = self.todo > 0;
         // (Chunks still waiting to be sent to the GPU, see UPLOAD_BUDGET, need frames too.)
         let unsent = self.uploads.lock().is_ok_and(|up| !up.add.is_empty() || !up.lod_add.is_empty());
-        if self.busy > 0 || !self.pending.is_empty() || unsent {
+        if busy || unsent || !self.pending.is_empty() || self.jobs.busy() {
             ctx.request_repaint();
+        } else {
+            self.spare.clear();
         }
+    }
+
+    /// The view is somewhere else: the chunks out of range there are dropped (with a margin, so moving back and forth does not
+    /// read them again), and the work still waiting for them is given up. (It went before all that is in view now: a chunk
+    /// read is made into its mesh before the next one is read.)
+    fn leave_behind(&mut self, view: Key, radius: i32) {
+        let given_up = self.jobs.look_from(view, |(kind, key)| match kind {
+            Kind::Ghost => true,
+            Kind::Far => tile_wanted(tile_off(key, view), radius),
+            _ => within(key, view, radius + MARGIN),
+        });
+        for (kind, key) in given_up {
+            match kind {
+                Kind::Again | Kind::Load => {
+                    self.loading.remove(&key);
+                }
+                Kind::Far => {
+                    if let Some(t) = self.lods.get_mut(&key) {
+                        t.asked = None;
+                    }
+                    self.lod_looked = None;
+                }
+                Kind::Ghost | Kind::Mesh => {}
+            }
+        }
+        let far: Vec<Key> = self.loaded.keys().copied().filter(|k| !within(*k, view, radius + MARGIN)).collect();
+        if let (false, Ok(mut up)) = (far.is_empty(), self.uploads.lock()) {
+            far.iter().for_each(|k| up.drop_chunk(*k));
+        }
+        let mut left = Vec::with_capacity(far.len() * 2);
+        for k in far {
+            // (The count of its meshes goes on: one still on its way must not pass for newer than those after it.)
+            left.extend(self.loaded.remove(&k));
+            left.extend(self.shown_src.remove(&k));
+            self.rev += 1;
+            self.shown.remove(&k);
+            self.pending.remove(&k);
+            self.posed = self.posed.take().filter(|p| p.key != k);
+        }
+        let_go(left);
+        self.absent.retain(|k| within(*k, view, radius + MARGIN));
+    }
+
+    /// Takes in what a worker finished.
+    fn take_result(&mut self, done: Done, view: Key, radius: i32) {
+        match done {
+            // (Out of range by now: it would be dropped again, and the chunks beside it made anew for nothing.)
+            Done::Loaded(key, _) | Done::Again(key, ..) if !within(key, view, radius + MARGIN) => {
+                self.loading.remove(&key);
+            }
+            Done::Loaded(key, Some(blocks)) => {
+                self.loading.remove(&key);
+                self.take_in(key, Arc::new(blocks));
+                self.pending.insert(key);
+            }
+            Done::Again(key, version, blocks, mesh) => {
+                self.loading.remove(&key);
+                // (Gone out of range and wanted again meanwhile: the chunks beside it may have changed unseen.)
+                let dropped = !self.loaded.contains_key(&key);
+                self.take_in(key, blocks.clone());
+                // (A mesh asked for meanwhile is of the chunk as it was.)
+                if dropped || self.gens.get(&key) != Some(&version) {
+                    self.pending.insert(key);
+                }
+                self.hand_on(key, version, mesh, blocks, true);
+            }
+            Done::Loaded(key, None) => {
+                self.loading.remove(&key);
+                self.absent.insert(key);
+                // A chunk that was drawn and is gone now (deleted): its mesh goes, and its
+                // neighbors' faces toward it show again.
+                self.rev += 1;
+                let (shown, here) = (self.shown.remove(&key), self.loaded.remove(&key));
+                self.shown_src.remove(&key);
+                if shown.is_some() || here.is_some() {
+                    if let Ok(mut up) = self.uploads.lock() {
+                        up.drop_chunk(key);
+                    }
+                    for (dx, dz) in BESIDE {
+                        let k = (key.0 + dx, key.1 + dz);
+                        if self.loaded.contains_key(&k) {
+                            self.pending.insert(k);
+                        }
+                    }
+                }
+            }
+            Done::Ghost(version, meshes) => {
+                if version == self.ghost_version {
+                    if let Ok(mut up) = self.uploads.lock() {
+                        up.ghost = Some(meshes);
+                    }
+                }
+            }
+            Done::Far(tile, mesh) => self.take_tile(tile, mesh),
+            Done::Meshed(key, version, blocks, mesh) => self.hand_on(key, version, mesh, blocks, false),
+        }
+    }
+
+    /// Asks for the meshes of the chunks to be meshed (again): each once all its neighbors that will be read have been
+    /// (read, found empty, or out of range), so a chunk is meshed about once rather than again as each neighbor comes in.
+    /// (One being read again gets its new mesh with that.)
+    fn mesh_settled(&mut self, view: Key, radius: i32) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let settled = |k: Key| self.loaded.contains_key(&k) || self.absent.contains(&k) || !within(k, view, radius);
+        let ready: Vec<Key> = self.pending.iter().copied().filter(|k| !self.loading.contains(k) && BESIDE.iter().all(|(dx, dz)| settled((k.0 + dx, k.1 + dz)))).collect();
+        for k in &ready {
+            self.pending.remove(k);
+        }
+        self.remesh(&ready);
+        self.pending.retain(|k| self.loaded.contains_key(k));
+    }
+
+    /// Asks for all the chunks in range that are not read yet, at once: the workers take the nearest first, wherever the view
+    /// has gone meanwhile. (Handed out some for each frame, a long frame left them with nothing to do.)
+    fn ask_for_chunks(&mut self, view: Key, radius: i32) {
+        let mut jobs = Vec::new();
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
+                let key = (view.0 + dx, view.1 + dz);
+                if dx * dx + dz * dz > radius * radius || self.loaded.contains_key(&key) || self.absent.contains(&key) {
+                    continue;
+                }
+                if self.loading.insert(key) {
+                    jobs.push(Job::Load(key));
+                }
+            }
+        }
+        self.jobs.add(jobs);
     }
 
     /// The low-detail land from `radius` chunks out to [`LOD_REACH`]: the chunks there read and
@@ -4132,101 +4458,106 @@ impl World {
     /// its chunks are in (the old mesh stays drawn till then); those out of reach dropped. The
     /// real blocks' circle is left out of it on the GPU.
     pub fn update_lod(&mut self, at: (f32, f32), radius: i32) {
-        let (ccx, ccz) = ((at.0 / 16.0).floor() as i32, (at.1 / 16.0).floor() as i32);
+        let view = chunk_at(at);
         // The blocks reach the circle of chunks loaded around the camera's chunk.
-        self.near_center = (ccx as f32, ccz as f32, radius as f32);
-        let (tcx, tcz) = (ccx.div_euclid(LOD_TILE), ccz.div_euclid(LOD_TILE));
-        let lod_reach = LOD_REACH.max(radius + 48);
-        let reach = lod_reach / LOD_TILE + 1;
-        // Tiles wanted (nearest first) and the detail each wants.
-        let mut tiles: Vec<(i32, Key, usize)> = Vec::new();
-        for dz in -reach..=reach {
-            for dx in -reach..=reach {
-                let key = (tcx + dx, tcz + dz);
-                // The tile's middle in chunks from the camera's chunk.
-                let (mx, mz) = ((key.0 * LOD_TILE + LOD_TILE / 2 - ccx) as f32, (key.1 * LOD_TILE + LOD_TILE / 2 - ccz) as f32);
-                let d = (mx * mx + mz * mz).sqrt();
-                // Wholly inside the blocks' circle: not needed.
-                if d + LOD_TILE as f32 * 0.75 < radius as f32 || d > lod_reach as f32 {
-                    continue;
-                }
-                let past = d - radius as f32;
-                let cell = match self.lods.get(&key) {
-                    // Kept at its detail near the line between two, so a tile on the line does
-                    // not flip back and forth.
-                    Some(&c) if lod_cell(past + 2.0) == c || lod_cell(past - 2.0) == c => c,
-                    _ => lod_cell(past),
-                };
-                if self.lods.get(&key) != Some(&cell) {
-                    tiles.push(((d * 10.0) as i32, key, cell));
-                }
-            }
+        self.near_center = (view.0 as f32, view.1 as f32, radius as f32);
+        if self.lod_looked.replace((view, radius)) != Some((view, radius)) {
+            self.look_far(view, radius);
         }
-        tiles.sort_unstable();
-        self.far_left = tiles.len();
-        // Reads (the workers take them up only when no real blocks are left to do: a few in hand till those are in,
-        // plenty after), and meshes for the tiles whose chunks are all in.
-        let settled = self.todo == 0;
-        let mut room = (self.workers * if settled { 8 } else { 2 }).saturating_sub(self.far_busy);
-        let most = if settled { 24 } else { 4 };
-        let mut meshes = 0;
+        self.jobs.looked_at(true);
+        self.ask_for_tiles(view, radius);
         // Once a tile that has nothing drawn yet has to wait, none further out that has nothing
         // drawn is shown before it: the coarse far tiles read quickest, and shown first they
         // left a gap in the land between them and the blocks.
-        let mut gap = false;
-        for (_, key, cell) in tiles {
-            let had = self.lods.contains_key(&key);
-            let mut ready = true;
-            let mut chunks = Vec::with_capacity((LOD_TILE * LOD_TILE) as usize);
-            for z in 0..LOD_TILE {
-                for x in 0..LOD_TILE {
-                    let ck = (key.0 * LOD_TILE + x, key.1 * LOD_TILE + z);
-                    match self.lod_chunks.get(&ck) {
-                        Some((c, data)) if *c == cell => chunks.push(data.clone()),
-                        _ => {
-                            ready = false;
-                            if room > 0 && !self.lod_reading.contains(&ck) {
-                                self.lod_reading.insert(ck);
-                                // (One being read again after an edit has its old blocks here still: it is read through
-                                // the edits.)
-                                let here = self.loaded.get(&ck).filter(|_| !self.loading.contains(&ck)).cloned();
-                                self.send(Job::LodRead(ck, cell, here));
-                                room -= 1;
-                            }
-                        }
-                    }
-                }
+        while let Some(&key) = self.lod_bare.front() {
+            let Some(t) = self.lods.get_mut(&key) else { break };
+            if t.drawn == 0 {
+                let Some((cell, mesh)) = t.made.take() else { break };
+                t.drawn = cell;
+                self.hand_on_tile(key, mesh);
             }
-            if !(ready && meshes < most) && !had {
-                gap = true;
-            }
-            if ready && meshes < most && (had || !gap) {
-                self.lods.insert(key, cell);
-                if chunks.iter().all(Option::is_none) {
-                    if let Ok(mut up) = self.uploads.lock() {
-                        up.drop_tile(key);
-                    }
-                } else {
-                    self.send(Job::Lod(key, cell, chunks));
-                    meshes += 1;
+            self.lod_bare.pop_front();
+        }
+        self.far_left = self.lod_bare.len() + self.lods.values().filter(|t| t.drawn > 0 && t.asked.is_some()).count();
+    }
+
+    /// Goes through the tiles in reach of the view: works out which are to be asked for and in what detail, and drops those
+    /// out of reach (with a margin).
+    fn look_far(&mut self, view: Key, radius: i32) {
+        let reach = lod_reach(radius);
+        let gone: Vec<Key> = self.lods.keys().copied().filter(|k| tile_off(*k, view) > (reach + LOD_TILE * 2) as f32).collect();
+        if let (false, Ok(mut up)) = (gone.is_empty(), self.uploads.lock()) {
+            gone.iter().for_each(|k| up.drop_tile(*k));
+        }
+        let_go(gone.iter().filter_map(|k| self.lods.remove(k)).collect());
+        let (middle, across) = (tile_of(view).0, reach / LOD_TILE + 1);
+        let mut tiles: Vec<(i32, Key, usize)> = Vec::new();
+        for dz in -across..=across {
+            for dx in -across..=across {
+                let key = (middle.0 + dx, middle.1 + dz);
+                let off = tile_off(key, view);
+                if tile_wanted(off, radius) {
+                    let past = off - radius as f32;
+                    // Kept at its detail near the line between two, so a tile on the line does
+                    // not flip back and forth.
+                    let coming = self.lods.get(&key).map_or(0, Tile::coming);
+                    let kept = lod_cell(past + 2.0) == coming || lod_cell(past - 2.0) == coming;
+                    tiles.push(((off * 10.0) as i32, key, if kept { coming } else { lod_cell(past) }));
                 }
             }
         }
-        // Out of reach (with a margin).
-        let far_tile = |k: &Key| {
-            let (mx, mz) = ((k.0 * LOD_TILE + LOD_TILE / 2 - ccx) as f32, (k.1 * LOD_TILE + LOD_TILE / 2 - ccz) as f32);
-            (mx * mx + mz * mz).sqrt() > (lod_reach + LOD_TILE * 2) as f32
-        };
-        let far: Vec<Key> = self.lods.keys().copied().filter(|k| far_tile(k)).collect();
-        if !far.is_empty() {
-            if let Ok(mut up) = self.uploads.lock() {
-                far.iter().for_each(|k| up.drop_tile(*k));
-            }
-            for k in far {
-                self.lods.remove(&k);
-            }
+        // (Nearest first.)
+        tiles.sort_unstable();
+        self.lod_bare = tiles.iter().map(|t| t.1).filter(|k| self.lods.get(k).is_none_or(|t| t.drawn == 0)).collect();
+        self.lod_wanted = tiles.into_iter().filter(|(_, k, cell)| self.lods.get(k).map_or(0, Tile::coming) != *cell).map(|(_, k, cell)| (k, cell)).collect();
+    }
+
+    /// Asks for the tiles wanted: those that have some of the blocks' own chunks in them once these are read, so none is read
+    /// twice, the others at once (the workers leave them till there is nothing else to do).
+    fn ask_for_tiles(&mut self, view: Key, radius: i32) {
+        if self.lod_wanted.is_empty() {
+            return;
         }
-        self.lod_chunks.retain(|k, _| !far_tile(&(k.0.div_euclid(LOD_TILE), k.1.div_euclid(LOD_TILE))));
+        let (read, edge) = (self.loading.is_empty(), (radius + MARGIN + LOD_TILE) as f32);
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lod_wanted).into_iter().partition(|(k, _)| read || tile_off(*k, view) > edge);
+        self.lod_wanted = later;
+        let mut jobs = Vec::with_capacity(now.len());
+        for (key, cell) in now {
+            self.asked += 1;
+            let t = self.lods.entry(key).or_default();
+            t.asked = Some((self.asked, cell));
+            let places = (LOD_TILE * LOD_TILE) as usize;
+            let parts = if t.cell == cell { t.parts.clone() } else { vec![None; places] };
+            let here = if tile_off(key, view) > edge { Vec::new() } else { (0..places).map(|i| self.loaded.get(&chunk_in(key, i)).cloned()).collect() };
+            jobs.push(Job::Far(FarTile { key, number: self.asked, cell, parts, here }));
+        }
+        if let (false, Some(c)) = (jobs.is_empty(), &self.wake) {
+            c.request_repaint();
+        }
+        self.jobs.add(jobs);
+    }
+
+    /// Takes in a tile a worker finished, if it is the one asked for last: its first mesh waits its turn (see
+    /// [`World::update_lod`]), a new one takes the place of the old.
+    fn take_tile(&mut self, tile: FarTile, mesh: MeshData) {
+        let Some(t) = self.lods.get_mut(&tile.key).filter(|t| t.asked.is_some_and(|(number, _)| number == tile.number)) else { return };
+        (t.asked, t.parts, t.cell) = (None, tile.parts, tile.cell);
+        if t.drawn == 0 {
+            t.made = Some((tile.cell, mesh));
+        } else {
+            t.drawn = tile.cell;
+            self.hand_on_tile(tile.key, mesh);
+        }
+    }
+
+    /// A tile's mesh on to the GPU.
+    fn hand_on_tile(&mut self, key: Key, mesh: MeshData) {
+        let Ok(mut up) = self.uploads.lock() else { return };
+        if mesh.is_empty() {
+            up.drop_tile(key);
+        } else {
+            up.put_tile(key, mesh);
+        }
     }
 
     /// The lines in the world for this frame (see `street_view::gather_lines`).
@@ -4655,9 +4986,12 @@ impl Drop for World {
         // What still waits is not wanted any more, and the workers end.
         let mut w = self.jobs.waiting();
         w.closed = true;
-        w.list.clear();
+        w.jobs.clear();
+        w.order.clear();
         drop(w);
         self.jobs.more.notify_all();
+        let_go(self.loaded.drain().chain(self.shown_src.drain()).collect());
+        let_go(self.lods.drain().collect());
     }
 }
 
@@ -4769,12 +5103,15 @@ struct GpuChunk {
 /// Chunk meshes share a few big buffers (pages) instead of one pair each: binding a pair of buffers
 /// for every chunk was most of the time a frame took (about a thousand draws), so a page is bound
 /// once and each chunk is a range of it.
-/// How long a frame may spend sending new chunks to the GPU: a little while a few come in, more while a whole view does
-/// (`UPLOAD_CROWD` of them waiting; the sending would be what the view waits for), and then a share of the time between
-/// frames where these come slowly.
+/// How long a frame may spend sending new meshes to the GPU: a little while a few chunks come in, or the land further out,
+/// more while a whole view does (`UPLOAD_CROWD` of them waiting; the sending would be what the view waits for), and a
+/// share of the time between frames where these come slowly, up to `UPLOAD_BUDGET_SLOW`.
 const UPLOAD_BUDGET: std::time::Duration = std::time::Duration::from_micros(1500);
-const UPLOAD_BUDGET_CROWD: std::time::Duration = std::time::Duration::from_micros(5000);
+const UPLOAD_BUDGET_CROWD: std::time::Duration = std::time::Duration::from_micros(3000);
+const UPLOAD_BUDGET_SLOW: std::time::Duration = std::time::Duration::from_millis(50);
 const UPLOAD_CROWD: usize = 24;
+/// About how many corners are sent together, before the time they took is looked at.
+const UPLOAD_BATCH: usize = 1 << 16;
 const VERT_SIZE: u64 = std::mem::size_of::<Vert>() as u64;
 const PAGE_VERTS: u32 = 1 << 20;
 
@@ -4900,8 +5237,8 @@ impl Drop for Placed {
 #[derive(Default)]
 struct Held {
     spaces: Spaces,
-    chunks: HashMap<Key, Placed>,
-    lods: HashMap<Key, Placed>,
+    chunks: ByPlace<Placed>,
+    lods: ByPlace<Placed>,
     /// Which world's chunks and pictures these are (see `World::id`): one set is kept for all
     /// open worlds, so another world drawing here takes it over.
     owner: u64,
@@ -4938,6 +5275,12 @@ trait Gpu {
     /// Adds a page with room for this many corners.
     fn new_page(&mut self, corners: u32);
     fn write_page(&mut self, page: usize, at: u32, corners: &[Vert]);
+    /// The same for many, each a page, where in it and the corners.
+    fn write_pages(&mut self, parts: &[(usize, u32, &[Vert])]) {
+        for &(page, at, corners) in parts {
+            self.write_page(page, at, corners);
+        }
+    }
     /// Makes sure the shared indices reach a mesh of `corners` corners.
     fn index_room(&mut self, corners: usize);
     /// Puts pixels in one mip level of the block texture.
@@ -4948,30 +5291,43 @@ trait Gpu {
     /// This frame's lines (none when empty), or those drawn inverted.
     fn set_lines(&mut self, inverted: bool, corners: &[Vert]);
 
-    /// Sends a mesh (its solid faces' corners, then its water's) into a page with room for it, making a page when
-    /// none has.
-    fn place(&mut self, m: MeshData) -> Placed {
-        let (solid, water) = (m.solid.len(), m.water.len());
-        self.index_room(solid.max(water));
-        let vlen = (solid + water) as u32;
+    /// A place for `corners` corners: the page and where in it. A page is made when none has room.
+    fn room(&mut self, corners: u32) -> (usize, u32) {
         let spaces = self.held().spaces.clone();
-        let (page, vbase) = {
-            let mut spaces = spaces.lock().unwrap_or_else(|e| e.into_inner());
-            let found = spaces.iter_mut().enumerate().find_map(|(page, p)| p.verts.take(vlen).map(|vbase| (page, vbase)));
-            found.unwrap_or_else(|| {
-                // (A mesh bigger than a page gets a page of its own size.)
-                let nv = PAGE_VERTS.max(vlen);
-                let mut space = PageSpace { verts: Free::new(nv) };
-                let vbase = space.verts.take(vlen).unwrap_or(0);
-                self.new_page(nv);
-                spaces.push(space);
-                (spaces.len() - 1, vbase)
-            })
-        };
-        self.write_page(page, vbase, &m.solid);
-        self.write_page(page, vbase + solid as u32, &m.water);
-        let clear = (!m.spots.is_empty()).then(|| Clear { corners: m.water, spots: m.spots, eye: None });
-        Placed { spaces, page, vbase, vlen, solid: index_count(solid), water: index_count(water), lo: m.lo, hi: m.hi, clear, parts: m.parts }
+        let mut spaces = spaces.lock().unwrap_or_else(|e| e.into_inner());
+        let found = spaces.iter_mut().enumerate().find_map(|(page, p)| p.verts.take(corners).map(|at| (page, at)));
+        found.unwrap_or_else(|| {
+            // (A mesh bigger than a page gets a page of its own size.)
+            let size = PAGE_VERTS.max(corners);
+            let mut space = PageSpace { verts: Free::new(size) };
+            let at = space.verts.take(corners).unwrap_or(0);
+            self.new_page(size);
+            spaces.push(space);
+            (spaces.len() - 1, at)
+        })
+    }
+
+    /// Sends meshes (each its solid faces' corners, then its water's) into pages with room for them, and gives their lists to
+    /// `spare`. `None` for those with nothing in them.
+    fn place(&mut self, meshes: Vec<MeshData>, spare: &Spare) -> Vec<Option<Placed>> {
+        self.index_room(meshes.iter().map(|m| m.solid.len().max(m.water.len())).max().unwrap_or(0));
+        let places: Vec<_> = meshes.iter().map(|m| (!m.is_empty()).then(|| self.room((m.solid.len() + m.water.len()) as u32))).collect();
+        let mut parts: Vec<(usize, u32, &[Vert])> = Vec::with_capacity(meshes.len() * 2);
+        for (m, &place) in meshes.iter().zip(&places) {
+            let Some((page, at)) = place else { continue };
+            parts.push((page, at, &m.solid));
+            parts.push((page, at + m.solid.len() as u32, &m.water));
+        }
+        self.write_pages(&parts);
+        let spaces = self.held().spaces.clone();
+        let placed = meshes.into_iter().zip(places).map(|(m, place)| {
+            let (page, vbase) = place?;
+            let (solid, water) = (m.solid.len(), m.water.len());
+            spare.give(m.solid);
+            let clear = (!m.spots.is_empty()).then(|| Clear { corners: m.water, spots: m.spots, eye: None });
+            Some(Placed { spaces: spaces.clone(), page, vbase, vlen: (solid + water) as u32, solid: index_count(solid), water: index_count(water), lo: m.lo, hi: m.hi, clear, parts: m.parts })
+        });
+        placed.collect()
     }
 }
 
@@ -4999,6 +5355,24 @@ impl Gpu for ByWgpu<'_> {
 
     fn write_page(&mut self, page: usize, at: u32, corners: &[Vert]) {
         self.queue.write_buffer(&self.res.pages[page].vb, u64::from(at) * VERT_SIZE, bytemuck::cast_slice(corners));
+    }
+
+    /// (Those that follow one another in a page go in one write: each write is a buffer of its own to the graphics card, and
+    /// making that took longer than filling it.)
+    fn write_pages(&mut self, parts: &[(usize, u32, &[Vert])]) {
+        let joined = |a: &(usize, u32, &[Vert]), b: &(usize, u32, &[Vert])| a.0 == b.0 && a.1 + a.2.len() as u32 == b.1;
+        for run in parts.chunk_by(joined) {
+            let (page, at, _) = run[0];
+            let corners: usize = run.iter().map(|part| part.2.len()).sum();
+            let Some(size) = wgpu::BufferSize::new(corners as u64 * VERT_SIZE) else { continue };
+            let Some(mut to) = self.queue.write_buffer_with(&self.res.pages[page].vb, u64::from(at) * VERT_SIZE, size) else { continue };
+            let mut from = 0;
+            for (.., corners) in run {
+                let bytes: &[u8] = bytemuck::cast_slice(corners);
+                to[from..from + bytes.len()].copy_from_slice(bytes);
+                from += bytes.len();
+            }
+        }
     }
 
     fn index_room(&mut self, corners: usize) {
@@ -5443,7 +5817,7 @@ impl Paint {
                 held.lods.clear();
                 up.clear = false;
             }
-            for k in up.remove.drain(..) {
+            for k in up.remove.drain() {
                 held.chunks.remove(&k);
             }
             if let Some(ghost) = up.ghost.take() {
@@ -5451,28 +5825,35 @@ impl Paint {
                 gpu.set_ghost(ghost.into_iter().filter(|(_, m)| !m.water.is_empty()).inspect(|(_, m)| most = most.max(m.water.len())).collect());
                 gpu.index_room(most);
             }
-            for k in up.lod_remove.drain(..) {
+            for k in up.lod_remove.drain() {
                 gpu.held().lods.remove(&k);
             }
             // Only as many as fit in a share of a frame: a crowd of new chunks is sent over a few frames, not in one
-            // that stalls (the rest wait in up.add, and World::update asks for another frame). The real blocks first.
+            // that stalls (the rest wait in up.add, and World::update asks for another frame).
+            let least = if up.add.len() > UPLOAD_CROWD { UPLOAD_BUDGET_CROWD } else { UPLOAD_BUDGET };
             let crowd = up.add.len() + up.lod_add.len() > UPLOAD_CROWD;
-            let budget = if crowd { UPLOAD_BUDGET_CROWD.max(frame / 6).min(UPLOAD_BUDGET_CROWD * 10) } else { UPLOAD_BUDGET };
-            for near in [true, false] {
-                let pending = std::mem::take(if near { &mut up.add } else { &mut up.lod_add });
-                let mut rest = pending.into_iter();
-                while uploaded == 0 || began.elapsed() < budget {
-                    let Some((k, m)) = rest.next() else { break };
-                    uploaded += 1;
-                    let placed = (!m.is_empty()).then(|| gpu.place(m));
-                    let held = gpu.held();
-                    let list = if near { &mut held.chunks } else { &mut held.lods };
+            let budget = if crowd { least.max(frame / 6).min(UPLOAD_BUDGET_SLOW) } else { least };
+            let mut order = up.in_order(|k| self.chunks_off(k)).into_iter().peekable();
+            let up = &mut *up;
+            while order.peek().is_some() && (uploaded == 0 || began.elapsed() < budget) {
+                let (mut keys, mut meshes, mut corners) = (Vec::new(), Vec::new(), 0);
+                while corners < UPLOAD_BATCH {
+                    let Some((far, k)) = order.next() else { break };
+                    let Some(mesh) = (if far { up.lod_add.remove(&k) } else { up.add.remove(&k).map(|(_, m)| m) }) else { continue };
+                    corners += mesh.solid.len() + mesh.water.len();
+                    keys.push((far, k));
+                    meshes.push(mesh);
+                }
+                uploaded += keys.len() as u32;
+                let placed = gpu.place(meshes, &up.spare);
+                let held = gpu.held();
+                for ((far, k), placed) in keys.into_iter().zip(placed) {
+                    let list = if far { &mut held.lods } else { &mut held.chunks };
                     match placed {
                         Some(placed) => list.insert(k, placed),
                         None => list.remove(&k),
                     };
                 }
-                if near { &mut up.add } else { &mut up.lod_add }.extend(rest);
             }
         }
         self.turn(gpu);
@@ -6248,34 +6629,155 @@ mod tests {
     }
 
     /// What waits for a worker is taken by how soon it is wanted (an edit, meshes, chunks to read, the land far off), then by
-    /// how near the view it is, wherever that is by then; a newer mesh of a chunk takes the older one's place.
+    /// how near the view it is, wherever that is by then; a newer mesh of a chunk takes the older one's place, and what is
+    /// not wanted where the view is now is given up.
     #[test]
     fn jobs_are_taken_by_how_soon_they_are_wanted_then_by_distance() {
         let jobs = Jobs::default();
         let blocks = Arc::new(chunk(0, 1, |_, _, _| 0));
         let none = || [None, None, None, None];
         let mesh = |key: Key, version: u32| Job::Mesh { key, version, me: blocks.clone(), near: none() };
-        jobs.add(Job::LodRead((0, 0), 2, None));
-        jobs.add(Job::Load((9, 9)));
-        jobs.add(Job::Load((1, 0)));
-        jobs.add(Job::Load((-4, 0)));
-        assert!(!jobs.add(mesh((6, 6), 1)));
-        assert!(!jobs.add(mesh((-3, 0), 1)));
-        assert!(jobs.add(mesh((6, 6), 2)), "both meshes of one chunk would be made");
-        jobs.add(Job::Again { key: (20, 20), version: 1, near: none() });
-        let next = || match jobs.take() {
+        let tile = |number: u64| FarTile { key: (0, 0), number, cell: 2, parts: Vec::new(), here: Vec::new() };
+        jobs.looked_at(false);
+        jobs.looked_at(true);
+        jobs.add([Job::Far(tile(1)), Job::Load((9, 9)), Job::Load((1, 0)), Job::Load((-4, 0)), Job::Load((30, 0))]);
+        // (Of two meshes of one chunk only the newer is made, and none of a chunk that is read again.)
+        jobs.add([mesh((6, 6), 1), mesh((-3, 0), 1), mesh((6, 6), 2), mesh((20, 20), 1)]);
+        jobs.add([Job::Again { key: (20, 20), version: 2, near: none() }]);
+        let next = || match jobs.take(false) {
             Some(Job::Again { key, .. }) => format!("edit {key:?}"),
             Some(Job::Mesh { key, version, .. }) => format!("mesh {key:?} {version}"),
             Some(Job::Load(key)) => format!("read {key:?}"),
-            Some(Job::LodRead(key, ..)) => format!("far {key:?}"),
+            Some(Job::Far(tile)) => format!("far {:?} {}", tile.key, tile.number),
             _ => String::new(),
         };
         assert_eq!([next(), next(), next(), next()], ["edit (20, 20)", "mesh (-3, 0) 1", "mesh (6, 6) 2", "read (1, 0)"]);
         // The view moves on: what is nearest there comes first.
-        jobs.waiting().at = (9, 8);
-        assert_eq!([next(), next(), next()], ["read (9, 9)", "read (-4, 0)", "far (0, 0)"]);
+        assert_eq!(jobs.look_from((9, 8), |(_, key)| key != (30, 0)), [(Kind::Load, (30, 0))]);
+        assert!(jobs.sooner_than_far());
+        assert_eq!([next(), next()], ["read (9, 9)", "read (-4, 0)"]);
+        assert!(!jobs.sooner_than_far());
+        // A tile not finished is taken up again, unless it was asked for anew.
+        assert_eq!(next(), "far (0, 0) 1");
+        jobs.put_back(tile(1));
+        assert_eq!(next(), "far (0, 0) 1");
+        jobs.add([Job::Far(tile(2))]);
+        jobs.put_back(tile(1));
+        assert_eq!(next(), "far (0, 0) 2");
+        assert!(jobs.waiting().jobs.is_empty());
+        // On the flat map the land further out waits, and asks for no frames, till it is looked at again.
+        jobs.add([Job::Far(tile(3)), Job::Load((1, 1))]);
+        let leave = |far: bool| jobs.waiting().seen[usize::from(far)] = std::time::Instant::now().checked_sub(LEFT_AFTER);
+        leave(true);
+        jobs.waiting().in_hand = 0;
+        assert!(jobs.busy() && jobs.sooner_than_far());
+        assert_eq!(next(), "read (1, 1)");
+        jobs.waiting().in_hand = 0;
+        assert!(!jobs.busy() && jobs.sooner_than_far());
+        let waits = |far: bool| {
+            std::thread::scope(|s| {
+                let worker = s.spawn(next);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                assert!(!worker.is_finished(), "nobody looks at it");
+                jobs.looked_at(far);
+                worker.join().unwrap()
+            })
+        };
+        assert_eq!(waits(true), "far (0, 0) 3");
+        // On another page everything does.
+        jobs.add([Job::Load((1, 2))]);
+        leave(false);
+        assert_eq!(waits(false), "read (1, 2)");
         jobs.waiting().closed = true;
-        assert!(jobs.take().is_none());
+        assert!(jobs.take(false).is_none());
+    }
+
+    /// However the view moves about, each chunk in range is there, found empty or on its way after every frame, none it left
+    /// behind is waited for, and all comes in the end, the land further out too.
+    #[test]
+    fn a_view_that_moves_about_gets_all_its_chunks() {
+        let mut w = World::new(PathBuf::from("no such world"), Edition::Java, "minecraft:overworld", None, Default::default());
+        let (ctx, radius) = (egui::Context::default(), 5);
+        let mut at = (0.0f32, 0.0f32);
+        for step in 0..60 {
+            at = (at.0 + [3.0, 40.0, -170.0, 700.0, 0.0][step % 5], at.1 + [-9.0, 25.0, 0.0][step % 3]);
+            w.update(&ctx, at, radius);
+            w.update_lod(at, radius);
+            let view = chunk_at(at);
+            for (dx, dz) in (-radius..=radius).flat_map(|dx| (-radius..=radius).map(move |dz| (dx, dz))) {
+                let key = (view.0 + dx, view.1 + dz);
+                let known = w.loading.contains(&key) || w.absent.contains(&key) || w.loaded.contains_key(&key);
+                assert!(known || !within(key, view, radius), "{key:?} is not asked for, seen from {view:?}");
+            }
+            assert!(w.absent.iter().all(|k| within(*k, view, radius + MARGIN)));
+        }
+        for _ in 0..6000 {
+            let idle = !w.jobs.busy();
+            w.update(&ctx, at, radius);
+            w.update_lod(at, radius);
+            if idle && !w.jobs.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!((w.todo(), w.far_left(), w.loading.len()), (0, 0, 0));
+        assert!(!w.lods.is_empty() && w.lods.values().all(|t| t.asked.is_none()));
+    }
+
+    /// The meshes that wait go to the GPU a few at a time, each to its own place, and those given room again after others
+    /// were taken away too: an edit's first, then the nearest, and the land further out last.
+    #[test]
+    fn meshes_are_sent_each_to_its_place() {
+        let names = ["stone", "dirt", "oak_planks", "water", "glass"];
+        let made = |key: Key, n: usize| {
+            let id = world::intern(names[n % names.len()]);
+            mesh(key.0, key.1, &chunk(0, 1, |x, y, z| if (x + y as usize * 3 + z * 7) % (n + 2) == 0 { id } else { 0 }), &[None, None, None, None], &Mutex::new(Atlas::new()), &mut Known::default())
+        };
+        let uploads = Arc::new(Mutex::new(Uploads::default()));
+        let mut paper = Paper::default();
+        let eye = [8.0, 100.0, 8.0];
+        let mut there: HashMap<Key, (Vec<Vert>, Vec<Vert>)> = HashMap::new();
+        for round in 0..4usize {
+            for x in 0..6 {
+                for z in 0..5 {
+                    let key = (x, z);
+                    let n = (x * 5 + z) as usize + round * 3;
+                    let mut up = uploads.lock().unwrap();
+                    match (n * 7 + round) % 4 {
+                        0 if round > 0 => {
+                            up.drop_chunk(key);
+                            there.remove(&key);
+                        }
+                        1 if round > 0 => {}
+                        _ => {
+                            let m = made(key, n);
+                            there.insert(key, (m.solid.clone(), m.water.clone()));
+                            up.put(key, m, false);
+                        }
+                    }
+                }
+            }
+            let waits = || !uploads.lock().unwrap().add.is_empty();
+            while waits() {
+                frame(&uploads, eye, None).take_on(&mut paper);
+            }
+            assert_eq!(paper.held.chunks.len(), there.len());
+            for (key, (solid, water)) in &there {
+                let sorted = |v: &[Vert]| {
+                    let mut faces: Vec<Vec<u8>> = v.chunks(4).map(|f| bytes(f).to_vec()).collect();
+                    faces.sort();
+                    faces
+                };
+                assert_eq!(bytes(paper.chunk(*key).0), bytes(solid), "{key:?} in round {round}");
+                assert_eq!(sorted(paper.chunk(*key).1), sorted(water), "{key:?} in round {round}");
+            }
+        }
+        let mut up = Uploads::default();
+        for (key, soon) in [((4, 0), false), ((9, 9), true), ((0, 1), false)] {
+            up.put(key, made(key, 1), soon);
+        }
+        up.put_tile((0, 0), made((0, 0), 1));
+        assert_eq!(up.in_order(|k| apart(k, (0, 0))), [(false, (9, 9)), (false, (0, 1)), (false, (4, 0)), (true, (0, 0))]);
     }
 
     /// A chunk read again draws those beside it again only where it can look different to them: not for a mob in it, and only
@@ -6297,7 +6799,7 @@ mod tests {
         w.take_in((0, 0), Arc::new(mob));
         assert!(w.pending.is_empty(), "{:?} drawn again for a mob", w.pending);
         w.take_in((0, 0), Arc::new(chunk(0, 1, |x, y, z| if (x, y, z) == (15, 3, 15) { 0 } else { stone })));
-        assert_eq!(w.pending, HashSet::from([(1, 0), (0, 1)]));
+        assert_eq!(w.pending, Places::from_iter([(1, 0), (0, 1)]));
     }
 
     /// A chunk deleted and put back while it is still being read is read once more, and one that went out of range and came
