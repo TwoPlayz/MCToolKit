@@ -559,12 +559,7 @@ fn named(b: &mctk_java::BlockState) -> (u16, bool) {
         return (0, false);
     }
     let mut key = String::with_capacity(96);
-    key.push_str(&b.name);
-    for (k, v) in &b.properties {
-        for part in ["|", k, "=", v] {
-            key.push_str(part);
-        }
-    }
+    let _ = state_key(&mut key, &b.name, b.properties.iter().map(|(k, v)| (k, Some(v.as_str()))));
     NAMED.with(|c| {
         if let Some(&n) = c.borrow().get(&key) {
             return n;
@@ -575,12 +570,43 @@ fn named(b: &mctk_java::BlockState) -> (u16, bool) {
     })
 }
 
-/// The number of a block a biome colors (`plain` without one, see [`named`]) in that biome.
-fn in_biome(plain: u16, b: &mctk_java::BlockState, biome: &str) -> u16 {
+/// Writes a block state in `key` as the one text [`NAMED`] has it by; `None` when a property's value is no text.
+fn state_key<'a>(key: &mut String, name: &str, props: impl Iterator<Item = (&'a String, Option<&'a str>)>) -> Option<()> {
+    key.clear();
+    key.push_str(name);
+    for (k, v) in props {
+        for part in ["|", k, "=", v?] {
+            key.push_str(part);
+        }
+    }
+    Some(())
+}
+
+/// As [`named`], for a block as a section's list has it saved (`None` when it is none), with no block state made of it: that
+/// took longer than all else. `key` is a text to work with.
+fn named_as_saved(saved: &mctk_nbt::Tag, key: &mut String) -> Option<(u16, bool)> {
+    use mctk_nbt::Tag;
+    // (Every way the game has written them: see `mctk_java::BlockState::from_palette_entry`.)
+    let own = saved.get("").unwrap_or(saved);
+    let (name, props) = match own {
+        Tag::String(name) => (name.as_str(), None),
+        _ => (own.get("id").or_else(|| own.get("Name"))?.as_str()?, own.get("properties").or_else(|| own.get("Properties")).and_then(Tag::as_compound)),
+    };
+    state_key(key, name, props.into_iter().flatten().map(|(k, v)| (k, v.as_str())))?;
+    if matches!(name, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") {
+        return Some((0, false));
+    }
+    let known = NAMED.with(|c| c.borrow().get(key.as_str()).copied());
+    known.or_else(|| Some(named(&mctk_java::BlockState::from_palette_entry(saved)?)))
+}
+
+/// The number of a block a biome colors (`plain` without one, see [`named`]) in that biome; `state` makes its block state.
+fn in_biome(plain: u16, state: impl FnOnce() -> mctk_java::BlockState, biome: &str) -> u16 {
     if let Some(id) = IN_BIOME.with(|c| c.borrow().get(&plain)?.get(biome).copied()) {
         return id;
     }
-    let id = id_of_state(&world::java_map_name(b, Some(biome)), &state_props(b));
+    let b = state();
+    let id = id_of_state(&world::java_map_name(&b, Some(biome)), &state_props(&b));
     IN_BIOME.with(|c| c.borrow_mut().entry(plain).or_default().insert(biome.to_string(), id));
     id
 }
@@ -589,7 +615,7 @@ fn in_biome(plain: u16, b: &mctk_java::BlockState, biome: &str) -> u16 {
 fn id_of_java(b: &mctk_java::BlockState, biome: Option<&str>) -> u16 {
     let (plain, colored) = named(b);
     match biome {
-        Some(biome) if colored => in_biome(plain, b, biome),
+        Some(biome) if colored => in_biome(plain, || b.clone(), biome),
         _ => plain,
     }
 }
@@ -607,10 +633,142 @@ fn id_of_legacy(id: u16, data: u8) -> u16 {
     n
 }
 
+/// A list of kinds (blocks, or biomes) as a section has it since 1.16, with the place in it of each of its blocks (or of each
+/// 4 x 4 x 4 of them): packed into numbers, as many in each as fit whole.
+struct Packed<'a> {
+    kinds: &'a mctk_nbt::List,
+    /// The bits a place takes (0: all are the first kind).
+    bits: u32,
+    data: &'a [i64],
+}
+
+impl<'a> Packed<'a> {
+    /// `None` when it is not as the game writes it for `size` places of at least `least` bits.
+    fn new(kinds: Option<&'a mctk_nbt::Tag>, data: Option<&'a mctk_nbt::Tag>, size: usize, least: u32) -> Option<Self> {
+        let kinds = kinds?.as_list().filter(|k| (1..=4096).contains(&k.len()))?;
+        let data = match data {
+            Some(mctk_nbt::Tag::LongArray(d)) => d.as_slice(),
+            _ => &[],
+        };
+        let bits = mctk_java::bits_for(kinds.len(), least);
+        (bits == 0 || data.len() == size.div_ceil(64 / bits as usize)).then_some(Packed { kinds, bits, data })
+    }
+
+    /// Each one's place in the list; `None` when one is not in it.
+    fn places<const N: usize>(&self) -> Option<[u16; N]> {
+        let mut places = [0u16; N];
+        if self.bits > 0 {
+            let mask = (1u64 << self.bits) - 1;
+            for (places, &number) in places.chunks_mut(64 / self.bits as usize).zip(self.data) {
+                let mut number = number as u64;
+                for place in places {
+                    *place = (number & mask) as u16;
+                    number >>= self.bits;
+                }
+            }
+        }
+        let last = places.iter().fold(0, |last, &p| p.max(last));
+        (usize::from(last) < self.kinds.len()).then_some(places)
+    }
+}
+
+/// The blocks of a section saved as `blocks`, in its biomes, at the heights `keep` allows (`Some(None)`: all air); `None` as
+/// for [`sections_as_saved`].
+fn section_as_saved(sy: i32, blocks: &Packed, biomes: Option<&Packed>, keep: &dyn Fn(i32) -> bool) -> Option<Option<Section>> {
+    let mut key = String::with_capacity(96);
+    let kinds = blocks.kinds.iter().map(|k| named_as_saved(k, &mut key)).collect::<Option<Vec<_>>>()?;
+    let places = blocks.places::<4096>()?;
+    let biomes = match biomes {
+        Some(b) => Some((b.kinds.iter().map(|k| k.get("").unwrap_or(k).as_str()).collect::<Option<Vec<_>>>()?, b.places::<64>()?)),
+        None => None,
+    };
+    if kinds.iter().all(|k| k.0 == 0) {
+        return Some(None);
+    }
+    // Grass and leaves take their biome: where there are any, each kind is looked up once for each of the biomes.
+    let biomes = biomes.filter(|_| kinds.iter().any(|k| k.1));
+    let across = biomes.as_ref().map_or(1, |b| b.0.len());
+    let mut looked_up = vec![None::<u8>; kinds.len() * across];
+    let (mut found, mut at) = (Vec::<u16>::new(), vec![0u8; 4096]);
+    let mut put = |id: u16| {
+        let k = found.iter().position(|&f| f == id).unwrap_or_else(|| {
+            found.push(id);
+            found.len() - 1
+        });
+        u8::try_from(k).ok()
+    };
+    for (y, (layer, places)) in at.chunks_exact_mut(256).zip(places.chunks_exact(256)).enumerate() {
+        if !keep(sy * 16 + y as i32) {
+            layer.fill(put(0)?);
+            continue;
+        }
+        for (j, (at, &k)) in layer.iter_mut().zip(places).enumerate() {
+            let k = usize::from(k);
+            let b = biomes.as_ref().map_or(0, |b| usize::from(b.1[(y / 4) * 16 + (j / 64) * 4 + (j % 16) / 4]));
+            let known = &mut looked_up[b * kinds.len() + k];
+            *at = match *known {
+                Some(v) => v,
+                None => {
+                    let state = || mctk_java::BlockState::from_palette_entry(blocks.kinds.get(k)?);
+                    let id = match (&biomes, kinds[k]) {
+                        (Some(names), (id, true)) => in_biome(id, || state().unwrap_or_else(mctk_java::BlockState::air), names.0[b]),
+                        (_, (id, _)) => id,
+                    };
+                    *known.insert(put(id)?)
+                }
+            };
+        }
+    }
+    Some(Some(if let [one] = found[..] { Section::One(one) } else { Section::Small { kinds: found.into(), at: at.into() } }))
+}
+
+/// The sections of a Java chunk of 1.16 or later (from the lowest up, and which that is) straight from its saved data, only
+/// blocks at heights `keep` allows. `None` for one written in any other way, see [`sections_of`]. (A list of block states and
+/// a list of every block's place in it, made for each section first, was most of what reading a chunk took.)
+fn sections_as_saved(root: &mctk_nbt::Tag, keep: &dyn Fn(i32) -> bool) -> Option<(i32, Vec<Option<Section>>)> {
+    use mctk_nbt::Tag;
+    let current = root.get("sections").is_some();
+    let body = if current { root } else { root.get("Level").filter(|_| root.get("DataVersion").and_then(Tag::as_i64).is_some_and(|v| (2527..2844).contains(&v)))? };
+    // (A chunk that does not say where it is counts as damaged.)
+    body.get("xPos")?.as_i64().and(body.get("zPos")?.as_i64())?;
+    let mut read: Vec<(i32, Option<Section>)> = Vec::new();
+    for s in body.get(if current { "sections" } else { "Sections" })?.as_list()?.iter() {
+        let sy = i32::from(s.get("Y")?.as_i64()? as i8);
+        let part = |k: &str| s.get(k).filter(|t| current && t.as_compound().is_some());
+        let biomes = match part("biomes") {
+            Some(b) => Some(Packed::new(b.get("palette"), b.get("data"), 64, 1)?),
+            None => None,
+        };
+        let blocks = match part("block_states") {
+            Some(b) => Some(Packed::new(b.get("palette"), b.get("data"), 4096, 4)?),
+            None if current || (s.get("Palette").is_none() && s.get("Blocks").is_none()) => None,
+            None => Some(Packed::new(s.get("Palette"), s.get("BlockStates"), 4096, 4)?),
+        };
+        read.push((sy, match blocks {
+            Some(blocks) => section_as_saved(sy, &blocks, biomes.as_ref(), keep)?,
+            None => None,
+        }));
+    }
+    let (min, max) = (read.iter().map(|s| s.0).min()?, read.iter().map(|s| s.0).max()?);
+    let mut sections = vec![None; (max - min + 1) as usize];
+    for (sy, s) in read {
+        sections[(sy - min) as usize] = s;
+    }
+    Some((min, sections))
+}
+
 /// A Java chunk's blocks (and those of a console chunk once made a Java one), with its block
 /// entities and entities; only blocks at heights `keep` allows.
 fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk_nbt::Tag>>, entities: Vec<Arc<mctk_nbt::Tag>>, keep: &dyn Fn(i32) -> bool) -> Option<Blocks> {
-    let chunk = mctk_java::Chunk::from_nbt_read_only(root).ok()?;
+    let (min_section, sections) = match sections_as_saved(&root.tag, keep) {
+        Some(read) => read,
+        None => sections_of(&mctk_java::Chunk::from_nbt_read_only(root).ok()?, keep)?,
+    };
+    Some(Blocks { min_section, sections, extras, entities, barriers: Vec::new(), seen: Default::default() })
+}
+
+/// The sections of a Java chunk of any version, from the lowest up, and which that is.
+fn sections_of(chunk: &mctk_java::Chunk, keep: &dyn Fn(i32) -> bool) -> Option<(i32, Vec<Option<Section>>)> {
     let min = chunk.sections.iter().map(|s| s.y as i32).min()?;
     let max = chunk.sections.iter().map(|s| s.y as i32).max()?;
     let mut sections: Vec<Option<Section>> = vec![None; (max - min + 1) as usize];
@@ -638,7 +796,7 @@ fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk
                             *slot = match biomes {
                                 Some(bm) if tinted => {
                                     let b = bm.indices[(y / 4) * 16 + (j / 64) * 4 + (j % 16) / 4] as usize;
-                                    *colored[k * across + b].get_or_insert_with(|| in_biome(id, &p.palette[k], &bm.palette[b]))
+                                    *colored[k * across + b].get_or_insert_with(|| in_biome(id, || p.palette[k].clone(), &bm.palette[b]))
                                 }
                                 _ => id,
                             };
@@ -660,7 +818,7 @@ fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk
         };
         sections[(sy - min) as usize] = ids;
     }
-    Some(Blocks { min_section: min, sections, extras, entities, barriers: Vec::new(), seen: Default::default() })
+    Some((min, sections))
 }
 
 /// Whether an entity stands at a height `keep` allows (one with no position is kept).
@@ -5586,6 +5744,64 @@ mod tests {
         let mut small = Section::pack(&few);
         small.set(5, 123);
         assert_eq!((small.get(5), small.get(6)), (123, few[6]));
+    }
+
+    /// A chunk's blocks read straight from its saved data are those its block states say, in each way the game has written
+    /// them since 1.16, cut to some heights or not. What is written otherwise is left to the longer way.
+    #[test]
+    fn saved_sections_read_as_their_block_states() {
+        use mctk_java::{BlockState, BlockStorage, Chunk, PaletteStyle, PalettedContainer};
+        use mctk_nbt::{Compound, List, NamedTag, Tag, TagType};
+        let block = |name: &str| BlockState::new(format!("minecraft:{name}"));
+        let section = |y: i8, kinds: Vec<BlockState>, biomes: &[&str], place: &dyn Fn(usize) -> usize| {
+            let blocks = PalettedContainer { palette: kinds, indices: (0..4096).map(|i| place(i) as u16).collect() };
+            let biomes = PalettedContainer { palette: biomes.iter().map(|b| format!("minecraft:{b}")).collect(), indices: (0..64).map(|i| (i % biomes.len()) as u16).collect() };
+            mctk_java::Section::new(y, Some(BlockStorage::Palette(blocks)), Some(biomes))
+        };
+        let wool = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "cyan", "purple", "blue", "brown", "green", "red", "black"];
+        let many: Vec<BlockState> = wool.iter().flat_map(|c| [block(&format!("{c}_wool")), block(&format!("{c}_concrete"))]).collect();
+        let sections = vec![
+            section(-1, vec![block("stone")], &["plains"], &|_| 0),
+            // (Two kinds of air are one, and lava is listed but nowhere in it.)
+            section(0, vec![block("cave_air"), block("grass_block"), block("air"), block("oak_log").with("axis", "x"), block("lava")], &["plains", "swamp", "desert"], &|i| i / 3 % 4),
+            section(2, vec![block("oak_leaves"), block("dirt")], &["plains"], &|i| usize::from(i % 7 == 0)),
+            section(3, many, &["plains"], &|i| i * i % 30),
+            section(4, vec![block("air"), block("void_air")], &["plains"], &|i| i % 2),
+        ];
+        let saved = |style| Chunk::new_modern(3, -2, 3953, style, Compound::new(), sections.clone()).to_nbt();
+        // As 1.16 has it: all under `Level`, and no biomes in the sections.
+        let before = || {
+            let top = saved(PaletteStyle::NameProperties);
+            let list = top.tag.get("sections").and_then(Tag::as_list).unwrap().iter().map(|s| {
+                let blocks = s.get("block_states").unwrap();
+                let mut own = Compound::from([("Y".to_string(), s.get("Y").unwrap().clone()), ("Palette".to_string(), blocks.get("palette").unwrap().clone())]);
+                own.extend(blocks.get("data").map(|d| ("BlockStates".to_string(), d.clone())));
+                Tag::Compound(own)
+            });
+            let sections = Tag::List(List::from_tags(TagType::Compound, list.collect()).unwrap());
+            let level = Compound::from([("xPos".to_string(), Tag::Int(3)), ("zPos".to_string(), Tag::Int(-2)), ("Sections".to_string(), sections)]);
+            NamedTag { name: String::new(), tag: Tag::Compound(Compound::from([("DataVersion".to_string(), Tag::Int(2586)), ("Level".to_string(), Tag::Compound(level))])) }
+        };
+        let long = |root: NamedTag, keep: &dyn Fn(i32) -> bool| sections_of(&Chunk::from_nbt_read_only(root).ok()?, keep);
+        for keep in [&(|_| true) as &dyn Fn(i32) -> bool, &|y| (5..41).contains(&y)] {
+            for root in [saved(PaletteStyle::NameProperties), saved(PaletteStyle::IdString), before()] {
+                let straight = sections_as_saved(&root.tag, keep);
+                assert!(straight.as_ref().is_some_and(|(min, s)| *min == -1 && s.len() == 6));
+                assert!(straight == long(root, keep), "not the blocks its block states say");
+            }
+        }
+        // Places of more bits than the list needs, and places outside the list.
+        let with = |data: Vec<i64>| {
+            let mut root = before();
+            let level = root.tag.as_compound_mut().unwrap().get_mut("Level").unwrap().as_compound_mut().unwrap();
+            let Some(Tag::List(sections)) = level.get_mut("Sections") else { panic!("no sections") };
+            sections.get_mut(2).unwrap().as_compound_mut().unwrap().insert("BlockStates".into(), Tag::LongArray(data));
+            root
+        };
+        for (data, readable) in [(vec![0; 342], true), (vec![-1; 256], false)] {
+            assert!(sections_as_saved(&with(data.clone()).tag, &|_| true).is_none());
+            assert_eq!(long(with(data), &|_| true).is_some(), readable);
+        }
     }
 
     /// A chunk with every section of one block (or air) from section `lo` for `n` sections.
