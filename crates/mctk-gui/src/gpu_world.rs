@@ -1413,17 +1413,13 @@ struct Info {
 
 /// The game's models for a block's state, by map number (once worked out).
 fn baked_of(id: u16) -> Option<Arc<crate::models::Baked>> {
-    static BY_ID: std::sync::LazyLock<Mutex<HashMap<u16, Option<Arc<crate::models::Baked>>>>> = std::sync::LazyLock::new(Default::default);
-    if let Some(b) = BY_ID.lock().ok()?.get(&id) {
-        return b.clone();
-    }
-    let made = world::block_name(id).and_then(|name| {
+    static BY_ID: std::sync::LazyLock<crate::models::Once<u16, Option<Arc<crate::models::Baked>>>> = std::sync::LazyLock::new(Default::default);
+    BY_ID.get(&id, || {
+        let name = world::block_name(id)?;
         let base = name.split(['#', '@']).next().unwrap_or(&name).to_string();
         let props = world::block_props(id);
         crate::models::baked(&base, props.as_deref().unwrap_or(""))
-    });
-    BY_ID.lock().ok()?.insert(id, made.clone());
-    made
+    })
 }
 
 /// What a block is drawn as: the game's model for its state where there is one (with how much
@@ -1513,6 +1509,11 @@ impl Infos {
 
     fn get(&mut self, id: u16) -> Info {
         self.both(id).0
+    }
+
+    /// Whether a block's is worked out already.
+    fn met(&self, id: u16) -> bool {
+        self.0.get(id as usize).is_some_and(Option::is_some)
     }
 }
 
@@ -2167,7 +2168,29 @@ impl Mesher<'_> {
             Face::Extra => 3,
         };
         let atlas = self.atlas;
-        *self.slots.entry((id, k)).or_insert_with(|| atlas.lock().ok().and_then(|mut a| a.slot(id, face)))
+        *self.slots.entry((id, k)).or_insert_with(|| crate::street_view::slot_shared(atlas, id, face))
+    }
+
+    /// Before a chunk: the kinds of block in it this worker has not met are worked out, with their models and pictures;
+    /// first those no other worker has begun with, then what is left. (A world's first chunks are made by all the workers
+    /// at the same time, and are much alike: met block by block, each worker waited for the same ones.)
+    fn learn(&mut self, me: &Blocks) {
+        let mut new: Vec<u16> = {
+            let infos = self.infos.borrow();
+            me.sections.iter().flatten().flat_map(|s| s.kinds()).copied().filter(|&id| !infos.met(id)).collect()
+        };
+        new.sort_unstable();
+        new.dedup();
+        while !new.is_empty() {
+            let free = self.atlas.lock().ok().and_then(|mut a| new.iter().position(|&id| a.begun.insert(id)));
+            let id = new.swap_remove(free.unwrap_or(0));
+            let info = self.info(id);
+            if info.model {
+                self.model_of(id);
+            } else if matches!(info.shape, Shape::Liquid { .. }) {
+                self.slot(id, Face::Top);
+            }
+        }
     }
 
     /// A block's models and the tint of its tinted faces (once a worker: the shared tables are
@@ -2196,11 +2219,7 @@ impl Mesher<'_> {
         if let Some(s) = self.files.get(file) {
             return *s;
         }
-        // Fetched (if need be) before the shared texture is locked, so no one waits on the
-        // download.
-        let found = crate::icons::pack_texture(file)
-            .and_then(|_| self.atlas.lock().ok().and_then(|mut a| a.file_slot(file)))
-            .map(|s| (s, crate::models::translucent(file)));
+        let found = crate::street_view::file_slot(self.atlas, file);
         *self.missed |= found.is_none();
         self.files.insert(file.into(), found);
         found
@@ -2310,8 +2329,11 @@ fn whole_clear(id: u16) -> bool {
 fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &Mutex<Atlas>, known: &mut Known) -> MeshData {
     known.next_chunk();
     let Known { infos, slots, files, models, missed, cells } = known;
-    cells.fill(me, near, infos.get_mut());
-    let (infos, cells) = (&*infos, &*cells);
+    let infos = &*infos;
+    let mut m = Mesher { atlas, infos, slots, files, models, missed, out: MeshData::new(), spot: [0; 3], surface: false, mixed: false };
+    m.learn(me);
+    cells.fill(me, near, &mut infos.borrow_mut());
+    let cells = &*cells;
     let info = |id: u16| infos.borrow_mut().get(id);
     let at = |x: i32, y: i32, z: i32| cells.id(x, y, z);
     let lit_at = std::time::Instant::now();
@@ -2319,7 +2341,6 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
     profile(2, lit_at);
     let solid = |x: i32, y: i32, z: i32| cells.solid(x, y, z);
     let extras = Some(&me.extras).filter(|e| !e.is_empty());
-    let mut m = Mesher { atlas, infos, slots, files, models, missed, out: MeshData::new(), spot: [0; 3], surface: false, mixed: false };
     for sy in me.min_section..me.end_section() {
         if me.section(sy).is_none() {
             continue;
@@ -4544,11 +4565,19 @@ struct Held {
     owner: u64,
     /// The mob shown otherwise than its chunk was made with: its chunk, and which of [`Placed::parts`] it is.
     posed: Option<(Key, usize)>,
-    /// When the last frame began.
-    last: Option<std::time::Instant>,
+    /// When the last frame began, and how long after the one before it.
+    last: Option<(std::time::Instant, std::time::Duration)>,
 }
 
 impl Held {
+    /// How long frames take, for one that begins now: the shorter of the last two gaps between them. (One long gap alone
+    /// is a pause, another tab open for a while, not a computer that draws slowly.)
+    fn frame_time(&mut self, now: std::time::Instant) -> std::time::Duration {
+        let (gap, before) = self.last.map_or_else(Default::default, |(last, before)| (now - last, before));
+        self.last = Some((now, gap));
+        gap.min(before)
+    }
+
     /// Where a mob is among the meshes: its chunk, and which of its parts.
     fn find(&self, e: &mctk_nbt::Tag) -> Option<(Key, usize)> {
         let at = entity_pos(e)?;
@@ -4601,16 +4630,6 @@ trait Gpu {
         self.write_page(page, vbase + solid as u32, &m.water);
         let clear = (!m.spots.is_empty()).then(|| Clear { corners: m.water, spots: m.spots, eye: None });
         Placed { spaces, page, vbase, vlen, solid: index_count(solid), water: index_count(water), lo: m.lo, hi: m.hi, clear, parts: m.parts }
-    }
-
-    /// Puts pixels in the block texture at (x, y), and the smaller copies of them in its mip
-    /// levels (see [`mip_levels`]; the pictures sit in cells of 16, so no level mixes two).
-    fn write_pixels(&mut self, x: usize, y: usize, w: usize, h: usize, px: &[u8]) {
-        let (mut x, mut y) = (x, y);
-        for (mip, (w, h, level)) in mip_levels(px, w, h).into_iter().enumerate() {
-            self.write_level(mip as u32, x, y, w, h, &level);
-            (x, y) = (x / 2, y / 2);
-        }
     }
 }
 
@@ -4841,7 +4860,7 @@ impl Res {
 /// in, leaves turned black at a distance), and a cut-out picture keeps as much of itself drawn in
 /// every copy as up close (averaged, a sparse one fell under half opaque and vanished at a
 /// distance, as dead bushes did).
-fn mip_levels(px: &[u8], w: usize, h: usize) -> Vec<(usize, usize, Vec<u8>)> {
+pub(crate) fn mip_levels(px: &[u8], w: usize, h: usize) -> Vec<(usize, usize, Vec<u8>)> {
     // How much of a picture is drawn (its pixels at least half opaque, as blocks are cut out).
     let covered = |px: &[u8], scale: f32| px.chunks_exact(4).filter(|p| p[3] as f32 * scale >= 127.5).count() as f32 / (px.len() / 4).max(1) as f32;
     let cut_out = px.chunks_exact(4).any(|p| p[3] < 255);
@@ -5063,14 +5082,18 @@ impl Paint {
         let began = std::time::Instant::now();
         let mut uploaded = 0u32;
         // Another world drew here last (an other open world's view): what is on the GPU is its,
-        // so it goes, and this world sends its chunks and pictures again.
+        // so it goes, and this world sends its chunks and pictures again. (One that draws for the
+        // first time has sent nothing yet: all of its is still waiting.)
+        let first = self.uploads.lock().is_ok_and(|up| up.clear);
         let held = gpu.held();
-        let frame = held.last.replace(began).map_or(std::time::Duration::ZERO, |t| began - t);
+        let frame = held.frame_time(began);
         if held.owner != self.owner {
             held.chunks.clear();
             held.lods.clear();
             held.owner = self.owner;
-            self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+            if !first {
+                self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         if let Ok(mut up) = self.uploads.lock() {
             if up.clear {
@@ -5112,16 +5135,9 @@ impl Paint {
         }
         self.turn(gpu);
         self.put_in_order(gpu);
-        // (Never waited for: a worker may hold it while it reads a picture; what is new then goes
-        // up next frame. Waiting here froze the window.)
-        if let Ok(mut atlas) = self.atlas.try_lock() {
-            for (x, y, w, h, px) in atlas.take_uploads() {
-                gpu.write_pixels(x, y, w, h, &px);
-            }
-            let (cells, _) = atlas.due_frames(self.time);
-            for (x, y, px) in cells {
-                gpu.write_pixels(x, y, crate::street_view::CELL, crate::street_view::CELL, &px);
-            }
+        // (The workers hold it for a moment at a time: they read the pictures without it.)
+        if let Ok(mut atlas) = self.atlas.lock() {
+            atlas.send_new(self.time, &mut |mip, [x, y, w, h], px| gpu.write_level(mip, x, y, w, h, px));
         }
         // This frame's lines in the world.
         if let Ok(lines) = self.lines.lock() {
@@ -5685,6 +5701,38 @@ mod tests {
         uploads.lock().unwrap().put((0, 0), stand, true);
         frame(&uploads, eye, None).take_on(&mut paper);
         assert_eq!(bytes(paper.chunk((0, 0)).0), bytes(&new));
+    }
+
+    /// A world drawn for the first time has all it made still waiting to be sent, so none of it is made again; one whose
+    /// place on the GPU another world took is told that what it had there is gone.
+    #[test]
+    fn only_a_world_another_drew_over_is_sent_again() {
+        let lost = |p: &Paint| p.lost.load(std::sync::atomic::Ordering::Relaxed);
+        let world = |owner: u64| {
+            let uploads = Arc::new(Mutex::new(Uploads { clear: true, ..Default::default() }));
+            uploads.lock().unwrap().put((0, 0), alone(&chunk(0, 1, |_, _, _| world::intern("stone"))), false);
+            Paint { owner, ..frame(&uploads, [8.0, 30.0, 8.0], None) }
+        };
+        let (one, other) = (world(1), world(2));
+        let mut paper = Paper::default();
+        for w in [&one, &other] {
+            w.take_on(&mut paper);
+            assert!(!lost(w), "all of it is made again though nothing was lost");
+            assert!(paper.held.chunks.contains_key(&(0, 0)));
+        }
+        one.take_on(&mut paper);
+        assert!(lost(&one) && paper.held.chunks.is_empty(), "the other's chunks are drawn as its own");
+    }
+
+    /// One long gap between frames is a pause, after which no frame may take long sending; where all frames come slowly, a
+    /// share of the time between them may.
+    #[test]
+    fn a_pause_is_not_taken_for_slow_frames() {
+        let mut held = Held::default();
+        let start = std::time::Instant::now();
+        let mut after = |ms: u64| held.frame_time(start + std::time::Duration::from_millis(ms)).as_millis();
+        assert_eq!([0, 10, 20, 5020, 5030].map(&mut after), [0, 0, 10, 10, 10]);
+        assert_eq!([5630, 6230, 6830].map(&mut after), [10, 600, 600]);
     }
 
     /// Whatever see-through faces a look from the eye passes through, the farther is drawn before the nearer, wherever the

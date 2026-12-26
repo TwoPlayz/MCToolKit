@@ -10,9 +10,37 @@
 //! block hides it (when a whole block is there) and how the game shades it.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use serde_json::Value;
+
+/// What is worked out once for each key, by the first thread to ask for it: who asks for the same meanwhile waits for it,
+/// who asks for others does not. (Looked up, worked out and then put in the table, the dozen threads a world comes in with
+/// all worked out the same models at the same time.)
+pub struct Once<K, V>(Mutex<HashMap<K, Arc<OnceLock<V>>>>);
+
+impl<K, V> Default for Once<K, V> {
+    fn default() -> Self {
+        Once(Default::default())
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V: Clone> Once<K, V> {
+    pub fn get<Q>(&self, key: &Q, make: impl FnOnce() -> V) -> V
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        let once = {
+            let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            match table.get(key) {
+                Some(once) => once.clone(),
+                None => table.entry(key.to_owned()).or_default().clone(),
+            }
+        };
+        once.get_or_init(make).clone()
+    }
+}
 
 /// One face of a model, in the block's space.
 #[derive(Clone)]
@@ -97,34 +125,28 @@ fn asset_json(rel: &str) -> Option<Value> {
     std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok())
 }
 
-static MODEL_FILES: LazyLock<Mutex<HashMap<String, Option<Arc<Value>>>>> = LazyLock::new(Default::default);
-
 /// `minecraft:block/stone` or `block/stone` as `block/stone`.
 fn plain_ref(r: &str) -> &str {
     r.strip_prefix("minecraft:").unwrap_or(r)
 }
 
 fn model_file(name: &str) -> Option<Arc<Value>> {
-    let name = plain_ref(name).to_string();
-    if let Some(v) = MODEL_FILES.lock().ok()?.get(&name) {
-        return v.clone();
-    }
-    let v = asset_json(&format!("models/{name}.json")).map(Arc::new);
-    MODEL_FILES.lock().ok()?.insert(name, v.clone());
-    v
+    static FILES: LazyLock<Once<String, Option<Arc<Value>>>> = LazyLock::new(Default::default);
+    let name = plain_ref(name);
+    FILES.get(name, || asset_json(&format!("models/{name}.json")).map(Arc::new))
 }
 
-/// A model with its parents' parts filled in: its textures (by variable), its boxes, and
-/// whether it is shaded in its corners.
+/// A model with its parents' parts filled in: its textures (by variable), the file its boxes
+/// (`elements`) are in, and whether it is shaded in its corners.
 struct Resolved {
     textures: HashMap<String, String>,
-    elements: Option<Arc<Value>>,
+    boxes: Option<Arc<Value>>,
     ao: bool,
 }
 
 fn resolve(name: &str) -> Option<Resolved> {
     let mut textures = HashMap::new();
-    let mut elements = None;
+    let mut boxes = None;
     let mut ao = None;
     let mut next = Some(name.to_string());
     let mut depth = 0;
@@ -142,15 +164,15 @@ fn resolve(name: &str) -> Option<Resolved> {
                 }
             }
         }
-        if elements.is_none() && m["elements"].is_array() {
-            elements = Some(Arc::new(m["elements"].clone()));
+        if boxes.is_none() && m["elements"].is_array() {
+            boxes = Some(m.clone());
         }
         if ao.is_none() {
             ao = m["ambientocclusion"].as_bool();
         }
         next = m["parent"].as_str().map(str::to_string);
     }
-    Some(Resolved { textures, elements, ao: ao.unwrap_or(true) })
+    Some(Resolved { textures, boxes, ao: ao.unwrap_or(true) })
 }
 
 /// A texture reference (`#side`, followed through the variables) as its file.
@@ -163,28 +185,6 @@ fn texture_file(r: &str, textures: &HashMap<String, String>) -> Option<Arc<str>>
         }
     }
     None
-}
-
-/// Whether a texture is partly see-through (stained glass, ice, honey, slime), so it is drawn
-/// blended over what is behind rather than with its clear parts cut out.
-pub fn translucent(tex: &str) -> bool {
-    static SEEN: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
-    if let Some(t) = SEEN.lock().ok().and_then(|s| s.get(tex).copied()) {
-        return t;
-    }
-    let t = crate::icons::pack_texture(tex).and_then(|p| image::open(p).ok()).is_some_and(|img| {
-        let img = img.to_rgba8();
-        let w = img.width();
-        // The first frame of an animated picture.
-        let frame = image::imageops::crop_imm(&img, 0, 0, w, w.min(img.height())).to_image();
-        let n = frame.pixels().count().max(1);
-        let half = frame.pixels().filter(|p| p[3] > 10 && p[3] < 245).count();
-        half * 20 > n
-    });
-    if let Ok(mut s) = SEEN.lock() {
-        s.insert(tex.to_string(), t);
-    }
-    t
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -235,7 +235,7 @@ fn bake_model(name: &str, rx: f32, ry: f32, uvlock: bool) -> Option<Model> {
     let center = [0.5, 0.5, 0.5];
     let turn = |p: [f32; 3]| rotate(rotate(p, 0, -rx, center), 1, -ry, center);
     let turn_dir = |d: [f32; 3]| rotate(rotate(d, 0, -rx, [0.0; 3]), 1, -ry, [0.0; 3]);
-    for e in r.elements.as_ref().and_then(|e| e.as_array()).map_or(&[][..], |v| v.as_slice()) {
+    for e in r.boxes.as_ref().and_then(|m| m["elements"].as_array()).map_or(&[][..], |v| v.as_slice()) {
         let (Some(from), Some(to)) = (num3(&e["from"]), num3(&e["to"])) else { continue };
         let (f, t) = (from.map(|v| v / 16.0), to.map(|v| v / 16.0));
         let shade_on = e["shade"].as_bool().unwrap_or(true);
@@ -374,28 +374,16 @@ fn variant_models(v: &Value) -> Vec<(Model, u32)> {
     }
 }
 
-static BLOCKSTATES: LazyLock<Mutex<HashMap<String, Option<Arc<Value>>>>> = LazyLock::new(Default::default);
-static BAKED: LazyLock<Mutex<HashMap<String, Option<Arc<Baked>>>>> = LazyLock::new(Default::default);
-
 fn blockstate(block: &str) -> Option<Arc<Value>> {
-    if let Some(v) = BLOCKSTATES.lock().ok()?.get(block) {
-        return v.clone();
-    }
-    let v = asset_json(&format!("blockstates/{block}.json")).map(Arc::new);
-    BLOCKSTATES.lock().ok()?.insert(block.to_string(), v.clone());
-    v
+    static STATES: LazyLock<Once<String, Option<Arc<Value>>>> = LazyLock::new(Default::default);
+    STATES.get(block, || asset_json(&format!("blockstates/{block}.json")).map(Arc::new))
 }
 
 /// The models a block (by its bare id, `oak_stairs`) in a state (`facing=east,half=bottom,...`)
 /// is drawn with; `None` when the game's files have nothing for it (or no variant fits).
 pub fn baked(block: &str, props: &str) -> Option<Arc<Baked>> {
-    let key = format!("{block}[{props}]");
-    if let Some(b) = BAKED.lock().ok()?.get(&key) {
-        return b.clone();
-    }
-    let made = make(block, props).map(Arc::new);
-    BAKED.lock().ok()?.insert(key, made.clone());
-    made
+    static BAKED: LazyLock<Once<String, Option<Arc<Baked>>>> = LazyLock::new(Default::default);
+    BAKED.get(format!("{block}[{props}]").as_str(), || make(block, props).map(Arc::new))
 }
 
 fn make(block: &str, props: &str) -> Option<Baked> {
@@ -589,7 +577,7 @@ pub fn item_model(id: &str) -> Option<Arc<ItemModel>> {
             .and_then(|d| definition_model(&d["model"]))
             .unwrap_or_else(|| format!("minecraft:item/{id}"));
         let r = resolve(&name)?;
-        if r.elements.is_some() {
+        if r.boxes.is_some() {
             return bake_model(&name, 0.0, 0.0, false).filter(|m| !m.quads.is_empty()).map(ItemModel::Model);
         }
         let layers: Vec<Arc<str>> = (0..5).map_while(|k| r.textures.get(&format!("layer{k}")).and_then(|t| texture_file(t, &r.textures))).collect();
@@ -641,6 +629,24 @@ pub fn available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However many threads want the same things at the same time, each thing is worked out once and all of them get it.
+    #[test]
+    fn what_many_threads_want_is_worked_out_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let (table, made) = (Once::<String, usize>::default(), AtomicUsize::new(0));
+        let make = |k: usize| {
+            made.fetch_add(1, Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            k * 3
+        };
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| (0..40).for_each(|k| assert_eq!(table.get(format!("{k}").as_str(), || make(k)), k * 3)));
+            }
+        });
+        assert_eq!(made.into_inner(), 40);
+    }
 
     #[test]
     fn stairs_and_fences_from_the_game_files() {

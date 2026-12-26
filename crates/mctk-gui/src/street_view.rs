@@ -9,9 +9,11 @@
 //! where their depth changes a lot (egui maps pictures without perspective, which would warp them).
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::egui::{self, Color32, Pos2, Rect, epaint::Vertex, pos2};
 
+use crate::gpu_world::mip_levels;
 use crate::world::{self, MapImage};
 
 type V3 = [f32; 3];
@@ -230,16 +232,34 @@ const PER_ROW: usize = SIZE / CELL;
 /// packed at their own size into the bottom half.
 const BLOCK_CELLS: usize = PER_ROW * (SIZE / 2 / CELL);
 
+/// A picture and its smaller copies, as the GPU takes them (see `gpu_world::mip_levels`).
+type Levels = Vec<(usize, usize, Vec<u8>)>;
+
 /// An animated picture (water, lava, fire...): its cell in the texture, every frame, the order
 /// they are shown in with how long each stays (in game ticks, twentieths of a second, as the
 /// pack's `.mcmeta` gives), and the frame showing now.
 struct Anim {
     x: usize,
     y: usize,
-    frames: Vec<Vec<u8>>,
+    frames: Vec<Levels>,
     seq: Vec<(usize, u32)>,
     total: u32,
     shown: usize,
+}
+
+impl Anim {
+    /// Which of `seq` shows at `tick`, and how many ticks on the next one comes.
+    fn at(&self, tick: f64) -> (usize, f64) {
+        let t = tick % self.total as f64;
+        let mut end = 0.0;
+        for (k, (_, d)) in self.seq.iter().enumerate() {
+            end += *d as f64;
+            if t < end {
+                return (k, end - t);
+            }
+        }
+        (0, 1.0)
+    }
 }
 
 /// The order and timing of an animated picture's frames, from the `.mcmeta` beside it (every
@@ -265,111 +285,63 @@ fn frame_order(png: &std::path::Path, n: usize) -> Vec<(usize, u32)> {
     }
 }
 
-/// The block pictures, packed into one texture.
-pub(crate) struct Atlas {
-    /// Leaves drawn solid (their gaps filled), for drawing without a depth buffer; with one (the
-    /// GPU world) they keep their gaps, as the game's Fancy leaves.
-    pub solid_leaves: bool,
-    pixels: Vec<u8>,
-    tex: Option<egui::TextureHandle>,
-    /// Each block's pictures by map number and face (top, side, under, extra), once worked out.
-    slots: Vec<[Option<Option<Slot>>; 4]>,
-    /// Pictures already placed, by file: where, and their average color.
-    by_file: HashMap<String, Option<(Rect, [f32; 3])>>,
-    anims: Vec<Anim>,
-    next: usize,
-    dirty: bool,
-    /// Where the next entity picture goes in the bottom half, and the current row's height.
-    ent_x: usize,
-    ent_y: usize,
-    ent_row: usize,
-    /// Parts put in since the GPU last took them, and whether it has yet to take the whole.
-    regions: Vec<[usize; 4]>,
-    gpu_full: bool,
+/// A picture read for the texture.
+struct Picture {
+    /// Its size, and whether it goes in one of the cells (else in the bottom half, at its own size).
+    w: usize,
+    h: usize,
+    cell: bool,
+    /// Its frames (one, unless it is animated: a tall strip of square frames) and their order.
+    frames: Vec<Levels>,
+    seq: Vec<(usize, u32)>,
+    /// The average color of its opaque pixels.
+    avg: [f32; 3],
+    see_through: bool,
 }
 
-impl Atlas {
-    pub(crate) fn new() -> Self {
-        // (The 16 MB of pixels are made when the first picture is put in: the street view's atlas is made with every
-        // map view and most never use it.)
-        Atlas { solid_leaves: true, pixels: Vec::new(), tex: None, slots: Vec::new(), by_file: HashMap::new(), anims: Vec::new(), next: 1, dirty: true, ent_x: 0, ent_y: SIZE / 2, ent_row: 0, regions: Vec::new(), gpu_full: true }
-    }
-
-    pub(crate) fn white() -> Rect {
-        let c = CELL as f32 * 0.5 / SIZE as f32;
-        Rect::from_center_size(pos2(c, c), egui::vec2(0.5 / SIZE as f32, 0.5 / SIZE as f32))
-    }
-
-    /// Makes the pixels, if they are not yet: slot 0 is plain white, for faces drawn in a color alone.
-    fn ensure_pixels(&mut self) {
-        if !self.pixels.is_empty() {
-            return;
+/// The average color of the opaque ones of these pixels, if any is.
+fn average<'a>(pixels: impl Iterator<Item = &'a image::Rgba<u8>>) -> Option<[f32; 3]> {
+    let (mut sum, mut opaque) = ([0f32; 3], 0f32);
+    for p in pixels.filter(|p| p[3] > 128) {
+        for k in 0..3 {
+            sum[k] += p[k] as f32;
         }
-        self.pixels = vec![0u8; SIZE * SIZE * 4];
-        for y in 0..CELL {
-            for x in 0..CELL {
-                let o = (y * SIZE + x) * 4;
-                self.pixels[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
-            }
-        }
+        opaque += 1.0;
     }
+    (opaque > 0.0).then(|| sum.map(|s| s / opaque))
+}
 
-    /// Puts a picture file of the pack in the texture (once), returning where it went and the
-    /// average color of its opaque pixels. An animated picture (a tall strip of square frames)
-    /// keeps all its frames, shown in turn by [`Atlas::animate`].
-    fn place(&mut self, file: &str, axis_x: bool) -> Option<(Rect, [f32; 3])> {
-        self.ensure_pixels();
-        let key = format!("{file}{}", if axis_x { "#x" } else { "" });
-        if let Some(found) = self.by_file.get(&key) {
-            return *found;
-        }
-        let found = self.load(file, axis_x);
-        self.by_file.insert(key, found);
-        found
-    }
+/// Whether a picture is partly see-through (stained glass, ice, honey, slime), so it is drawn
+/// blended over what is behind rather than with its clear parts cut out.
+fn see_through(img: &image::RgbaImage) -> bool {
+    // (The first frame of an animated one.)
+    let n = (img.width() * img.width().min(img.height())) as usize;
+    let half = img.pixels().take(n).filter(|p| p[3] > 10 && p[3] < 245).count();
+    half * 20 > n.max(1)
+}
 
-    /// An entity picture (any size) packed into the bottom half at its own size, in rows.
-    fn load_entity(&mut self, img: &image::RgbaImage) -> Option<(Rect, [f32; 3])> {
-        self.ensure_pixels();
+impl Picture {
+    /// One kept at its own size (entities, signs...): on a 16-pixel grid, so the smaller copies mix no two pictures.
+    fn own_size(img: &image::RgbaImage, avg: [f32; 3]) -> Option<Picture> {
         let (w, h) = (img.width() as usize, img.height() as usize);
-        // Kept on a 16-pixel grid, so the smaller copies (mip levels) mix no two pictures much.
         let (gw, gh) = (w.div_ceil(CELL) * CELL, h.div_ceil(CELL) * CELL);
         if gw > SIZE || gh > SIZE / 2 {
             return None;
         }
-        if self.ent_x + gw > SIZE {
-            self.ent_x = 0;
-            self.ent_y += self.ent_row;
-            self.ent_row = 0;
+        let mut px = vec![0u8; gw * gh * 4];
+        for (to, from) in px.chunks_exact_mut(gw * 4).zip(img.as_raw().chunks_exact(w * 4)) {
+            to[..w * 4].copy_from_slice(from);
         }
-        if self.ent_y + gh > SIZE {
-            return None;
-        }
-        let (sx, sy) = (self.ent_x, self.ent_y);
-        self.ent_x += gw;
-        self.ent_row = self.ent_row.max(gh);
-        for (x, y, p) in img.enumerate_pixels() {
-            let o = ((sy + y as usize) * SIZE + sx + x as usize) * 4;
-            self.pixels[o..o + 4].copy_from_slice(&p.0);
-        }
-        self.mark(sx, sy, gw, gh);
-        let inset = 0.02 / SIZE as f32;
-        Some((
-            Rect::from_min_max(
-                pos2(sx as f32 / SIZE as f32 + inset, sy as f32 / SIZE as f32 + inset),
-                pos2((sx + w) as f32 / SIZE as f32 - inset, (sy + h) as f32 / SIZE as f32 - inset),
-            ),
-            [128.0; 3],
-        ))
+        Some(Picture { w, h, cell: false, frames: vec![mip_levels(&px, gw, gh)], seq: Vec::new(), avg, see_through: see_through(img) })
     }
 
-    fn load(&mut self, file: &str, axis_x: bool) -> Option<(Rect, [f32; 3])> {
-        self.ensure_pixels();
-        let path = crate::icons::pack_texture(file)?;
-        let img = image::open(&path).ok()?.to_rgba8();
+    /// Reads a picture file of the pack. With `axis_x` it is turned on its side (a log lying along x), with `solid_leaves`
+    /// the gaps in leaves are filled.
+    fn read(path: &std::path::Path, file: &str, axis_x: bool, solid_leaves: bool) -> Option<Picture> {
+        let img = image::open(path).ok()?.to_rgba8();
         // Pictures not made for a block's 16 x 16 (entities, paintings) keep their own size.
         if !(file.starts_with("block/") || file.starts_with("item/")) {
-            return self.load_entity(&img);
+            return Picture::own_size(&img, [128.0; 3]);
         }
         let w = img.width();
         let n = if img.height() > w && img.height() % w == 0 { (img.height() / w) as usize } else { 1 };
@@ -379,18 +351,7 @@ impl Atlas {
         // A still picture bigger than a block's 16 x 16 (signs are 32 x 32) keeps its own size,
         // packed as the entity pictures are: shrunk into a cell it lost half its detail.
         if n == 1 && !flow && !axis_x && (img.width() as usize > CELL || img.height() as usize > CELL) {
-            let (mut sum, mut opaque) = ([0f32; 3], 0f32);
-            for p in img.pixels().filter(|p| p[3] > 128) {
-                for k in 0..3 {
-                    sum[k] += p[k] as f32;
-                }
-                opaque += 1.0;
-            }
-            if opaque == 0.0 {
-                return None;
-            }
-            let (r, _) = self.load_entity(&img)?;
-            return Some((r, sum.map(|s| s / opaque)));
+            return Picture::own_size(&img, average(img.pixels())?);
         }
         let frame = |k: usize| {
             let mut pic = if flow {
@@ -406,21 +367,10 @@ impl Atlas {
             }
             pic
         };
-        let pic = frame(0);
-        let (mut sum, mut opaque) = ([0f32; 3], 0f32);
-        for p in pic.pixels().filter(|p| p[3] > 128) {
-            for k in 0..3 {
-                sum[k] += p[k] as f32;
-            }
-            opaque += 1.0;
-        }
-        if opaque == 0.0 || self.next >= BLOCK_CELLS {
-            return None;
-        }
-        let avg = sum.map(|s| s / opaque);
+        let avg = average(frame(0).pixels())?;
         // Leaves are drawn solid, as the game's Fast leaves are: their gaps filled in a darker
         // shade of the leaf, so the land does not show through the trees.
-        let solid = self.solid_leaves && file.contains("leaves");
+        let solid = solid_leaves && file.contains("leaves");
         let fill = |mut pic: image::RgbaImage| {
             if solid {
                 for p in pic.pixels_mut().filter(|p| p[3] < 128) {
@@ -429,176 +379,219 @@ impl Atlas {
             }
             pic
         };
-        let pic = fill(pic);
-        let (sx, sy) = (self.next % PER_ROW * CELL, self.next / PER_ROW * CELL);
-        self.next += 1;
-        for (x, y, p) in pic.enumerate_pixels() {
-            let o = ((sy + y as usize) * SIZE + sx + x as usize) * 4;
-            self.pixels[o..o + 4].copy_from_slice(&p.0);
+        let frames = (0..n).map(|k| mip_levels(fill(frame(k)).as_raw(), CELL, CELL)).collect();
+        let seq = if n > 1 { frame_order(path, n) } else { Vec::new() };
+        Some(Picture { w: CELL, h: CELL, cell: true, frames, seq, avg, see_through: see_through(&img) })
+    }
+
+    /// See [`Wanted::GrassSide`].
+    fn grass_side(tint: [f32; 3]) -> Option<Picture> {
+        let open = |f: &str| -> Option<image::RgbaImage> {
+            let pic = image::open(crate::icons::pack_texture(f)?).ok()?.to_rgba8();
+            let w = pic.width();
+            let pic = image::imageops::crop_imm(&pic, 0, 0, w, w.min(pic.height())).to_image();
+            Some(image::imageops::resize(&pic, CELL as u32, CELL as u32, image::imageops::FilterType::Nearest))
+        };
+        // The side without its fringe (dirt), or the pack's own side where it has no plain one.
+        let mut pic = open("block/dirt.png").or_else(|| open("block/grass_block_side.png"))?;
+        let overlay = open("block/grass_block_side_overlay.png")?;
+        for (p, o) in pic.pixels_mut().zip(overlay.pixels()) {
+            let a = o[3] as f32 / 255.0;
+            for k in 0..3 {
+                let g = o[k] as f32 * tint[k] / 255.0;
+                p[k] = (g * a + p[k] as f32 * (1.0 - a)).clamp(0.0, 255.0) as u8;
+            }
         }
-        self.mark(sx, sy, CELL, CELL);
-        if n > 1 {
-            let seq = frame_order(&path, n);
-            let total = seq.iter().map(|(_, t)| *t).sum::<u32>().max(1);
-            let frames = (0..n).map(|k| fill(frame(k)).into_raw()).collect();
-            self.anims.push(Anim { x: sx, y: sy, frames, seq, total, shown: usize::MAX });
+        Some(Picture { w: CELL, h: CELL, cell: true, frames: vec![mip_levels(pic.as_raw(), CELL, CELL)], seq: Vec::new(), avg: [128.0; 3], see_through: false })
+    }
+}
+
+/// A picture the texture is asked for.
+enum Wanted<'a> {
+    /// A picture file of the pack, turned on its side with `true`.
+    File(&'a str, bool),
+    /// A grass block's side as the game draws it: the pack's side picture with its gray fringe
+    /// (`grass_block_side_overlay`) laid over it in the biome's grass color, so the side matches the top in every biome.
+    GrassSide([f32; 3]),
+}
+
+impl Wanted<'_> {
+    /// What it is known by in the texture.
+    fn key(&self) -> String {
+        match self {
+            Wanted::File(file, turned) => format!("{file}{}", if *turned { "#x" } else { "" }),
+            Wanted::GrassSide(c) => format!("grass_side@{:.0},{:.0},{:.0}", c[0], c[1], c[2]),
+        }
+    }
+
+    /// Reads it; `None` where there is none, or nothing of it shows.
+    fn read(&self, solid_leaves: bool) -> Option<Picture> {
+        match self {
+            Wanted::File(file, turned) => Picture::read(&crate::icons::pack_texture(file)?, file, *turned, solid_leaves),
+            Wanted::GrassSide(c) => Picture::grass_side(*c),
+        }
+    }
+}
+
+/// Where a picture is in the texture, the average color of its opaque pixels, and whether it is partly see-through.
+#[derive(Clone, Copy)]
+struct Place {
+    uv: Rect,
+    avg: [f32; 3],
+    see_through: bool,
+}
+
+/// A picture in the texture: its corner, and its pixels with their smaller copies.
+struct Piece {
+    x: usize,
+    y: usize,
+    levels: Levels,
+}
+
+/// The block pictures, packed into one texture.
+pub(crate) struct Atlas {
+    /// Leaves drawn solid (their gaps filled), for drawing without a depth buffer; with one (the
+    /// GPU world) they keep their gaps, as the game's Fancy leaves.
+    pub solid_leaves: bool,
+    /// The pictures put in, in the order they came, and how many of them the GPU has.
+    pieces: Vec<Piece>,
+    sent: usize,
+    /// For drawing without the GPU: the whole of it, how many of the pictures are in there, and the texture it went to.
+    pixels: Vec<u8>,
+    painted: usize,
+    tex: Option<egui::TextureHandle>,
+    /// Each block's pictures by map number and face (top, side, under, extra), once worked out.
+    slots: Vec<[Option<Option<Slot>>; 4]>,
+    /// Where each picture asked for is, once it was read (`None`: there is none, or no room for it).
+    places: HashMap<String, Arc<OnceLock<Option<Place>>>>,
+    /// The kinds of block (by map number) some worker has begun to look up (see `gpu_world::learn`).
+    pub begun: std::collections::HashSet<u16>,
+    anims: Vec<Anim>,
+    next: usize,
+    /// Where the next entity picture goes in the bottom half, and the current row's height.
+    ent_x: usize,
+    ent_y: usize,
+    ent_row: usize,
+}
+
+impl Atlas {
+    pub(crate) fn new() -> Self {
+        // Cell 0 is plain white, for faces drawn in a color alone.
+        let white = Piece { x: 0, y: 0, levels: mip_levels(&[255; CELL * CELL * 4], CELL, CELL) };
+        Atlas { solid_leaves: true, pieces: vec![white], sent: 0, pixels: Vec::new(), painted: 0, tex: None, slots: Vec::new(), places: HashMap::new(), begun: Default::default(), anims: Vec::new(), next: 1, ent_x: 0, ent_y: SIZE / 2, ent_row: 0 }
+    }
+
+    pub(crate) fn white() -> Rect {
+        let c = CELL as f32 * 0.5 / SIZE as f32;
+        Rect::from_center_size(pos2(c, c), egui::vec2(0.5 / SIZE as f32, 0.5 / SIZE as f32))
+    }
+
+    /// A free cell's corner.
+    fn next_cell(&mut self) -> Option<(usize, usize)> {
+        if self.next >= BLOCK_CELLS {
+            return None;
+        }
+        self.next += 1;
+        Some(((self.next - 1) % PER_ROW * CELL, (self.next - 1) / PER_ROW * CELL))
+    }
+
+    /// Room for an entity picture (any size) in the bottom half, packed in rows.
+    fn next_room(&mut self, w: usize, h: usize) -> Option<(usize, usize)> {
+        if self.ent_x + w > SIZE {
+            self.ent_x = 0;
+            self.ent_y += self.ent_row;
+            self.ent_row = 0;
+        }
+        if self.ent_y + h > SIZE {
+            return None;
+        }
+        let at = (self.ent_x, self.ent_y);
+        self.ent_x += w;
+        self.ent_row = self.ent_row.max(h);
+        Some(at)
+    }
+
+    /// Puts a picture in, if there is room. An animated one keeps all its frames, shown in turn.
+    fn put(&mut self, pic: Picture) -> Option<Place> {
+        let (gw, gh) = (pic.frames[0][0].0, pic.frames[0][0].1);
+        let (x, y) = if pic.cell { self.next_cell()? } else { self.next_room(gw, gh)? };
+        self.pieces.push(Piece { x, y, levels: pic.frames[0].clone() });
+        if pic.frames.len() > 1 {
+            let total = pic.seq.iter().map(|(_, t)| *t).sum::<u32>().max(1);
+            self.anims.push(Anim { x, y, frames: pic.frames, seq: pic.seq, total, shown: usize::MAX });
         }
         // A sliver in from the edges, so neighboring pictures never bleed in.
         let inset = 0.02 / SIZE as f32;
-        let r = Rect::from_min_max(
-            pos2(sx as f32 / SIZE as f32 + inset, sy as f32 / SIZE as f32 + inset),
-            pos2((sx + CELL) as f32 / SIZE as f32 - inset, (sy + CELL) as f32 / SIZE as f32 - inset),
+        let uv = Rect::from_min_max(
+            pos2(x as f32 / SIZE as f32 + inset, y as f32 / SIZE as f32 + inset),
+            pos2((x + pic.w) as f32 / SIZE as f32 - inset, (y + pic.h) as f32 / SIZE as f32 - inset),
         );
-        Some((r, avg))
+        Some(Place { uv, avg: pic.avg, see_through: pic.see_through })
     }
 
-    /// A grass block's side as the game draws it: the pack's side picture with its gray fringe
-    /// (`grass_block_side_overlay`) laid over it in the biome's grass color `tint`, so the side
-    /// matches the top in every biome. Once per color.
-    fn grass_side(&mut self, tint: [f32; 3]) -> Option<Rect> {
-        self.ensure_pixels();
-        let key = format!("grass_side@{:.0},{:.0},{:.0}", tint[0], tint[1], tint[2]);
-        if let Some(found) = self.by_file.get(&key) {
-            return found.map(|(r, _)| r);
+    /// Where a picture is in the texture, read and put in the first time it is asked for.
+    fn place(&mut self, wanted: &Wanted) -> Option<Place> {
+        let once = self.places.entry(wanted.key()).or_default().clone();
+        if let Some(found) = once.get() {
+            return *found;
         }
-        let found = (|| {
-            let open = |f: &str| -> Option<image::RgbaImage> {
-                let pic = image::open(crate::icons::pack_texture(f)?).ok()?.to_rgba8();
-                let w = pic.width();
-                let pic = image::imageops::crop_imm(&pic, 0, 0, w, w.min(pic.height())).to_image();
-                Some(image::imageops::resize(&pic, CELL as u32, CELL as u32, image::imageops::FilterType::Nearest))
-            };
-            // The side without its fringe (dirt), or the pack's own side where it has no plain one.
-            let mut pic = open("block/dirt.png").or_else(|| open("block/grass_block_side.png"))?;
-            let overlay = open("block/grass_block_side_overlay.png")?;
-            for (p, o) in pic.pixels_mut().zip(overlay.pixels()) {
-                let a = o[3] as f32 / 255.0;
-                for k in 0..3 {
-                    let g = o[k] as f32 * tint[k] / 255.0;
-                    p[k] = (g * a + p[k] as f32 * (1.0 - a)).clamp(0.0, 255.0) as u8;
-                }
-            }
-            if self.next >= BLOCK_CELLS {
-                return None;
-            }
-            let (sx, sy) = (self.next % PER_ROW * CELL, self.next / PER_ROW * CELL);
-            self.next += 1;
-            for (x, y, p) in pic.enumerate_pixels() {
-                let o = ((sy + y as usize) * SIZE + sx + x as usize) * 4;
-                self.pixels[o..o + 4].copy_from_slice(&p.0);
-            }
-            self.mark(sx, sy, CELL, CELL);
-            let inset = 0.02 / SIZE as f32;
-            let r = Rect::from_min_max(
-                pos2(sx as f32 / SIZE as f32 + inset, sy as f32 / SIZE as f32 + inset),
-                pos2((sx + CELL) as f32 / SIZE as f32 - inset, (sy + CELL) as f32 / SIZE as f32 - inset),
-            );
-            Some((r, [128.0; 3]))
-        })();
-        self.by_file.insert(key, found);
-        found.map(|(r, _)| r)
+        let found = wanted.read(self.solid_leaves).and_then(|pic| self.put(pic));
+        *once.get_or_init(|| found)
     }
 
-    /// Notes a part of the picture changed (for both ways of drawing).
-    fn mark(&mut self, x: usize, y: usize, w: usize, h: usize) {
-        self.dirty = true;
-        self.regions.push([x, y, w, h]);
-        // (Drawn without the GPU nothing takes them: past a point, the whole goes next time.)
-        if self.regions.len() > 4096 {
-            self.regions.clear();
-            self.gpu_full = true;
-        }
-    }
-
-    /// The whole picture to go to the GPU again next time (it held another world's).
+    /// All the pictures to go to the GPU again next time (it held another world's).
     pub(crate) fn resend_all(&mut self) {
-        self.gpu_full = true;
-    }
-
-    /// For drawing elsewhere (the GPU world): the parts of the picture put in since last asked,
-    /// as (x, y, width, height, RGBA) — the whole of it the first time. (Sending only what
-    /// changed: the whole 2048 x 2048 picture each time a block's picture came in made loading
-    /// chunks crawl.)
-    pub(crate) fn take_uploads(&mut self) -> Vec<(usize, usize, usize, usize, Vec<u8>)> {
-        self.ensure_pixels();
-        if self.gpu_full {
-            self.gpu_full = false;
-            self.regions.clear();
-            for a in &mut self.anims {
-                a.shown = usize::MAX;
-            }
-            return vec![(0, 0, SIZE, SIZE, self.pixels.clone())];
-        }
-        let regions = std::mem::take(&mut self.regions);
-        regions
-            .into_iter()
-            .map(|[x, y, w, h]| {
-                let mut px = Vec::with_capacity(w * h * 4);
-                for row in y..y + h {
-                    px.extend_from_slice(&self.pixels[(row * SIZE + x) * 4..(row * SIZE + x + w) * 4]);
-                }
-                (x, y, w, h, px)
-            })
-            .collect()
-    }
-
-    /// For drawing elsewhere: the animated cells whose frame changes at `time` (seconds), as
-    /// (x, y, 16 x 16 RGBA), and how long until the next change, if anything is animated.
-    pub(crate) fn due_frames(&mut self, time: f64) -> (Vec<(usize, usize, Vec<u8>)>, Option<f64>) {
-        let mut out = Vec::new();
-        let tick = time * 20.0;
-        let mut next = f64::MAX;
+        self.sent = 0;
         for a in &mut self.anims {
-            let t = tick % a.total as f64;
-            let (mut at, mut pick, mut until) = (0.0, 0, 1.0);
-            for (k, (_, d)) in a.seq.iter().enumerate() {
-                if t < at + *d as f64 {
-                    pick = k;
-                    until = at + *d as f64 - t;
-                    break;
+            a.shown = usize::MAX;
+        }
+    }
+
+    /// For drawing elsewhere (the GPU world): gives `send` the pictures put in since last asked, and the animated ones'
+    /// frames that change at `time` (seconds): the level, the place in it (x, y, width, height) and the pixels.
+    /// (Only what is there and new: the whole 2048 x 2048 picture, nearly empty, took a tenth of a second.)
+    pub(crate) fn send_new(&mut self, time: f64, send: &mut dyn FnMut(u32, [usize; 4], &[u8])) {
+        let mut new: Vec<&Piece> = self.pieces[self.sent..].iter().collect();
+        new.sort_unstable_by_key(|p| (p.y, p.x));
+        // Pictures side by side go as one.
+        for row in new.chunk_by(|a, b| (a.y, a.levels[0].1, a.x + a.levels[0].0) == (b.y, b.levels[0].1, b.x)) {
+            for mip in 0..row[0].levels.len() {
+                let (w, h) = (row.iter().map(|p| p.levels[mip].0).sum::<usize>(), row[0].levels[mip].1);
+                let mut px = Vec::with_capacity(w * h * 4);
+                for y in 0..h {
+                    for (w, _, from) in row.iter().map(|p| &p.levels[mip]) {
+                        px.extend_from_slice(&from[y * w * 4..(y + 1) * w * 4]);
+                    }
                 }
-                at += *d as f64;
-            }
-            next = next.min(until / 20.0);
-            if pick != a.shown {
-                a.shown = pick;
-                out.push((a.x, a.y, a.frames[a.seq[pick].0].clone()));
+                send(mip as u32, [row[0].x >> mip, row[0].y >> mip, w, h], &px);
             }
         }
-        (out, (next < f64::MAX).then_some(next))
+        self.sent = self.pieces.len();
+        for a in &mut self.anims {
+            let (pick, _) = a.at(time * 20.0);
+            if std::mem::replace(&mut a.shown, pick) != pick {
+                for (mip, (w, h, px)) in a.frames[a.seq[pick].0].iter().enumerate() {
+                    send(mip as u32, [a.x >> mip, a.y >> mip, *w, *h], px);
+                }
+            }
+        }
     }
 
     /// Shows each animated picture's frame for `time` (seconds), changing only the cells whose
     /// frame changed. Gives how long until the next change, if anything is animated.
     fn animate(&mut self, time: f64) -> Option<f64> {
         let tex = self.tex.as_mut()?;
-        let tick = time * 20.0;
         let mut next = f64::MAX;
         for a in &mut self.anims {
-            let t = tick % a.total as f64;
-            let (mut at, mut pick, mut until) = (0.0, 0, 1.0);
-            for (k, (_, d)) in a.seq.iter().enumerate() {
-                if t < at + *d as f64 {
-                    pick = k;
-                    until = at + *d as f64 - t;
-                    break;
-                }
-                at += *d as f64;
-            }
+            let (pick, until) = a.at(time * 20.0);
             next = next.min(until / 20.0);
             if pick != a.shown {
                 a.shown = pick;
-                let img = egui::ColorImage::from_rgba_unmultiplied([CELL, CELL], &a.frames[a.seq[pick].0]);
+                let img = egui::ColorImage::from_rgba_unmultiplied([CELL, CELL], &a.frames[a.seq[pick].0][0].2);
                 tex.set_partial([a.x, a.y], img, egui::TextureOptions::NEAREST);
             }
         }
         (next < f64::MAX).then_some(next)
-    }
-
-    /// A picture file of the pack as it is, untinted (for a block drawn differently from what
-    /// its name alone says, as a stack of dripstone).
-    pub(crate) fn file_slot(&mut self, file: &str) -> Option<Slot> {
-        self.place(file, false).map(|(uv, _)| Slot { uv, tint: [1.0; 3] })
     }
 
     /// The picture for one face of a block, tinted toward the color the map gives the block.
@@ -612,61 +605,7 @@ impl Atlas {
         if let Some(Some(s)) = self.slots.get(id as usize).map(|s| s[f]) {
             return s;
         }
-        let found = (|| {
-            let name = world::block_name(id)?;
-            let plain = name.split('@').next().unwrap_or(&name).to_string();
-            let (base, axis) = plain.split_once('#').map_or((plain.as_str(), None), |(b, a)| (b, Some(a)));
-            let leafy = base.ends_with("_leaves") || base == "leaves" || base == "vine";
-            let grassy = matches!(base, "short_grass" | "tall_grass" | "fern" | "large_fern" | "sugar_cane" | "lily_pad");
-            // Under the top of a cliff: dirt below grass and the like; the block itself otherwise.
-            let under = match base {
-                "grass_block" | "podzol" | "mycelium" | "dirt_path" | "farmland" | "snow" | "snow_block" | "moss_block" => Some("dirt"),
-                _ => None,
-            };
-            // A grass block's side, its fringe in the biome's grass color like its top.
-            if face == Face::Side && base == "grass_block" {
-                if let Some(uv) = self.grass_side(world::grass_color(&name)) {
-                    return Some(Slot { uv, tint: [1.0; 3] });
-                }
-            }
-            let files: Vec<String> = match (face, base) {
-                // Only a campfire has more to draw: its flames.
-                (Face::Extra, "campfire" | "soul_campfire") => vec![format!("block/{base}_fire.png")],
-                (Face::Extra, _) => return None,
-                // Water and lava as the game shows them: still, or flowing.
-                (_, "water" | "flowing_water") if flowing(&plain) => vec!["block/water_flow.png".into(), "block/water_still.png".into()],
-                (_, "water" | "flowing_water") => vec!["block/water_still.png".into()],
-                (_, "lava" | "flowing_lava") if flowing(&plain) => vec!["block/lava_flow.png".into(), "block/lava_still.png".into()],
-                (_, "lava" | "flowing_lava") => vec!["block/lava_still.png".into()],
-                // A campfire is its logs (lit on top, plain on the sides); the flames are drawn
-                // over it.
-                (Face::Top, "campfire" | "soul_campfire") => vec!["block/campfire_log_lit.png".into(), "block/campfire_log.png".into()],
-                (_, "campfire" | "soul_campfire") => vec!["block/campfire_log.png".into()],
-                (Face::Top, _) => world::texture_files(base, axis.is_some()),
-                (Face::Under, _) if under.is_some() => vec![format!("block/{}.png", under.unwrap_or("dirt"))],
-                (_, _) => {
-                    let mut f = vec![format!("block/{base}_side.png"), format!("block/{base}.png")];
-                    f.extend(world::texture_files(base, false));
-                    f
-                }
-            };
-            let (uv, avg) = files.iter().find_map(|f| self.place(f, face == Face::Top && axis == Some("x")))?;
-            // Grass tops, leaves and plants are gray in the pack and colored by the biome; the
-            // map's color for the block carries that, so the picture is tinted toward it.
-            let tinted = (face == Face::Top && !matches!(base, "campfire" | "soul_campfire" | "lava" | "flowing_lava")) || leafy || grassy;
-            let tint = if matches!(base, "water" | "flowing_water") {
-                // The pack's water is gray; the game multiplies it by water's blue (#3F76E4),
-                // as here (a tint over 1, which the GPU's colors cannot hold, made it gray).
-                let _ = avg;
-                [63.0 / 255.0, 118.0 / 255.0, 228.0 / 255.0]
-            } else if tinted && face != Face::Under {
-                let flat = world::surface_color(&name).map(|c| c as f32);
-                [0, 1, 2].map(|k| (flat[k] / avg[k].max(1.0)).min(1.6))
-            } else {
-                [1.0; 3]
-            };
-            Some(Slot { uv, tint })
-        })();
+        let found = block_slot(id, face, &mut |wanted| self.place(&wanted));
         if self.slots.len() <= id as usize {
             self.slots.resize(id as usize + 1, [None; 4]);
         }
@@ -674,15 +613,35 @@ impl Atlas {
         found
     }
 
+    /// Brings the whole picture up to date, for drawing without the GPU. (Its 16 MB are made only then: this is made with
+    /// every map view, and most never use it.)
+    fn paint(&mut self) {
+        self.pixels.resize(SIZE * SIZE * 4, 0);
+        for p in &self.pieces[self.painted..] {
+            let (w, _, px) = &p.levels[0];
+            for (row, from) in px.chunks_exact(w * 4).enumerate() {
+                let o = ((p.y + row) * SIZE + p.x) * 4;
+                self.pixels[o..o + w * 4].copy_from_slice(from);
+            }
+        }
+        self.painted = self.pieces.len();
+    }
+
+    /// For tests: the whole picture.
+    #[cfg(test)]
+    pub(crate) fn whole(&mut self) -> &[u8] {
+        self.paint();
+        &self.pixels
+    }
+
     fn texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
-        if self.dirty || self.tex.is_none() {
-            self.ensure_pixels();
+        if self.painted < self.pieces.len() || self.tex.is_none() {
+            self.paint();
             let img = egui::ColorImage::from_rgba_unmultiplied([SIZE, SIZE], &self.pixels);
             match &mut self.tex {
                 Some(t) => t.set(img, egui::TextureOptions::NEAREST),
                 None => self.tex = Some(ctx.load_texture("street-view-blocks", img, egui::TextureOptions::NEAREST)),
             }
-            self.dirty = false;
             // The whole texture went up with first frames: each animation shows its own again.
             for a in &mut self.anims {
                 a.shown = usize::MAX;
@@ -690,6 +649,93 @@ impl Atlas {
         }
         self.tex.as_ref().map_or(egui::TextureId::default(), |t| t.id())
     }
+}
+
+/// The picture for one face of a block, tinted toward the color the map gives the block; `place` finds the pictures.
+fn block_slot(id: u16, face: Face, place: &mut dyn FnMut(Wanted) -> Option<Place>) -> Option<Slot> {
+    let name = world::block_name(id)?;
+    let plain = name.split('@').next().unwrap_or(&name).to_string();
+    let (base, axis) = plain.split_once('#').map_or((plain.as_str(), None), |(b, a)| (b, Some(a)));
+    let leafy = base.ends_with("_leaves") || base == "leaves" || base == "vine";
+    let grassy = matches!(base, "short_grass" | "tall_grass" | "fern" | "large_fern" | "sugar_cane" | "lily_pad");
+    // Under the top of a cliff: dirt below grass and the like; the block itself otherwise.
+    let under = match base {
+        "grass_block" | "podzol" | "mycelium" | "dirt_path" | "farmland" | "snow" | "snow_block" | "moss_block" => Some("dirt"),
+        _ => None,
+    };
+    // A grass block's side, its fringe in the biome's grass color like its top.
+    if face == Face::Side && base == "grass_block" {
+        if let Some(p) = place(Wanted::GrassSide(world::grass_color(&name))) {
+            return Some(Slot { uv: p.uv, tint: [1.0; 3] });
+        }
+    }
+    let files: Vec<String> = match (face, base) {
+        // Only a campfire has more to draw: its flames.
+        (Face::Extra, "campfire" | "soul_campfire") => vec![format!("block/{base}_fire.png")],
+        (Face::Extra, _) => return None,
+        // Water and lava as the game shows them: still, or flowing.
+        (_, "water" | "flowing_water") if flowing(&plain) => vec!["block/water_flow.png".into(), "block/water_still.png".into()],
+        (_, "water" | "flowing_water") => vec!["block/water_still.png".into()],
+        (_, "lava" | "flowing_lava") if flowing(&plain) => vec!["block/lava_flow.png".into(), "block/lava_still.png".into()],
+        (_, "lava" | "flowing_lava") => vec!["block/lava_still.png".into()],
+        // A campfire is its logs (lit on top, plain on the sides); the flames are drawn
+        // over it.
+        (Face::Top, "campfire" | "soul_campfire") => vec!["block/campfire_log_lit.png".into(), "block/campfire_log.png".into()],
+        (_, "campfire" | "soul_campfire") => vec!["block/campfire_log.png".into()],
+        (Face::Top, _) => world::texture_files(base, axis.is_some()),
+        (Face::Under, _) if under.is_some() => vec![format!("block/{}.png", under.unwrap_or("dirt"))],
+        (_, _) => {
+            let mut f = vec![format!("block/{base}_side.png"), format!("block/{base}.png")];
+            f.extend(world::texture_files(base, false));
+            f
+        }
+    };
+    let Place { uv, avg, .. } = files.iter().find_map(|f| place(Wanted::File(f, face == Face::Top && axis == Some("x"))))?;
+    // Grass tops, leaves and plants are gray in the pack and colored by the biome; the
+    // map's color for the block carries that, so the picture is tinted toward it.
+    let tinted = (face == Face::Top && !matches!(base, "campfire" | "soul_campfire" | "lava" | "flowing_lava")) || leafy || grassy;
+    let tint = if matches!(base, "water" | "flowing_water") {
+        // The pack's water is gray; the game multiplies it by water's blue (#3F76E4),
+        // as here (a tint over 1, which the GPU's colors cannot hold, made it gray).
+        [63.0 / 255.0, 118.0 / 255.0, 228.0 / 255.0]
+    } else if tinted && face != Face::Under {
+        let flat = world::surface_color(&name).map(|c| c as f32);
+        [0, 1, 2].map(|k| (flat[k] / avg[k].max(1.0)).min(1.6))
+    } else {
+        [1.0; 3]
+    };
+    Some(Slot { uv, tint })
+}
+
+fn held(atlas: &Mutex<Atlas>) -> std::sync::MutexGuard<'_, Atlas> {
+    atlas.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`Atlas::place`] for a texture threads share: the picture is read with the texture free for the others, by the first to
+/// ask for it; who asks for the same one waits for it. (Read with the texture held, every picture had all of them waiting.)
+fn place_shared(atlas: &Mutex<Atlas>, wanted: &Wanted) -> Option<Place> {
+    let (once, solid_leaves) = {
+        let mut a = held(atlas);
+        (a.places.entry(wanted.key()).or_default().clone(), a.solid_leaves)
+    };
+    *once.get_or_init(|| wanted.read(solid_leaves).and_then(|pic| held(atlas).put(pic)))
+}
+
+/// [`Atlas::slot`] for a texture threads share.
+pub(crate) fn slot_shared(atlas: &Mutex<Atlas>, id: u16, face: Face) -> Option<Slot> {
+    block_slot(id, face, &mut |wanted| place_shared(atlas, &wanted))
+}
+
+/// A picture file of the pack as it is, untinted (a model's face, a stack of dripstone...), in a texture threads share, and
+/// whether it is partly see-through. (One that cannot be had now is looked for again when it is next asked for.)
+pub(crate) fn file_slot(atlas: &Mutex<Atlas>, file: &str) -> Option<(Slot, bool)> {
+    let wanted = Wanted::File(file, false);
+    let there = held(atlas).places.get(&wanted.key()).and_then(|once| once.get().copied());
+    let found = match there {
+        Some(found) => found,
+        None => crate::icons::pack_texture(file).and_then(|_| place_shared(atlas, &wanted)),
+    };
+    found.map(|p| (Slot { uv: p.uv, tint: [1.0; 3] }, p.see_through))
 }
 
 /// The shape a block is drawn as.
@@ -2080,6 +2126,87 @@ fn overworld_sky(painter: &egui::Painter, cam: &Camera, daylight: f32) {
     let low = mix([92, 120, 170], [10, 14, 30]);
     band(&mut m, h, r.bottom(), pale, low);
     painter.add(egui::Shape::mesh(m));
+}
+
+#[cfg(test)]
+mod atlas_tests {
+    use super::*;
+
+    /// The GPU holds each picture with the smaller copies it has by itself, however many came at once: when they are new,
+    /// when an animated one shows its next frame, and when all go again (another world drew there). Drawn without the GPU
+    /// it is the same picture.
+    #[test]
+    fn the_gpu_holds_every_picture_as_it_is_by_itself() {
+        let mut seed = 1u32;
+        // (Speckled, some of it clear or half clear.)
+        let mut speckled = |w: usize, h: usize| -> Vec<u8> {
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            };
+            (0..w * h * 4).map(|_| next()).collect()
+        };
+        let mut atlas = Atlas::new();
+        // Where each is in the texture, how much room it has there, and its frames. (The first cell is white.)
+        let mut put = vec![([0, 0], (CELL, CELL), vec![vec![255u8; CELL * CELL * 4]])];
+        let mut add = |pic: Picture, room: (usize, usize), frames: Vec<Vec<u8>>| {
+            let uv = atlas.put(pic).expect("room for it").uv;
+            put.push(([uv.min.x, uv.min.y].map(|v| (v * SIZE as f32) as usize), room, frames));
+        };
+        for n in [1, 1, 3, 1] {
+            let frames: Vec<Vec<u8>> = (0..n).map(|_| speckled(CELL, CELL)).collect();
+            let levels = frames.iter().map(|f| mip_levels(f, CELL, CELL)).collect();
+            add(Picture { w: CELL, h: CELL, cell: true, frames: levels, seq: (0..n).map(|k| (k, 2)).collect(), avg: [0.0; 3], see_through: false }, (CELL, CELL), frames);
+        }
+        for (w, h) in [(64, 32), (20, 40), (64, 64)] {
+            let px = speckled(w, h);
+            let img = image::RgbaImage::from_raw(w as u32, h as u32, px.clone()).expect("a picture");
+            // (Clear from its edge up to the next sixteen pixels.)
+            let (gw, gh) = (w.div_ceil(CELL) * CELL, h.div_ceil(CELL) * CELL);
+            let mut all = vec![0; gw * gh * 4];
+            for (to, from) in all.chunks_exact_mut(gw * 4).zip(px.chunks_exact(w * 4)) {
+                to[..w * 4].copy_from_slice(from);
+            }
+            add(Picture::own_size(&img, [0.0; 3]).expect("not too big"), (gw, gh), vec![all]);
+        }
+        let lay = |level: &mut [u8], mip: usize, [x, y]: [usize; 2], w: usize, px: &[u8]| {
+            for (row, from) in px.chunks_exact(w * 4).enumerate() {
+                let to = ((y + row) * (SIZE >> mip) + x) * 4;
+                level[to..to + w * 4].copy_from_slice(from);
+            }
+        };
+        let empty = || -> Vec<Vec<u8>> { (0..5).map(|mip| vec![0; (SIZE >> mip) * (SIZE >> mip) * 4]).collect() };
+        let want = |frame: usize| {
+            let mut all = empty();
+            for (at, (w, h), frames) in &put {
+                for (mip, (w, _, px)) in mip_levels(&frames[frame % frames.len()], *w, *h).iter().enumerate() {
+                    lay(&mut all[mip], mip, at.map(|v| v >> mip), *w, px);
+                }
+            }
+            all
+        };
+        // A frame drawn at `time`: what the GPU is sent, and how many times.
+        let draw = |atlas: &mut Atlas, gpu: &mut [Vec<u8>], time: f64| {
+            let mut sent = 0;
+            atlas.send_new(time, &mut |mip, [x, y, w, h], px| {
+                assert_eq!(px.len(), w * h * 4);
+                lay(&mut gpu[mip as usize], mip as usize, [x, y], w, px);
+                sent += 1;
+            });
+            sent
+        };
+        let mut gpu = empty();
+        assert!(draw(&mut atlas, &mut gpu, 0.0) > 0);
+        assert!(gpu == want(0), "the new pictures are not there as they are");
+        assert_eq!(draw(&mut atlas, &mut gpu, 0.05), 0, "sent with nothing new");
+        assert_eq!(draw(&mut atlas, &mut gpu, 0.15), 5, "more sent than the picture that moved, with its smaller copies");
+        assert!(gpu == want(1), "the animated picture does not show its next frame");
+        gpu = empty();
+        atlas.resend_all();
+        draw(&mut atlas, &mut gpu, 0.15);
+        assert!(gpu == want(1), "not all of it went again");
+        assert!(atlas.whole() == want(0)[0], "drawn without the GPU it is another picture");
+    }
 }
 
 #[cfg(test)]
