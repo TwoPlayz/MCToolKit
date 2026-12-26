@@ -116,6 +116,8 @@ fn picture(ui: &Ui, r: Rect, id: &str) -> bool {
     let (at, spent) = ui.ctx().data(|d| d.get_temp::<(u64, f32)>(spent_id)).unwrap_or((pass, 0.0));
     let spent = if at == pass { spent } else { 0.0 };
     if !known && spent > 0.006 {
+        #[cfg(debug_assertions)]
+        crate::dev_shot::LEFT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ui.ctx().request_repaint();
         return true;
     }

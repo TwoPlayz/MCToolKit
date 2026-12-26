@@ -206,9 +206,10 @@ impl App {
         // Downloaded mappings, before anything reads a table (the splash screen may fetch newer ones).
         if developing {
             use_mappings(&settings);
-        }
-        if developing {
-            std::thread::spawn(move || resource_pack::ensure(&pack));
+            // (Checked before a world is opened, as the splash screen does: how long things take is then as it is for
+            // everyone.)
+            resource_pack::prepare(&pack);
+            std::thread::spawn(resource_pack::fetch_rest);
         }
         let page = match settings.default_app {
             1 => Some(Page::Editor),

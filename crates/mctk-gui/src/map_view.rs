@@ -1086,7 +1086,14 @@ impl MapView {
         if self.blocks_settled {
             crate::dev_shot::SETTLED.store(true, Ordering::Relaxed);
         }
+        // (What is still to come, for the log of a run's frames.)
+        let flat = self.progress.as_ref().filter(|_| self.job.is_some()).map_or(0, |p| p.total.load(Ordering::Relaxed).saturating_sub(p.done.load(Ordering::Relaxed)).max(1));
+        let blocks = self.gpu.as_ref().map_or(0, |w| w.todo());
+        for (left, n) in crate::dev_shot::LEFT.iter().zip([flat, blocks]) {
+            left.store(n as u32, Ordering::Relaxed);
+        }
     }
+
     /// Developer builds: writes where the camera is to mctk-camera.txt in the temp folder (when it moved, at most twice a second):
     /// a line to use as MCTK_DEV_MAP to come back to this view, and the eye's and target's blocks.
     #[cfg(debug_assertions)]
