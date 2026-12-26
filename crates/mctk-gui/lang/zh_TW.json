@@ -649,7 +649,7 @@
   "explorer_ui.make_it_air": "改為空氣",
   "explorer_ui.click_where_to_put_it_r_turns_m_mirrors": "按一下要放置的位置 · R 旋轉、M 鏡像、方向鍵和 Page Up/Down 微移、Esc 停止",
   "explorer_ui.that_blocks_inventory_could_not_be_opened": "無法開啟該方塊的物品欄",
-  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "用左側工具繪製形狀以刪除區塊",
+  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "用右側工具繪製形狀以刪除區塊",
   "explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to": "放大以編輯方塊，或按一下區塊以選取",
   "explorer_ui.click_paints_alt_drag_paints_along_esc": "按一下塗繪 · Alt+拖曳連續塗繪 · Esc 停止",
   "explorer_ui.click_places_the_cloud_esc_stops": "按一下放置藥水效果雲 · Esc 停止",

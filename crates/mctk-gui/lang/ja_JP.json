@@ -649,7 +649,7 @@
   "explorer_ui.make_it_air": "空気にする",
   "explorer_ui.click_where_to_put_it_r_turns_m_mirrors": "置く場所をクリック・Rで回転、Mで反転、矢印キーとPage Up/Downで微調整、Escで終了",
   "explorer_ui.that_blocks_inventory_could_not_be_opened": "そのブロックの中身を開けませんでした",
-  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "左のツールで図形を描いて、削除するチャンクを指定します",
+  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "右のツールで図形を描いて、削除するチャンクを指定します",
   "explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to": "拡大するとブロックを編集できます。チャンクはクリックで選択します",
   "explorer_ui.click_paints_alt_drag_paints_along_esc": "クリックで塗る・Alt+ドラッグで連続塗り・Escで終了",
   "explorer_ui.click_places_the_cloud_esc_stops": "クリックで雲を配置・Escで終了",

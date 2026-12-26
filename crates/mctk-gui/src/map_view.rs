@@ -233,6 +233,9 @@ pub struct MapView {
     /// The biomes painted in each chunk since the map was first drawn (0 for a column left as it was): a picture is drawn
     /// from the save, which does not have them yet.
     painted: std::collections::HashMap<(i32, i32), Vec<u16>>,
+    /// Chunks whose biomes changed (in another way, with an undo) while the picture did not have them: theirs are still to
+    /// be read.
+    unread: std::collections::HashSet<(i32, i32)>,
     /// How much smaller the locate bar, dimension buttons and slicer are drawn (narrow window).
     ui_k: f32,
     job: Option<Job<()>>,
@@ -710,6 +713,7 @@ impl MapView {
             biomes: Shrunk::default(),
             whole: None,
             painted: Default::default(),
+            unread: Default::default(),
             ui_k: 1.0,
             job: None,
             progress: None,
@@ -898,14 +902,27 @@ impl MapView {
 
     /// Turns the view to a dimension and puts the camera as `preset` says (see `dev_preset`).
     pub(crate) fn show_at(&mut self, dimension: &str, preset: &str) {
+        // (The Prune tab would lay the view flat again at once.)
+        if self.task == Task::Prune {
+            self.set_task(Task::Edit);
+        }
+        self.forget_places();
         if self.dimension != dimension {
-            self.dimension = dimension.to_string();
-            self.invalidate();
-            self.error = None;
-            self.selected.clear();
-            self.fold = None;
+            self.turn_to(dimension.to_string());
         }
         self.dev_preset(preset);
+    }
+
+    /// Turns the map to another dimension. What was selected or half done was in the one before.
+    fn turn_to(&mut self, dimension: String) {
+        self.dimension = dimension;
+        self.invalidate();
+        self.drop_half_box();
+        self.clear_selection();
+        self.forget_places();
+        self.selected.clear();
+        self.pointed_at = None;
+        self.fold = None;
     }
 
     /// All of the picture is drawn.
@@ -1329,6 +1346,7 @@ impl MapView {
         // Leaving Free Cam: straight back to the view as it was left, with no glide.
         if task != Task::FreeCam {
             if let Some(v) = self.fixed_view.take().filter(|v| v.dimension == self.dimension) {
+                self.forget_places();
                 self.center = v.center;
                 self.zoom = v.zoom;
                 self.tilt = v.tilt;
@@ -1427,6 +1445,16 @@ impl MapView {
         self.end_turn(true);
     }
 
+    /// Forgets where what a tool puts in was last held, which the pointer says anew: when the view went to another place,
+    /// Enter would paste it out of sight.
+    fn forget_places(&mut self) {
+        self.brush_at = None;
+        self.paste.iter_mut().for_each(|p| p.at = None);
+        self.place.iter_mut().for_each(|p| p.at = None);
+        self.cloud.iter_mut().for_each(|c| c.at = None);
+        self.moving.iter_mut().for_each(|m| m.at = None);
+    }
+
     /// Starts one of the tools that work on a box. The box selected before is taken over (for a
     /// biome, grown to the game's whole cells).
     pub fn start_box_tool(&mut self, tool: BoxTool) {
@@ -1520,14 +1548,14 @@ impl MapView {
     }
 
     /// The chunks Open Chunks opens: the ones picked. In 3D with none picked, those the box selected
-    /// covers, or the selected mob's.
+    /// covers, or the selected mob's. (And the box's while a tool at work there has it, for the ones picked
+    /// are not marked then.)
     pub fn chunks_to_open(&self) -> Vec<(i32, i32)> {
-        if !self.selected.is_empty() || !self.in_3d() {
-            return self.selected.clone();
-        }
-        match self.box_to_open() {
+        let none = self.selected.is_empty();
+        match self.box_to_open().filter(|_| self.in_3d() && (none || !self.marks_chunks())) {
             Some((lo, hi)) => crate::workspace::box_chunks(lo, hi),
-            None => self.mob_chunk().into_iter().collect(),
+            None if none && self.in_3d() => self.mob_chunk().into_iter().collect(),
+            None => self.selected.clone(),
         }
     }
 
@@ -1765,10 +1793,11 @@ impl MapView {
                             text.append(&f.name, 0.0, egui::TextFormat::simple(font.clone(), theme::text()));
                             let at = format!("   {} {} {}   {:.0} m", f.pos[0].floor(), f.pos[1].floor(), f.pos[2].floor(), f.dist);
                             text.append(&at, 0.0, egui::TextFormat::simple(font, theme::text_muted()));
-                            let r = ui
-                                .add(egui::Button::new(text).frame(false).wrap_mode(egui::TextWrapMode::Truncate))
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(if f.entity.is_some() { t!("map_view.go_to_it_and_select_it") } else { t!("map_view.go_to_it_and_select_the_block") });
+                            let mut r = ui.add(egui::Button::new(text).frame(false).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            // (Prune only goes there.)
+                            if self.task != Task::Prune {
+                                r = r.on_hover_text(if f.entity.is_some() { t!("map_view.go_to_it_and_select_it") } else { t!("map_view.go_to_it_and_select_the_block") });
+                            }
                             if r.clicked() {
                                 goto = Some(f.clone());
                             }
@@ -1834,18 +1863,11 @@ impl MapView {
     /// known) and looking down at it. Leaving Free Cam goes back to the view there was.
     pub fn locate(&mut self, dimension: Option<&str>, at: [f64; 3]) {
         self.set_task(Task::FreeCam);
+        self.forget_places();
         // (Players' files say it with or without the game's own prefix; the map, the tools and the tabs go by the whole name.)
         let dimension = dimension.map(|d| if d.contains(':') { d.to_string() } else { format!("minecraft:{d}") });
         if let Some(d) = dimension.filter(|d| *d != self.dimension) {
-            self.dimension = d;
-            self.invalidate();
-            self.error = None;
-            // (What was selected or half done was in the other one.)
-            self.drop_half_box();
-            self.clear_selection();
-            self.selected.clear();
-            self.pointed_at = None;
-            self.fold = None;
+            self.turn_to(d);
         }
         self.center = vec2(at[0] as f32, at[2] as f32);
         self.momentum = Vec2::ZERO;
@@ -1870,12 +1892,17 @@ impl MapView {
     fn go_to_found(&mut self, f: &crate::gpu_world::Found) {
         let block = f.entity.is_none();
         let half = if block { 0.5 } else { 0.0 };
-        if self.in_3d() {
+        let prune = self.task == Task::Prune;
+        self.forget_places();
+        if self.in_3d() || prune {
             self.center = vec2(f.pos[0] as f32 + half, f.pos[2] as f32 + half);
             self.momentum = Vec2::ZERO;
             self.pending_zoom = 0.0;
             if self.noclip {
                 self.look_y = Some(f.pos[1] as f32 + half);
+            }
+            if prune {
+                self.zoom = self.zoom.max(4.0);
             }
         } else {
             // (What is selected shows in 3D only: into 3D right by it, wherever it is under the land. It looks a block over
@@ -1883,18 +1910,20 @@ impl MapView {
             let half = f64::from(half);
             self.locate(None, [f.pos[0] + half, f.pos[1] - half, f.pos[2] + half]);
         }
+        // (Prune only shows the place: what is picked there are its shapes, one of which may be half drawn.)
+        if prune {
+            return;
+        }
+        // (With what was selected before goes a move of it, or a rider being picked for it.)
+        self.clear_selection();
         match &f.entity {
-            Some(e) => {
-                self.sel_entity = Some(e.clone());
-                self.sel_box = None;
-            }
+            Some(e) => self.sel_entity = Some(e.clone()),
             None => {
                 let p = [f.pos[0] as i32, f.pos[1] as i32, f.pos[2] as i32];
-                self.sel_entity = None;
                 self.take_over((p, p));
+                self.box_changed();
             }
         }
-        self.box_changed();
     }
 
     /// For development: folds out a control (0 search, 1 view options, 2 dimension), pinned.
@@ -2038,7 +2067,28 @@ impl MapView {
         if gx + 16 > img.width || gz + 16 > img.height {
             return None;
         }
-        Some((0..256).map(|i| i32::from(img.ground[(gz + i / 16) * img.width + gx + i % 16])).collect())
+        let at = |i: usize| (gz + i / 16) * img.width + gx + i % 16;
+        // (Still to be drawn: every height would be 0.)
+        if self.drawing && (0..256).all(|i| img.blocks[at(i)] == 0) {
+            return None;
+        }
+        Some((0..256).map(|i| i32::from(img.ground[at(i)])).collect())
+    }
+
+    /// The biomes of a chunk the picture does not have changed: those it had are forgotten, and what they are now is read when
+    /// it is in the picture (see `to_read`).
+    pub fn biomes_unread(&mut self, cx: i32, cz: i32) {
+        self.painted.remove(&(cx, cz));
+        self.unread.insert((cx, cz));
+    }
+
+    /// The chunks in the picture whose biomes are to be read (a few at a time).
+    pub fn to_read(&mut self) -> Vec<(i32, i32)> {
+        let Some((img, _)) = self.image.as_ref().filter(|_| !self.drawing && !self.unread.is_empty()) else { return Vec::new() };
+        let picture = img.extent();
+        let there: Vec<(i32, i32)> = self.unread.iter().copied().filter(|c| picture.holds(c.0, c.1)).take(4).collect();
+        there.iter().for_each(|c| _ = self.unread.remove(c));
+        there
     }
 
     /// Puts the biomes now in a chunk (a name for each column, row by row) into the flat map, so its Biomes view shows them.
@@ -2069,6 +2119,8 @@ impl MapView {
         self.terrain.clear();
         self.biomes.clear();
         self.painted.clear();
+        // (The next picture is of the save: the biomes painted since then are read once it is there.)
+        self.unread = self.edits.read().map(|layer| layer.biomes.iter().filter(|(d, ..)| *d == self.dimension).map(|(_, x, z)| (*x, *z)).collect()).unwrap_or_default();
         self.palette = Default::default();
         self.street = Street::default();
         self.gpu = None;
@@ -2200,8 +2252,8 @@ impl MapView {
             }
         }
         let more = !self.arriving.is_empty();
-        let all_sent = sheets.send(ctx, &pixels(img), self.center, ended && !more, time);
-        if more || !all_sent && ended {
+        let left = sheets.send(ctx, &pixels(img), self.center, ended && !more, time);
+        if more || left.is_some() && ended {
             ctx.request_repaint();
         } else if !ended {
             ctx.request_repaint_after(soon);
@@ -2303,7 +2355,7 @@ impl MapView {
         // blocks of the 3D view were read in for a map that then showed the whole world.)
         if let (false, Some((img, _))) = (self.fitted, &self.image) {
             let (w, h) = (img.width as f32, img.height as f32);
-            self.zoom = (rect.width() / w).min(rect.height() / h).clamp(0.05, 8.0);
+            self.zoom = (rect.width() / w).min(rect.height() / h).clamp(MIN_ZOOM, 8.0);
             self.center = vec2(
                 img.min_x as f32 * 16.0 + w / 2.0,
                 img.min_z as f32 * 16.0 + h / 2.0,
@@ -2907,6 +2959,9 @@ impl MapView {
         }
         // The tools take the clicks and keys in 3D only.
         let tools = street && primary_pans && self.selectable;
+        if !street {
+            self.forget_places();
+        }
         if self.moving.is_some() && tools {
             self.move_input(ui, &frame);
         } else if self.pick_rider.is_some() && tools {
@@ -3899,6 +3954,7 @@ impl MapView {
     /// good part of the screen.
     fn focus(&mut self, rect: Rect) {
         let Some((at, radius)) = self.selection_sphere() else { return };
+        self.forget_places();
         self.center = vec2(at[0], at[2]);
         self.momentum = Vec2::ZERO;
         self.pending_zoom = 0.0;
@@ -4061,6 +4117,7 @@ impl MapView {
                 self.yaw = 0.0;
             } else if let Some(at) = resp.interact_pointer_pos() {
                 let d = (at - r.center()) / scale;
+                self.forget_places();
                 self.center = vec2(cx + d.x, cz + d.y);
                 self.momentum = Vec2::ZERO;
             }
@@ -4473,10 +4530,10 @@ impl MapView {
             // The chunk under the pointer's walls: on the GPU drawn inverted over what is behind
             // them (as the game's crosshair), so they show on any ground; else dark.
             let wall = if to_gpu { Stroke::new(2.0_f32, crate::gpu_world::INVERT_LINE) } else { Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(0x14, 0x18, 0x1C, 220)) };
-            // (Not round a box being made or selected with its tool in hand: the box is what matters. Nor with a tool that
-            // shows where it works itself.)
+            // (Not with a tool for boxes in hand, before there is a box too: with a chunk marked wherever the pointer went, it
+            // looked as if the tool were selecting chunks. Nor with a tool that shows where it works itself.)
             // (The highlight can be hidden in 3D. From above the chunk is what a click picks: it always shows.)
-            let own_outline = self.box_mode && self.sel_box.is_some() || self.place.is_some() || self.brush.is_some() || self.paste.is_some();
+            let own_outline = self.box_mode || self.place.is_some() || self.brush.is_some() || self.paste.is_some();
             let show_chunk = !self.moving_view && !self.rules_on && self.chunk_highlight && !own_outline;
             let _pointer = if frame.street {
                 if let (true, Some(cam), Some((img, _))) = (show_chunk, self.camera, &self.image) {
@@ -4731,6 +4788,7 @@ impl MapView {
         );
         if resp.clicked() {
             let k = if self.chunk_mode { 16.0 } else { 1.0 };
+            self.forget_places();
             self.center = vec2(
                 self.locate.0 as f32 * k + if self.chunk_mode { 8.0 } else { 0.5 },
                 self.locate.1 as f32 * k + if self.chunk_mode { 8.0 } else { 0.5 },
@@ -4818,16 +4876,8 @@ impl MapView {
                 i,
             );
             if resp.clicked() && !selected {
-                self.dimension = d.to_string();
-                self.invalidate();
-                self.error = None;
+                self.turn_to(d.to_string());
                 self.fitted = false;
-                // (What was selected or half done was in the other one.)
-                self.drop_half_box();
-                self.clear_selection();
-                self.selected.clear();
-                self.pointed_at = None;
-                self.fold = None;
             }
         }
         }
@@ -6345,6 +6395,109 @@ mod tool_tests {
         assert!(m.sel_box == b && m.marks_chunks(), "Fill waits for 3D with its box");
         m.tilt = 1.0;
         assert!(!m.marks_chunks(), "and is not in the way of its marks there");
+        assert_eq!(m.chunks_to_open(), [(0, 0)], "the box is what shows then");
+        m.put_tools_down();
+        assert_eq!(m.chunks_to_open(), [(1, 2)]);
+    }
+
+    /// Find goes to what it found: from above in the free camera, in Prune on the map there, which stays and comes near
+    /// enough to see it. What was held somewhere to be pasted is no longer there, nor wherever else the view goes by itself.
+    #[test]
+    fn find_goes_to_what_it_found() {
+        let mut m = view();
+        let hold = |m: &mut MapView| m.paste.iter_mut().for_each(|p| p.at = Some([1, 2, 3]));
+        let held = |m: &MapView| m.paste.as_ref().is_some_and(|p| p.at.is_some());
+        let block = |x: i32| crate::gpu_world::Found { name: "Stone".into(), pos: [f64::from(x), 20.0, -7.0], dist: 1.0, entity: None };
+        m.paste = Some(PasteMode::default());
+        hold(&mut m);
+        assert!(held(&m));
+        m.moving = Some(MoveMode::new(MoveWhat::Block([0; 3])));
+        m.go_to_found(&block(100));
+        assert!(m.in_3d() && m.task == Task::FreeCam && m.paste.is_some() && !held(&m));
+        assert!(m.moving.is_none(), "a move of what was selected before ends");
+        assert_eq!((m.center, m.sel_box), (vec2(100.5, -6.5), Some(([100, 20, -7], [100, 20, -7]))));
+        hold(&mut m);
+        m.focus(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+        assert!(!held(&m), "after F");
+        hold(&mut m);
+        m.set_task(Task::Edit);
+        assert!(m.center == Vec2::ZERO && m.paste.is_some() && !held(&m), "back where Fixed Cam was");
+        m.set_task(Task::Prune);
+        m.zoom = 0.1;
+        m.go_to_found(&block(300));
+        assert!(m.task == Task::Prune && !m.in_3d() && m.zoom == 4.0);
+        assert_eq!((m.center, m.sel_box), (vec2(300.5, -6.5), Some(([100, 20, -7], [100, 20, -7]))));
+        // What an AI shows in 3D is seen in 3D from there too.
+        let dimension = m.dimension.clone();
+        m.show_at(&dimension, "x=5;z=6;zoom=16;tilt=1");
+        assert!(m.task == Task::Edit && m.in_3d() && m.center == vec2(5.0, 6.0));
+    }
+
+    /// A biome set, or taken back, while the picture did not have its chunk is on the map once the picture does; so is one
+    /// not saved yet when the map is drawn again, and one saved before the map had it.
+    #[test]
+    fn a_biome_is_on_the_map_once_its_chunk_is() {
+        use crate::workspace::{EditTool, Workspace};
+        let dir = std::env::temp_dir().join(format!("mctk-map-biome-{}", std::process::id()));
+        let (cx, cz) = crate::tile_cache::tests::java_world(&dir, &[(0, 0)])[20];
+        let mut ws = Workspace::for_file(&dir.join("level.dat"), "map biome");
+        // (With the Slicer on, nothing goes into the disk cache.)
+        ws.map.applied_slicer = Some((-64, 319));
+        let set = |ws: &mut Workspace, biome: &str| {
+            ws.run_edit(EditTool::BiomeBrush { lo: [cx * 4, 0, cz * 4], hi: [cx * 4 + 3, 31, cz * 4 + 3], biome: format!("minecraft:{biome}"), stroke: false }).unwrap();
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        crate::icons::install_textures(&ctx);
+        let draw = |ws: &mut Workspace| {
+            let began = Instant::now();
+            while ws.map.image.is_none() || ws.map.drawing {
+                assert!(began.elapsed() < Duration::from_secs(60), "it is never drawn");
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ws.map.show_map(ui, true);
+                    });
+                });
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        };
+        let shown = |ws: &Workspace| ws.map.image_biome(cx * 16 + 5, cz * 16 + 5).unwrap_or_default();
+        set(&mut ws, "plains");
+        set(&mut ws, "desert");
+        draw(&mut ws);
+        assert_eq!(shown(&ws), "forest", "as saved");
+        ws.read_map_biomes(&ctx);
+        assert_eq!(shown(&ws), "desert", "set before there was a picture");
+        ws.undo_edit(false);
+        assert_eq!(shown(&ws), "plains");
+        ws.undo_edit(true);
+        assert_eq!(shown(&ws), "desert");
+        ws.map.drop_picture();
+        ws.undo_edit(false);
+        draw(&mut ws);
+        assert_eq!(shown(&ws), "forest", "taken back meanwhile");
+        ws.read_map_biomes(&ctx);
+        assert_eq!(shown(&ws), "plains");
+        ws.undo_edit(true);
+        ws.map.invalidate();
+        draw(&mut ws);
+        assert_eq!(shown(&ws), "forest", "it is not in the save");
+        ws.read_map_biomes(&ctx);
+        assert_eq!(shown(&ws), "desert", "drawn again");
+        ws.map.put_chunk_biomes(cx, cz, &vec![Some("minecraft:plains".to_string()); 256]);
+        ws.map.biomes_unread(cx, cz);
+        ws.save().unwrap();
+        ws.read_map_biomes(&ctx);
+        assert_eq!(shown(&ws), "desert", "read from the save");
+        // A chunk still to be drawn has no ground yet; an empty one has, at 0.
+        let img = ws.map.image.as_mut().and_then(|(img, _)| Arc::get_mut(img)).expect("a picture nothing else uses");
+        let first = (cz - img.min_z) as usize * 16 * img.width + (cx - img.min_x) as usize * 16;
+        (0..256).for_each(|i| img.blocks[first + i / 16 * img.width + i % 16] = 0);
+        assert!(ws.map.chunk_surface(cx, cz).is_some());
+        ws.map.drawing = true;
+        assert_eq!(ws.map.chunk_surface(cx, cz), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R turns what can be turned: a log lies down, a furnace faces the next way, stone stays.

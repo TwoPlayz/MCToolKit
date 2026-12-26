@@ -661,7 +661,7 @@
   "explorer_ui.make_it_air": "transforma em ar",
   "explorer_ui.click_where_to_put_it_r_turns_m_mirrors": "Clique onde colocar · R gira, M espelha, setas e Page Up/Down ajustam, Esc encerra",
   "explorer_ui.that_blocks_inventory_could_not_be_opened": "Não foi possível abrir o inventário desse bloco",
-  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Desenhe formas com as ferramentas à esquerda para excluir chunks",
+  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Desenhe formas com as ferramentas à direita para excluir chunks",
   "explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to": "Aproxime para editar blocos, ou clique em chunks para escolhê-los",
   "explorer_ui.click_paints_alt_drag_paints_along_esc": "Clique para pintar · Alt+arraste para pintar continuamente · Esc encerra",
   "explorer_ui.click_places_the_cloud_esc_stops": "Clique para colocar a nuvem · Esc encerra",

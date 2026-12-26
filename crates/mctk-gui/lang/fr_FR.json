@@ -661,7 +661,7 @@
   "explorer_ui.make_it_air": "remplacer par de l'air",
   "explorer_ui.click_where_to_put_it_r_turns_m_mirrors": "Cliquez où le placer · R pivote, M inverse, flèches et Page préc./suiv. décalent, Échap arrête",
   "explorer_ui.that_blocks_inventory_could_not_be_opened": "Impossible d'ouvrir l'inventaire de ce bloc",
-  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Dessinez des formes avec les outils de gauche pour supprimer des chunks",
+  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Dessinez des formes avec les outils de droite pour supprimer des chunks",
   "explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to": "Zoomez pour modifier les blocs, ou cliquez sur des chunks pour les choisir",
   "explorer_ui.click_paints_alt_drag_paints_along_esc": "Clic : peindre · Alt+glisser : peindre en continu · Échap : arrêter",
   "explorer_ui.click_places_the_cloud_esc_stops": "Clic : placer le nuage · Échap : arrêter",

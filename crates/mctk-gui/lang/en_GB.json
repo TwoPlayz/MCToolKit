@@ -661,7 +661,7 @@
   "explorer_ui.make_it_air": "make it air",
   "explorer_ui.click_where_to_put_it_r_turns_m_mirrors": "Click where to put it · R turns, M mirrors, arrows and Page Up/Down nudge, Esc stops",
   "explorer_ui.that_blocks_inventory_could_not_be_opened": "That block's inventory could not be opened",
-  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Draw shapes with the tools on the left to delete chunks",
+  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Draw shapes with the tools on the right to delete chunks",
   "explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to": "Zoom in to edit blocks, or click chunks to pick them",
   "explorer_ui.click_paints_alt_drag_paints_along_esc": "Click paints · Alt+drag paints along · Esc stops",
   "explorer_ui.click_places_the_cloud_esc_stops": "Click places the cloud · Esc stops",

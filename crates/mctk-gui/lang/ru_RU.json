@@ -685,7 +685,7 @@
   "explorer_ui.make_it_air": "станет воздухом",
   "explorer_ui.click_where_to_put_it_r_turns_m_mirrors": "Щелкните, куда поставить · R — поворот, M — отражение, стрелки и Page Up/Down — сдвиг, Esc — стоп",
   "explorer_ui.that_blocks_inventory_could_not_be_opened": "Не удалось открыть инвентарь этого блока",
-  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Рисуйте фигуры инструментами слева, чтобы удалять чанки",
+  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Рисуйте фигуры инструментами справа, чтобы удалять чанки",
   "explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to": "Приблизьте, чтобы менять блоки, или щелкайте чанки для выбора",
   "explorer_ui.click_paints_alt_drag_paints_along_esc": "Щелчок — рисовать · Alt+перетаскивание — непрерывно · Esc — стоп",
   "explorer_ui.click_places_the_cloud_esc_stops": "Щелчок ставит облако · Esc — стоп",

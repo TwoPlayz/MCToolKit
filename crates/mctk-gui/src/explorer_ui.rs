@@ -1340,6 +1340,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     ws.map.click_taken = ui.ctx().data(|d| d.get_temp(press_id)).unwrap_or(false);
     // The sky follows the biome the camera is in.
     ws.update_sky_biome();
+    ws.read_map_biomes(ui.ctx());
     let full = ui.max_rect();
     let k = theme::ui_scale();
     let row_h = 40.0;

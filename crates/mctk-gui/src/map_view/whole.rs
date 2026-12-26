@@ -33,17 +33,17 @@ impl Whole {
         }
         let ended = self.job.is_none();
         let mut overview = self.progress.overview.lock().expect("map overview");
-        let mut sent = true;
+        let mut left = None;
         if let Some(o) = &mut *overview {
             let place = (vec2(o.min_x as f32, o.min_z as f32) * 16.0, o.scale as f32 * 16.0 / OVERVIEW_CELL as f32);
             self.place = Some(place);
             let now = Instant::now();
             o.changed.drain(..).for_each(|(at, size)| self.sheets.changed(at, size, now));
             let pixels = Pixels { at: (0, 0), width: o.width, height: o.height, rgba: &o.rgba };
-            sent = self.sheets.send(ctx, &pixels, (center - place.0) / place.1, ended, time);
+            left = self.sheets.send(ctx, &pixels, (center - place.0) / place.1, ended, time);
         }
-        if !sent {
-            ctx.request_repaint();
+        if let Some(wait) = left {
+            ctx.request_repaint_after(wait);
         } else if !ended {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else {
@@ -135,6 +135,17 @@ mod tests {
         // A biome painted before the picture went away and came back is still there.
         let (img, _) = m.image.as_ref().unwrap();
         assert!(chunks.contains(&(3, 21)) && img.biome[of(img, (3, 21))] == world::map_biome("minecraft:desert"));
+        // One that changed while the picture was away is not: what it is now is read once the picture is back.
+        m.center = over((40, 9));
+        run(&ctx, &mut card, &mut m, |m| drawn(m) && m.chunk_surface(3, 21).is_none());
+        m.biomes_unread(3, 21);
+        assert!(m.to_read().is_empty(), "it is still away");
+        m.center = over((0, 0));
+        run(&ctx, &mut card, &mut m, |m| drawn(m) && m.chunk_surface(3, 21).is_some());
+        let (img, _) = m.image.as_ref().unwrap();
+        assert!(img.biome[of(img, (3, 21))] != world::map_biome("minecraft:desert"));
+        assert_eq!(m.to_read(), [(3, 21)]);
+        assert!(m.to_read().is_empty());
         // Every chunk is somewhere on the overview.
         run(&ctx, &mut card, &mut m, |m| m.whole.as_ref().is_some_and(|w| w.job.is_none()));
         let whole = m.whole.as_ref().unwrap();

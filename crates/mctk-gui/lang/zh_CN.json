@@ -649,7 +649,7 @@
   "explorer_ui.make_it_air": "变为空气",
   "explorer_ui.click_where_to_put_it_r_turns_m_mirrors": "单击要放置的位置 · R 旋转，M 镜像，方向键和 Page Up/Down 微调，Esc 停止",
   "explorer_ui.that_blocks_inventory_could_not_be_opened": "无法打开该方块的物品栏",
-  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "用左侧工具绘制形状以删除区块",
+  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "用右侧工具绘制形状以删除区块",
   "explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to": "放大以编辑方块，或单击区块进行选取",
   "explorer_ui.click_paints_alt_drag_paints_along_esc": "单击绘制 · Alt+拖动连续绘制 · Esc 停止",
   "explorer_ui.click_places_the_cloud_esc_stops": "单击放置药水云 · Esc 停止",

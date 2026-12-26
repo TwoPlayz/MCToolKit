@@ -1454,6 +1454,7 @@ fn console_rows(
         let key = format!("console-dir:{path}");
         let open = ws.expanded.contains(&key);
         let resp = file_row(ui, depth, Icon::Folder, &dir, Some(open));
+        row_ctx(ui, ws, &resp, &key);
         if resp.clicked() {
             if open {
                 ws.expanded.remove(&key);
@@ -1997,14 +1998,14 @@ fn entry_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, source: &Do
             } else {
                 ws.selected_entries.push(source.clone());
             }
-        } else if resp.clicked() && shift && ws.selected_entry.is_some() {
-            let at = |s: &DocSource| ws.entry_rows_prev.iter().position(|(q, _)| q == s);
-            if let (Some(a), Some(b)) = (ws.selected_entry.as_ref().and_then(at), at(source)) {
-                let (lo, hi) = (a.min(b), a.max(b));
-                ws.selected_entries = ws.entry_rows_prev[lo..=hi].iter().map(|(s, _)| s.clone()).collect();
-            }
         } else {
-            ws.selected_entries = vec![source.clone()];
+            // (With Shift all from the last one picked to this one, if that one is listed.)
+            let at = |s: &DocSource| ws.entry_rows_prev.iter().position(|(q, _)| q == s);
+            let last = ws.selected_entry.as_ref().filter(|_| resp.clicked() && shift).and_then(at);
+            ws.selected_entries = match last.zip(at(source)) {
+                Some((a, b)) => ws.entry_rows_prev[a.min(b)..=a.max(b)].iter().map(|(s, _)| s.clone()).collect(),
+                None => vec![source.clone()],
+            };
         }
         ws.selected_entry = ws.selected_entries.last().cloned().or_else(|| Some(source.clone()));
         ws.selected_file = None;
@@ -2280,7 +2281,8 @@ fn sidebar_shortcuts(ui: &Ui, ws: &mut Workspace) {
         paste_beside(ws, &sel, is_dir);
     }
     if delete {
-        ws.pending_delete = targets.into_iter().map(DocSource::File).collect();
+        // (A drag can pick rows that are not files with them: a Bedrock world's players and its level.dat.)
+        ws.pending_delete = targets.into_iter().map(DocSource::File).chain(ws.selected_entries.iter().cloned()).collect();
     }
 }
 /// Works out the notes beside the active document's tags once its edits have settled.
@@ -2747,7 +2749,8 @@ mod tests {
     }
 
     /// Settings and game rules clicked in the side panel is the row picked, and level.dat no longer is: neither highlighted
-    /// nor what Delete deletes. Then level.dat clicked is, and shows its tags. So too for a row picked by a drag.
+    /// nor what Delete deletes. Then level.dat clicked is, and shows its tags. So too for a row picked by a drag, and for a
+    /// folder of a console save.
     #[test]
     fn the_settings_row_is_picked_like_any_other() {
         use mctk_nbt::{Compound, NamedTag, Tag};
@@ -2771,7 +2774,8 @@ mod tests {
         let mut frames = |page: &mut EditorPage, frames: Vec<Vec<egui::Event>>| {
             for events in frames {
                 time += 0.1;
-                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0))), time: Some(time), events, ..Default::default() };
+                let modifiers = events.iter().find_map(|e| if let egui::Event::PointerButton { modifiers, .. } = e { Some(*modifiers) } else { None }).unwrap_or_default();
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0))), time: Some(time), events, modifiers, ..Default::default() };
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| page.left_panel(ui, &mut settings));
                 });
@@ -2803,7 +2807,50 @@ mod tests {
         let to = below + vec2(20.0, 4.0);
         frames(&mut page, vec![vec![egui::Event::PointerMoved(below)], vec![button(below, true)], vec![egui::Event::PointerMoved(to)], vec![], vec![button(to, false)], vec![]]);
         assert_eq!(picked(&page).0, false, "not under the drag");
+        // Delete takes all that is highlighted: what a drag picked that is not a file (a Bedrock world's player) as well.
+        let player = DocSource::BedrockKey(b"~local_player".to_vec());
+        let ws = &mut page.workspaces[0];
+        (ws.selected_file, ws.selected_files, ws.selected_entries) = (Some(level.clone()), vec![level.clone()], vec![player.clone()]);
+        frames(&mut page, vec![delete(true), delete(false), vec![]]);
+        assert_eq!(page.workspaces[0].gone, [DocSource::File(level.clone()), player.clone()]);
+        // Gone for good, it is not picked any more, and a save does not stop at it. What cannot be deleted goes on waiting.
+        let ws = &mut page.workspaces[0];
+        ws.delete_file(&level).unwrap();
+        assert!(ws.selected_file.is_none() && ws.selected_files.is_empty());
+        assert!(ws.save().is_err(), "there is no Bedrock world here");
+        assert_eq!(ws.gone, [player]);
         let _ = std::fs::remove_dir_all(&dir);
+        // A folder of a console save.
+        let entry = |name: &str| DocSource::ConsoleEntry(name.to_string());
+        let files = ["data/a.dat", "b.dat", "c.dat"].map(|n| mctk_console::ArchiveEntry::new(n, Vec::new(), 0));
+        let mut ws = Workspace::for_file(Path::new("GAMEDATA"), "console");
+        ws.console = Some(mctk_console::ConsoleSave {
+            platform: mctk_console::Platform::Ps3,
+            archive: mctk_console::SaveArchive::new(9, files.into(), false),
+            source: "GAMEDATA".into(),
+            gamedata_compressed: false,
+        });
+        ws.expanded = ["files".to_string(), "console-dir:data/".to_string()].into();
+        page.workspaces[0] = ws;
+        frames(&mut page, vec![vec![], vec![]]);
+        let row = |page: &EditorPage, name: &str| page.workspaces[0].entry_rows.iter().find(|(s, _)| *s == entry(name)).expect("a row").1;
+        let (inside, file, last) = (row(&page, "data/a.dat"), row(&page, "b.dat"), row(&page, "c.dat"));
+        frames(&mut page, click(file.center()));
+        assert_eq!(page.workspaces[0].selected_entries, [entry("b.dat")]);
+        frames(&mut page, click(inside.center() - vec2(0.0, inside.height())));
+        let ws = &mut page.workspaces[0];
+        assert!(ws.selected_row.is_some() && ws.selected_entry.is_none() && ws.selected_entries.is_empty());
+        // (It folded in, so the others are a row higher now.) With Shift the rows from one to the other are picked, or just
+        // the one clicked when the one before is not listed.
+        ws.selected_entry = Some(entry("b.dat"));
+        let shifted = |pressed| egui::Event::PointerButton { pos: last.center() - vec2(0.0, last.height()), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::SHIFT };
+        let mut again = click(last.center() - vec2(0.0, last.height()));
+        (again[5], again[6]) = (vec![shifted(true)], vec![shifted(false)]);
+        frames(&mut page, again.clone());
+        assert_eq!(page.workspaces[0].selected_entries, [entry("b.dat"), entry("c.dat")]);
+        page.workspaces[0].selected_entry = Some(entry("data/a.dat"));
+        frames(&mut page, again);
+        assert_eq!(page.workspaces[0].selected_entries, [entry("c.dat")]);
     }
 
     /// In the smallest window, too low for the list of blocks to be shown in the panel, the button

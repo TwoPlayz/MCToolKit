@@ -661,7 +661,7 @@
   "explorer_ui.make_it_air": "diventa aria",
   "explorer_ui.click_where_to_put_it_r_turns_m_mirrors": "Clicca dove metterlo · R ruota, M specchia, frecce e PagSu/PagGiù spostano, Esc per terminare",
   "explorer_ui.that_blocks_inventory_could_not_be_opened": "Impossibile aprire l'inventario di questo blocco",
-  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Disegna forme con gli strumenti a sinistra per eliminare chunk",
+  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Disegna forme con gli strumenti a destra per eliminare chunk",
   "explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to": "Ingrandisci per modificare i blocchi, o clicca sui chunk per sceglierli",
   "explorer_ui.click_paints_alt_drag_paints_along_esc": "Clic per dipingere · Alt+trascina per dipingere in continuo · Esc per terminare",
   "explorer_ui.click_places_the_cloud_esc_stops": "Clic per posizionare la nube · Esc per terminare",

@@ -661,7 +661,7 @@
   "explorer_ui.make_it_air": "lucht van maken",
   "explorer_ui.click_where_to_put_it_r_turns_m_mirrors": "Klik waar het moet komen · R draait, M spiegelt, pijltjes en Page Up/Down verschuiven, Esc stopt",
   "explorer_ui.that_blocks_inventory_could_not_be_opened": "De inventaris van dat blok kon niet worden geopend",
-  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Teken links vormen met het gereedschap om segmenten te verwijderen",
+  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Teken vormen met het gereedschap rechts om segmenten te verwijderen",
   "explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to": "Zoom in om blokken te bewerken, of klik op segmenten om ze te kiezen",
   "explorer_ui.click_paints_alt_drag_paints_along_esc": "Klik verft · Alt+slepen verft door · Esc stopt",
   "explorer_ui.click_places_the_cloud_esc_stops": "Klik plaatst de wolk · Esc stopt",

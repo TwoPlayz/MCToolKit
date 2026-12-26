@@ -649,7 +649,7 @@
   "explorer_ui.make_it_air": "공기로 바꾸기",
   "explorer_ui.click_where_to_put_it_r_turns_m_mirrors": "놓을 곳 클릭 · R 회전, M 반전, 화살표와 Page Up/Down 미세 이동, Esc 중지",
   "explorer_ui.that_blocks_inventory_could_not_be_opened": "이 블록의 보관함을 열 수 없습니다",
-  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "왼쪽 도구로 도형을 그려 청크를 삭제하세요",
+  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "오른쪽 도구로 도형을 그려 청크를 삭제하세요",
   "explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to": "확대: 블록 편집 · 청크 클릭: 선택",
   "explorer_ui.click_paints_alt_drag_paints_along_esc": "클릭: 칠하기 · Alt+드래그: 이어 칠하기 · Esc: 중지",
   "explorer_ui.click_places_the_cloud_esc_stops": "클릭: 구름 놓기 · Esc: 중지",

@@ -75,14 +75,18 @@ impl Sheets {
     }
 
     /// Sends what changed, the parts nearest `middle` (in the picture's pixels) first and no more than goes in a frame. Unless
-    /// this is the `last` of it, a part sent before waits a moment for more. Whether all of it has been sent.
-    pub fn send(&mut self, ctx: &egui::Context, img: &Pixels, middle: Vec2, last: bool, time: &FrameTime) -> bool {
+    /// this is the `last` of it, a part sent before waits a moment for more. Gives how long it is till there is more to send,
+    /// if any is left.
+    pub fn send(&mut self, ctx: &egui::Context, img: &Pixels, middle: Vec2, last: bool, time: &FrameTime) -> Option<Duration> {
         crate::lap!("stream: sheets");
         let across = SHEET / PART;
         let sheet_of = |part: (i32, i32)| (part.0.div_euclid(across), part.1.div_euclid(across));
         let far = |part: &(i32, i32)| (vec2(part.0 as f32 + 0.5, part.1 as f32 + 0.5) * PART as f32 - middle).length_sq();
-        let due = |part: (i32, i32), since: Instant| last || since.elapsed() >= AGAIN_AFTER || !self.made.contains_key(&sheet_of(part));
-        let mut parts: Vec<(i32, i32)> = self.changed.iter().filter(|(part, since)| due(**part, **since)).map(|(part, _)| *part).collect();
+        let wait = |sheets: &Self, part: (i32, i32), since: Instant| match last || !sheets.made.contains_key(&sheet_of(part)) {
+            true => Duration::ZERO,
+            false => AGAIN_AFTER.saturating_sub(since.elapsed()),
+        };
+        let mut parts: Vec<(i32, i32)> = self.changed.iter().filter(|(part, since)| wait(self, **part, **since).is_zero()).map(|(part, _)| *part).collect();
         parts.sort_by(|a, b| far(a).total_cmp(&far(b)));
         let mut room = PARTS_A_FRAME;
         for part in parts {
@@ -105,7 +109,7 @@ impl Sheets {
                 room = room.saturating_sub((across * across) as usize);
             }
         }
-        self.changed.is_empty()
+        self.changed.iter().map(|(part, since)| wait(self, *part, *since)).min()
     }
 
     /// The picture is of another part of the world now. The squares it no longer has stay (they are still what the world
@@ -143,19 +147,20 @@ mod tests {
     use super::*;
     use crate::snapshot::Textures;
 
-    /// Sends some of what changed, as in one frame. Whether that was all.
-    fn frame(ctx: &egui::Context, card: &mut Textures, sheets: &mut Sheets, img: &Pixels, last: bool) -> bool {
-        let mut all = false;
-        let o = ctx.run(egui::RawInput::default(), |ctx| all = sheets.send(ctx, img, vec2(700.0, 300.0), last, &FrameTime::start()));
+    /// Sends some of what changed, as in one frame. How long till there is more, if that was not all.
+    fn frame(ctx: &egui::Context, card: &mut Textures, sheets: &mut Sheets, img: &Pixels, last: bool) -> Option<Duration> {
+        let mut left = None;
+        let o = ctx.run(egui::RawInput::default(), |ctx| left = sheets.send(ctx, img, vec2(700.0, 300.0), last, &FrameTime::start()));
         let sent: usize = o.textures_delta.set.iter().filter(|(id, _)| *id != TextureId::default()).map(|(_, d)| d.image.width() * d.image.height()).sum();
         assert!(sent <= (PARTS_A_FRAME + 16) * (PART * PART) as usize, "{sent} pixels in one frame");
         card.apply(&o.textures_delta);
-        all
+        left
     }
 
     fn send_all(ctx: &egui::Context, card: &mut Textures, sheets: &mut Sheets, img: &Pixels) {
         let mut frames = 0;
-        while !frame(ctx, card, sheets, img, true) {
+        while let Some(wait) = frame(ctx, card, sheets, img, true) {
+            assert!(wait.is_zero(), "the last of it does not wait");
             frames += 1;
             assert!(frames < 100, "it never ends");
         }
@@ -201,6 +206,23 @@ mod tests {
             seen += tw * th;
         }
         assert_eq!(seen, w * h, "the squares cover all of it, and nothing else");
+    }
+
+    /// A part that changes again soon after it was sent waits for more, and the next frame is not before it is due. A square
+    /// that is new does not wait.
+    #[test]
+    fn a_part_sent_before_waits_a_moment() {
+        let (ctx, mut card, mut sheets) = (egui::Context::default(), Textures::default(), Sheets::default());
+        let (w, h) = (2 * SHEET as usize, SHEET as usize);
+        let img = Pixels { at: (0, 0), width: w, height: h, rgba: &vec![9; w * h * 4] };
+        sheets.changed((0, 0), (16, 16), Instant::now());
+        assert_eq!(frame(&ctx, &mut card, &mut sheets, &img, false), None);
+        sheets.changed((16, 0), (16, 16), Instant::now());
+        sheets.changed((SHEET, 0), (16, 16), Instant::now());
+        let wait = frame(&ctx, &mut card, &mut sheets, &img, false).expect("the first square's part waits");
+        assert!(sheets.made.len() == 2 && !wait.is_zero() && wait <= AGAIN_AFTER, "the next frame is in {wait:?}");
+        std::thread::sleep(AGAIN_AFTER);
+        assert_eq!(frame(&ctx, &mut card, &mut sheets, &img, false), None);
     }
 
     /// The picture moves on: what is in both is not sent again, what it had before stays as it was, and only so much of that.

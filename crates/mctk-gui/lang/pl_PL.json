@@ -685,7 +685,7 @@
   "explorer_ui.make_it_air": "zmień w powietrze",
   "explorer_ui.click_where_to_put_it_r_turns_m_mirrors": "Kliknij, gdzie umieścić · R obraca, M odbija, strzałki i Page Up/Down przesuwają, Esc kończy",
   "explorer_ui.that_blocks_inventory_could_not_be_opened": "Nie udało się otworzyć ekwipunku tego bloku",
-  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Rysuj kształty narzędziami po lewej, aby usuwać chunki",
+  "explorer_ui.draw_shapes_with_the_tools_on_the_left_to": "Rysuj kształty narzędziami po prawej, aby usuwać chunki",
   "explorer_ui.zoom_in_to_edit_blocks_or_click_chunks_to": "Przybliż, aby edytować bloki, lub klikaj chunki, aby je wybierać",
   "explorer_ui.click_paints_alt_drag_paints_along_esc": "Kliknięcie maluje · Alt+przeciąganie maluje ciągle · Esc kończy",
   "explorer_ui.click_places_the_cloud_esc_stops": "Kliknięcie umieszcza chmurę · Esc kończy",
