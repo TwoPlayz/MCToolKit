@@ -209,7 +209,7 @@ impl App {
             // (Checked before a world is opened, as the splash screen does: how long things take is then as it is for
             // everyone.)
             resource_pack::prepare(&pack);
-            std::thread::spawn(resource_pack::fetch_rest);
+            get_ready();
         }
         let page = match settings.default_app {
             1 => Some(Page::Editor),
@@ -959,8 +959,7 @@ impl eframe::App for App {
                         self.updates.wait_for(check);
                     }
                     self.splash = None;
-                    // The rest of the game files, fetched ahead of use in the background.
-                    std::thread::spawn(resource_pack::fetch_rest);
+                    get_ready();
                 }
             }
         }
@@ -1215,6 +1214,14 @@ fn install_crash_log() {
         }
         default(info);
     }));
+}
+
+/// Fetches the rest of the game files ahead of use, in the background. The lists to choose blocks, items and mobs from are
+/// made there too, so that the window does not stand still when they are first opened. (Not for an AI's server as well: it
+/// may still be told to fetch newer tables than they are made of.)
+fn get_ready() {
+    std::thread::spawn(resource_pack::fetch_rest);
+    std::thread::spawn(item_picker::prepare);
 }
 
 /// Reads tables from the downloaded mappings from now on, if there are newer ones.

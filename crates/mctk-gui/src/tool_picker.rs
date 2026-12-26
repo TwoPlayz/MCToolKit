@@ -4,8 +4,8 @@
 //! list right there, to be searched and clicked; where the window is too low for a list, the choice
 //! itself and a button that opens one.
 
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Once, OnceLock};
 
 use eframe::egui::{self, Align2, Color32, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
@@ -60,6 +60,7 @@ fn kind(ws: &Workspace) -> Kind {
 
 /// Draws the picker in `r` (see [`height`]).
 pub fn show(ui: &mut Ui, ws: &mut Workspace, r: Rect, status: &mut String) {
+    crate::lap!("tool picker");
     // (Nothing fits in a window of hardly any size, as one is while it is minimized.)
     if r.width() <= 80.0 {
         return;
@@ -69,13 +70,33 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, r: Rect, status: &mut String) {
     let ui = &mut child;
     ui.spacing_mut().item_spacing = vec2(4.0, 5.0);
     let low = r.height() < 100.0;
+    let lists = item_picker::prepared(ui.ctx());
     match kind(ws) {
+        // (Right after the program's start: they take a moment, for which the window does not stand still.)
+        Kind::Blocks | Kind::Place | Kind::Biome if !lists => widgets::waiting(ui, r, "lists"),
         Kind::Blocks => blocks(ui, &mut ws.map, low),
         Kind::Place => place(ui, &mut ws.map, low),
         Kind::Biome => biomes(ui, ws, low),
         Kind::Effects => effects(ui, ws, low, status),
         Kind::Copy => copy(ui, ws, low),
     }
+    if lists {
+        ahead();
+    }
+}
+
+/// Has every picture of the lists made ahead, once, as soon as one of them is seen: what is on screen comes first, then
+/// the blocks, the items, the mobs and the effects. So they are there when a list is scrolled or another is opened.
+fn ahead() {
+    static ASKED: Once = Once::new();
+    // (The world that comes in goes before them, and so does one that is just about to.)
+    if !ASKED.is_completed() || crate::gpu_world::STATS.uploaded.load(Relaxed) > 0 {
+        icons::hold_back();
+    }
+    ASKED.call_once(|| {
+        item_picker::pictures_ahead(item_picker::blocks().iter().chain(item_picker::things()).chain(item_picker::mobs()).map(|c| &c.2));
+        item_picker::pictures_ahead(crate::effects::cloud_effect_names().iter().map(|id| crate::effects::icon_texture(id)));
+    });
 }
 
 /// Takes up what is under the pointer as the tool's choice, as the game's middle click does: the
@@ -106,32 +127,6 @@ pub fn take_under_pointer(ws: &mut Workspace) {
 // The parts every picker is made of
 // ---------------------------------------------------------------------------------------------
 
-/// Draws a picture of a block, item or mob, unless this frame has been making new ones for long
-/// already: the rest come in the next frames, so a grid full of new pictures does not hold the
-/// window up. False when there is none (or none yet).
-fn picture(ui: &Ui, r: Rect, id: &str) -> bool {
-    static MADE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
-    let known = MADE.lock().map(|m| m.contains(id)).unwrap_or(true);
-    let (pass, spent_id) = (ui.ctx().cumulative_pass_nr(), Id::new("tool-picker-pictures"));
-    let (at, spent) = ui.ctx().data(|d| d.get_temp::<(u64, f32)>(spent_id)).unwrap_or((pass, 0.0));
-    let spent = if at == pass { spent } else { 0.0 };
-    if !known && spent > 0.006 {
-        #[cfg(debug_assertions)]
-        crate::dev_shot::LEFT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ui.ctx().request_repaint();
-        return true;
-    }
-    let start = std::time::Instant::now();
-    let drawn = icons::item_icon(ui.painter(), r, id, Color32::WHITE);
-    if !known {
-        ui.ctx().data_mut(|d| d.insert_temp(spent_id, (pass, spent + start.elapsed().as_secs_f32())));
-        if let Ok(mut m) = MADE.lock() {
-            m.insert(id.to_string());
-        }
-    }
-    drawn
-}
-
 /// Air's picture: nothing, crossed out.
 fn air_picture(ui: &Ui, r: Rect) {
     let r = r.shrink(r.width() * 0.14);
@@ -140,14 +135,19 @@ fn air_picture(ui: &Ui, r: Rect) {
     ui.painter().line_segment([r.left_bottom() + vec2(2.0, -2.0), r.right_top() + vec2(-2.0, 2.0)], ink);
 }
 
-/// A block's picture, or its name in small letters where the game has none.
+/// The picture of a block, item or mob, or its name in small letters where the game has none.
 pub fn block_picture(ui: &Ui, r: Rect, id: &str) {
     if crate::edit::tools::is_air(id) {
-        air_picture(ui, r);
-    } else if !picture(ui, r, id) {
-        let font = theme::regular(9.0);
-        let name = widgets::elide(ui, &display_name(id), &font, r.width() + 4.0);
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, name, font, theme::text_muted());
+        return air_picture(ui, r);
+    }
+    match icons::item_icon_ready(ui.painter(), r, id, Color32::WHITE) {
+        None => widgets::waiting(ui, r, id),
+        Some(true) => {}
+        Some(false) => {
+            let font = theme::regular(9.0);
+            let name = widgets::elide(ui, &display_name(id), &font, r.width() + 4.0);
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, name, font, theme::text_muted());
+        }
     }
 }
 
@@ -677,8 +677,8 @@ fn effects(ui: &mut Ui, ws: &mut Workspace, low: bool, status: &mut String) {
 }
 
 fn effect_picture(ui: &Ui, r: Rect, id: &str) {
-    if let Some(f) = crate::effects::icon_file(id) {
-        icons::file_image(ui.painter(), r, &f);
+    if icons::texture_ready(ui.painter(), r, &crate::effects::icon_texture(id)).is_none() {
+        widgets::waiting(ui, r, id);
     }
 }
 

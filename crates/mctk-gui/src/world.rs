@@ -1112,7 +1112,7 @@ pub fn blocks_loading() {
 
 /// Whether the 3D view is waiting for chunks. (Said again each frame, so a view that is closed or hidden stops counting
 /// by itself.)
-fn give_way() -> bool {
+pub fn give_way() -> bool {
     BLOCKS_LOADING.lock().is_ok_and(|at| at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(300)))
 }
 

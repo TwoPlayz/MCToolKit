@@ -1,10 +1,12 @@
 //! Icons: most are SVG images (`assets/icons`, drawn by `resvg` at the exact size needed); the
 //! app logo, app icons and any icon without an image are drawn from lines.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align2, Color32, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, pos2, vec2,
@@ -85,7 +87,15 @@ const SMOOTH: egui::TextureOptions = egui::TextureOptions {
 };
 
 /// Images loaded from disk (extension icons, Minecraft textures), by path.
-static FILES: OnceLock<Mutex<HashMap<PathBuf, Option<TextureHandle>>>> = OnceLock::new();
+static FILES: LazyLock<Mutex<HashMap<PathBuf, Option<TextureHandle>>>> = LazyLock::new(Default::default);
+
+/// Those read already, whose textures are still to be made (see [`readable`]).
+static READ: LazyLock<Mutex<HashMap<PathBuf, Option<egui::ColorImage>>>> = LazyLock::new(Default::default);
+
+/// What is kept here stays right whatever stopped the thread that last held it.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Draws an image file fitted in `r` (loaded once, then cached); false if it can't be read.
 /// Small pixel-art images are drawn with nearest filtering.
@@ -136,12 +146,9 @@ pub fn file_image_tinted(p: &Painter, r: Rect, path: &Path, tint: Color32) -> bo
     // An animated texture is a strip of frames: the first one is the picture.
     let h = full_h.min(w);
     let top = h as f32 / full_h as f32;
-    if w > 32 && full_h <= w {
+    if drawn_sharp(w, full_h) {
         let key = path.display().to_string();
-        let src = FILE_SOURCES
-            .get_or_init(Default::default)
-            .lock()
-            .expect("file sources")
+        let src = lock(&FILE_SOURCES)
             .entry(path.to_path_buf())
             .or_insert_with(|| {
                 Arc::new(
@@ -167,7 +174,13 @@ pub fn file_image_tinted(p: &Painter, r: Rect, path: &Path, tint: Color32) -> bo
     true
 }
 
-static FILE_SOURCES: OnceLock<Mutex<HashMap<PathBuf, Arc<image::RgbaImage>>>> = OnceLock::new();
+/// The pixels of the images that are drawn sharp (see [`paint_sharp`]).
+static FILE_SOURCES: LazyLock<Mutex<HashMap<PathBuf, Arc<image::RgbaImage>>>> = LazyLock::new(Default::default);
+
+/// Whether an image of this size is resampled for the size it is drawn at: a big one that is no strip of frames.
+fn drawn_sharp(w: usize, h: usize) -> bool {
+    w > 32 && h <= w
+}
 
 /// A file of the game's assets beside the textures (`models/block/stone.json`,
 /// `blockstates/...`), the latest release's (see `assets`).
@@ -197,66 +210,420 @@ pub fn item_texture(id: &str) -> Option<PathBuf> {
 /// block, or a thing the game draws in code (chests, heads), seen from above at an angle; a
 /// block that is no item (a crop, a candle cake) by its block's model; else the picture its
 /// name suggests. Multiplied by `tint` (enchanted items are purple). False when there is
-/// nothing to draw.
+/// nothing to draw. The first time it is made here, which takes a moment: for a long list see
+/// [`item_icon_ready`].
 pub fn item_icon(p: &Painter, r: Rect, id: &str, tint: Color32) -> bool {
+    let bare = id.trim_start_matches("minecraft:");
+    let kept = kept_plan(p.ctx(), bare);
+    draw(p, r, bare, &kept.unwrap_or_else(|| plan_here(bare)).look, tint)
+}
+
+/// Like [`item_icon`], but never made here: `None` while other threads are still at it (the window is drawn again
+/// once it is there).
+pub fn item_icon_ready(p: &Painter, r: Rect, id: &str, tint: Color32) -> Option<bool> {
+    ready(p, r, id.trim_start_matches("minecraft:"), tint)
+}
+
+/// A texture of the game (`mob_effect/speed.png`), drawn like [`file_image`] and got like [`item_icon_ready`].
+pub fn texture_ready(p: &Painter, r: Rect, name: &str) -> Option<bool> {
+    ready(p, r, name, Color32::WHITE)
+}
+
+/// Has pictures made ahead (items by id, textures by name), in this order, once those on screen are there.
+pub fn prefetch<S: AsRef<str>>(of: impl IntoIterator<Item = S>) {
+    if picture_threads() == 0 {
+        return;
+    }
+    let mut keys: Vec<String> = of.into_iter().map(|k| k.as_ref().trim_start_matches("minecraft:").to_string()).collect();
+    let looks = lock(&LOOKS);
+    keys.retain(|k| !looks.contains_key(k));
+    drop(looks);
+    let mut waiting = lock(&WAITING.0);
+    for key in &keys {
+        waiting.ask(key, None);
+    }
+    drop(waiting);
+    WAITING.1.notify_all();
+}
+
+/// What an item's picture is drawn from.
+enum Look {
+    /// The pictures of a flat item over one another, each in a color of its own or in the one asked for.
+    Layers(Vec<(PathBuf, Option<Color32>)>),
+    /// The shield: the face of its board, cut from its picture.
+    Shield(PathBuf),
+    /// Seen from above at an angle (see [`solid_image`]).
+    Solid,
+    File(PathBuf),
+    Nothing,
+}
+
+/// A picture found and read, so that drawing it only takes making its textures.
+struct Planned {
+    look: Look,
+    /// A file could not be got from the server: when to try again.
+    again: Option<Instant>,
+    /// Its textures are made.
+    drawn: AtomicBool,
+}
+
+/// How long after a file could not be got a picture that wants it is planned again.
+const RETRY: Duration = Duration::from_secs(10);
+
+/// How many new pictures a pass of the window may draw: making a texture takes little, but a list of a thousand has
+/// as many.
+const NEW_A_PASS: usize = 64;
+
+/// The pictures planned so far: items by their id without `minecraft:`, textures of the game by their name.
+static LOOKS: LazyLock<Mutex<HashMap<String, Arc<Planned>>>> = LazyLock::new(Default::default);
+
+/// Finds and reads all that a picture is drawn from, on any thread.
+fn plan(key: &str) -> Planned {
+    let before = crate::assets::unreached();
+    let look = if key.ends_with(".png") {
+        pack_texture(key).filter(|f| readable(f)).map_or(Look::Nothing, Look::File)
+    } else {
+        plan_item(key)
+    };
+    let again = (crate::assets::unreached() != before).then(|| Instant::now() + RETRY);
+    Planned { look, again, drawn: AtomicBool::new(false) }
+}
+
+fn plan_item(bare: &str) -> Look {
+    if let Some(crate::models::ItemModel::Flat(layers)) = crate::models::item_model(bare).as_deref() {
+        let there: Vec<_> = layers
+            .iter()
+            .enumerate()
+            .filter_map(|(k, layer)| Some((pack_texture(layer).filter(|f| readable(f))?, layer_color(bare, layer, k))))
+            .collect();
+        if !there.is_empty() {
+            return Look::Layers(there);
+        }
+    }
+    if bare == "shield" {
+        if let Some(f) = pack_texture("entity/shield/shield_base_nopattern.png").filter(|f| readable(f)) {
+            return Look::Shield(f);
+        }
+    }
+    if solid_image(bare, false) {
+        return Look::Solid;
+    }
+    item_texture(bare).filter(|f| readable(f)).map_or(Look::Nothing, Look::File)
+}
+
+/// Plans a picture on this thread and keeps the plan.
+fn plan_here(key: &str) -> Arc<Planned> {
+    let made = Arc::new(plan(key));
+    lock(&LOOKS).insert(key.to_string(), made.clone());
+    made
+}
+
+/// The plan of a picture, if there is one. One that lacks a file is made again in the background, and drawn as it is
+/// until then.
+fn kept_plan(ctx: &egui::Context, key: &str) -> Option<Arc<Planned>> {
+    let kept = lock(&LOOKS).get(key).cloned()?;
+    if kept.again.is_some_and(|t| Instant::now() >= t) {
+        ask(ctx, key, false);
+    }
+    Some(kept)
+}
+
+fn ready(p: &Painter, r: Rect, key: &str, tint: Color32) -> Option<bool> {
+    let kept = kept_plan(p.ctx(), key);
+    if kept.is_none() && ask(p.ctx(), key, true) {
+        return None;
+    }
+    let planned = kept.unwrap_or_else(|| plan_here(key));
+    if !planned.drawn.load(Relaxed) {
+        if !one_more_new(p.ctx()) {
+            p.ctx().request_repaint();
+            return None;
+        }
+        planned.drawn.store(true, Relaxed);
+    }
+    Some(draw(p, r, key, &planned.look, tint))
+}
+
+/// Whether this pass may still draw a picture that has no textures yet (see [`NEW_A_PASS`]).
+fn one_more_new(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        let (at, new): &mut (u64, usize) = d.get_temp_mut_or_default(egui::Id::new("new-pictures"));
+        if *at != pass {
+            (*at, *new) = (pass, 0);
+        }
+        *new += 1;
+        *new <= NEW_A_PASS
+    })
+}
+
+/// Draws a planned picture, making its textures if this is the first time.
+fn draw(p: &Painter, r: Rect, key: &str, look: &Look, tint: Color32) -> bool {
     // Water's picture in the pack is gray (the game colors it by the biome): plain water blue.
-    let tint = if matches!(id.trim_start_matches("minecraft:"), "water" | "flowing_water" | "bubble_column") && tint == Color32::WHITE {
+    let tint = if matches!(key, "water" | "flowing_water" | "bubble_column") && tint == Color32::WHITE {
         Color32::from_rgb(0x3F, 0x76, 0xE4)
     } else {
         tint
     };
-    let model = crate::models::item_model(id);
-    if let Some(crate::models::ItemModel::Flat(layers)) = model.as_deref() {
-        let mut drawn = false;
-        for (k, layer) in layers.iter().enumerate() {
-            if let Some(f) = pack_texture(layer) {
-                // Dyed layers (leather, potions) as the plain undyed color the game shows. Leather
-                // armor's first layer is the leather; the one over it is the stitching, never dyed.
-                // A potion's liquid layer (its "overlay": the first layer, under the glass; a tipped
-                // arrow's "head") is the color of water in a bottle; leather and the like undyed brown.
-                let is_potion = id.contains("potion") || id.ends_with("tipped_arrow");
-                let color = if is_potion {
-                    if layer.contains("overlay") || layer.contains("head") { Color32::from_rgb(0x38, 0x5D, 0xC6) } else { tint }
-                } else if layer_tinted(id, k) {
-                    Color32::from_rgb(0xA0, 0x65, 0x40)
-                } else {
-                    tint
-                };
-                drawn |= file_image_tinted(p, r, &f, color);
-            }
-        }
-        if drawn {
-            return true;
-        }
-    }
-    let bare = id.trim_start_matches("minecraft:");
-    // The shield: the face of its board, cut from its picture.
-    if bare == "shield" {
-        if let Some(tex) = pack_texture("entity/shield/shield_base_nopattern.png").and_then(|f| file_texture(p.ctx(), &f)) {
+    match look {
+        Look::Layers(layers) => layers.iter().fold(false, |drawn, (f, color)| file_image_tinted(p, r, f, color.unwrap_or(tint)) || drawn),
+        Look::Shield(f) => {
+            let Some(tex) = file_texture(p.ctx(), f) else { return false };
             let side = r.height().min(r.width());
             let face = Rect::from_center_size(r.center(), vec2(side * 12.0 / 22.0, side));
             p.image(tex.id(), face, Rect::from_min_max(pos2(1.0 / 64.0, 1.0 / 64.0), pos2(13.0 / 64.0, 23.0 / 64.0)), tint);
-            return true;
+            true
         }
+        Look::Solid => {
+            let Some(tex) = solid_texture(p.ctx(), key, false) else { return false };
+            let side = r.width().min(r.height());
+            p.image(tex.id(), Rect::from_center_size(r.center(), vec2(side, side)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
+            true
+        }
+        Look::File(f) => file_image_tinted(p, r, f, tint),
+        Look::Nothing => false,
     }
-    if let Some(tex) = solid_icon(p.ctx(), bare, model.as_deref(), false) {
-        let side = r.width().min(r.height());
-        p.image(tex.id(), Rect::from_center_size(r.center(), vec2(side, side)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
-        return true;
-    }
-    item_texture(id).is_some_and(|f| file_image_tinted(p, r, &f, tint))
 }
 
-/// The picture of an item drawn solid (a block model, a thing drawn in code, or the block of a
-/// name that is no item), made once and kept; `None` when it is none of those.
-fn solid_icon(ctx: &egui::Context, bare: &str, model: Option<&crate::models::ItemModel>, gray: bool) -> Option<TextureHandle> {
-    static ICONS: LazyLock<Mutex<HashMap<(String, bool), Option<TextureHandle>>>> = LazyLock::new(Default::default);
-    if let Some(t) = ICONS.lock().ok()?.get(&(bare.to_string(), gray)) {
+/// The color a layer of a flat item always has: dyed layers (leather, potions) as the plain undyed color the game
+/// shows. Leather armor's first layer is the leather; the one over it is the stitching, never dyed. A potion's liquid
+/// layer (its "overlay": the first layer, under the glass; a tipped arrow's "head") is the color of water in a bottle;
+/// leather and the like undyed brown.
+fn layer_color(bare: &str, layer: &str, k: usize) -> Option<Color32> {
+    if bare.contains("potion") || bare.ends_with("tipped_arrow") {
+        return (layer.contains("overlay") || layer.contains("head")).then_some(Color32::from_rgb(0x38, 0x5D, 0xC6));
+    }
+    layer_tinted(bare, k).then_some(Color32::from_rgb(0xA0, 0x65, 0x40))
+}
+
+/// What is asked of a picture that has no plan yet.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Asked {
+    /// It is on screen.
+    Now,
+    /// It is to be made ahead.
+    Later,
+    /// A thread is at it; the window waits for it once it is `seen`.
+    Busy { seen: bool },
+}
+
+/// The pictures still to be made, for the threads that make them (see [`make_pictures`]).
+#[derive(Default)]
+struct Waiting {
+    /// Those on screen: the last pass of the window each was missing in, and its turn.
+    now: HashMap<String, (u64, u64)>,
+    /// Those made ahead, in order. One that came on screen since is passed over.
+    later: VecDeque<String>,
+    asked: HashMap<String, Asked>,
+    turns: u64,
+    threads: usize,
+    /// How many of the threads are at one made ahead.
+    ahead: usize,
+}
+
+impl Waiting {
+    /// Asks for a picture: one on screen, missing in this pass of the window, or one to be made ahead (`None`). True
+    /// when there is something new to do for a thread.
+    fn ask(&mut self, key: &str, pass: Option<u64>) -> bool {
+        match (self.asked.get(key).copied(), pass) {
+            (Some(_), None) => false,
+            (None, None) => {
+                self.later.push_back(key.to_string());
+                self.asked.insert(key.to_string(), Asked::Later);
+                true
+            }
+            (Some(Asked::Busy { .. }), Some(_)) => {
+                self.asked.insert(key.to_string(), Asked::Busy { seen: true });
+                false
+            }
+            (Some(Asked::Now), Some(pass)) => {
+                if let Some(at) = self.now.get_mut(key) {
+                    at.0 = pass;
+                }
+                false
+            }
+            (None | Some(Asked::Later), Some(pass)) => {
+                self.turns += 1;
+                self.now.insert(key.to_string(), (pass, self.turns));
+                self.asked.insert(key.to_string(), Asked::Now);
+                true
+            }
+        }
+    }
+
+    /// The next picture to make, and whether it is on screen: those missing in the newest pass first (what was
+    /// scrolled past can wait), in the order asked for. No more than `most` threads are at those made ahead, which
+    /// always leave one for the screen.
+    fn take(&mut self, most: usize) -> Option<(String, bool)> {
+        let next = self.now.iter().max_by_key(|(_, (pass, turn))| (*pass, std::cmp::Reverse(*turn))).map(|(key, _)| key.clone());
+        if let Some(key) = next {
+            self.now.remove(&key);
+            self.asked.insert(key.clone(), Asked::Busy { seen: true });
+            return Some((key, true));
+        }
+        if self.ahead >= most.min(self.threads.saturating_sub(1).max(1)) {
+            return None;
+        }
+        while let Some(key) = self.later.pop_front() {
+            if self.asked.get(&key) == Some(&Asked::Later) {
+                self.asked.insert(key.clone(), Asked::Busy { seen: false });
+                self.ahead += 1;
+                return Some((key, false));
+            }
+        }
+        None
+    }
+
+    /// A picture that was taken is there; true when the window waits for it.
+    fn done(&mut self, key: &str, on_screen: bool) -> bool {
+        if !on_screen {
+            self.ahead -= 1;
+        }
+        self.asked.remove(key) == Some(Asked::Busy { seen: true })
+    }
+}
+
+static WAITING: LazyLock<(Mutex<Waiting>, Condvar)> = LazyLock::new(Default::default);
+
+/// Those who asked, to be drawn again when a picture they wait for is there (the app has one window; tests have several).
+static WINDOWS: Mutex<Vec<egui::Context>> = Mutex::new(Vec::new());
+
+/// Asks for a picture that is on screen (`now`), or to be made when those are done. False when there is no thread to
+/// make it. (Not to be called while egui's data are borrowed.)
+fn ask(ctx: &egui::Context, key: &str, now: bool) -> bool {
+    if picture_threads() == 0 {
+        return false;
+    }
+    let pass = now.then(|| ctx.cumulative_pass_nr());
+    let mut windows = lock(&WINDOWS);
+    if !windows.contains(ctx) {
+        windows.push(ctx.clone());
+    }
+    drop(windows);
+    let new = lock(&WAITING.0).ask(key, pass);
+    if new {
+        WAITING.1.notify_one();
+    }
+    true
+}
+
+/// When the window last said that a world comes in (see [`hold_back`]).
+static COMING_IN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Said while a world comes in: on a computer with few cores no picture is made ahead until that has been over for a
+/// moment. (All of them together are seconds of work, and the map was there that much later.)
+pub fn hold_back() {
+    *lock(&COMING_IN) = Some(Instant::now());
+}
+
+/// How many of the `threads` may be at pictures made ahead now. (Where there are more of them, one goes on while the 3D view
+/// waits for its blocks.)
+fn most_ahead(threads: usize) -> usize {
+    let coming_in = || lock(&COMING_IN).is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+    match threads {
+        ..=2 if coming_in() => 0,
+        3.. if crate::world::give_way() => 1,
+        n => n,
+    }
+}
+
+/// How many threads make pictures; the first call starts them. Few, for the world is often loading at the same time.
+fn picture_threads() -> usize {
+    static STARTED: OnceLock<usize> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(2, 4);
+        let n = (0..n).filter(|i| std::thread::Builder::new().name(format!("pictures-{i}")).spawn(make_pictures).is_ok()).count();
+        lock(&WAITING.0).threads = n;
+        n
+    })
+}
+
+/// What those threads do for as long as the app runs.
+fn make_pictures() {
+    let (waiting, more) = &*WAITING;
+    loop {
+        let mut queue = lock(waiting);
+        let (key, on_screen) = loop {
+            let most = most_ahead(queue.threads);
+            match queue.take(most) {
+                Some(next) => break next,
+                // (Nobody tells them when that is over: they look again soon.)
+                None if most == 0 => queue = more.wait_timeout(queue, Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner()).0,
+                None => queue = more.wait(queue).unwrap_or_else(|e| e.into_inner()),
+            }
+        };
+        drop(queue);
+        // (One that cannot be made is not to end the thread: the others need it.)
+        let made = std::panic::catch_unwind(|| plan(&key)).unwrap_or(Planned { look: Look::Nothing, again: None, drawn: AtomicBool::new(false) });
+        // Kept first, and only then no longer asked for: who finds no plan in between is told, who does after it asks anew.
+        let better = lock(&LOOKS).insert(key.clone(), Arc::new(made)).is_some();
+        let seen = lock(waiting).done(&key, on_screen);
+        if !on_screen {
+            // Another thread may take the next one made ahead, should this one turn to the screen.
+            more.notify_one();
+        }
+        if seen || better {
+            let windows = lock(&WINDOWS).clone();
+            windows.iter().for_each(egui::Context::request_repaint);
+        }
+    }
+}
+
+/// The textures of the items drawn solid, by bare id and whether in gray.
+static ICONS: LazyLock<Mutex<HashMap<(String, bool), Option<TextureHandle>>>> = LazyLock::new(Default::default);
+
+/// Those rendered already, whose textures are still to be made (see [`solid_image`]).
+static RENDERED: LazyLock<Mutex<HashMap<(String, bool), Option<egui::ColorImage>>>> = LazyLock::new(Default::default);
+
+/// Renders the picture of an item drawn solid (a block model, a thing drawn in code, or the block of a name that is
+/// no item), on any thread, for [`solid_texture`] to use; false when it is none of those.
+fn solid_image(bare: &str, gray: bool) -> bool {
+    let key = (bare.to_string(), gray);
+    if let Some(t) = lock(&ICONS).get(&key) {
+        return t.is_some();
+    }
+    if let Some(i) = lock(&RENDERED).get(&key) {
+        return i.is_some();
+    }
+    let (quads, fit) = solid_quads(bare, crate::models::item_model(bare).as_deref());
+    let mut made = if quads.is_empty() { None } else { render_icon(&quads, fit) };
+    if gray {
+        for px in made.iter_mut().flat_map(|img| &mut img.pixels) {
+            let [r, g, b, a] = px.to_array();
+            let l = (0.3 * r as f32 + 0.59 * g as f32 + 0.11 * b as f32) as u8;
+            *px = Color32::from_rgba_premultiplied(l, l, l, a);
+        }
+    }
+    let there = made.is_some();
+    // (Not kept when its texture was made meanwhile: nobody would come for it again.)
+    let icons = lock(&ICONS);
+    if !icons.contains_key(&key) {
+        lock(&RENDERED).insert(key, made);
+    }
+    there
+}
+
+/// The texture of an item drawn solid, made once and kept; `None` when it is not one (see [`solid_image`]).
+fn solid_texture(ctx: &egui::Context, bare: &str, gray: bool) -> Option<TextureHandle> {
+    let key = (bare.to_string(), gray);
+    if let Some(t) = lock(&ICONS).get(&key) {
         return t.clone();
     }
+    solid_image(bare, gray);
+    lock(&ICONS)
+        .entry(key.clone())
+        .or_insert_with(|| {
+            let img = lock(&RENDERED).remove(&key).flatten()?;
+            Some(ctx.load_texture(format!("item-icon:{bare}:{gray}"), img, egui::TextureOptions::LINEAR))
+        })
+        .clone()
+}
+
+/// The faces of an item drawn solid, and whether they are to fill the picture.
+fn solid_quads(bare: &str, model: Option<&crate::models::ItemModel>) -> (Vec<IconQuad>, bool) {
     let leaf = crate::world::block_tint(&format!("{bare}@plains"), "");
     let from_model = |m: &crate::models::Model| -> Vec<IconQuad> { m.quads.iter().map(|q| (q.pos, q.uv, q.tex.clone(), if q.tint { leaf } else { [1.0; 3] })).collect() };
-    let (quads, fit): (Vec<IconQuad>, bool) = match model {
+    match model {
         Some(crate::models::ItemModel::Model(m)) if !m.quads.is_empty() => (from_model(m), false),
         Some(crate::models::ItemModel::Flat(_)) => (Vec::new(), false),
         // Drawn in code by the game (chests, heads, the pot, statues): the same boxes the world
@@ -276,20 +643,7 @@ fn solid_icon(ctx: &egui::Context, bare: &str, model: Option<&crate::models::Ite
             Some(b) => (from_model(b.pick(0, 0, 0)), false),
             None => (Vec::new(), false),
         },
-    };
-    let made = if quads.is_empty() { None } else { render_icon(&quads, fit) }
-        .map(|mut img| {
-            if gray {
-                for px in &mut img.pixels {
-                    let [r, g, b, a] = px.to_array();
-                    let l = (0.3 * r as f32 + 0.59 * g as f32 + 0.11 * b as f32) as u8;
-                    *px = Color32::from_rgba_premultiplied(l, l, l, a);
-                }
-            }
-            ctx.load_texture(format!("item-icon:{bare}:{gray}"), img, egui::TextureOptions::LINEAR)
-        });
-    ICONS.lock().ok()?.insert((bare.to_string(), gray), made.clone());
-    made
+    }
 }
 
 /// Like [`item_icon`], in gray (light and dark only), as the menus' own icons are.
@@ -300,8 +654,7 @@ pub fn item_icon_gray(p: &Painter, r: Rect, id: &str) -> bool {
             return true;
         }
     }
-    let bare = id.trim_start_matches("minecraft:");
-    if let Some(tex) = solid_icon(p.ctx(), bare, model.as_deref(), true) {
+    if let Some(tex) = solid_texture(p.ctx(), id.trim_start_matches("minecraft:"), true) {
         let side = r.width().min(r.height());
         p.image(tex.id(), Rect::from_center_size(r.center(), vec2(side, side)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         return true;
@@ -632,21 +985,47 @@ pub fn block(p: &Painter, r: Rect, top: &str, side: &str, tint: Color32) -> bool
 
 /// The texture for an image file, loaded once.
 pub fn file_texture(ctx: &egui::Context, path: &Path) -> Option<TextureHandle> {
-    let cache = FILES.get_or_init(Default::default);
-    let mut map = cache.lock().expect("icon cache");
-    map.entry(path.to_path_buf())
+    if let Some(t) = lock(&FILES).get(path) {
+        return t.clone();
+    }
+    readable(path);
+    lock(&FILES)
+        .entry(path.to_path_buf())
         .or_insert_with(|| {
-            let img = image::open(path).ok()?.to_rgba8();
-            let size = [img.width() as usize, img.height() as usize];
-            let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-            let options = if size[0] <= 32 {
+            let img = lock(&READ).remove(path).flatten()?;
+            let options = if img.size[0] <= 32 {
                 egui::TextureOptions::NEAREST
             } else {
                 SMOOTH
             };
-            Some(ctx.load_texture(path.display().to_string(), color, options))
+            Some(ctx.load_texture(path.display().to_string(), img, options))
         })
         .clone()
+}
+
+/// Reads an image file, on any thread, for [`file_texture`] to make its texture; false if it can't be read.
+fn readable(path: &Path) -> bool {
+    if let Some(t) = lock(&FILES).get(path) {
+        return t.is_some();
+    }
+    if let Some(i) = lock(&READ).get(path) {
+        return i.is_some();
+    }
+    let img = image::open(path).ok().map(|i| i.to_rgba8()).map(|i| {
+        let size = [i.width() as usize, i.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, i.as_raw());
+        if drawn_sharp(size[0], size[1]) {
+            lock(&FILE_SOURCES).insert(path.to_path_buf(), Arc::new(premultiply(i)));
+        }
+        color
+    });
+    let there = img.is_some();
+    // (Not kept when its texture was made meanwhile: nobody would come for it again.)
+    let files = lock(&FILES);
+    if !files.contains_key(path) {
+        lock(&READ).insert(path.to_path_buf(), img);
+    }
+    there
 }
 
 /// Parses the bundled vector icons; call once at startup.
@@ -1386,6 +1765,117 @@ mod tests {
             let tree = resvg::usvg::Tree::from_str(svg, &opt).unwrap_or_else(|e| panic!("{name}: {e}"));
             let pixmap = render(&tree, 64);
             assert!(pixmap.pixels().iter().any(|p| p.alpha() > 0), "{name} draws nothing");
+        }
+    }
+
+    fn waiting(threads: usize) -> Waiting {
+        Waiting { threads, ..Default::default() }
+    }
+
+    /// What is on screen is made first, in its order, and what was scrolled past after that.
+    #[test]
+    fn pictures_on_screen_are_made_first() {
+        let mut w = waiting(4);
+        assert!(["a", "b", "c"].iter().all(|k| w.ask(k, None)));
+        assert!(["past", "top", "below"].iter().all(|k| w.ask(k, Some(1))));
+        // Still missing in the next pass: they are asked for already. One that was to be made ahead is moved up.
+        assert!(!w.ask("top", Some(2)) && !w.ask("below", Some(2)));
+        assert!(w.ask("b", Some(2)));
+        let order: Vec<_> = std::iter::from_fn(|| w.take(4)).collect();
+        let expected = [("top", true), ("below", true), ("b", true), ("past", true), ("a", false), ("c", false)];
+        assert_eq!(order, expected.map(|(k, on_screen)| (k.to_string(), on_screen)));
+    }
+
+    /// Pictures made ahead never take the last thread, except when there is only one, nor more of them than they may.
+    #[test]
+    fn a_thread_is_left_for_the_screen() {
+        for (threads, most, ahead) in [(1, 1, 1), (2, 2, 1), (4, 4, 3), (4, 1, 1)] {
+            let mut w = waiting(threads);
+            assert!((0..9).all(|k| w.ask(&k.to_string(), None)));
+            assert_eq!(std::iter::from_fn(|| w.take(most)).count(), ahead);
+            assert!(w.ask("seen", Some(1)));
+            assert_eq!(w.take(0), Some(("seen".to_string(), true)));
+            // The next one's turn comes when one is done.
+            assert!(!w.done("0", false) && w.take(0).is_none());
+            assert_eq!(w.take(most), Some((ahead.to_string(), false)));
+        }
+    }
+
+    /// Whenever a picture made ahead comes on screen, before, while or after a thread is at it, the window is told once
+    /// it is there: no spinner turns for ever.
+    #[test]
+    fn no_picture_is_waited_for_in_vain() {
+        // The window looks for it and then asks, a thread takes it, keeps it and says so: in every order.
+        for (looks, asks) in (0..4).flat_map(|l| (l..4).map(move |a| (l, a))) {
+            let mut w = waiting(2);
+            w.ask("a", None);
+            let (mut job, mut kept, mut told, mut missing) = (None, false, false, false);
+            for step in 0..4 {
+                if step == looks {
+                    missing = !kept;
+                }
+                if step == asks && missing {
+                    w.ask("a", Some(1));
+                }
+                match step {
+                    0 => job = w.take(2),
+                    1 => kept = true,
+                    2 => told = job.take().is_some_and(|(key, on_screen)| w.done(&key, on_screen)),
+                    _ => {}
+                }
+            }
+            // Asked for when it was just done: it is made again, and once only.
+            while let Some((key, on_screen)) = w.take(2) {
+                assert!(!told, "made twice: seen at {looks}, asked for at {asks}");
+                told = w.done(&key, on_screen);
+            }
+            assert_eq!(told, missing, "seen at {looks}, asked for at {asks}");
+            assert!(w.asked.is_empty() && w.ahead == 0);
+        }
+    }
+
+    /// What some pictures are drawn from, and that they are made ahead (when the game's files can be had).
+    #[test]
+    fn pictures_are_planned_as_the_game_shows_them() {
+        if !crate::models::available() {
+            return;
+        }
+        assert!(matches!(plan("pig_spawn_egg").look, Look::Layers(l) if l.len() == 1));
+        assert!(matches!(plan("leather_boots").look, Look::Layers(l) if l.len() == 2 && l[0].1.is_some() && l[1].1.is_none()));
+        assert!(matches!(plan("stone").look, Look::Solid) && matches!(plan("chest").look, Look::Solid));
+        assert!(matches!(plan("shield").look, Look::Shield(_)));
+        assert!(matches!(plan("mob_effect/speed.png").look, Look::File(_)));
+        assert!(matches!(plan("air").look, Look::Nothing));
+        prefetch(["minecraft:granite", "oak_stairs"]);
+        let start = Instant::now();
+        while !["granite", "oak_stairs"].iter().all(|k| lock(&LOOKS).contains_key(*k)) {
+            assert!(start.elapsed() < Duration::from_secs(60), "not made ahead");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A picture of a list is not made by the window: it comes in a later pass, for which the window is told.
+    #[test]
+    fn a_list_is_told_when_its_picture_is_there() {
+        if !crate::models::available() {
+            return;
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        ctx.set_request_repaint_callback(move |_| {
+            let _ = tell.send(());
+        });
+        loop {
+            let mut drawn = None;
+            let _ = ctx.run(Default::default(), |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                drawn = item_icon_ready(&p, Rect::from_min_size(pos2(0.0, 0.0), vec2(24.0, 24.0)), "cartography_table", Color32::WHITE);
+            });
+            if drawn == Some(true) {
+                break;
+            }
+            assert_eq!(drawn, None);
+            told.recv_timeout(Duration::from_secs(60)).expect("the window is told");
         }
     }
 

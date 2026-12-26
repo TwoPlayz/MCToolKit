@@ -134,8 +134,8 @@ pub fn legacy() -> &'static Legacy {
             }
         }
         // Block ids the game upgrades to a block that has no item (water, fire) are not items.
-        let java_items: std::collections::HashSet<String> = builtin::java(builtin::java_versions()[0])
-            .map(|r| r.items.into_iter().collect())
+        let java_items: std::collections::HashSet<&str> = crate::newest_java()
+            .map(|r| r.items.iter().map(String::as_str).collect())
             .unwrap_or_default();
         let mut items = HashMap::new();
         for line in data_lines(builtin::legacy_items_text()) {

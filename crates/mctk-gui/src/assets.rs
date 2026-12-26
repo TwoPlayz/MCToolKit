@@ -69,8 +69,27 @@ pub fn list(dir: &str) -> Vec<String> {
     listing(&root, dir.trim_end_matches('/'), offline).map_or(Vec::new(), |l| l.iter().cloned().collect())
 }
 
+/// The one agent for every request: a connection is used for file after file (as many are kept open as `prefetch` has
+/// threads), where a new one for each cost longer than the file itself.
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout(Duration::from_secs(20)).build()
+    static AGENT: LazyLock<ureq::Agent> =
+        LazyLock::new(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout(Duration::from_secs(20)).max_idle_connections_per_host(16).build());
+    AGENT.clone()
+}
+
+thread_local! {
+    /// How many files this thread could not get, though the game may well have them (see [`unreached`]).
+    static UNREACHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many files this thread could not get for want of an answer from the server (or of room to keep them), not
+/// because the game has no such file. What was made while it grew is worth making again later.
+pub fn unreached() -> u64 {
+    UNREACHED.get()
+}
+
+fn note_unreached() {
+    UNREACHED.set(UNREACHED.get() + 1);
 }
 
 /// Sets the folder the assets are kept in.
@@ -236,19 +255,11 @@ pub fn fetch(rel: &str) -> Option<PathBuf> {
     };
     match got {
         Ok(resp) => {
-            let mut bytes = Vec::new();
-            resp.into_reader().take(64 << 20).read_to_end(&mut bytes).ok()?;
-            std::fs::create_dir_all(p.parent()?).ok()?;
-            // Written beside it first (under a name of its own: two threads may fetch the same
-            // file at once), so a half-written file is never read.
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp = p.with_extension(format!("part{}-{n}", std::process::id()));
-            std::fs::write(&tmp, &bytes).ok()?;
-            if std::fs::rename(&tmp, &p).is_err() {
-                let _ = std::fs::remove_file(&tmp);
+            let kept = keep(resp, p);
+            if kept.is_none() {
+                note_unreached();
             }
-            p.is_file().then_some(p)
+            kept
         }
         Err(ureq::Error::Status(404, _)) => {
             if let Ok(mut s) = STATE.lock() {
@@ -261,6 +272,26 @@ pub fn fetch(rel: &str) -> Option<PathBuf> {
             }
             None
         }
-        Err(_) => None,
+        Err(_) => {
+            note_unreached();
+            None
+        }
     }
+}
+
+/// Keeps a file the server gave as `p`.
+fn keep(resp: ureq::Response, p: PathBuf) -> Option<PathBuf> {
+    let mut bytes = Vec::new();
+    resp.into_reader().take(64 << 20).read_to_end(&mut bytes).ok()?;
+    std::fs::create_dir_all(p.parent()?).ok()?;
+    // Written beside it first (under a name of its own: two threads may fetch the same
+    // file at once), so a half-written file is never read.
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = p.with_extension(format!("part{}-{n}", std::process::id()));
+    std::fs::write(&tmp, &bytes).ok()?;
+    if std::fs::rename(&tmp, &p).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    p.is_file().then_some(p)
 }
