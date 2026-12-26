@@ -162,7 +162,8 @@ impl BlockStorage {
                 usize::try_from(len).map_err(|_| bad("negative palette size"))?,
             )
         };
-        let mut palette = Vec::with_capacity(palette_len);
+        // (No more is reserved than there are blocks, whatever a damaged record says.)
+        let mut palette = Vec::with_capacity(palette_len.min(BLOCKS));
         for _ in 0..palette_len {
             let mut slice = c.rest();
             let before = slice.len();
@@ -460,6 +461,15 @@ mod tests {
         assert_eq!(width_for(300), 16);
         assert_eq!(words_for(3, 4096), 410);
         assert_eq!(words_for(5, 4096), 683);
+    }
+
+    /// A palette said to be of two billion blocks is an error, not the end of the program.
+    #[test]
+    fn a_palette_of_any_length_is_only_read() {
+        let mut raw = vec![1, 1 << 1];
+        raw.resize(2 + words_for(1, BLOCKS) * 4, 0);
+        raw.extend_from_slice(&i32::MAX.to_le_bytes());
+        assert!(SubChunk::parse(&raw).is_err());
     }
 
     #[test]

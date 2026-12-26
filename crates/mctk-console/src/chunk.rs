@@ -102,6 +102,14 @@ impl ConsoleChunk {
         Some((id, data))
     }
 
+    /// The ids and the data values of all its blocks, a layer after another from the lowest up, each row by row (z, then x).
+    /// (Asked for one by one, each search of the tree for the two lists took far longer than the block itself.)
+    pub fn blocks(&self) -> (Vec<u8>, Vec<u8>) {
+        let (blocks, data) = (self.array("Blocks").unwrap_or(&[]), self.array("Data").unwrap_or(&[]));
+        let places = (0..self.height * 256).map(|i| console_block_index(i % 16, i / 256, i / 16 % 16));
+        places.map(|at| (blocks.get(at).map_or(0, |b| *b as u8), Self::nibble(data, at))).unzip()
+    }
+
     pub fn set_block(
         &mut self,
         x: usize,
@@ -266,6 +274,11 @@ mod tests {
             assert_eq!(c.block(5, 0, 9), Some((7, 0)));
             assert_eq!(c.top_block(5, 9), Some((height - 1, 17)));
             assert!(c.block(0, height, 0).is_none());
+            // All of them at once are the same ones.
+            c.set_block(11, 70, 4, 200, 13).unwrap();
+            let (ids, datas) = c.blocks();
+            assert_eq!((ids.len(), datas.len()), (height * 256, height * 256));
+            assert!((0..ids.len()).all(|i| c.block(i % 16, i / 256, i / 16 % 16) == Some((ids[i], datas[i]))));
         }
     }
 }

@@ -383,7 +383,7 @@ enum Source {
         /// The players that were in this dimension, as entities.
         players: Vec<Arc<mctk_nbt::Tag>>,
     },
-    Bedrock { world: mctk_bedrock::BedrockWorld, dim: mctk_bedrock::Dimension, players: Vec<Arc<mctk_nbt::Tag>> },
+    Bedrock { world: Arc<mctk_bedrock::BedrockWorld>, dim: mctk_bedrock::Dimension, players: Vec<Arc<mctk_nbt::Tag>> },
     /// `dim` is the console dimension number (0, -1 the Nether, 1 the End).
     Console { save: Arc<crate::console_open::Opened>, dim: i32, players: Vec<Arc<mctk_nbt::Tag>> },
 }
@@ -489,7 +489,7 @@ fn open_source(path: &std::path::Path, edition: Edition, dimension: &str) -> Res
             Ok(Source::Java { dir: dim.region_dir(), regions: Regions::default(), ent_dir: dim.entities_dir(), ent_regions: Regions::default(), players })
         }
         Edition::Bedrock => {
-            let world = mctk_bedrock::BedrockWorld::open(path).map_err(|e| e.to_string())?;
+            let world = world::open_bedrock(path)?;
             let dim = match dimension {
                 "minecraft:the_nether" => mctk_bedrock::Dimension::Nether,
                 "minecraft:the_end" => mctk_bedrock::Dimension::End,
@@ -1701,11 +1701,9 @@ impl Infos {
 
 /// A block state's properties as the map keeps them: `key=value` pairs joined by commas.
 fn state_props(b: &mctk_java::BlockState) -> String {
-    static REG: std::sync::OnceLock<Option<mctk_registry::Registry>> = std::sync::OnceLock::new();
     // A converted chunk leaves out the properties a block has by default (a door's `half=lower`, a coral's
     // `waterlogged=true`): the model is picked by the whole state, so they are put back.
-    let reg = REG.get_or_init(|| mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0])).as_ref();
-    let full = reg.and_then(|r| r.complete_state(&b.name, b.properties.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
+    let full = mctk_mapping::newest_java().and_then(|r| r.complete_state(&b.name, b.properties.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
     let props: Vec<(&String, &String)> = match &full {
         Some(f) => f.iter().collect(),
         None => b.properties.iter().collect(),

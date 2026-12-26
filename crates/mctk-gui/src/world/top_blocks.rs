@@ -49,10 +49,9 @@ struct Tops {
 /// A section taken apart.
 #[derive(Default)]
 struct Open {
-    /// Its place among the chunk's sections, the height of its lowest blocks, and which layers from there are looked at.
+    /// Its place among the chunk's sections, and the height of its lowest blocks.
     section: usize,
     foot: i32,
-    heights: std::ops::Range<usize>,
     /// Which entry of its palette each block is.
     entries: Vec<u16>,
     /// What each entry is, and its number in `Tops::blocks`.
@@ -139,8 +138,11 @@ impl Tops {
         while next < self.used || self.open_next(chunk, max_y, min_y) {
             let open = &self.open[next];
             next += 1;
-            for y in open.heights.clone().rev() {
+            for y in (0..16).rev() {
                 let by = open.foot + y as i32;
+                if by < min_y || by > max_y {
+                    continue;
+                }
                 let (cell, n) = open.palette[open.entries[mctk_java::block_index(x, y, z)] as usize];
                 let shown = match cell {
                     Cell::Air | Cell::Hidden => None,
@@ -180,8 +182,6 @@ impl Tops {
             }
             chunk.unpack(palette, &mut open.entries);
             (open.section, open.foot) = (self.left, foot);
-            let layer = |y: i32| y.saturating_sub(foot).clamp(0, 16) as usize;
-            open.heights = layer(min_y)..layer(max_y.saturating_add(1));
             self.used += 1;
             return true;
         }

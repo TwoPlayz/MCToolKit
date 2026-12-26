@@ -111,26 +111,19 @@ impl<'a> ChunkScan<'a> {
     /// Unpacks a palette's numbers into `out`, which holds one for each block of the section (see
     /// [`block_index`](crate::block_index)) or each biome cell.
     pub fn unpack(&self, palette: &PaletteScan, out: &mut [u16]) {
-        let longs = &self.bytes[palette.longs.clone()];
-        match palette.bits {
-            0 => out.fill(0),
-            // (Nearly every section: twice as fast with the number of bits known beforehand.)
-            4 => spread(longs, 4, out),
-            5 => spread(longs, 5, out),
-            bits => spread(longs, bits, out),
+        let bits = palette.bits;
+        if bits == 0 {
+            out.fill(0);
+            return;
         }
-    }
-}
-
-/// Unpacks numbers of `bits` bits, which begin anew with every long.
-#[inline(always)]
-fn spread(longs: &[u8], bits: u32, out: &mut [u16]) {
-    let (per_long, mask) = (64 / bits as usize, (1u64 << bits) - 1);
-    for (bytes, out) in longs.chunks_exact(8).zip(out.chunks_mut(per_long)) {
-        let mut left = long(bytes);
-        for n in out {
-            *n = (left & mask) as u16;
-            left >>= bits;
+        let (per_long, mask) = (64 / bits as usize, (1u64 << bits) - 1);
+        let longs = self.bytes[palette.longs.clone()].chunks_exact(8);
+        for (bytes, out) in longs.zip(out.chunks_mut(per_long)) {
+            let mut left = long(bytes);
+            for n in out {
+                *n = (left & mask) as u16;
+                left >>= bits;
+            }
         }
     }
 }

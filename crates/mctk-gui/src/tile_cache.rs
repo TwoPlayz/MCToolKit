@@ -27,7 +27,7 @@ fn folder() -> PathBuf {
 }
 
 /// What a cached region is valid for.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Key {
     file: PathBuf,
     stamp: (u64, u64),
@@ -67,8 +67,7 @@ impl Key {
         if sliced {
             return None;
         }
-        let (mut names, mut times, mut n) = (Fnv::default(), Fnv::default(), 0usize);
-        walk(save, 0, &mut names, &mut times, &mut n)?;
+        let stamp = save_stamp(save)?;
         let pack = crate::icons::pack_texture("block/stone.png");
         let mut h = Fnv::default();
         for part in [
@@ -81,7 +80,7 @@ impl Key {
             h.write(part.as_bytes());
             h.write(&[0]);
         }
-        Some(Key { file: folder().join(format!("{:016x}.mtc", h.0)), stamp: (names.0, times.0), id: h.0 })
+        Some(Key { file: folder().join(format!("{:016x}.mtc", h.0)), stamp, id: h.0 })
     }
 }
 
@@ -175,7 +174,6 @@ pub struct Shards {
     slots: Vec<Mutex<Slot>>,
     /// Which of the slots a file is read for right now.
     reading: Vec<AtomicBool>,
-    unreadable: AtomicBool,
     /// How many of the slots are `Slot::Ahead`.
     ahead: AtomicUsize,
     _in_use: RwLockReadGuard<'static, ()>,
@@ -190,7 +188,6 @@ impl Shards {
             expected: Vec::new(),
             slots: Vec::new(),
             reading: Vec::new(),
-            unreadable: Default::default(),
             ahead: Default::default(),
             _in_use: IN_USE.read().unwrap_or_else(PoisonError::into_inner),
         };
@@ -243,12 +240,8 @@ impl Shards {
         }
         let p = match &mut *slot {
             Slot::Hit(map) => map.remove(&chunk),
-            Slot::Done => None,
             _ => return None,
         };
-        if p.is_none() {
-            self.unreadable.store(true, Ordering::Relaxed);
-        }
         // (The room the chunks had goes with the last of them.)
         if matches!(&*slot, Slot::Hit(map) if map.is_empty()) {
             *slot = Slot::Done;
@@ -299,15 +292,29 @@ impl Shards {
         }
     }
 
+    /// Lets go of what there is of a shard, once no more of it is wanted: chunks nobody asked for, and those drawn of one that
+    /// did not get whole (a chunk of it cannot be drawn, or it goes on beyond the picture). They take 5 MB a shard.
+    pub fn leave(&self, shard: (i32, i32)) {
+        let Some(mut slot) = self.index.get(&shard).and_then(|&i| self.slots[i].lock().ok()) else { return };
+        match &mut *slot {
+            Slot::Miss(_, records) => *records = Vec::new(),
+            Slot::Hit(_) => *slot = Slot::Done,
+            _ => {}
+        }
+    }
+
     /// Whether every shard is in the cache now (so the save's manifest can be written).
     pub fn complete(&self) -> bool {
         self.slots.iter().all(|s| s.lock().is_ok_and(|s| matches!(*s, Slot::Hit(_) | Slot::Ahead(_) | Slot::Done)))
     }
+}
 
-    /// Whether a chunk a manifest listed was not where its shard said (the cache is stale).
-    pub fn broken(&self) -> bool {
-        self.unreadable.load(Ordering::Relaxed)
-    }
+/// Two numbers that change with any file of a save: one of their names and sizes, one of their times. `None` when something
+/// cannot be read or the save has too many files.
+pub fn save_stamp(save: &Path) -> Option<(u64, u64)> {
+    let (mut names, mut times, mut n) = (Fnv::default(), Fnv::default(), 0usize);
+    walk(save, 0, &mut names, &mut times, &mut n)?;
+    Some((names.0, times.0))
 }
 
 /// Folds the names, sizes and modified times of the files under `p` (a few folders deep) into the
@@ -613,10 +620,37 @@ pub(crate) mod tests {
         for i in 0..n {
             assert!((i == 0 || take(&s, i, 1).is_some()) && take(&s, i, 2).is_some_and(|p| *p == chunk(2)));
         }
-        assert!(s.complete() && !s.broken() && s.fetch((0, 0)) == Some(true));
-        // One more than there were: its file is not what it was taken for.
-        assert!(take(&s, 0, 1).is_none() && s.broken());
+        assert!(s.complete() && s.fetch((0, 0)) == Some(true));
+        // (Each is there once.)
+        assert!(take(&s, 0, 1).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_there_is_of_a_shard_goes_once_no_more_of_it_is_wanted() {
+        let dir = std::env::temp_dir().join(format!("mctk-cache-leave-{}", std::process::id()));
+        let key = |i: i32| Key { file: dir.join(format!("{i}.mtc")), stamp: (1, 2), id: i as u64 };
+        let shards = |all: &[i32]| Shards::new(all.iter().map(|&i| ((i, 0), key(i), 2)).collect());
+        // Of the first only one chunk of two can be drawn.
+        let s = shards(&[0, 1]);
+        for (shard, z) in [(0, 1), (1, 1), (1, 2)] {
+            s.put((shard, 0), (shard, z), &chunk(z as u8));
+        }
+        s.leave((0, 0));
+        s.leave((1, 0));
+        assert!(matches!(&*s.slots[0].lock().unwrap(), Slot::Miss(_, records) if records.capacity() == 0));
+        assert!(!s.complete() && load(&key(0)).is_none());
+        // The other is in the cache whole. One chunk of it is asked for, and then no more.
+        let s = shards(&[1]);
+        assert!(s.take((1, 0), (1, 2), &|| false).is_some_and(|p| *p == chunk(2)));
+        s.leave((1, 0));
+        assert!(matches!(*s.slots[0].lock().unwrap(), Slot::Done) && s.complete());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Damages the file of a shard.
+    pub(crate) fn damage(key: &Key) {
+        std::fs::write(&key.file, b"no longer what it was").unwrap();
     }
 
     #[test]
@@ -669,8 +703,8 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Makes a Java world of these regions, every chunk of it another way: how high it is, and the block on it. Gives where
-    /// they are.
+    /// Makes a Java world of these regions, a forest, every chunk of it another way: how high it is, and the block on it.
+    /// Gives where they are.
     pub(crate) fn java_world(dir: &Path, regions: &[(i32, i32)]) -> Vec<(i32, i32)> {
         use mctk_anvil::{ChunkCompression, RawChunk, RegionBuilder, RegionPos};
         use mctk_java::{BlockState, BlockStorage, Chunk, PaletteStyle, PalettedContainer, Section};
@@ -685,7 +719,8 @@ pub(crate) mod tests {
                 let (lx, lz) = (i % 32, i * 7 % 32);
                 let at = RegionPos { x, z }.chunk(lx, lz);
                 let blocks = PalettedContainer::filled(BlockState::new(format!("test:b{}", (at.x * 5 + at.z).rem_euclid(9))), 4096);
-                let section = Section::new((at.x + at.z).rem_euclid(7) as i8, Some(BlockStorage::Palette(blocks)), None);
+                let biomes = PalettedContainer::filled("minecraft:forest".to_string(), 64);
+                let section = Section::new((at.x + at.z).rem_euclid(7) as i8, Some(BlockStorage::Palette(blocks)), Some(biomes));
                 let chunk = Chunk::new_modern(at.x, at.z, 5023, PaletteStyle::IdString, Compound::new(), vec![section]);
                 b.set(lx, lz, Some(RawChunk::encode(&chunk.to_nbt(), ChunkCompression::Zlib, 0).unwrap()));
                 all.push((at.x, at.z));

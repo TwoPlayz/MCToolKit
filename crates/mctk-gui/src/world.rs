@@ -582,7 +582,7 @@ fn texture_info(name: &str) -> Option<([u8; 3], f32)> {
     {
         let cache = CACHE.lock().ok()?;
         // (What came out of a texture stays right while the folder is the same. Whether the pack is there is looked up on
-        // the disk: done for every block on every thread, it took a quarter of the time a map needs to be drawn.)
+        // the disk: done for every block on every thread, it took a fifth of the time a map needs to be drawn.)
         if let Some(found @ Some(_)) = cache.1.get(name).filter(|_| cache.0.0 == folder) {
             return *found;
         }
@@ -1255,6 +1255,14 @@ fn through<T>(c: &Stored<T>, shards: Option<&Shards>, save: &impl Save<T>, meanw
     Some(p)
 }
 
+/// Says that all that is wanted of a square is drawn.
+fn leave<T>(square: (i32, i32), shards: Option<&Shards>, save: &impl Save<T>) {
+    save.leave(square);
+    if let Some(s) = shards {
+        s.leave(square);
+    }
+}
+
 /// The cache of a save by squares, for the chunks in `coords`.
 fn grid_shards(base: &crate::tile_cache::Key, coords: impl Iterator<Item = (i32, i32)>) -> Shards {
     let mut counts: BTreeMap<(i32, i32), usize> = BTreeMap::new();
@@ -1264,7 +1272,8 @@ fn grid_shards(base: &crate::tile_cache::Key, coords: impl Iterator<Item = (i32,
     Shards::new(counts.into_iter().map(|(at, n)| (at, base.shard(at.0, at.1), n)).collect())
 }
 
-/// A save whose chunks are all in the disk cache, drawn without opening it at all.
+/// A save whose chunks are all in the disk cache, drawn without opening it at all. `None` when they are not: it is to be opened
+/// and drawn then.
 fn from_manifest(base: &Option<crate::tile_cache::Key>, dimension: &str, progress: &MapProgress, console: bool) -> Option<Drawn> {
     let base = base.as_ref()?;
     let (extra, chunks) = crate::tile_cache::load_manifest(base)?;
@@ -1276,9 +1285,15 @@ fn from_manifest(base: &Option<crate::tile_cache::Key>, dimension: &str, progres
         let _ = progress.console_time.set((extra != i64::MIN).then_some(extra));
     }
     let all: Vec<Stored<()>> = chunks.iter().map(|&(x, z)| (x, z, ())).collect();
-    let r = draw_chunks(&all, dimension, progress, Some(&shards), &|_: &Stored<()>| None);
-    if shards.broken() {
+    // (A file that is there may still not be readable. Every chunk of it would be missing, each time the save is opened.)
+    let missing = AtomicBool::new(false);
+    let r = draw_chunks(&all, dimension, progress, Some(&shards), &|_: &Stored<()>| {
+        missing.store(true, Ordering::Relaxed);
+        None
+    });
+    if missing.into_inner() {
         crate::tile_cache::drop_manifest(base);
+        return progress.is_cancelled().then_some(r);
     }
     Some(r)
 }
@@ -1410,7 +1425,8 @@ fn draw_picture<T: Sync>(all: &[Stored<T>], world: &Extent, progress: &MapProgre
     let jobs: Vec<&Stored<T>> = all.iter().filter(wanted).collect();
     progress.done.store(0, Ordering::Relaxed);
     progress.total.store(jobs.len(), Ordering::Relaxed);
-    *progress.picture.lock().expect("map picture") = Some(picture);
+    // (It has been drawn before when not all of the save was in the cache: what is missing goes into the same picture.)
+    let begun = progress.picture.lock().expect("map picture").replace(picture).is_some();
     // How many chunks of each square are still to draw.
     let mut squares: HashMap<(i32, i32), AtomicUsize> = HashMap::new();
     for c in &jobs {
@@ -1461,7 +1477,7 @@ fn draw_picture<T: Sync>(all: &[Stored<T>], world: &Extent, progress: &MapProgre
             }
             let square = square_of(c.0, c.1);
             if squares[&square].fetch_sub(1, Ordering::Relaxed) == 1 {
-                save.leave(square);
+                leave(square, shards, save);
             }
             progress.done.fetch_add(1, Ordering::Relaxed);
         }
@@ -1474,7 +1490,9 @@ fn draw_picture<T: Sync>(all: &[Stored<T>], world: &Extent, progress: &MapProgre
         *progress.blank.lock().expect("map picture") = Some(blank);
     };
     std::thread::scope(|s| {
-        s.spawn(make_blank);
+        if !begun {
+            s.spawn(make_blank);
+        }
         let helpers: Vec<_> = (0..(threads() / 4).clamp(2, 4)).map(|_| s.spawn(help)).collect();
         // (Set however the drawing ends: the helpers go on until then.)
         let ended = Ended(&over);
@@ -1531,7 +1549,7 @@ fn draw_overview<T: Sync>(all: &[Stored<T>], world: &Extent, progress: &MapProgr
             }
         }
         put(&cells.into_iter().collect::<Vec<_>>(), false);
-        save.leave(square);
+        leave(square, shards, save);
     };
     // One chunk for every few cells, all of them in its color.
     let roughly = |square: (i32, i32)| {
@@ -1575,22 +1593,32 @@ fn draw_overview<T: Sync>(all: &[Stored<T>], world: &Extent, progress: &MapProgr
     each(rest.into_inner().expect("map squares"), (threads() / 2).max(1), &|square| wholly(square, kept));
 }
 
-/// A Bedrock world while something is drawn from it: the picture around another place and the overview are drawn from the
-/// same one. (It is read whole each time it is opened.)
-fn open_bedrock(path: &Path, dimension: &str) -> Result<Arc<BedrockWorld>, String> {
-    type Opened = (crate::tile_cache::Key, std::sync::Weak<BedrockWorld>);
-    static OPEN: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
+/// A Bedrock world, the same one for all that is drawn from it at a time: the picture around one place and then another, the
+/// overview, and the 3D view. (It is read whole each time it is opened.)
+pub fn open_bedrock(path: &Path) -> Result<Arc<BedrockWorld>, String> {
+    /// A world as long as it is in use. Its lock is held while it is read, so two that ask at once read it once.
+    type Place = Arc<Mutex<std::sync::Weak<BedrockWorld>>>;
+    static OPEN: Mutex<Vec<(std::path::PathBuf, (u64, u64), Place)>> = Mutex::new(Vec::new());
     let read = || BedrockWorld::open(path).map(Arc::new).map_err(|e| e.to_string());
-    // (Its files are as they were for as long as their key is the same.)
-    let Some(key) = crate::tile_cache::Key::for_save(path, dimension, false) else { return read() };
-    // Held while reading, so two that ask at once read it once.
-    let mut open = OPEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    open.retain(|(_, world)| world.strong_count() > 0);
-    if let Some(world) = open.iter().find(|(k, _)| *k == key).and_then(|(_, world)| world.upgrade()) {
+    // (Its files are as they were for as long as their stamp is the same.)
+    let Some(stamp) = crate::tile_cache::save_stamp(path) else { return read() };
+    let place = {
+        let mut open = OPEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // (One that only this list has is not being read: its lock is free.)
+        open.retain(|(.., place)| Arc::strong_count(place) > 1 || place.lock().is_ok_and(|world| world.strong_count() > 0));
+        let there = open.iter().find(|(p, s, _)| p == path && *s == stamp).map(|(.., place)| Arc::clone(place));
+        there.unwrap_or_else(|| {
+            let place = Place::default();
+            open.push((path.to_path_buf(), stamp, Arc::clone(&place)));
+            place
+        })
+    };
+    let mut place = place.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(world) = place.upgrade() {
         return Ok(world);
     }
     let world = read()?;
-    open.push((key, Arc::downgrade(&world)));
+    *place = Arc::downgrade(&world);
     Ok(world)
 }
 
@@ -1647,7 +1675,7 @@ pub fn render_map_with(
             if let Some(r) = from_manifest(&key, dimension, progress, false) {
                 return r;
             }
-            let world = open_bedrock(path, dimension)?;
+            let world = open_bedrock(path)?;
             let dim_id = match dimension {
                 "minecraft:the_nether" => 1,
                 "minecraft:the_end" => 2,
@@ -1682,38 +1710,7 @@ pub fn render_map_with(
             let shards = key.as_ref().map(|k| grid_shards(k, all.iter().map(|c| (c.0, c.1))));
             let r = draw_chunks(&all, dimension, progress, shards.as_ref(), &|(_, _, (subs, d3)): &Stored<Records>| {
                 let d3 = d3.and_then(|raw| mctk_bedrock::Data3D::parse(raw).ok());
-                // Each subchunk's blocks with their palette under the Java names (Bedrock spells
-                // many differently: `deadbush`, `tallgrass`...).
-                let parsed: Vec<(i32, Vec<String>, Vec<u16>)> = subs
-                    .iter()
-                    .filter_map(|(sy, raw)| {
-                        let SubChunkBody::Palettized(storages) = SubChunk::parse(raw).ok()?.body else { return None };
-                        let s = storages.into_iter().next()?;
-                        let names = s.palette.iter().map(|p| bedrock_java_state(p).name).collect();
-                        Some((*sy as i32, names, s.indices))
-                    })
-                    .collect();
-                let mut cols = [None; 256];
-                for z in 0..16 {
-                    for x in 0..16 {
-                        cols[z * 16 + x] = make_column(|visit| {
-                            'column: for (sy, names, indices) in &parsed {
-                                for y in (0..16).rev() {
-                                    let by = sy * 16 + y as i32;
-                                    if by > max_y || by < min_y {
-                                        continue;
-                                    }
-                                    let k = indices.get(mctk_bedrock::block_index(x, y, z)).copied().unwrap_or(0) as usize;
-                                    let name = names.get(k).map_or("minecraft:air", String::as_str);
-                                    if !matches!(name, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") && !visit(name, by) {
-                                        break 'column;
-                                    }
-                                }
-                            }
-                        });
-                    }
-                }
-                Some(paint(&cols, |x, z, y| d3.as_ref().map_or(0, |d| bedrock_biome(d, biome_floor, x, z, y))))
+                Some(paint(&bedrock_columns(subs, max_y, min_y), |x, z, y| d3.as_ref().map_or(0, |d| bedrock_biome(d, biome_floor, x, z, y))))
             });
             if r.is_ok() {
                 finish_manifest(&key, &shards, i64::MIN, &all);
@@ -1755,12 +1752,13 @@ pub fn render_map_with(
                     Some(Tag::ByteArray(d)) => d.clone(),
                     _ => Vec::new(),
                 };
-                let mut named: HashMap<(u8, u8), String> = Default::default();
+                // (`None`: not drawn.)
+                let mut met: HashMap<(u8, u8), Option<Resolved>> = Default::default();
                 let top_y = chunk.height.min(max_y.max(-1).saturating_add(1) as usize);
                 let mut cols = [None; 256];
                 for z in 0..16 {
                     for x in 0..16 {
-                        cols[z * 16 + x] = make_column(|visit| {
+                        cols[z * 16 + x] = build_column(|visit| {
                             for y in (0..top_y).rev().take_while(|y| *y as i32 >= min_y) {
                                 let i = console_block_index(x, y, z);
                                 let id = blocks.get(i).map_or(0, |b| *b as u8);
@@ -1768,8 +1766,11 @@ pub fn render_map_with(
                                     continue;
                                 }
                                 let d = data.get(i / 2).map_or(0, |b| if i % 2 == 0 { *b as u8 & 15 } else { *b as u8 >> 4 });
-                                let name = named.entry((id, d)).or_insert_with(|| java_map_name(&legacy_java_state(id as u16, d), None)).clone();
-                                if !visit(&name, y as i32) {
+                                let block = *met.entry((id, d)).or_insert_with(|| {
+                                    let name = java_map_name(&legacy_java_state(id as u16, d), None);
+                                    (!hidden_block(&name)).then(|| resolve(&name))
+                                });
+                                if block.is_some_and(|r| !visit(r, y as i32)) {
                                     break;
                                 }
                             }
@@ -1905,6 +1906,51 @@ fn java_biome(chunk: &Chunk, x: usize, z: usize, y: i32) -> u16 {
 /// The biome of a Bedrock chunk at a column and height, from its `Data3D` record.
 fn bedrock_biome(d: &mctk_bedrock::Data3D, floor: i32, x: usize, z: usize, y: i32) -> u16 {
     bedrock_biome_name(d, floor, x, z, y).map_or(0, intern_biome)
+}
+
+/// A Bedrock subchunk as the map reads it.
+struct BedrockView {
+    blocks: mctk_bedrock::BlockStorage,
+    /// What each block of its palette is to the map, worked out once a column shows it (`None`: not drawn).
+    cells: Vec<std::cell::OnceCell<Option<Resolved>>>,
+}
+
+impl BedrockView {
+    fn new(raw: &[u8]) -> Option<Self> {
+        let SubChunkBody::Palettized(storages) = SubChunk::parse(raw).ok()?.body else { return None };
+        let blocks = storages.into_iter().next()?;
+        let cells = vec![Default::default(); blocks.palette.len()];
+        Some(BedrockView { blocks, cells })
+    }
+
+    fn at(&self, i: usize) -> Option<Resolved> {
+        let k = self.blocks.indices[i] as usize;
+        *self.cells[k].get_or_init(|| {
+            // (By its Java name: Bedrock spells many differently, `deadbush`, `tallgrass`...)
+            let name = bedrock_java_state(&self.blocks.palette[k]).name;
+            (!hidden_block(&name)).then(|| resolve(&name))
+        })
+    }
+}
+
+/// The columns of a Bedrock chunk, from its subchunks (the highest first). Each is read once a column gets down to it: most
+/// of them lie under the ground.
+fn bedrock_columns(subs: &[(i8, &Vec<u8>)], max_y: i32, min_y: i32) -> [Option<Column>; 256] {
+    let views: Vec<std::cell::OnceCell<Option<BedrockView>>> = subs.iter().map(|_| Default::default()).collect();
+    std::array::from_fn(|k| {
+        let (x, z) = (k % 16, k / 16);
+        build_column(|visit| {
+            for ((sy, raw), view) in subs.iter().zip(&views) {
+                let heights = (0..16).rev().map(|y| (y, i32::from(*sy) * 16 + y as i32)).filter(|(_, by)| (min_y..=max_y).contains(by));
+                for (y, by) in heights {
+                    let Some(view) = view.get_or_init(|| BedrockView::new(raw)) else { break };
+                    if view.at(mctk_bedrock::block_index(x, y, z)).is_some_and(|r| !visit(r, by)) {
+                        return;
+                    }
+                }
+            }
+        })
+    })
 }
 
 /// The name of the biome of a Bedrock chunk at a column and height (see [`bedrock_biome`]).
@@ -2118,6 +2164,33 @@ mod edition_names {
         assert_eq!(legacy_java_state(35, 14).name, "minecraft:red_wool");
         let stairs = legacy_java_state(53, 6);
         assert_eq!(stairs.properties.get("half").map(String::as_str), Some("top"));
+    }
+
+    /// The columns of a Bedrock chunk: a plant with the ground under it, water with how deep it is, what nobody can see left
+    /// out, and only the heights asked for. A subchunk that cannot be read is passed over.
+    #[test]
+    fn a_bedrock_column_is_read_from_the_top_down() {
+        let sub = |blocks: &[(usize, usize, &str)]| {
+            let mut s = mctk_bedrock::BlockStorage::filled(entry("minecraft:air", &[]));
+            for &(x, y, name) in blocks {
+                s.set(mctk_bedrock::block_index(x, y, 3), &entry(name, &[]));
+            }
+            SubChunk { version: 9, y: None, body: SubChunkBody::Palettized(vec![s]) }.encode().unwrap()
+        };
+        let high = sub(&[(0, 3, "minecraft:deadbush"), (0, 2, "minecraft:grass_block"), (1, 9, "minecraft:barrier"), (2, 0, "minecraft:water")]);
+        let low = sub(&[(0, 15, "minecraft:stone"), (1, 5, "minecraft:gold_block"), (2, 15, "minecraft:water"), (2, 14, "minecraft:sand")]);
+        let (broken, void) = (vec![9, 1, 0, 255], sub(&[]));
+        let subs = [(5, &void), (4, &high), (3, &broken), (2, &low), (-4, &void)];
+        let name = |id: u16| block_name(id).unwrap_or_default();
+        let seen = |max_y: i32, min_y: i32| {
+            let cols = bedrock_columns(&subs, max_y, min_y);
+            assert!((0..256).all(|k| cols[k].is_some() == (48..51).contains(&k) || k == 49), "three columns of row 3");
+            [0, 1, 2].map(|x| cols[48 + x].map(|c| (name(c.over), name(c.base), c.oy, c.gy, c.water)))
+        };
+        let there = |over: &str, base: &str, oy: i32, gy: i32, water: i32| Some((over.to_string(), base.to_string(), oy, gy, water));
+        assert_eq!(seen(i32::MAX, i32::MIN), [there("dead_bush", "grass_block", 67, 66, 0), there("", "gold_block", 37, 37, 0), there("", "water", 64, 46, 2)]);
+        assert_eq!(seen(66, 40), [there("", "grass_block", 66, 66, 0), None, there("", "water", 64, 46, 2)]);
+        assert_eq!(seen(47, i32::MIN), [there("", "stone", 47, 47, 0), there("", "gold_block", 37, 37, 0), there("", "water", 47, 46, 1)]);
     }
 }
 
@@ -2406,7 +2479,7 @@ mod huge_world_window {
         let shards = grid_shards(&base, coords.iter().copied());
         let whole = || MapProgress { whole: true, ..Default::default() };
         draw_chunks(&all, "test", &whole(), Some(&shards), &counted).unwrap();
-        assert!(shards.complete() && !shards.broken());
+        assert!(shards.complete());
         // Opened again (with the manifest): nothing is drawn, anywhere in the world.
         crate::tile_cache::store_manifest(&base, i64::MIN, &coords);
         draws.store(0, Ordering::Relaxed);
@@ -2416,9 +2489,20 @@ mod huge_world_window {
             assert!(shows(&picture(&p), at, 0));
         }
         let p = whole();
-        from_manifest(&Some(base), "test", &p, false).expect("cached").unwrap();
+        from_manifest(&Some(base.clone()), "test", &p, false).expect("cached").unwrap();
         assert!(p.overview.lock().unwrap().as_ref().is_some_and(|o| o.rgba.chunks_exact(4).any(|px| px[3] == 255)));
         assert_eq!(draws.load(Ordering::Relaxed), 0);
+        // One of its files damaged: the save has to be opened, and what was in that file drawn, in the picture already begun.
+        crate::tile_cache::tests::damage(&base.shard(75, 0));
+        let p = around((2400, 0));
+        assert!(from_manifest(&Some(base.clone()), "test", &p, false).is_none());
+        assert!(crate::tile_cache::load_manifest(&base).is_none());
+        let begun = p.blank.lock().unwrap().take().expect("a picture");
+        draw_chunks(&all, "test", &p, Some(&grid_shards(&base, coords.iter().copied())), &counted).unwrap();
+        assert!(draws.load(Ordering::Relaxed) == 32 && p.blank.lock().unwrap().is_none());
+        *p.blank.lock().unwrap() = Some(begun);
+        let img = picture(&p);
+        assert!((2300..2500).all(|x| shows(&img, x, 0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
