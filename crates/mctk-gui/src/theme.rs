@@ -172,6 +172,7 @@ pub fn deep_alpha(alpha: u8) -> Color32 {
 pub const GREEN: Color32 = Color32::from_rgb(0x43, 0xA9, 0x75);
 pub const GREEN_HOVER: Color32 = Color32::from_rgb(0x52, 0xBF, 0x88);
 pub const BLUE: Color32 = Color32::from_rgb(0x3D, 0x7F, 0xE0);
+pub const BLUE_HOVER: Color32 = Color32::from_rgb(0x55, 0x92, 0xEA);
 pub const RED: Color32 = Color32::from_rgb(0xE0, 0x52, 0x52);
 pub const YELLOW: Color32 = Color32::from_rgb(0xD9, 0xB4, 0x3C);
 
@@ -237,7 +238,7 @@ pub fn accent() -> Color32 {
 pub fn accent_hover() -> Color32 {
     match current_accent() {
         Accent::Green => GREEN_HOVER,
-        Accent::Blue => Color32::from_rgb(0x55, 0x92, 0xEA),
+        Accent::Blue => BLUE_HOVER,
         Accent::Red => Color32::from_rgb(0xE2, 0x60, 0x60),
     }
 }

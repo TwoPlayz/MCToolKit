@@ -43,6 +43,20 @@ pub fn real_dx12() -> bool {
     let probe = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, flags: wgpu::InstanceFlags::empty(), ..Default::default() });
     probe.enumerate_adapters(wgpu::Backends::DX12).iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
 }
+
+/// Whether wgpu was last set up to show frames as they come (see `wgpu_options`).
+#[cfg(windows)]
+static RUNS_FREE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How the window's frames are shown, for `pace`: whether they are as they come, so that the app has to keep in step with the
+/// screen itself; and whether one can be drawn ahead of the window's size. (Not with Direct3D 12, where Windows stretches the
+/// picture to the window, nor with plain OpenGL, where each waits for the screen.)
+#[cfg(windows)]
+pub fn frames(cc: &eframe::CreationContext) -> (bool, bool) {
+    let Some(state) = &cc.wgpu_render_state else { return (false, false) };
+    (RUNS_FREE.load(std::sync::atomic::Ordering::Relaxed), state.adapter.get_info().backend != wgpu::Backend::Dx12)
+}
+
 /// eframe's wgpu settings: any adapter will do, a real GPU before the software one (Windows'
 /// WARP), which the default choice would pass over.
 pub fn wgpu_options(backends: wgpu::Backends) -> egui_wgpu::WgpuConfiguration {
@@ -82,6 +96,23 @@ pub fn wgpu_options(backends: wgpu::Backends) -> egui_wgpu::WgpuConfiguration {
                 .cloned()
                 .ok_or_else(|| t!("gpu_world.none_of_the_graphics_adapters_can_draw_to", adapters = adapters.len()))
         }));
+        // (On Windows Vulkan is started here, with the same choices: see `vulkan`. Where that does not work, by wgpu.)
+        #[cfg(windows)]
+        if backends == wgpu::Backends::VULKAN {
+            match crate::vulkan::start(setup) {
+                Ok((made, show)) => (options.wgpu_setup, options.present_mode) = (made.into(), show),
+                Err(e) => eprintln!("Vulkan is started by wgpu: {e}"),
+            }
+        }
+    }
+    // (With vsync a few frames wait in line for the screen, and a window that is resized is ahead of them. With OpenGL the
+    // newest is shown instead, and the app keeps in step itself: see `pace`. With Vulkan it goes by the card: see `vulkan`.)
+    #[cfg(windows)]
+    {
+        if backends == wgpu::Backends::GL {
+            options.present_mode = wgpu::PresentMode::AutoNoVsync;
+        }
+        RUNS_FREE.store(options.present_mode != wgpu::PresentMode::AutoVsync, std::sync::atomic::Ordering::Relaxed);
     }
     options
 }
@@ -215,6 +246,8 @@ pub struct Blocks {
     barriers: Vec<[i32; 3]>,
     /// What the viewer asks of its entities every frame, worked out once (see [Blocks::seen]).
     seen: std::sync::OnceLock<Seen>,
+    /// How high its columns stand, once a camera asked (see [Blocks::tops]).
+    tops: std::sync::OnceLock<Box<Tops>>,
 }
 
 /// The entities in a list of them (an `Entities` tag), those within the Slicer's heights.
@@ -827,7 +860,7 @@ fn java_blocks(root: mctk_nbt::NamedTag, extras: HashMap<(u8, i32, u8), Arc<mctk
         Some(read) => read,
         None => sections_of(&mctk_java::Chunk::from_nbt_read_only(root).ok()?, keep)?,
     };
-    Some(Blocks { min_section, sections, extras, entities, barriers: Vec::new(), seen: Default::default() })
+    Some(Blocks { min_section, sections, extras, entities, barriers: Vec::new(), seen: Default::default(), tops: Default::default() })
 }
 
 /// The sections of a Java chunk of any version, from the lowest up, and which that is.
@@ -1115,7 +1148,7 @@ fn bedrock_blocks<'a>(get: &dyn Fn(&[u8]) -> Option<&'a [u8]>, dim: mctk_bedrock
         }
         sections[si] = Some(Section::pack(&out));
     }
-    Some(Blocks { min_section: lo, sections, extras, entities, barriers: Vec::new(), seen: Default::default() })
+    Some(Blocks { min_section: lo, sections, extras, entities, barriers: Vec::new(), seen: Default::default(), tops: Default::default() })
 }
 
 /// The most blocks the paste preview draws (a bigger copy shows as its box only).
@@ -1140,7 +1173,7 @@ pub fn ghost_chunks(clip: &crate::edit::tools::Clipboard, origin: [i32; 3], plac
                 let t = place.pos(clip.size, [x, y, z]);
                 let (wx, wy, wz) = (origin[0] + t[0], origin[1] + t[1], origin[2] + t[2]);
                 let key = (wx.div_euclid(16), wz.div_euclid(16));
-                let b = out.entry(key).or_insert_with(|| Blocks { min_section: wy.div_euclid(16), sections: Vec::new(), extras: HashMap::new(), entities: Vec::new(), barriers: Vec::new(), seen: Default::default() });
+                let b = out.entry(key).or_insert_with(|| Blocks { min_section: wy.div_euclid(16), sections: Vec::new(), extras: HashMap::new(), entities: Vec::new(), barriers: Vec::new(), seen: Default::default(), tops: Default::default() });
                 let sy = wy.div_euclid(16);
                 // Sections from the lowest to the highest used.
                 if sy < b.min_section {
@@ -1630,6 +1663,9 @@ struct Info {
     level: f32,
     /// Tall seagrass: two blocks high, its top's picture not its bottom's.
     tall: bool,
+    /// Laid down where the view looks down on it (see [`lying`]), and whether it is the upper half of a plant two blocks
+    /// high.
+    lies: Option<bool>,
 }
 
 /// The game's models for a block's state, by map number (once worked out).
@@ -1680,6 +1716,7 @@ fn info_of(id: u16) -> Info {
             i.wet = false;
         }
         i.dims |= i.wet;
+        i.lies = lies_down(&base, &b).then(|| has("half=upper"));
         // Lit or not, by its state (furnaces, lamps, campfires, candles...).
         if has("lit=false") {
             i.glow = 0;
@@ -1689,6 +1726,28 @@ fn info_of(id: u16) -> Info {
         }
     }
     i
+}
+
+/// Whether a block is made only of pictures standing about its middle, as plants are.
+fn lies_down(base: &str, b: &crate::models::Baked) -> bool {
+    // (A pot goes with what is in it, and a stalk with its leaves.)
+    if base.starts_with("potted_") || matches!(base, "bamboo" | "pitcher_crop") {
+        return true;
+    }
+    // (Not fire, the pieces of something longer that stands or hangs, or one under a leaf that stays as it is.)
+    if matches!(base, "fire" | "soul_fire" | "nether_portal" | "icicle" | "small_dripleaf") || ["chain", "dripstone", "spike"].iter().any(|n| base.ends_with(n)) {
+        return false;
+    }
+    let crossed = |p: &[[f32; 3]; 4]| {
+        let edge = |k: usize| [0, 1, 2].map(|a| p[k][a] - p[0][a]);
+        let (a, b) = (edge(1), edge(3));
+        let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        // (A face of no width, as a pitcher plant has, is not seen.)
+        let upright = n[1].powi(2) * 4.0 <= n.iter().map(|v| v * v).sum::<f32>();
+        // (Vines on two walls are about the middle together, but none of them is.)
+        upright && [0, 2].iter().all(|&k| ((p[0][k] + p[2][k]) * 0.5 - 0.5).abs() < 0.4)
+    };
+    [0, 2].iter().all(|&k| (b.lo[k] + b.hi[k] - 1.0).abs() < 0.2) && b.alts.iter().flat_map(|(m, _)| &m.quads).all(|q| crossed(&q.pos))
 }
 
 /// Blocks' [`Info`] by map number, worked out once each (lists by number: looked up a dozen
@@ -1798,14 +1857,14 @@ fn glow_of(base: &str) -> u8 {
 }
 
 fn info_guess(id: u16) -> Info {
-    let air = Info { shape: Shape::Air, solid: false, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: 0, drip: false, sea_plant: false, model: false, wet: false, entity: false, fills: [0; 6], gaps: false, level: 0.875, tall: false };
+    let air = Info { shape: Shape::Air, solid: false, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: 0, drip: false, sea_plant: false, model: false, wet: false, entity: false, fills: [0; 6], gaps: false, level: 0.875, tall: false, lies: None };
     if id == 0 {
         return air;
     }
     let Some(name) = world::block_name(id) else { return air };
     let plain = name.split('@').next().unwrap_or(&name).to_string();
     let (base, suffix) = plain.split_once('#').map_or((plain.as_str(), None), |(b, s)| (b, Some(s)));
-    let mut info = Info { shape: Shape::Cube(1.0), solid: true, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: glow_of(base), drip: false, sea_plant: false, model: false, wet: false, entity: false, fills: [0; 6], gaps: false, level: liquid_height(&name).unwrap_or(0.875), tall: base == "tall_seagrass" };
+    let mut info = Info { shape: Shape::Cube(1.0), solid: true, group: 0, dirt_bottom: false, axis: 0, ends: id, dims: false, glow: glow_of(base), drip: false, sea_plant: false, model: false, wet: false, entity: false, fills: [0; 6], gaps: false, level: liquid_height(&name).unwrap_or(0.875), tall: base == "tall_seagrass", lies: None };
     if base == "pointed_dripstone" {
         return Info { shape: Shape::Cross, solid: false, drip: true, ..info };
     }
@@ -1822,9 +1881,10 @@ fn info_guess(id: u16) -> Info {
     if info.axis != 0 {
         info.ends = world::intern(base);
     }
+    let upper = || world::block_props(id).is_some_and(|p| p.split(',').any(|x| x == "half=upper"));
     if matches!(base, "water" | "flowing_water" | "bubble_column") || world::is_water(base) {
         let sea_plant = !matches!(base, "water" | "flowing_water" | "bubble_column");
-        return Info { shape: Shape::Liquid { water: true }, solid: false, group: 1, dims: true, sea_plant, ..info };
+        return Info { shape: Shape::Liquid { water: true }, solid: false, group: 1, dims: true, sea_plant, lies: sea_plant.then(upper), ..info };
     }
     if matches!(base, "lava" | "flowing_lava") {
         return Info { shape: Shape::Liquid { water: false }, solid: false, group: 2, ..info };
@@ -1834,10 +1894,10 @@ fn info_guess(id: u16) -> Info {
         return Info { solid: false, dims: true, ..info };
     }
     if world::is_plant(base) {
-        return Info { shape: Shape::Cross, solid: false, ..info };
+        return Info { shape: Shape::Cross, solid: false, lies: (base != "fire").then(upper), ..info };
     }
     match form_of(&name) {
-        Form::Cross => return Info { shape: Shape::Cross, solid: false, ..info },
+        Form::Cross => return Info { shape: Shape::Cross, solid: false, lies: Some(false), ..info },
         Form::Post(w, h) => return Info { shape: Shape::Post(w, h), solid: false, ..info },
         Form::Decal => return Info { shape: Shape::Decal, solid: false, ..info },
         Form::Cube(h) if h < 1.0 => return Info { shape: Shape::Cube(h), solid: false, ..info },
@@ -2162,9 +2222,29 @@ struct Vert {
     /// vertex, and there are millions of vertices.
     uv: [u16; 2],
     color: [u8; 4],
-    /// The sky's light and the glowing blocks' at the corner (0 to 255 for 0 to 15) and how
-    /// open the corner is (0 to 255: tucked into a corner of blocks to out in the open).
+    /// The sky's light and the glowing blocks' at the corner (0 to 255 for 0 to 15), how
+    /// open the corner is (0 to 255: tucked into a corner of blocks to out in the open), and
+    /// where in its block a plant's is (see [`lying`]; 0 for everything else).
     light: [u8; 4],
+}
+
+/// The parts of a plant, as they are laid down (see [`lying`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    /// In its own block: all of one a block high, and the lower half of one of two.
+    Low,
+    /// The upper half: beyond the lower one.
+    High,
+    /// A sunflower's head, which faces east: in the upper half, and turned to the viewer.
+    Head,
+}
+
+/// Where in its block a plant's corner is, so the GPU can lay the plant down where the view looks down on it (see `laid` in
+/// [`SHADER`], and [`Camera::lay`]). One number, 1 to 252: its height in sixteenths, 0 to 20, from 12 below the block's middle
+/// up; 21 more on the far side of the middle in x and 42 more in z; and 84 more for each part after the first.
+fn lying([x, y, z]: [f32; 3], part: Part) -> u8 {
+    let up = ((y - 0.5) * 16.0).round().clamp(-12.0, 8.0) as i32 + 12;
+    (1 + up + 21 * (i32::from(x > 0.5) + 2 * i32::from(z > 0.5) + 4 * part as i32)) as u8
 }
 
 fn uv16(u: f32, v: f32) -> [u16; 2] {
@@ -2395,6 +2475,7 @@ impl Pictures {
             return m.clone();
         }
         let made = baked_of(id).map(|baked| {
+            let lies = info_of(id).lies;
             let name = world::block_name(id).unwrap_or_default();
             let tint = world::block_tint(&name, world::block_props(id).as_deref().unwrap_or(""));
             let (mut faces, mut missed) = (Vec::with_capacity(baked.alts.len()), false);
@@ -2402,7 +2483,15 @@ impl Pictures {
                 let mut stamps = Vec::with_capacity(m.quads.len());
                 for q in &m.quads {
                     match self.file_slot(atlas, &q.tex) {
-                        Some(slot) => stamps.push(Stamp::new(q, slot, tint, m.ao)),
+                        Some(slot) => {
+                            // (A sunflower's stalk stands crossed, from corner to corner. Its head does not.)
+                            let part = lies.map(|upper| match upper {
+                                true if name.starts_with("sunflower") && (q.pos[0][0] - q.pos[1][0]).abs() < 1e-3 => Part::Head,
+                                true => Part::High,
+                                false => Part::Low,
+                            });
+                            stamps.push(Stamp::new(q, slot, tint, m.ao, part));
+                        }
                         None => missed = true,
                     }
                 }
@@ -2629,7 +2718,7 @@ enum Lit {
 }
 
 impl Stamp {
-    fn new(q: &crate::models::Quad, (s, see_through): (Slot, bool), tint: [f32; 3], ao: bool) -> Self {
+    fn new(q: &crate::models::Quad, (s, see_through): (Slot, bool), tint: [f32; 3], ao: bool, lies: Option<Part>) -> Self {
         let uvs = q.uv.map(|[u, v]| egui::pos2(s.uv.min.x + u * s.uv.width(), s.uv.min.y + v * s.uv.height()));
         let rgb = if q.tint { tint } else { [1.0; 3] }.map(|c| c * q.shade);
         let lit = match (q.face, q.on_side) {
@@ -2641,10 +2730,16 @@ impl Stamp {
             (Some(k), true) => Lit::Beside(k),
             _ => Lit::Own,
         };
+        let mut corners = face(q.pos, uvs, rgb, 1.0, [[0; 3]; 4]);
+        if let Some(part) = lies {
+            corners.iter_mut().for_each(|v| v.light[3] = lying(v.pos, part));
+        }
+        // (Laid down it takes its whole block.)
+        let whole = if lies.is_some() { (0.0, 1.0) } else { (f32::MAX, f32::MIN) };
         Stamp {
-            corners: face(q.pos, uvs, rgb, 1.0, [[0; 3]; 4]),
-            lo: q.pos.iter().fold(f32::MAX, |lo, p| lo.min(p[1])),
-            hi: q.pos.iter().fold(f32::MIN, |hi, p| hi.max(p[1])),
+            corners,
+            lo: q.pos.iter().fold(whole.0, |lo, p| lo.min(p[1])),
+            hi: q.pos.iter().fold(whole.1, |hi, p| hi.max(p[1])),
             see_through,
             hidden_by: q.cull.map_or(0, |k| 1 << k),
             lit,
@@ -2694,7 +2789,7 @@ impl Mesher<'_> {
         let corners = [0, 1, 2, 3].map(|k| {
             let k = (k + turned) % 4;
             let v = &f.corners[k];
-            Vert { pos: [at[0] + v.pos[0], at[1] + v.pos[1], at[2] + v.pos[2]], light: [sky, lamp, open[k], 0], ..*v }
+            Vert { pos: [at[0] + v.pos[0], at[1] + v.pos[1], at[2] + v.pos[2]], light: [sky, lamp, open[k], v.light[3]], ..*v }
         });
         self.add(&corners, (at[1] + f.lo, at[1] + f.hi), f.see_through);
     }
@@ -2751,17 +2846,18 @@ impl Mesher<'_> {
         }
     }
 
-    /// Two crossed pictures (a plant), each seen from both sides.
-    fn cross(&mut self, x: f32, y: f32, z: f32, h: f32, s: Slot, light: [u8; 3]) {
-        let flip = Rect::from_min_max(egui::pos2(s.uv.max.x, s.uv.min.y), egui::pos2(s.uv.min.x, s.uv.max.y));
-        for (a, b, uv) in [
-            ([x, z], [x + 1.0, z + 1.0], s.uv),
-            ([x + 1.0, z], [x, z + 1.0], s.uv),
-            ([x + 1.0, z + 1.0], [x, z], flip),
-            ([x, z + 1.0], [x + 1.0, z], flip),
-        ] {
-            let s = Slot { uv, ..s };
-            self.quad([[a[0], y + h, a[1]], [b[0], y + h, b[1]], [b[0], y, b[1]], [a[0], y, a[1]]], s.uv, s.tint.map(|c| c * 0.9), 1.0, false, [light; 4]);
+    /// Two crossed pictures (a plant), each seen the right way round from both sides, as in the game (laid down, a front and a
+    /// back lie on one another). `lies`: see [`Info::lies`].
+    fn cross(&mut self, [x, y, z]: [f32; 3], s: Slot, light: [u8; 3], lies: Option<bool>) {
+        let uvs = [s.uv.left_top(), s.uv.right_top(), s.uv.right_bottom(), s.uv.left_bottom()];
+        for (a, b) in [([x, z], [x + 1.0, z + 1.0]), ([x + 1.0, z], [x, z + 1.0]), ([x + 1.0, z + 1.0], [x, z]), ([x, z + 1.0], [x + 1.0, z])] {
+            let p = [[a[0], y + 1.0, a[1]], [b[0], y + 1.0, b[1]], [b[0], y, b[1]], [a[0], y, a[1]]];
+            let mut corners = face(p, uvs, s.tint.map(|c| c * 0.9), 1.0, [light; 4]);
+            if let Some(upper) = lies {
+                let part = if upper { Part::High } else { Part::Low };
+                corners.iter_mut().for_each(|v| v.light[3] = lying([v.pos[0] - x, v.pos[1] - y, v.pos[2] - z], part));
+            }
+            self.add(&corners, (y, y + 1.0), false);
         }
     }
 }
@@ -2946,12 +3042,12 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                     let hs = [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)];
                     // Seagrass and kelp stand in the water, upright.
                     if inf.sea_plant {
-                        // Tall seagrass is two blocks: its bottom picture over anything else, its
-                        // top over its own bottom.
-                        let half = inf.tall.then(|| if at(lx, y - 1, lz) == id { "block/tall_seagrass_top.png" } else { "block/tall_seagrass_bottom.png" });
+                        // Tall seagrass is two blocks, each with a picture of its own.
+                        let upper = inf.lies == Some(true);
+                        let half = inf.tall.then_some(if upper { "block/tall_seagrass_top.png" } else { "block/tall_seagrass_bottom.png" });
                         let pic = half.and_then(|f| m.file_slot(f)).map(|(s, _)| s).or_else(|| m.slot(id, Face::Side));
                         if let Some(p) = pic {
-                            m.cross(wx, wy, wz, 1.0, p, own);
+                            m.cross([wx, wy, wz], p, own, Some(upper));
                         }
                     }
                     let id = if inf.sea_plant { water_id() } else { id };
@@ -3067,7 +3163,7 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                     m.boxed([wx, wy, wz], [wx + 1.0, wy + h, wz + 1.0], show, pics, alpha, water, &corner_light);
                     if !liquid {
                         if let Some(fire) = m.slot(id, Face::Extra) {
-                            m.cross(wx, wy + h, wz, 1.0, fire, [255, 255, 255]);
+                            m.cross([wx, wy + h, wz], fire, [255, 255, 255], None);
                         }
                     }
                 }
@@ -3097,12 +3193,12 @@ fn mesh(cx: i32, cz: i32, me: &Blocks, near: &[Option<Arc<Blocks>>; 4], atlas: &
                     let file = format!("block/pointed_dripstone_{}_{part}.png", if down { "down" } else { "up" });
                     let s = m.file_slot(&file).map(|(s, _)| s).or_else(|| m.slot(id, Face::Side));
                     if let Some(s) = s {
-                        m.cross(wx, wy, wz, 1.0, s, own);
+                        m.cross([wx, wy, wz], s, own, None);
                     }
                 }
                 Shape::Cross => {
                     if let Some(s) = m.slot(id, Face::Side) {
-                        m.cross(wx, wy, wz, 1.0, s, own);
+                        m.cross([wx, wy, wz], s, own, inf.lies);
                     }
                 }
                 Shape::Post(w, h) => {
@@ -3301,14 +3397,19 @@ fn lod_kind(id: u16) -> Option<([u8; 3], bool)> {
     made
 }
 
-/// The highest block that shows in each column of a chunk (one below its lowest where none does). Looked for a section at a
-/// time from the top: most of them have nothing that shows, and are passed over whole.
+/// The highest block that shows in each column of a chunk (one below its lowest where none does).
 fn surface_of(b: &Blocks) -> [i32; 256] {
+    highest_of(b, |id| lod_kind(id).is_some())
+}
+
+/// The highest block in each column of a chunk that counts (one below its lowest where none does). Looked for a section at a
+/// time from the top: most of them have nothing that counts, and are passed over whole.
+fn highest_of(b: &Blocks, counts: impl Fn(u16) -> bool) -> [i32; 256] {
     let mut surface = [b.min_section * 16 - 1; 256];
     let mut open: Vec<u8> = (0..=255).collect();
     for (s, section) in b.sections.iter().enumerate().rev() {
         let Some(section) = section else { continue };
-        let shows: Vec<bool> = section.kinds().iter().map(|&id| lod_kind(id).is_some()).collect();
+        let shows: Vec<bool> = section.kinds().iter().map(|&id| counts(id)).collect();
         if !shows.contains(&true) {
             continue;
         }
@@ -3333,6 +3434,72 @@ fn surface_of(b: &Blocks) -> [i32; 256] {
         }
     }
     surface
+}
+
+/// What a block is to a camera that must not come into it.
+#[derive(Clone, Copy, PartialEq)]
+enum Stands {
+    /// Nothing: air, and what is walked through or not drawn as a block.
+    No,
+    Leaves,
+    /// Narrow, standing on the ground beneath it (a fence, a chain).
+    Post,
+    /// The ground, or water.
+    Ground,
+}
+
+/// See [`Stands`] (worked out once for each number).
+fn stands(id: u16) -> Stands {
+    if id == 0 {
+        return Stands::No;
+    }
+    thread_local! {
+        static KINDS: std::cell::RefCell<Vec<Option<Stands>>> = Default::default();
+    }
+    if let Some(k) = KINDS.with(|k| k.borrow().get(id as usize).copied().flatten()) {
+        return k;
+    }
+    let name = world::block_name(id).unwrap_or_default();
+    let made = match info_of(id).shape {
+        Shape::Liquid { .. } => Stands::Ground,
+        Shape::Air => Stands::No,
+        _ if crate::street_view::walked_through(&name) => Stands::No,
+        _ if crate::street_view::leaves(&name) => Stands::Leaves,
+        _ if matches!(form_of(&name), Form::Post(..)) => Stands::Post,
+        _ => Stands::Ground,
+    };
+    KINDS.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.len() <= id as usize {
+            k.resize(id as usize + 1, None);
+        }
+        k[id as usize] = Some(made);
+    });
+    made
+}
+
+/// The highest block of each column of a chunk (z * 16 + x) that a camera must not come into: of the ground, of all that is
+/// no leaves, and of all; one below the chunk's lowest where there is none. And the highest of the whole chunk.
+struct Tops {
+    ground: [i32; 256],
+    solid: [i32; 256],
+    any: [i32; 256],
+    highest: i32,
+}
+
+impl Blocks {
+    /// See [`Tops`]. (Worked out when a camera first comes near: of most chunks nobody asks.)
+    fn tops(&self) -> &Tops {
+        self.tops.get_or_init(|| {
+            let any = highest_of(self, |id| stands(id) != Stands::No);
+            Box::new(Tops {
+                ground: highest_of(self, |id| stands(id) == Stands::Ground),
+                solid: highest_of(self, |id| matches!(stands(id), Stands::Ground | Stands::Post)),
+                highest: any.iter().copied().max().unwrap_or(0),
+                any,
+            })
+        })
+    }
 }
 
 /// Reduces a chunk read from the save to its low-detail columns, `cell` blocks across.
@@ -4233,6 +4400,14 @@ impl World {
         }
     }
 
+    /// For tests: the chunks from `lo` to `hi` as if they had been read, from y 0 to 319 of the blocks `at` says.
+    #[cfg(test)]
+    pub(crate) fn take_in_all(&mut self, lo: Key, hi: Key, at: impl Fn(i32, i32, i32) -> u16) {
+        for (cx, cz) in (lo.0..=hi.0).flat_map(|cx| (lo.1..=hi.1).map(move |cz| (cx, cz))) {
+            self.take_in((cx, cz), Arc::new(tests::chunk(0, 20, |x, y, z| at(cx * 16 + x as i32, y, cz * 16 + z as i32))));
+        }
+    }
+
     /// A chunk's new mesh, made from `src`, on to the GPU (unless a newer one went before it).
     /// `soon`: one an edit is waited for on.
     fn hand_on(&mut self, key: Key, version: u32, data: MeshData, src: Arc<Blocks>, soon: bool) {
@@ -4657,6 +4832,39 @@ impl World {
         Some(b.get(x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize))
     }
 
+    /// A chunk's blocks: as they are now (what was changed and is not saved too), or as they are drawn still, while one that
+    /// was saved is read again.
+    fn there(&self, chunk: Key) -> Option<&Arc<Blocks>> {
+        self.loaded.get(&chunk).or_else(|| self.shown_src.get(&chunk))
+    }
+
+    /// How high a column stands by the blocks there (see [`World::there`]): `None` where its chunk is not read in, and in it
+    /// (or where there is no chunk) `None` where there is nothing.
+    pub(crate) fn column(&mut self, x: i32, z: i32) -> Option<Option<crate::street_view::Column>> {
+        let key = (x.div_euclid(16), z.div_euclid(16));
+        let Some(b) = self.there(key).cloned() else { return self.absent.contains(&key).then_some(None) };
+        let (cx, cz) = (x.rem_euclid(16) as usize, z.rem_euclid(16) as usize);
+        let (t, i) = (b.tops(), cz * 16 + cx);
+        if t.any[i] < b.min_section * 16 {
+            return Some(None);
+        }
+        let mut top = |y: i32| {
+            let id = b.get(cx, y, cz);
+            let info = *self.infos.entry(id).or_insert_with(|| info_of(id));
+            y as f32 + if matches!(info.shape, Shape::Liquid { .. }) { info.level } else { self.shape_box(id).map_or(1.0, |(_, hi)| hi[1]) }
+        };
+        let any = top(t.any[i]);
+        let solid = if t.solid[i] == t.any[i] { any } else { top(t.solid[i]) };
+        // (Leaves over nothing are the ground there, as in the picture of the map.)
+        let ground = if t.ground[i] < b.min_section * 16 { any } else if t.ground[i] == t.solid[i] { solid } else { top(t.ground[i]) };
+        Some(Some(crate::street_view::Column { ground, solid, top: any }))
+    }
+
+    /// The highest block in a chunk that a camera must not come into, where it is read in.
+    pub(crate) fn highest_in(&self, chunk: Key) -> Option<i32> {
+        self.there(chunk).map(|b| b.tops().highest)
+    }
+
     /// The box around a block's shape, in the block (0 to 1 a side; `None` for air and water):
     /// the game's model's box, the box around what is drawn for a chest, head or the like, else
     /// the shape guessed from its name. Once worked out per block.
@@ -5035,11 +5243,11 @@ impl World {
 
     /// The paint callback for this frame: the camera, and what the GPU is to take on.
     /// With `full_bright` everything is evenly lit (to see into dark places), else lit by the
-    /// sky and the glowing blocks.
-    pub fn paint(&self, cam: &Camera, time: f64, full_bright: bool, daylight: f32) -> egui::PaintCallback {
+    /// sky and the glowing blocks. `lie`: how much plants are laid down for the camera (see [`Camera::lay`]).
+    pub fn paint(&self, cam: &Camera, lie: f32, time: f64, full_bright: bool, daylight: f32) -> egui::PaintCallback {
         paint_callback(
             cam.rect,
-            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: self.near_center, lines: self.lines.clone(), full_bright, daylight, only: None, eye: cam.eye(), posed: self.posed.as_ref().map(|p| p.e.clone()) },
+            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), lay: cam.lay(lie), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: self.near_center, lines: self.lines.clone(), full_bright, daylight, only: None, eye: cam.eye(), posed: self.posed.as_ref().map(|p| p.e.clone()) },
         )
     }
 }
@@ -5051,7 +5259,7 @@ impl World {
         paint_callback(
             cam.rect,
             // (A reach past everything leaves the low-detail land out.)
-            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: (0.0, 0.0, 1.0e7), lines: Default::default(), full_bright: true, daylight: 1.0, only: Some(only), eye: cam.eye(), posed: None },
+            Paint { owner: self.id, lost: self.lost.clone(), view_proj: cam.view_proj(), lay: cam.lay(1.0), uploads: self.uploads.clone(), atlas: self.atlas.clone(), time, near: (0.0, 0.0, 1.0e7), lines: Default::default(), full_bright: true, daylight: 1.0, only: Some(only), eye: cam.eye(), posed: None },
         )
     }
 }
@@ -5088,7 +5296,7 @@ impl Drop for World {
 // ---------------------------------------------------------------------------------------------
 
 const SHADER: &str = r#"
-struct U { view_proj: mat4x4<f32>, near: vec4<f32>, look: vec4<f32> };
+struct U { view_proj: mat4x4<f32>, near: vec4<f32>, look: vec4<f32>, lay: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var pics: texture_2d<f32>;
 @group(0) @binding(2) var pick: sampler;
@@ -5102,10 +5310,42 @@ struct V {
     @location(3) bright: f32,
 };
 
+// Seen from straight above a plant is a cross of thin lines: there it lies on its back, the top of it away from the
+// viewer, and it stands up as the view tilts (u.lay: the turn's cosine and sine, and the way it lies). `at` says where in
+// its block the corner is, for the middle of that (see `lying`); 0 for all that is no plant.
+fn laid(p: vec3<f32>, at: f32) -> vec3<f32> {
+    let k = u32(round(at * 255.0));
+    if (k == 0u || u.lay.y == 0.0) {
+        return p;
+    }
+    let up = f32((k - 1u) % 21u) / 16.0 - 0.75;
+    let part = (k - 1u) / 21u;
+    // (By the side of the middle it is on: a corner may lie right between two blocks.)
+    let side = vec2<f32>(f32(part & 1u), f32((part >> 1u) & 1u)) * 0.5 - 0.25;
+    let level = p.xz - floor(p.xz - side) - 0.5;
+    // (A sunflower's head faces east: turned to the viewer by u.look.zw.)
+    var here = level;
+    if (part >= 8u) {
+        here = vec2<f32>(level.x * u.look.z - level.y * u.look.w, level.x * u.look.w + level.y * u.look.z);
+    }
+    let along = dot(here, u.lay.zw);
+    // (The upper half of a plant two blocks high lies beyond the lower one.)
+    let on = along * u.lay.x + up * u.lay.y - along + select(0.0, u.lay.y, part >= 4u);
+    let to = p.xz + (here - level) + u.lay.zw * on;
+    return vec3<f32>(to.x, p.y - up + up * u.lay.x - along * u.lay.y, to.y);
+}
+
 @vertex
-fn vs(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>, @location(3) light: vec4<f32>) -> V {
+fn vs(@location(0) corner: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>, @location(3) light: vec4<f32>) -> V {
+    let p = laid(corner, light.w);
     var o: V;
     o.pos = u.view_proj * vec4<f32>(p, 1.0);
+    // The upper half of a plant two blocks high is drawn where it joins the lower one, which lies lower: through the wide
+    // lens the two came apart. (It stays as near as it is, or a step beyond it would hide it.)
+    if (light.w * 255.0 > 84.5 && o.pos.w > 1.0) {
+        let low = u.view_proj * vec4<f32>(p.x, p.y - 1.0 + u.lay.x, p.z, 1.0);
+        o.pos = vec4<f32>(low.xy / low.w * o.pos.w, o.pos.zw);
+    }
     o.uv = uv;
     o.color = color;
     o.world = p;
@@ -5179,8 +5419,10 @@ struct Uniform {
     /// The real blocks' center chunk and reach: chunk x, chunk z, chunks, unused.
     near: [f32; 4],
     /// Full Bright (1) or lit by the light (0), how bright the sky is for the time of day (1 at
-    /// noon), and unused.
+    /// noon), and the cosine and sine of the turn that shows sunflowers' heads as they are laid down.
     look: [f32; 4],
+    /// How plants are laid down (see [`Camera::lay`]).
+    lay: [f32; 4],
 }
 
 struct GpuChunk {
@@ -5891,6 +6133,7 @@ struct Paint {
     owner: u64,
     lost: Arc<std::sync::atomic::AtomicBool>,
     view_proj: [[f32; 4]; 4],
+    lay: [f32; 4],
     uploads: Arc<Mutex<Uploads>>,
     atlas: Arc<Mutex<Atlas>>,
     time: f64,
@@ -6130,11 +6373,16 @@ impl Paint {
     /// Whether a chunk is among those to draw, and in view.
     fn chunk_in_view(&self, k: Key, g: &Placed) -> bool {
         let [x, _, z] = corner_of(k);
-        self.only.as_ref().is_none_or(|o| o.contains(&k)) && in_view(&self.view_proj, [x, g.lo, z], [x + 16.0, g.hi, z + 16.0])
+        // (Laid down, a plant two blocks high reaches into the block beside it.)
+        let over = self.lay[1];
+        self.only.as_ref().is_none_or(|o| o.contains(&k)) && in_view(&self.view_proj, [x - over, g.lo, z - over], [x + 16.0 + over, g.hi, z + 16.0 + over])
     }
 
     fn uniform(&self) -> Uniform {
-        Uniform { view_proj: self.view_proj, near: [self.near.0, self.near.1, self.near.2, 0.0], look: [if self.full_bright { 1.0 } else { 0.0 }, self.daylight, 0.0, 0.0] }
+        // (From east to the side the viewer sees of what lies, as far as it is laid down.)
+        let [cos, sin, x, z] = self.lay;
+        let turn = sin.atan2(cos) / std::f32::consts::FRAC_PI_2 * (-z).atan2(-x);
+        Uniform { view_proj: self.view_proj, near: [self.near.0, self.near.1, self.near.2, 0.0], look: [if self.full_bright { 1.0 } else { 0.0 }, self.daylight, turn.cos(), turn.sin()], lay: self.lay }
     }
 
     /// The low-detail tiles in view.
@@ -6329,7 +6577,7 @@ mod tests {
     }
 
     /// A chunk with every section of one block (or air) from section `lo` for `n` sections.
-    fn chunk(lo: i32, n: usize, fill: impl Fn(usize, i32, usize) -> u16) -> Blocks {
+    pub(super) fn chunk(lo: i32, n: usize, fill: impl Fn(usize, i32, usize) -> u16) -> Blocks {
         let sections = (0..n)
             .map(|s| {
                 let mut b = vec![0u16; 4096];
@@ -6343,7 +6591,7 @@ mod tests {
                 Some(Section::pack(&b))
             })
             .collect();
-        Blocks { min_section: lo, sections, extras: HashMap::new(), entities: Vec::new(), barriers: Vec::new(), seen: Default::default() }
+        Blocks { min_section: lo, sections, extras: HashMap::new(), entities: Vec::new(), barriers: Vec::new(), seen: Default::default(), tops: Default::default() }
     }
 
     /// A cliff face on a chunk's east edge, under a tree's canopy over the border in the chunk
@@ -6503,6 +6751,151 @@ mod tests {
         assert!(missing.is_empty(), "blocks not drawn from their model: {missing:?}");
     }
 
+    /// A plant's corner as the GPU moves it (`laid` in [`SHADER`], line for line).
+    fn laid(v: &Vert, u: &Uniform) -> [f32; 3] {
+        let ([x, y, z], k, lay) = (v.pos, u32::from(v.light[3]), u.lay);
+        if k == 0 || lay[1] == 0.0 {
+            return v.pos;
+        }
+        let up = ((k - 1) % 21) as f32 / 16.0 - 0.75;
+        let part = (k - 1) / 21;
+        let level = [(x, part & 1), (z, (part >> 1) & 1)].map(|(p, side)| p - (p - (side as f32 * 0.5 - 0.25)).floor() - 0.5);
+        let here = if part >= 8 { [level[0] * u.look[2] - level[1] * u.look[3], level[0] * u.look[3] + level[1] * u.look[2]] } else { level };
+        let along = here[0] * lay[2] + here[1] * lay[3];
+        let on = along * lay[0] + up * lay[1] - along + if part >= 4 { lay[1] } else { 0.0 };
+        [x + (here[0] - level[0]) + lay[2] * on, y - up + up * lay[0] - along * lay[1], z + (here[1] - level[1]) + lay[3] * on]
+    }
+
+    /// Plants and what else is made of pictures standing crossed are laid down for a view from above; nothing else is.
+    #[test]
+    fn plants_are_laid_down_and_nothing_else() {
+        let lies = |name: &str, props: &str| info_of(world::intern_state(name, props)).lies;
+        for (name, props) in [
+            ("poppy", ""), ("short_grass", ""), ("dead_bush", ""), ("oak_sapling", "stage=0"), ("red_mushroom", ""), ("sugar_cane", "age=0"), ("wheat", "age=7"), ("carrots", "age=3"), ("nether_wart", "age=3"),
+            ("melon_stem", "age=5"), ("sweet_berry_bush", "age=2"), ("cobweb", ""), ("crimson_fungus", ""), ("tube_coral", "waterlogged=false"), ("potted_poppy", ""), ("bamboo", "age=0,leaves=large,stage=0"),
+            ("amethyst_cluster", "facing=up,waterlogged=false"), ("tall_grass", "half=lower"), ("sunflower", "half=lower"), ("seagrass", ""), ("kelp", "age=1"),
+            ("pitcher_plant", "half=lower"), ("tall_seagrass", "half=lower"),
+        ] {
+            assert_eq!(lies(name, props), Some(false), "{name}[{props}]");
+        }
+        for (name, props) in [("tall_grass", "half=upper"), ("sunflower", "half=upper"), ("rose_bush", "half=upper"), ("pitcher_crop", "age=4,half=upper"), ("pitcher_plant", "half=upper"), ("tall_seagrass", "half=upper")] {
+            assert_eq!(lies(name, props), Some(true), "{name}[{props}]");
+        }
+        for (name, props) in [
+            ("stone", ""), ("oak_leaves", "distance=1,persistent=false,waterlogged=false"), ("vine", "east=false,north=true,south=false,up=false,west=false"), ("lily_pad", ""), ("torch", ""), ("fire", "age=0,east=false,north=false,south=false,up=false,west=false"),
+            ("pointed_dripstone", "thickness=tip,vertical_direction=up,waterlogged=false"), ("iron_chain", "axis=y,waterlogged=false"), ("nether_portal", "axis=x"), ("ladder", "facing=north,waterlogged=false"), ("rail", "shape=north_south,waterlogged=false"),
+            ("glass_pane", "east=false,north=false,south=false,waterlogged=false,west=false"), ("iron_bars", "east=false,north=false,south=false,waterlogged=false,west=false"), ("tube_coral_fan", "waterlogged=false"), ("azalea", ""),
+            ("big_dripleaf", "facing=north,tilt=none,waterlogged=false"), ("small_dripleaf", "facing=north,half=lower,waterlogged=false"), ("amethyst_cluster", "facing=north,waterlogged=false"), ("lantern", "hanging=false,waterlogged=false"), ("cactus", "age=0"), ("water", ""),
+            ("vine", "east=false,north=true,south=false,up=false,west=true"), ("glow_lichen", "down=false,east=true,north=false,south=false,up=false,waterlogged=false,west=true"), ("big_dripleaf_stem", "facing=north,waterlogged=false"),
+        ] {
+            assert_eq!(lies(name, props), None, "{name}[{props}]");
+        }
+    }
+
+    /// Straight from above a plant is seen from its side, its picture the right way up in its own block (its upper half in
+    /// the next), wherever in the world it is and whichever way the view is turned; tilted, it is where it always was.
+    #[test]
+    fn plants_lie_in_their_block() {
+        let seen_as = |lay: [f32; 4]| Paint { lay, ..frame(&Default::default(), [0.0; 3], None) }.uniform();
+        let plants = [("poppy", ""), ("wheat", "age=7"), ("tall_grass", "half=lower"), ("tall_grass", "half=upper"), ("seagrass", ""), ("potted_poppy", ""), ("sunflower", "half=upper"), ("sunflower", "half=lower")];
+        for (name, props) in plants {
+            let id = world::intern_state(name, props);
+            let one = |x: usize, y: i32, z: usize| if (x, y, z) == (0, 5, 15) { id } else { 0 };
+            for key in [(0, 0), (-1, -1), (-3000, 6000)] {
+                let made = mesh(key.0, key.1, &chunk(0, 1, one), &[None, None, None, None], &Mutex::new(Atlas::new()), &mut Known::default());
+                let plant: Vec<[Vert; 4]> = made.solid.chunks_exact(4).filter(|f| f[0].light[3] != 0).map(|f| [f[0], f[1], f[2], f[3]]).collect();
+                assert!(plant.len() >= 4, "{name} has {} faces that lie", plant.len());
+                let mid = [(key.0 * 16) as f32 + 0.5, 5.5, (key.1 * 16 + 15) as f32 + 0.5];
+                let turned = |yaw: f32, pitch: f32| Camera { target: mid, yaw, pitch, dist: 20.0, rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 320.0)), fov: 0.5 };
+                for yaw in [0.0f32, 0.4, 2.5] {
+                    let lay = seen_as(turned(yaw, std::f32::consts::FRAC_PI_2).lay(1.0));
+                    let (right, away) = ([yaw.cos(), yaw.sin()], [yaw.sin(), -yaw.cos()]);
+                    let upper = props == "half=upper";
+                    let mut seen = 0.0f32;
+                    for f in &plant {
+                        // Its corners as seen from above: how far to the right of the middle, and how far up.
+                        let p = f.map(|v| laid(&v, &lay));
+                        let at = p.map(|p| [p[0] - mid[0], p[2] - mid[2]]).map(|d| [d[0] * right[0] + d[1] * right[1], d[0] * away[0] + d[1] * away[1] - f32::from(u8::from(upper))]);
+                        for (c, p) in at.iter().zip(p) {
+                            assert!(c[0].abs() < 0.73 && c[1].abs() < 0.6, "{name} at {key:?} reaches out of its block: {at:?}");
+                            assert!((p[1] - mid[1]).abs() < 0.73, "{name} at {key:?} lies at {}, not at its own height", p[1]);
+                        }
+                        // The picture's top is up, for the faces seen (those that face up, as the GPU leaves out the others).
+                        let area = 0.5 * ((at[2][0] - at[0][0]) * (at[3][1] - at[1][1]) - (at[2][1] - at[0][1]) * (at[3][0] - at[1][0]));
+                        let (top, low) = f.iter().zip(at).fold((f32::MIN, f32::MAX), |(t, l), (v, c)| if v.uv[1] == f.iter().map(|v| v.uv[1]).min().unwrap() { (t.max(c[1]), l) } else { (t, l.min(c[1])) });
+                        // (And its left on the left, as two of them lie on one another. The game's own model of a crop has the
+                        // picture mirrored on the faces that look inwards.)
+                        let left = f.iter().map(|v| v.uv[0]).min().unwrap();
+                        let (most_left, right) = f.iter().zip(at).fold((f32::MIN, f32::MAX), |(l, r), (v, c)| if v.uv[0] == left { (l.max(c[0]), r) } else { (l, r.min(c[0])) });
+                        if area < -0.05 && !name.starts_with("potted") {
+                            assert!(top > low, "{name} lies on its head: {at:?}");
+                            assert!(most_left < right || name == "wheat", "{name} is mirrored: {at:?}");
+                        }
+                        seen = seen.max(-area);
+                    }
+                    assert!(seen > if name.starts_with("potted") { 0.1 } else { 0.5 }, "{name} at {key:?}, turned {yaw}: {seen} of its block shows");
+                    // Tilted, nothing of it has moved.
+                    let up = seen_as(turned(yaw, 0.9).lay(1.0));
+                    assert!(plant.iter().flatten().all(|v| laid(v, &up) == v.pos));
+                    // (And so has a sunflower's head just before that, for the free camera or turned any way.)
+                    let nearly = seen_as(turned(yaw, 61f32.to_radians()).lay(1.0));
+                    for v in plant.iter().flatten() {
+                        let off = [0, 1, 2].map(|k| laid(v, &nearly)[k] - v.pos[k]);
+                        assert!(off.iter().all(|d| d.abs() < 0.05), "{name} jumps by {off:?} as it stands up");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The halves of a plant two blocks high are seen joined, wherever in the view they are and however far they are laid
+    /// down.
+    #[test]
+    fn the_halves_of_a_plant_stay_together() {
+        let halves = ["half=lower", "half=upper"].map(|half| world::intern_state("tall_grass", half));
+        let made = alone(&chunk(0, 1, |x, y, z| if (x, z) == (8, 8) && (5..7).contains(&y) { halves[y as usize - 5] } else { 0 }));
+        // The corners where they meet.
+        let (upper, lower): (Vec<Vert>, Vec<Vert>) = made.solid.iter().filter(|v| v.light[3] != 0 && (v.pos[1] - 6.0).abs() < 1e-3).partition(|v| v.light[3] > 84);
+        assert!(lower.len() >= 4 && lower.len() == upper.len(), "{} and {}", lower.len(), upper.len());
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut without = 0.0f32;
+        for (pitch, yaw) in [(90.0f32, 0.0f32), (90.0, 2.0), (82.0, 0.3), (75.0, -1.0), (66.0, 0.3)] {
+            for beside in [[0.0, 0.0], [7.0, 0.0], [-6.0, 3.0]] {
+                let cam = Camera { target: [8.5 + beside[0], 5.0, 8.5 + beside[1]], yaw, pitch: pitch.to_radians(), dist: 12.0, rect, fov: crate::street_view::FOV_Y };
+                let u = Paint { lay: cam.lay(1.0), ..frame(&Default::default(), [0.0; 3], None) }.uniform();
+                let seen = |p: [f32; 3]| cam.project(p).expect("in front of the camera").0;
+                for v in &lower {
+                    let w = upper.iter().find(|w| [0, 2].iter().all(|&k| (w.pos[k] - v.pos[k]).abs() < 1e-3)).expect("one over it");
+                    let (low, [x, y, z]) = (seen(laid(v, &u)), laid(w, &u));
+                    // (Where `vs` in [`SHADER`] puts it.)
+                    let off = seen([x, y - 1.0 + u.lay[0], z]).distance(low);
+                    assert!(off < 0.1, "{off} pixels apart at {beside:?} seen from {pitch} degrees");
+                    without = without.max(seen([x, y, z]).distance(low));
+                }
+            }
+        }
+        assert!(without > 10.0, "they came apart by {without} pixels at most");
+    }
+
+    /// The cameras go by what is drawn: a chunk just saved stands as it did while it is read again, and one that is gone does
+    /// not. Leaves over nothing are the ground there.
+    #[test]
+    fn columns_stand_as_high_as_they_are_drawn() {
+        let [stone, leaves] = ["stone", "oak_leaves"].map(|name| world::intern_state(name, ""));
+        let mut w = World::new(PathBuf::from("no such world"), Edition::Java, "minecraft:overworld", None, Default::default());
+        w.take_in_all((0, 0), (0, 0), |x, y, _| if x < 8 && y < 10 { stone } else if (8..12).contains(&x) && y == 20 { leaves } else { 0 });
+        let seen = |w: &mut World| ([2, 9, 14].map(|x| w.column(x, 5).map(|c| c.map(|c| (c.ground, c.top)))), w.highest_in((0, 0)));
+        let there = ([Some(Some((10.0, 10.0))), Some(Some((21.0, 21.0))), Some(None)], Some(20));
+        assert_eq!(seen(&mut w), there);
+        let drawn = w.loaded[&(0, 0)].clone();
+        w.shown_src.insert((0, 0), drawn);
+        w.reload_chunks(&[(0, 0)]);
+        assert_eq!(seen(&mut w), there, "saved, and not read again yet");
+        w.take_result(Done::Loaded((0, 0), None), (0, 0), 4);
+        assert_eq!(seen(&mut w), ([Some(None); 3], None), "gone");
+        assert_eq!(w.column(40, 5), None, "not read in");
+    }
+
     /// The box the pointer outlines fits the block's shape: a button on a wall, a sign, a hanging
     /// sign, a head on a wall and a chest are each smaller than the block (and the button and
     /// head sit against the wall they hang on).
@@ -6566,7 +6959,7 @@ mod tests {
     /// A frame drawn on paper: everything in view, seen from `eye`.
     fn frame(uploads: &Arc<Mutex<Uploads>>, eye: [f32; 3], posed: Option<Arc<mctk_nbt::Tag>>) -> Paint {
         let all = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0e9]];
-        Paint { owner: 0, lost: Default::default(), view_proj: all, uploads: uploads.clone(), atlas: Arc::new(Mutex::new(Atlas::new())), time: 0.0, near: (0.0, 0.0, 32.0), lines: Default::default(), full_bright: false, daylight: 1.0, only: None, eye, posed }
+        Paint { owner: 0, lost: Default::default(), view_proj: all, lay: [1.0, 0.0, 0.0, -1.0], uploads: uploads.clone(), atlas: Arc::new(Mutex::new(Atlas::new())), time: 0.0, near: (0.0, 0.0, 32.0), lines: Default::default(), full_bright: false, daylight: 1.0, only: None, eye, posed }
     }
 
     fn bytes(corners: &[Vert]) -> &[u8] {

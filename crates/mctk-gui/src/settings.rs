@@ -508,9 +508,9 @@ fn ai_setup(ui: &mut Ui) {
 const BESIDE: i8 = 20;
 const WIDE: f32 = 640.0;
 
-/// Where in the width of the Settings page its texts lie.
-pub fn texts(page: egui::Rect) -> egui::Rangef {
-    egui::Rangef::new(page.left(), page.left() + f32::from(BESIDE) + WIDE)
+/// Where on the Settings page its texts lie.
+pub fn texts(page: egui::Rect) -> egui::Rect {
+    page.with_max_x(page.left() + f32::from(BESIDE) + WIDE)
 }
 
 /// The Settings page. Returns true when something changed (and was saved).

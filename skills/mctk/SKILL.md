@@ -96,8 +96,8 @@ Give `pos` exactly as `get_entities` returns it.
 - `run_command` runs MCToolKit's command line: convert between editions, prune chunks, game rule files, console
   saves. Run it with `--help` first for the options. Outputs must be new paths.
 - `list_backups` / `restore_backup` if something went wrong after saving.
-- `get_settings` / `set_setting` for the app's own options (world folders, the Wii U address `wiiu_ip`, language, theme, seasonal themes `seasonal` (leaves, snow or lights behind the app's plain pages, by the date), Reduce Motion, Discord Rich Presence `discord_presence` (the app shows the kind of work and edition on the user's Discord profile, never a world name; ask before turning it on for them), graphics
-  API `renderer`: auto, vulkan, dx12 or gl, used from the next start, key bindings). Change one only when the user asked. `check_for_updates` is safe; `install_update` replaces the program
+- `get_settings` / `set_setting` for the app's own options (world folders, the Wii U address `wiiu_ip`, language, theme, seasonal themes `seasonal` (leaves, snow or lights behind the app's pages, by the date), Reduce Motion, Discord Rich Presence `discord_presence` (the app shows the kind of work and edition on the user's Discord profile, never a world name; ask before turning it on for them), graphics
+  API `renderer`: auto, vulkan, dx12, dx11 or gl, used from the next start, key bindings). Change one only when the user asked. `check_for_updates` is safe; `install_update` replaces the program
   and takes effect when MCToolKit is next started, so ask first.
 
 Players are drawn in the app's World Explorer where they were saved, but they are not entities of a chunk:

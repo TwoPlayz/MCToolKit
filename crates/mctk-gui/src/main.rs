@@ -10,6 +10,23 @@ mod i18n;
 mod renderer;
 #[cfg(windows)]
 mod dx11;
+#[cfg(windows)]
+mod pace;
+/// (Only on Windows does the app see to it that a window's size and its picture keep together.)
+#[cfg(not(windows))]
+mod pace {
+    pub fn uncovered() -> u32 {
+        0
+    }
+    pub fn coming() -> Option<[u32; 2]> {
+        None
+    }
+    pub fn dark() -> bool {
+        false
+    }
+}
+#[cfg(windows)]
+mod vulkan;
 mod presence;
 mod rich_text;
 mod text_edit;
@@ -126,6 +143,8 @@ struct App {
     last_statuses: [String; 4],
     zoom: f32,
     updates: update_ui::Updates,
+    /// How much work the frames are (see `season`).
+    work: season::Work,
     /// The screen shown while the app starts (see `splash`).
     splash: Option<splash::Splash>,
     /// Asking whether to save before closing; and the answer was to close (no asking again).
@@ -183,6 +202,12 @@ impl App {
         theme::install(&cc.egui_ctx);
         icons::install_textures(&cc.egui_ctx);
         gpu_world::install(cc);
+        // (The window drawn with Direct3D 11 does so itself: `cc` has none then.)
+        #[cfg(windows)]
+        {
+            let (free, ahead) = gpu_world::frames(cc);
+            pace::start(cc, free, ahead);
+        }
         let settings = Settings::load();
         // A replaced program from an update is removed now it is not running; and what earlier
         // runs left behind (see `cleanup`).
@@ -223,6 +248,7 @@ impl App {
         let mut app = App {
             page,
             updates,
+            work: Default::default(),
             splash,
             converter: converter::ConverterPage::new(&settings),
             settings,
@@ -408,7 +434,7 @@ impl App {
         let drag = ui.interact(rect, egui::Id::new("title-bar"), Sense::click_and_drag());
         let p = ui.painter();
         p.rect_filled(rect, 0.0, theme::bg());
-        season::behind(p, rect, egui::Rangef::NOTHING, 0.8);
+        season::behind(p, rect, Rect::NOTHING, 0.8);
         // Inside the bar's last pixel row, so the page drawn after it does not cover half of it.
         p.line_segment(
             [rect.left_bottom() - vec2(0.0, 0.5), rect.right_bottom() - vec2(0.0, 0.5)],
@@ -466,14 +492,15 @@ impl App {
                 }
             }
         }
-        // While there is a newer release, a banner left of the window's buttons opens the dialog.
+        // While there is a newer release, a banner left of the window's buttons opens the dialog. (Blue on every page: it is
+        // the app's, not the page's.)
         if let Some(u) = self.updates.available() {
             let text = t!("update.banner", version = u.version);
             let galley = ui.painter().layout_no_wrap(text, theme::regular(13.0), Color32::WHITE);
             let size = vec2(galley.size().x + 24.0, 24.0);
             let r = Rect::from_min_size(pos2(x - 8.0 - size.x, rect.center().y - size.y / 2.0), size);
             let resp = ui.interact(r, egui::Id::new("update-banner"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            let fill = if resp.hovered() { theme::accent_hover() } else { theme::accent() };
+            let fill = if resp.hovered() { theme::BLUE_HOVER } else { theme::BLUE };
             ui.painter().rect_filled(r, theme::radius(12), fill);
             ui.painter().galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
             if resp.clicked() {
@@ -528,7 +555,11 @@ impl App {
         let full = ui.max_rect();
         let rect = Rect::from_min_size(full.min, vec2(SIDEBAR, full.height()));
         ui.painter().rect_filled(rect, 0.0, theme::bg());
-        season::behind(ui.painter(), rect, rect.x_range(), 0.7);
+        // (Its texts are at both ends: the pages, and Settings with the version's number under it.)
+        let version = pos2(rect.center().x, rect.bottom() - 14.0);
+        let (upper, lower) = rect.split_top_bottom_at_fraction(0.5);
+        season::behind(ui.painter(), upper, upper.with_max_y(rect.top() + 128.0), 1.0);
+        season::behind(ui.painter(), lower, lower.with_min_y(rect.bottom() - 94.0).with_max_y(version.y + 5.0), 1.0);
         ui.painter().line_segment(
             [rect.right_top() - vec2(0.5, 0.0), rect.right_bottom() - vec2(0.5, 0.0)],
             Stroke::new(1.0_f32, theme::separator()),
@@ -634,7 +665,7 @@ impl App {
             self.page = Some(Page::Settings);
         }
         ui.painter().text(
-            pos2(rect.center().x, rect.bottom() - 14.0),
+            version,
             Align2::CENTER_CENTER,
             env!("CARGO_PKG_VERSION"),
             theme::regular(11.5),
@@ -811,12 +842,27 @@ impl App {
 }
 
 impl eframe::App for App {
-    /// Developer builds: the clicks made for a picture (see `dev_shot`).
-    #[cfg(debug_assertions)]
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+    /// Before each frame. While the window is made smaller, one is drawn for the size it is about to take (see `pace`).
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some([w, h]) = pace::coming() {
+            // (The screen's scaling as it is now: `ctx` still has the last frame's, which the window may have been dragged from.)
+            let scale = ctx.zoom_factor() * input.viewport().native_pixels_per_point.unwrap_or(1.0);
+            input.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w as f32, h as f32) / scale));
+        }
+        // Developer builds: the clicks made for a picture (see `dev_shot`).
+        #[cfg(debug_assertions)]
         if let Some(shot) = &mut self.shot {
             shot.click(input);
+            if let Some(view) = shot.view.take() {
+                self.editor.dev_view(&view);
+            }
         }
+    }
+
+    /// What is behind everything: the app's own background, so a part of the window that nothing is drawn on yet looks like
+    /// the rest of it.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        theme::bg().to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -974,9 +1020,10 @@ impl eframe::App for App {
                 egui::UserAttentionType::Critical,
             ));
         }
-        // (Leaves and snow fall behind the pages that show no world, and behind the start-up screen.)
+        // (Leaves and snow fall behind the pages that show no world, and behind the start-up screen. The editor with a world
+        // has them beside it, but not while that is drawn in 3D or is a lot of work.)
         let plain = self.splash.is_some() || self.page != Some(Page::Editor) || self.editor.shows_no_world();
-        season::step(ctx, self.settings.seasonal, plain);
+        season::step(ctx, self.settings.seasonal, plain || !self.editor.shows_3d() && !self.work.a_lot());
         Self::resize_edges(ctx);
         self.quit_dialog(ctx);
         // (Cancelled or failed: the app stays open.)
@@ -994,6 +1041,7 @@ impl eframe::App for App {
             self.collect_log(ctx);
             self.toasts.show(ctx);
         }
+        let began = std::time::Instant::now();
         egui::CentralPanel::default()
             // Windows draws the rounded outline (see `round_corners`).
             .frame(egui::Frame::new().fill(theme::bg()))
@@ -1007,20 +1055,17 @@ impl eframe::App for App {
                 let mut body =
                     Rect::from_min_max(pos2(full.left(), full.top() + TITLE_BAR), full.max);
                 if let Some(sp) = &self.splash {
-                    season::behind(ui.painter(), body, egui::Rangef::NOTHING, 1.0);
+                    season::behind(ui.painter(), body, Rect::NOTHING, 1.0);
                     sp.draw(ui, body);
                     return;
                 }
                 // Each page fades and rises into place as it is come to (from the splash screen too).
                 let arriving = motion::enter(ui.ctx(), egui::Id::new("page-enter"), self.page.map(|p| p as u8));
                 let Some(page) = self.page else {
-                    season::behind(ui.painter(), body, egui::Rangef::NOTHING, 1.0);
+                    season::behind(ui.painter(), body, Rect::NOTHING, 1.0);
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body.translate(motion::rise(arriving))));
                     self.home(&mut child);
-                    motion::veil(ui.painter(), body, arriving);
-                    if arriving < 1.0 {
-                        season::behind(ui.painter(), body, egui::Rangef::NOTHING, 1.0 - arriving);
-                    }
+                    season::veil(ui.painter(), body, Rect::NOTHING, arriving);
                     return;
                 };
                 let mut side = ui.new_child(egui::UiBuilder::new().max_rect(body));
@@ -1044,8 +1089,10 @@ impl eframe::App for App {
                         )
                     };
                     ui.painter().rect_filled(log_rect, 0.0, theme::deep());
+                    let lines = log_rect.shrink(6.0).with_max_y(log_rect.bottom() - season::ROOM);
+                    season::below(ui.painter(), log_rect, lines);
                     let mut child =
-                        ui.new_child(egui::UiBuilder::new().id_salt("debug-log").max_rect(log_rect.shrink(6.0)));
+                        ui.new_child(egui::UiBuilder::new().id_salt("debug-log").max_rect(lines));
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
                         .auto_shrink(false)
@@ -1065,7 +1112,7 @@ impl eframe::App for App {
                 let mut child = ui.new_child(egui::UiBuilder::new().id_salt("page").max_rect(body.translate(motion::rise(arriving))));
                 child.set_clip_rect(body);
                 // (The texts of Settings lie right on the page; the other pages have theirs on cards.)
-                let texts = if page == Page::Settings { settings::texts(body) } else { egui::Rangef::NOTHING };
+                let texts = if page == Page::Settings { settings::texts(body) } else { Rect::NOTHING };
                 if plain {
                     season::behind(ui.painter(), body, texts, 1.0);
                 }
@@ -1089,12 +1136,9 @@ impl eframe::App for App {
                         settings::page(&mut child, &mut self.settings, &mut self.updates);
                     }
                 }
-                motion::veil(ui.painter(), body, arriving);
-                // (What falls goes on falling as the page changes: it is not the page's own, so the veil does not cover it.)
-                if plain && arriving < 1.0 {
-                    season::behind(ui.painter(), body, texts, 1.0 - arriving);
-                }
+                season::veil(ui.painter(), body, texts, arriving);
             });
+        self.work.took(began.elapsed());
         if let Some((picker, purpose)) = &mut self.picker {
             match picker.show(ctx, &mut self.settings) {
                 Picked::Nothing => {}

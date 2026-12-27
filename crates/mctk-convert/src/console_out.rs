@@ -25,7 +25,7 @@ use mctk_replace::{Action, ReplacementMap};
 
 use crate::Error;
 use crate::java_entities::{Form, block_entity_convert, entity_convert};
-use crate::java_items::{Notes, item_down};
+use crate::java_items::Notes;
 use crate::java_level::LevelData;
 use crate::legacy_tables::{LegacyTables, canonical};
 use crate::options::{ConsoleFormat, ConvertOptions, Progress};
@@ -2518,11 +2518,6 @@ fn read_level(src: &Path) -> Result<LevelData, Error> {
         let (_, root) = mctk_nbt::read_file(src.join("level.dat"), mctk_nbt::Flavor::Java)?;
         LevelData::read_classic(&NamedTag { name: String::new(), tag: root.tag })
     }
-}
-
-#[allow(dead_code)]
-fn unused(_: &Tag) {
-    let _ = item_down;
 }
 
 #[cfg(test)]

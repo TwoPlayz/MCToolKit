@@ -605,6 +605,7 @@ impl Host {
         let mut info = ViewportInfo::default();
         egui_winit::update_viewport_info(&mut info, &ctx, &window, true);
         crate::round_corners(&window);
+        crate::pace::start(&window, false, true);
         Ok(Running { app, ctx, frame: eframe::Frame::_new_kittest(), input, painter, window, info, shown: false })
     }
 

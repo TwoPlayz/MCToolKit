@@ -8,6 +8,7 @@ cbuffer U : register(b0) {
     float4x4 view_proj;
     float4 near_at;
     float4 look;
+    float4 lay;
 };
 Texture2D pics : register(t0);
 SamplerState pick : register(s0);
@@ -20,9 +21,29 @@ struct V {
     float bright : TEXCOORD2;
 };
 
-V vs(float3 p : POSITION, float2 uv : TEXCOORD0, float4 color : COLOR0, float4 light : COLOR1) {
+float3 laid(float3 p, float at) {
+    uint k = (uint)round(at * 255.0);
+    if (k == 0 || lay.y == 0.0) return p;
+    float up = ((k - 1) % 21) / 16.0 - 0.75;
+    uint part = (k - 1) / 21;
+    float2 side = float2(part & 1, (part >> 1) & 1) * 0.5 - 0.25;
+    float2 level = p.xz - floor(p.xz - side) - 0.5;
+    float2 here = level;
+    if (part >= 8) here = float2(level.x * look.z - level.y * look.w, level.x * look.w + level.y * look.z);
+    float along = dot(here, lay.zw);
+    float on = along * lay.x + up * lay.y - along + (part >= 4 ? lay.y : 0.0);
+    float2 to = p.xz + (here - level) + lay.zw * on;
+    return float3(to.x, p.y - up + up * lay.x - along * lay.y, to.y);
+}
+
+V vs(float3 corner : POSITION, float2 uv : TEXCOORD0, float4 color : COLOR0, float4 light : COLOR1) {
+    float3 p = laid(corner, light.w);
     V o;
     o.pos = mul(view_proj, float4(p, 1.0));
+    if (light.w * 255.0 > 84.5 && o.pos.w > 1.0) {
+        float4 low = mul(view_proj, float4(p.x, p.y - 1.0 + lay.x, p.z, 1.0));
+        o.pos.xy = low.xy / low.w * o.pos.w;
+    }
     o.uv = uv;
     o.color = color;
     o.world = p;

@@ -2,7 +2,7 @@
 
 [![License: LGPL v3+](https://img.shields.io/badge/license-LGPL--3.0--or--later-blue.svg)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/TwoPlayz/MCToolKit?include_prereleases&label=release)](https://github.com/TwoPlayz/MCToolKit/releases/latest)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg?logo=rust)](https://www.rust-lang.org/tools/install)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg?logo=rust)](https://www.rust-lang.org/tools/install)
 [![Open issues](https://img.shields.io/github/issues/TwoPlayz/MCToolKit)](https://github.com/TwoPlayz/MCToolKit/issues)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 [![Join the Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/wC6zC93fTS)
@@ -47,7 +47,7 @@ Console editions, prune chunks, edit NBT, and explore and edit a world in 3D.
 
 **Discord Rich Presence** (Settings, on by default, needs the Discord app running) shows on your Discord profile what you are doing, for example *Exploring a world* and the edition, and how long MCToolKit has been open. It never shows a world's name, a path or a player, and turning it off clears it.
 
-**Seasonal themes** (Settings, on by default) let leaves fall behind the app's plain pages from September to November and snow from December to February, with lights and a hat on the logo in December. They never cover a world, its map or its data, stand still while you use another window, and with Reduce Motion nothing falls.
+**Seasonal themes** (Settings, on by default) let leaves fall behind the app's pages from September to November and snow from December to February, with lights and a hat on the logo in December. They never cover a world, its map or its data, and stand still while you use another window. Nothing falls while a world is shown in 3D, or with Reduce Motion on.
 
 **Wii U over Wi-Fi.** With FTP homebrew (FTPiiU) running on the console, the Wii U world picker takes its address, lists every world on it (filter by player and by the game's region), and opens one by copying it off. The converter's Save dialog has Send to Wii U: pick the player and region, and the world is added as a new save (nothing on the console is replaced). Untested on real hardware.
 
@@ -229,7 +229,7 @@ drawing of it.
 
 ### 1. Prerequisites
 
-- **Rust 1.85 or newer** (edition 2024), stable channel: install with
+- **Rust 1.89 or newer** (edition 2024), stable channel: install with
   [rustup](https://rustup.rs/), or run `rustup update` if you already have it.
   - Windows: [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
     with the *Desktop development with C++* workload (this is also what rustup asks for).

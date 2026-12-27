@@ -58,29 +58,12 @@ pub fn open_discord(ui: &Ui) {
 
 /// Gray button with an optional icon; `width` 0 sizes it to its content.
 pub fn button(ui: &mut Ui, icon: Option<Icon>, text: &str, width: f32, enabled: bool) -> Response {
-    button_colored(ui, icon, text, width, enabled, false)
-}
-
-/// The same button, green while it is usable: the next thing to do.
-#[allow(dead_code)]
-pub fn green_button(ui: &mut Ui, icon: Option<Icon>, text: &str, width: f32, enabled: bool) -> Response {
-    button_colored(ui, icon, text, width, enabled, true)
+    button_sized(ui, icon, text, width, enabled, 32.0)
 }
 
 /// A button as tall as the other controls in a toolbar (28 px rather than 32).
 pub fn compact_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
-    button_sized(ui, None, text, 0.0, enabled, false, 28.0)
-}
-
-fn button_colored(
-    ui: &mut Ui,
-    icon: Option<Icon>,
-    text: &str,
-    width: f32,
-    enabled: bool,
-    green: bool,
-) -> Response {
-    button_sized(ui, icon, text, width, enabled, green, 32.0)
+    button_sized(ui, None, text, 0.0, enabled, 28.0)
 }
 
 fn button_sized(
@@ -89,7 +72,6 @@ fn button_sized(
     text: &str,
     width: f32,
     enabled: bool,
-    green: bool,
     height: f32,
 ) -> Response {
     let k = theme::ui_scale();
@@ -107,19 +89,11 @@ fn button_sized(
     let hover = motion::hover(ui.ctx(), &resp);
     let fill = if !enabled {
         theme::tile()
-    } else if green {
-        motion::mix(theme::accent(), theme::accent_hover(), hover)
     } else {
         motion::mix(theme::button(), theme::button_hover(), hover)
     };
     ui.painter().rect_filled(motion::pressed(ui.ctx(), &resp, rect), theme::radius(4), fill);
-    let color = if enabled && green {
-        Color32::WHITE
-    } else if enabled {
-        theme::text()
-    } else {
-        theme::text_dim()
-    };
+    let color = if enabled { theme::text() } else { theme::text_dim() };
     let start = rect.center().x - content / 2.0;
     if let Some(i) = icon {
         let cx = if text.is_empty() {

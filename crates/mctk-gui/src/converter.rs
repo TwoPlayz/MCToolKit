@@ -834,7 +834,7 @@ impl ConverterPage {
                                     .color(theme::text_muted()),
                             );
                         });
-                        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                        crate::motion::go_on(&ctx, std::time::Duration::from_millis(150));
                     }
                     (Some(s), _) if s.plan.is_empty() => {
                         ui.add_space(40.0);
@@ -1545,7 +1545,8 @@ impl ConverterPage {
                                 p.cancel();
                             }
                         }
-                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                        // (Its end brings a frame of its own.)
+                        crate::motion::go_on(&ctx, std::time::Duration::from_millis(200));
                     } else if done && !save_step {
                         // The conversion is finished; the Save step is next.
                         if widgets::primary(ui, t!("converter.next"), vec2(160.0, 50.0), true).clicked() {

@@ -1210,6 +1210,8 @@ fn status_bar(ui: &Ui, ws: &Workspace, r: Rect) {
     let p = ui.painter_at(r);
     p.rect_filled(r, 0.0, theme::deep());
     let font = theme::regular(12.5 * theme::ui_scale());
+    let line = Rect::from_center_size(r.center(), vec2(r.width(), ui.fonts(|f| f.row_height(&font))));
+    crate::season::below(&p, r, line);
     let chosen = match (ws.map.sel_box.filter(|_| edits_blocks(ws)), ws.map.selected.len()) {
         _ if ws.map.task == Task::Prune => String::new(),
         (Some((lo, hi)), _) => t!("explorer_ui.selection", value = hi[0] - lo[0] + 1, value2 = hi[1] - lo[1] + 1, value3 = hi[2] - lo[2] + 1),
@@ -1226,7 +1228,6 @@ fn status_bar(ui: &Ui, ws: &Workspace, r: Rect) {
 /// The panel on the right: the name of the tool in hand and its settings (or those of what is
 /// selected), and under them the button that does what the tool is for.
 fn properties(ui: &mut Ui, ws: &mut Workspace, r: Rect, name: &str, status: &mut String) {
-    ui.painter().rect_filled(r, 0.0, theme::deep());
     // (Nothing fits in a window of hardly any size, as one is while it is minimized.)
     if r.width() <= 100.0 {
         return;
@@ -1351,6 +1352,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     let bar = Rect::from_min_max(full.min, pos2(full.right(), (full.top() + row_h).min(full.bottom())));
     let foot = Rect::from_min_max(pos2(full.left(), (full.bottom() - 24.0 * k).max(bar.bottom())), full.max);
     ui.painter().rect_filled(bar, 0.0, theme::bg());
+    crate::season::behind(ui.painter(), bar, Rect::NOTHING, 1.0);
 
     // The tabs: Edit or Prune, and after it which camera Edit uses.
     let avail = (full.width() - 16.0 - close_w).max(0.0);
@@ -1387,6 +1389,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     if edit {
         let rail = Rect::from_min_max(pos2(full.left(), top), pos2(body.left(), bottom));
         ui.painter().rect_filled(rail, 0.0, theme::deep());
+        crate::season::behind(ui.painter(), rail, Rect::NOTHING, 1.0);
         let inner = Rect::from_min_max(pos2(rail.left() + 6.0, rail.top() + 6.0), pos2(rail.left() + 6.0 + tools_w, rail.bottom()));
         let groups = tools(ws);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
@@ -1441,6 +1444,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
     }
     let mut panel = Rect::from_min_max(pos2(body.right(), top), pos2(full.right(), bottom));
     ui.painter().rect_filled(panel, 0.0, theme::deep());
+    crate::season::behind(ui.painter(), panel, panel, 1.0);
     // The view's buttons at its foot (over the map only when there is no room).
     let width = panel.width() - 20.0;
     let dock_h = ((width - 16.0) / 5.0).min(36.0) + 6.0 + 30.0 * (width / 220.0).clamp(0.8, 1.0);
@@ -1450,6 +1454,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
         ui.painter().line_segment([pos2(dock.left(), dock.top() - 7.0), pos2(dock.right(), dock.top() - 7.0)], egui::Stroke::new(1.0_f32, theme::border()));
         // (Lifted off the panel's own dark, which is the buttons' color: else they have no shape.)
         ui.painter().rect_filled(dock.expand(4.0), theme::radius(6), theme::bg());
+        crate::season::on_card(ui.painter(), dock.expand(4.0), 4);
         panel.max.y = dock.top() - 10.0;
     }
     // (The wheel over a panel folded out of those buttons is that panel's, not the lists' under it, which are drawn first.)
@@ -1462,6 +1467,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, status: &mut String, prune: &mut cr
             let r = Rect::from_min_max(pos2(panel.left() + 10.0, bottom - crate::tool_picker::height(panel.height() - 16.0)), pos2(panel.right() - 10.0, bottom));
             ui.painter().line_segment([pos2(r.left(), r.top() - 8.0), pos2(r.right(), r.top() - 8.0)], egui::Stroke::new(1.0_f32, theme::border()));
             ui.painter().rect_filled(r.expand(4.0), theme::radius(6), theme::bg());
+            crate::season::on_card(ui.painter(), r.expand(4.0), 5);
             panel.max.y = r.top() - 9.0;
             r
         });
