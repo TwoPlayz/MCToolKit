@@ -242,7 +242,8 @@ pub struct MapView {
     ui_k: f32,
     job: Option<Job<()>>,
     progress: Option<world::Wanted>,
-    /// From the start of a render until the last of its chunks is in the picture and on the graphics card.
+    /// From the start of a render until the last of its chunks is in the picture, and on the graphics card where the map is
+    /// seen. (What came while it was not is sent once it is, see `show_map`.)
     drawing: bool,
     /// The picture that render puts its chunks in is still to come.
     awaited: bool,
@@ -333,8 +334,6 @@ pub struct MapView {
     pub paste: Option<PasteMode>,
     /// Set when the user placed the clipboard: where, and how; the page runs the paste.
     pub paste_request: Option<([i32; 3], crate::edit::transform::Placement)>,
-    /// The paste preview last sent to the 3D view (where, how, which copy).
-    ghost_sent: Option<u64>,
     /// Painting with the brush: its size and shape, and whether it erases.
     pub brush: Option<BrushMode>,
     /// Set when the user clicked with the brush: the block painted around; the page paints.
@@ -565,17 +564,18 @@ impl MapFrame {
 /// The time a frame has for the picture: chunks put into it as they are drawn, and the tiles of the zoomed-out map built.
 struct FrameTime {
     began: Instant,
+    /// How much there is, and how much of it goes to the chunks.
+    all: Duration,
+    chunks: Duration,
     /// How long the piece of work done last took.
     last: Duration,
 }
 
 impl FrameTime {
-    const ALL: Duration = Duration::from_millis(7);
-    /// How much of it goes to the chunks.
-    const CHUNKS: Duration = Duration::from_millis(4);
-
-    fn start() -> Self {
-        FrameTime { began: Instant::now(), last: Duration::ZERO }
+    /// Less of it where the picture is not `seen`.
+    fn start(seen: bool) -> Self {
+        let [all, chunks] = if seen { [7000, 4000] } else { [1500, 1000] }.map(Duration::from_micros);
+        FrameTime { began: Instant::now(), all, chunks, last: Duration::ZERO }
     }
 
     fn time<T>(&mut self, work: impl FnOnce() -> T) -> T {
@@ -587,7 +587,7 @@ impl FrameTime {
 
     /// Whether another piece of work like the last would take the frame too long.
     fn up(&self) -> bool {
-        self.began.elapsed() + self.last >= Self::ALL
+        self.began.elapsed() + self.last >= self.all
     }
 }
 
@@ -789,7 +789,6 @@ impl MapView {
             recent_blocks: Vec::new(),
             paste: None,
             paste_request: None,
-            ghost_sent: None,
             brush: None,
             brush_request: None,
             brush_last: None,
@@ -1072,7 +1071,8 @@ impl MapView {
         // (What is still to come, for the log of a run's frames.)
         let flat = self.progress.as_ref().filter(|_| self.drawing).map_or(0, |p| (p.total.load(Ordering::Relaxed).saturating_sub(p.done.load(Ordering::Relaxed)) + self.arriving.len()).max(1));
         let blocks = self.gpu.as_ref().map_or(0, |w| w.todo());
-        for (left, n) in crate::dev_shot::LEFT.iter().zip([flat, blocks]) {
+        let world = self.gpu.as_ref().map_or([0; 6], |w| w.dev_left());
+        for (left, n) in crate::dev_shot::LEFT.iter().zip([flat as i32, blocks as i32, 0].into_iter().chain(world)).enumerate().filter(|(i, _)| *i != 2).map(|(_, l)| l) {
             left.store(n as u32, Ordering::Relaxed);
         }
     }
@@ -2070,10 +2070,7 @@ impl MapView {
         } else {
             None
         };
-        if key == self.ghost_sent {
-            return;
-        }
-        let Some(g) = &mut self.gpu else { return };
+        let Some(g) = self.gpu.as_mut().filter(|g| g.ghost != key) else { return };
         let chunks = match (key, paste, brush) {
             (None, ..) => Vec::new(),
             (Some(_), None, None) => match &single {
@@ -2090,8 +2087,7 @@ impl MapView {
                 crate::gpu_world::ghost_chunks(&shape, [at[0] - r, at[1] - r, at[2] - r], Default::default())
             }
         };
-        g.set_ghost(chunks);
-        self.ghost_sent = key;
+        g.set_ghost(key, chunks);
     }
 
     /// The biome of the map's picture at a block column (None where it is not drawn yet).
@@ -2175,7 +2171,6 @@ impl MapView {
         self.gpu = None;
         self.job = None;
         self.error = None;
-        self.ghost_sent = None;
     }
 
     /// Lets go of the picture, whether or not all of it was drawn.
@@ -2258,8 +2253,8 @@ impl MapView {
     /// While a render runs, puts the chunks it has done into the picture, so the map fills in instead of appearing all at
     /// once: as many as there is time for in the frame, and no more of the picture sent to the graphics card than goes in
     /// one. (Drawn from the disk cache or after a slow frame, thousands wait at once: together they took a fifth of a
-    /// second.) The render has ended only when the last of them is in.
-    fn stream(&mut self, ctx: &egui::Context, time: &FrameTime) {
+    /// second.) The render has ended only when the last of them is in. A picture that is not `seen` is not sent.
+    fn stream(&mut self, ctx: &egui::Context, time: &FrameTime, seen: bool) {
         let Some(p) = &self.progress else {
             self.drawing = false;
             return;
@@ -2296,12 +2291,12 @@ impl MapView {
             self.terrain.chunk_in(cx, cz, now);
             self.biomes.chunk_in(cx, cz, now);
             put += 1;
-            if put % 32 == 0 && time.began.elapsed() >= FrameTime::CHUNKS {
+            if put % 32 == 0 && time.began.elapsed() >= time.chunks {
                 break;
             }
         }
         let more = !self.arriving.is_empty();
-        let left = sheets.send(ctx, &pixels(img), self.center, ended && !more, time);
+        let left = seen.then(|| sheets.send(ctx, &pixels(img), self.center, ended && !more, time)).flatten();
         if more || left.is_some() && ended {
             ctx.request_repaint();
         } else if !ended {
@@ -2356,7 +2351,11 @@ impl MapView {
     pub fn show_map(&mut self, ui: &mut Ui, primary_pans: bool) -> MapFrame {
         crate::lap!("show_map");
         let ctx = ui.ctx().clone();
-        let mut time = FrameTime::start();
+        // (Tilted into 3D the map is not seen, once the blocks are in, but for the Overview: the view flies there. Where the
+        // picture moves on with it, in a world too large for one, half a second of frames took 8 ms each.)
+        let over_blocks = self.tilt > 0.0 && self.blocks_settled && self.camera.is_some() && self.gpu.is_some();
+        let seen = !over_blocks || self.overview;
+        let mut time = FrameTime::start(!over_blocks);
         if let Some(r) = self.job.as_ref().and_then(Job::take) {
             self.job = None;
             self.error = r.err();
@@ -2366,7 +2365,13 @@ impl MapView {
         }
         if self.drawing {
             crate::lap!("stream");
-            self.stream(&ctx, &time);
+            self.stream(&ctx, &time, seen);
+        }
+        // What came while it was not seen. (While the next picture is still to come, this one is the one that shows.)
+        if let (true, Some((img, sheets))) = (seen && (!self.drawing || self.awaited), &mut self.image) {
+            if sheets.unsent() && sheets.send(&ctx, &pixels(img), self.center, true, &time).is_some() {
+                ctx.request_repaint();
+            }
         }
         let around = self.moves_on(&ctx, ui.available_size_before_wrap());
         if around.is_some() || self.image.is_none() && !self.drawing && self.error.is_none() {
@@ -2472,7 +2477,6 @@ impl MapView {
             let fits = self.gpu.as_ref().is_some_and(|w| w.is_for(&self.path, &self.dimension, self.applied_slicer));
             if !fits {
                 self.gpu = Some(crate::gpu_world::World::new(self.path.clone(), self.edition, &self.dimension, self.applied_slicer, self.edits.clone()));
-                self.ghost_sent = None;
             }
         }
 
@@ -2611,8 +2615,8 @@ impl MapView {
         }
 
         // A small progress note while the picture is still filling in. (Not for a moment only: where the picture moves on
-        // with the view, that is nearly always all it takes.)
-        let filling = self.drawing && self.image.is_some() && self.started.is_some_and(|s| s.elapsed() >= Duration::from_millis(400));
+        // with the view, that is nearly always all it takes. Nor where it is not seen.)
+        let filling = self.drawing && seen && self.image.is_some() && self.started.is_some_and(|s| s.elapsed() >= Duration::from_millis(400));
         if filling {
             let pct = self
                 .progress

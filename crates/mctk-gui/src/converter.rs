@@ -869,6 +869,11 @@ impl ConverterPage {
                         let extra = (card.x - 680.0).max(0.0);
                         let mut scroll = self.replace_scroll;
                         let mut open: Option<usize> = None;
+                        // The count column holds the longest count (a very big world's have nine digits and more),
+                        // so the rows line up. Each digit is measured as "0": not every row is made to measure it.
+                        let most = plan.groups.iter().map(|g| g.total()).max().unwrap_or(0);
+                        let widest = fmt_int(most as usize).replace(|c: char| c.is_ascii_digit(), "0");
+                        let count_w = widgets::text_width(ui, &widest, &theme::regular(15.0)).ceil().max(80.0);
                         // Only the rows in view are made (each has two pictures to look up and lay out: with hundreds of kinds of blocks,
                         // making them all at once froze the window when the scan finished). Rows are about the same height; it is measured.
                         let (seen_at, n_groups) = (scroll, plan.groups.len());
@@ -893,7 +898,7 @@ impl ConverterPage {
                                     let shown = widgets::elide(ui, &name, &font, 190.0 + extra * 0.5);
                                     block_icon(ui, &RowIcon::Block(g.name.clone()), 26.0);
                                     ui.add_sized(
-                                        [80.0, 28.0],
+                                        [count_w, 28.0],
                                         egui::Label::new(RichText::new(count).font(font.clone()).color(theme::text_muted())),
                                     );
                                     ui.add_sized(
@@ -2234,6 +2239,55 @@ mod tests {
         page.output = Some(UiEdition::Bedrock);
         frame(&ctx, &mut page, &mut settings);
         assert!(page.result.is_none() && page.progress.is_none());
+    }
+
+    /// A very big world's counts are wider than the usual column: the rows still line up.
+    #[test]
+    fn replace_rows_line_up_however_big_the_counts_are() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        icons::install_textures(&ctx);
+        let mut settings = Settings::default();
+        let mut page = ConverterPage::new(&settings);
+        page.set_input(PathBuf::from("world"), UiEdition::Java);
+        page.output = Some(UiEdition::Java);
+        page.step = 3;
+        // The first frame starts a scan of the world; a very big world's plan stands in for it.
+        frame(&ctx, &mut page, &mut settings);
+        let group = |name: &str, count: u64| {
+            let gone = mctk_replace::Suggestion { action: mctk_replace::Action::Air, reason: mctk_replace::Reason::NoEquivalent };
+            let name = format!("minecraft:{name}");
+            mctk_replace::PlanGroup { states: vec![(mctk_java::BlockState::new(name.clone()), count, gone)], name, choice: Choice::Suggested }
+        };
+        page.scan_job = None;
+        page.scan_error = None;
+        page.scanned = Some(Scanned {
+            plan: Plan { groups: vec![group("deepslate", 3_203_832_250), group("tuff", 4)] },
+            registry: mctk_registry::builtin::java("1.20.1").unwrap(),
+        });
+        frame(&ctx, &mut page, &mut settings);
+
+        // Where the middle of each text drawn is.
+        fn texts(shape: &egui::Shape, found: &mut Vec<(String, f32)>) {
+            match shape {
+                egui::Shape::Text(t) => found.push((t.galley.text().to_string(), t.visual_bounding_rect().center().x)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, found)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 820.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                page.ui(ui, &mut settings);
+            });
+        });
+        let mut found = Vec::new();
+        out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+        let middle = |text: &str| found.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("no {text}: {found:?}")).1;
+        assert!((middle("deepslate") - middle("tuff")).abs() < 1.0, "{found:?}");
     }
 
     /// Frames drawn only for what falls behind the page: they do not go through the world's files, nor make the

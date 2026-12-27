@@ -25,6 +25,8 @@ pub struct ChunkScan<'a> {
     /// Lowest first.
     pub sections: &'a [SectionScan],
     entries: &'a [Range<usize>],
+    /// Where the list of its block entities is.
+    block_entities: Option<Range<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +67,7 @@ impl ScanBuffer {
         sections.clear();
         entries.clear();
         let (mut found, mut x, mut z) = (false, false, false);
+        let mut block_entities = None;
         Walker::new(bytes)?.compound(|w, ty, name| {
             match (name, ty) {
                 (b"sections", TagType::List) if !found => {
@@ -79,6 +82,12 @@ impl ScanBuffer {
                 }
                 (b"xPos", TagType::Int) => x = true,
                 (b"zPos", TagType::Int) => z = true,
+                (b"block_entities", TagType::List) => {
+                    let at = w.at();
+                    w.skip(ty)?;
+                    block_entities = Some(at..w.at());
+                    return Some(());
+                }
                 // (Before 1.18 all of a chunk was in `Level`.)
                 (b"sections" | b"xPos" | b"zPos" | b"Level", _) => return None,
                 _ => {}
@@ -93,6 +102,7 @@ impl ScanBuffer {
             bytes,
             sections,
             entries,
+            block_entities,
         })
     }
 }
@@ -106,6 +116,12 @@ impl<'a> ChunkScan<'a> {
                 kind,
                 bytes: &bytes[at.clone()],
             })
+    }
+
+    /// The list of the saved data of its block entities, if it has one.
+    pub fn block_entities(&self) -> Option<Tag> {
+        let at = self.block_entities.clone()?;
+        value_from_bytes(TagType::List, &self.bytes[at], Flavor::Java).ok()
     }
 
     /// Unpacks a palette's numbers into `out`, which holds one for each block of the section (see

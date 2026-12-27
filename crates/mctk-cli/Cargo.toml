@@ -27,3 +27,4 @@ mctk-registry.workspace = true
 zip.workspace = true
 flate2.workspace = true
 mctk-leveldb.workspace = true
+mctk-par.workspace = true

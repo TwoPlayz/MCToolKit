@@ -1280,7 +1280,11 @@ fn use_mappings(settings: &Settings) {
     }
 }
 
+#[global_allocator]
+static MEMORY: mctk_par::memory::Memory = mctk_par::memory::Memory;
+
 fn main() -> std::process::ExitCode {
+    mctk_par::memory::tend();
     let mut args = std::env::args_os().skip(1);
     match args.next() {
         // The AI server, on standard input and output: no window (see `mcp`).

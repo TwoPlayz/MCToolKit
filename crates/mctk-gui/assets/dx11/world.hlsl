@@ -6,7 +6,6 @@
 
 cbuffer U : register(b0) {
     float4x4 view_proj;
-    float4 near_at;
     float4 look;
     float4 lay;
 };
@@ -17,8 +16,7 @@ struct V {
     float4 pos : SV_POSITION;
     float2 uv : TEXCOORD0;
     float4 color : COLOR0;
-    float3 world : TEXCOORD1;
-    float bright : TEXCOORD2;
+    float bright : TEXCOORD1;
 };
 
 float3 laid(float3 p, float at) {
@@ -46,7 +44,6 @@ V vs(float3 corner : POSITION, float2 uv : TEXCOORD0, float4 color : COLOR0, flo
     }
     o.uv = uv;
     o.color = color;
-    o.world = p;
     float lit = max(light.x * look.y, light.y);
     float level = look.x > 0.5 ? 1.0 : pow(0.8, (1.0 - lit) * 15.0);
     o.bright = max(level, 0.04) * (0.55 + 0.45 * light.z);
@@ -63,18 +60,11 @@ float4 line_(V i) : SV_TARGET {
     return float4(i.color.rgb * i.color.a, i.color.a);
 }
 
-void leave_out_near(V i) {
-    float2 d = floor(i.world.xz / 16.0) - near_at.xy;
-    if (dot(d, d) <= near_at.z * near_at.z) discard;
-}
-
 float4 lod(V i) : SV_TARGET {
-    leave_out_near(i);
     return float4(i.color.rgb * i.bright, 1.0);
 }
 
 float4 lod_water(V i) : SV_TARGET {
-    leave_out_near(i);
     float a = i.color.a;
     return float4(i.color.rgb * i.bright * a, a);
 }

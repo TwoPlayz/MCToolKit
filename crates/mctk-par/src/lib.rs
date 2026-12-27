@@ -14,6 +14,8 @@
 //! scanning) and [`stream`] hands results to the caller in order while the rest is still being
 //! worked on, holding only a window of them in memory.
 
+pub mod memory;
+
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
