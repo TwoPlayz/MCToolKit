@@ -139,6 +139,18 @@ impl Camera {
         (eye, mul(d, 1.0 / l))
     }
 
+    /// How plants are laid down for this camera (see `laid` in the 3D view's shader): seen from straight above they are
+    /// crosses of thin lines, so there they lie on their backs and are seen from the side, as their pictures are, and stand up
+    /// as the camera tilts. The turn's cosine and sine (`much` of it, 0 to 1), and the level way the camera looks.
+    pub(crate) fn lay(&self, much: f32) -> [f32; 4] {
+        // (They stand from here on.)
+        const UP_AT: f32 = 60.0;
+        let k = ((self.pitch.to_degrees() - UP_AT) / (90.0 - UP_AT)).clamp(0.0, 1.0);
+        let (sin, cos) = (std::f32::consts::FRAC_PI_2 * k * k * (3.0 - 2.0 * k) * much).sin_cos();
+        let (sy, cy) = self.yaw.sin_cos();
+        [cos, sin, sy, -cy]
+    }
+
     /// The level directions forward and right, for moving the target by dragging.
     /// Where the screen's four corners (top-left, top-right, bottom-right, bottom-left) look at
     /// the level `y`, on the ground (x, z): the part of it in view. A corner that looks above
@@ -1003,13 +1015,51 @@ pub struct Street {
     /// Whether each block can be walked through, once worked out (see `passable`).
     passable: Vec<Option<bool>>,
     liquids: Vec<Option<f32>>,
-    last: Option<(Camera, std::sync::Arc<egui::Mesh>)>,
+    last: Option<(Camera, f32, std::sync::Arc<egui::Mesh>)>,
 }
 
 impl Default for Street {
     fn default() -> Self {
         Street { atlas: Atlas::new(), forms: Vec::new(), leafy: Vec::new(), passable: Vec::new(), liquids: Vec::new(), last: None }
     }
+}
+
+/// Whether a block can be walked through (no collision in the game: grass, flowers, crops, torches, buttons, signs, rails,
+/// redstone, fire...).
+pub(crate) fn walked_through(name: &str) -> bool {
+    let n = name.split(['#', '@']).next().unwrap_or("");
+    // (Potted plants and solid blocks named like plants have collision.)
+    let solid_lookalike = n.starts_with("potted_")
+        || n == "flower_pot"
+        || n.ends_with("_block")
+        || n.contains("mangrove_roots")
+        || n == "mushroom_stem"
+        || n == "dirt_path";
+    let plantlike = world::is_plant(n)
+        || matches!(n, "snow" | "light" | "structure_void" | "lever" | "tripwire" | "redstone_wire" | "cobweb" | "fire" | "soul_fire" | "sugar_cane")
+        || [
+            "torch", "button", "sign", "banner", "pressure_plate", "tripwire_hook", "rail", "vine", "sapling", "kelp", "seagrass", "grass",
+            "fern", "flower", "bush", "glow_lichen", "sculk_vein", "_roots", "sprouts", "wheat", "carrots", "potatoes", "beetroots",
+            "nether_wart", "_crop", "coral", "spore_blossom", "petals", "leaf_litter", "melon_stem", "pumpkin_stem", "dead_bush", "fungus", "mushroom",
+        ]
+        .iter()
+        .any(|p| n.contains(p));
+    plantlike && !solid_lookalike
+}
+
+/// Whether a block is a tree's leaves.
+pub(crate) fn leaves(name: &str) -> bool {
+    let n = name.split(['#', '@']).next().unwrap_or("");
+    n.ends_with("_leaves") || n == "leaves"
+}
+
+/// How high a column stands, for the cameras: the top of its ground (or water), of the highest thing in it that is no
+/// leaves (a fence, a lamp post), and of the highest of all. (What is walked through does not count: a flower, a torch.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Column {
+    pub ground: f32,
+    pub solid: f32,
+    pub top: f32,
 }
 
 /// A column's index in the picture, if the picture has it and something was drawn there.
@@ -1056,9 +1106,8 @@ impl Street {
         *self.liquids[k].get_or_insert_with(|| world::block_name(id).and_then(|n| liquid_height(&n)).unwrap_or(0.875))
     }
 
-    /// Whether a block can be walked through (no collision in the game: grass, flowers, crops,
-    /// torches, buttons, signs, rails, redstone, fire...), so it never counts toward the land's
-    /// height for the camera.
+    /// Whether a block can be walked through (see [`walked_through`]), so it never counts toward the land's height for the
+    /// camera.
     fn passable(&mut self, id: u16) -> bool {
         if id == 0 {
             return true;
@@ -1067,27 +1116,7 @@ impl Street {
         if k >= self.passable.len() {
             self.passable.resize(k + 1, None);
         }
-        *self.passable[k].get_or_insert_with(|| {
-            let n = world::block_name(id).unwrap_or_default();
-            let n = n.split(['#', '@']).next().unwrap_or("");
-            // (Potted plants and solid blocks named like plants have collision.)
-            let solid_lookalike = n.starts_with("potted_")
-                || n == "flower_pot"
-                || n.ends_with("_block")
-                || n.contains("mangrove_roots")
-                || n == "mushroom_stem"
-                || n == "dirt_path";
-            let plantlike = world::is_plant(n)
-                || matches!(n, "snow" | "light" | "structure_void" | "lever" | "tripwire" | "redstone_wire" | "cobweb" | "fire" | "soul_fire" | "sugar_cane")
-                || [
-                    "torch", "button", "sign", "banner", "pressure_plate", "tripwire_hook", "rail", "vine", "sapling", "kelp", "seagrass", "grass",
-                    "fern", "flower", "bush", "glow_lichen", "sculk_vein", "_roots", "sprouts", "wheat", "carrots", "potatoes", "beetroots",
-                    "nether_wart", "_crop", "coral", "spore_blossom", "petals", "leaf_litter", "melon_stem", "pumpkin_stem", "dead_bush", "fungus", "mushroom",
-                ]
-                .iter()
-                .any(|p| n.contains(p));
-            plantlike && !solid_lookalike
-        })
+        *self.passable[k].get_or_insert_with(|| walked_through(&world::block_name(id).unwrap_or_default()))
     }
 
     fn is_leaves(&mut self, id: u16) -> bool {
@@ -1098,11 +1127,7 @@ impl Street {
         if k >= self.leafy.len() {
             self.leafy.resize(k + 1, None);
         }
-        *self.leafy[k].get_or_insert_with(|| {
-            let n = world::block_name(id).unwrap_or_default();
-            let n = n.split(['#', '@']).next().unwrap_or("");
-            n.ends_with("_leaves") || n == "leaves"
-        })
+        *self.leafy[k].get_or_insert_with(|| leaves(&world::block_name(id).unwrap_or_default()))
     }
 
     /// The top of a column's solid ground (under any water). A post or the like stands on the
@@ -1160,16 +1185,16 @@ impl Street {
         (top, canopy)
     }
 
-    /// Draws the sky (when it can be seen) and the land.
-    pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, img: &MapImage, cam: &Camera) {
+    /// Draws the sky (when it can be seen) and the land, its plants laid down `lie` (0 to 1; see [`Camera::lay`]).
+    pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, img: &MapImage, cam: &Camera, lie: f32) {
         if cam.pitch < 80f32.to_radians() {
             overworld_sky(painter, cam, 1.0);
         }
         let mesh = match &self.last {
-            Some((c, m)) if c == cam => m.clone(),
+            Some((c, l, m)) if c == cam && *l == lie => m.clone(),
             _ => {
-                let m = std::sync::Arc::new(self.build(ctx, img, cam));
-                self.last = Some((*cam, m.clone()));
+                let m = std::sync::Arc::new(self.build(ctx, img, cam, cam.lay(lie)));
+                self.last = Some((*cam, lie, m.clone()));
                 m
             }
         };
@@ -1177,11 +1202,11 @@ impl Street {
         // Water, lava, fire and the like move as in the game.
         // (Reduce Motion: the first frames stay, and nothing asks to be drawn again.)
         if let Some(wait) = self.atlas.animate(crate::motion::clock(ctx)).filter(|_| !crate::motion::reduced()) {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.clamp(0.01, 1.0)));
+            crate::motion::go_on(ctx, std::time::Duration::from_secs_f64(wait.clamp(0.01, 1.0)));
         }
     }
 
-    fn build(&mut self, ctx: &egui::Context, img: &MapImage, cam: &Camera) -> egui::Mesh {
+    fn build(&mut self, ctx: &egui::Context, img: &MapImage, cam: &Camera, lay: [f32; 4]) -> egui::Mesh {
         let r = Self::radius(cam);
         // Fog only when the view reaches toward the horizon.
         let fogged = cam.pitch < 72f32.to_radians();
@@ -1282,6 +1307,9 @@ impl Street {
         cols.sort_by(|a, b| b.0.total_cmp(&a.0));
         let white = Atlas::white();
         let mut b = Builder { view: cam.view(), mesh: egui::Mesh::default(), clip: cam.rect };
+        // (Fire and dripstone stand, looked at from above too. All else that is drawn crossed is laid down, as plants are.)
+        let upright = ["fire", "pointed_dripstone"].map(world::intern);
+        let laid = |id: u16| if upright.contains(&id) { STANDING } else { lay };
         for &(_, bx, bz, i) in &cols {
             let (dx, dz) = (bx as f32 + 0.5 - t[0], bz as f32 + 0.5 - t[2]);
             let d = (dx * dx + dz * dz).sqrt();
@@ -1374,7 +1402,7 @@ impl Street {
             if !water {
                 if let Some(fire) = self.atlas.slot(id, Face::Extra) {
                     if eye[1] > gtop {
-                        cross_quads(&mut b, x, z, gtop, gtop + 1.0, fire, fog);
+                        cross_quads(&mut b, [x, gtop, z], fire, fog, STANDING);
                     }
                 }
             }
@@ -1395,7 +1423,7 @@ impl Street {
                 (false, Form::Cross) => {
                     if let Some(s) = self.atlas.slot(id, Face::Side) {
                         if eye[1] > gtop {
-                            cross_quads(&mut b, x, z, gtop, gtop + 1.0, s, fog);
+                            cross_quads(&mut b, [x, gtop, z], s, fog, laid(id));
                         }
                     }
                 }
@@ -1444,7 +1472,7 @@ impl Street {
             } else if let Some(ps) = self.atlas.slot(over, Face::Side) {
                 // A plant is seen only from above the ground it stands on.
                 if eye[1] > gtop {
-                    cross_quads(&mut b, x, z, gtop, gtop + 1.0, ps, fog);
+                    cross_quads(&mut b, [x, gtop, z], ps, fog, laid(over));
                 }
             }
         }
@@ -1524,73 +1552,13 @@ impl Street {
         None
     }
 
-    /// How far the whole camera (eye and what it looks at together, so its angle and distance stay)
-    /// must rise for nothing to be in the way: the line from what it looks at to the eye passing
-    /// over the land, and the eye clear of whatever is right around it (leaves too). 0 when clear.
-    pub fn clear_lift(&mut self, img: &MapImage, cam: &Camera) -> f32 {
-        let eye = cam.eye();
-        let back = mul(sub(eye, cam.target), 1.0 / cam.dist.max(1e-3));
-        // The line is drawn from just above the land at the target (the height looked at eases
-        // and can lag inside a hill while moving; that is not land in the way).
-        let base = self.highest_near(img, cam.target[0], cam.target[2], 1)
-            .map_or(0.0, |h| (h + 0.5 - cam.target[1]).max(0.0));
-        let from = [cam.target[0], cam.target[1] + base, cam.target[2]];
-        let mut need = 0.0f32;
-        let mut s = 1.5;
-        while s < cam.dist {
-            let p = add(from, mul(back, s));
-            for (ex, ez) in [(0.0, 0.0), (0.4, 0.4), (-0.4, 0.4), (0.4, -0.4), (-0.4, -0.4)] {
-                let Some(i) = index(img, (p[0] + ex).floor() as i32, (p[2] + ez).floor() as i32) else { continue };
-                let (top, _) = self.solid(img, i);
-                need = need.max(top + 0.6 - p[1]);
-            }
-            s += 0.25;
-        }
-        // The eye itself, out of blocks and leaves around it.
-        if let Some(h) = self.highest_near(img, eye[0], eye[2], 1) {
-            need = need.max(h + 0.8 - eye[1]);
-        }
-        need.max(0.0)
-    }
-
-    /// The height of the land at a point: the column's ground (or water) top.
-    pub fn surface_at(&mut self, img: &MapImage, x: f32, z: f32) -> Option<f32> {
-        let i = index(img, x.floor() as i32, z.floor() as i32)?;
-        Some(if img.water[i] > 0 { img.heights[i] as f32 + self.liquid(img.blocks[i]) } else { self.ground(img, i) })
-    }
-
-    /// The height of the land around a point (the median of the ground near it, so one tree or
-    /// hole does not throw the camera about).
-    /// (Each column at its block's real height: redstone, a carpet, rails, fire or flowers raise
-    /// it only as much as they are tall, not a whole block.)
-    pub fn ground_near(&mut self, img: &MapImage, x: f32, z: f32) -> Option<f32> {
-        let mut ys = Vec::new();
-        for dz in -3..=3 {
-            for dx in -3..=3 {
-                let Some(i) = index(img, x.floor() as i32 + dx * 2, z.floor() as i32 + dz * 2) else { continue };
-                ys.push(if img.water[i] > 0 { img.heights[i] as f32 + self.liquid(img.blocks[i]) } else { self.ground(img, i) });
-            }
-        }
-        if ys.is_empty() {
-            return None;
-        }
-        ys.sort_by(|a, b| a.total_cmp(b));
-        Some(ys[ys.len() / 2])
-    }
-
-    /// The highest thing (ground, water or leaves) within `reach` columns of a point, each at its
-    /// real height (thin things like redstone and carpets, and plants, barely count).
-    pub fn highest_near(&mut self, img: &MapImage, x: f32, z: f32, reach: i32) -> Option<f32> {
-        let mut best: Option<f32> = None;
-        for dz in -reach..=reach {
-            for dx in -reach..=reach {
-                let Some(i) = index(img, x.floor() as i32 + dx, z.floor() as i32 + dz) else { continue };
-                let (top, canopy) = self.solid(img, i);
-                let top = canopy.map_or(top, |(_, t)| t.max(top));
-                best = Some(best.map_or(top, |b: f32| b.max(top)));
-            }
-        }
-        best
+    /// How high a column stands, as far as the picture knows (each at its block's real height: redstone, a carpet, rails,
+    /// fire or flowers raise it only as much as they are tall, not a whole block).
+    pub(crate) fn column(&mut self, img: &MapImage, x: i32, z: i32) -> Option<Column> {
+        let i = index(img, x, z)?;
+        let ground = if img.water[i] > 0 { img.heights[i] as f32 + self.liquid(img.blocks[i]) } else { self.ground(img, i) };
+        let (solid, canopy) = self.solid(img, i);
+        Some(Column { ground, solid, top: canopy.map_or(solid, |(_, t)| t.max(solid)) })
     }
 
     /// Outlines a picked block as the game does: the edges of its box that can be seen.
@@ -1871,10 +1839,22 @@ fn box_lines(painter: &egui::Painter, cam: &Camera, lo: V3, hi: V3, front: egui:
     }
 }
 
-/// Two crossed pictures standing on the ground between `y0` and `y1`.
-fn cross_quads(b: &mut Builder, x: f32, z: f32, y0: f32, y1: f32, s: Slot, fog: f32) {
-    for (a, c) in [([x, z], [x + 1.0, z + 1.0]), ([x + 1.0, z], [x, z + 1.0])] {
-        b.quad([[a[0], y1, a[1]], [c[0], y1, c[1]], [c[0], y0, c[1]], [a[0], y0, a[1]]], s.uv, s.tint.map(|k| k * 0.9), fog);
+/// Not laid down (see [`Camera::lay`]).
+const STANDING: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+
+/// Two crossed pictures standing on the ground, or laid down there (see [`Camera::lay`]).
+fn cross_quads(b: &mut Builder, [x, y, z]: V3, s: Slot, fog: f32, [cos, sin, fx, fz]: [f32; 4]) {
+    // (From the middle of the block.)
+    let turned = |[dx, dy, dz]: V3| {
+        let along = dx * fx + dz * fz;
+        let on = along * cos + dy * sin - along;
+        [x + 0.5 + dx + fx * on, y + 0.5 + dy * cos - along * sin, z + 0.5 + dz + fz * on]
+    };
+    for (a, c) in [([-0.5, -0.5], [0.5, 0.5]), ([0.5, -0.5], [-0.5, 0.5])] {
+        // (The picture's left on the viewer's: laid down, the two lie on one another.)
+        let (a, c) = if (a[0] - c[0]) * fz + (c[1] - a[1]) * fx < 0.0 { (c, a) } else { (a, c) };
+        let p = [[a[0], 0.5, a[1]], [c[0], 0.5, c[1]], [c[0], -0.5, c[1]], [a[0], -0.5, a[1]]];
+        b.quad(p.map(turned), s.uv, s.tint.map(|k| k * 0.9), fog);
     }
 }
 
@@ -2071,6 +2051,10 @@ fn clouds(painter: &egui::Painter, cam: &Camera, day: f32, secs: f64) {
                 continue;
             }
             let (x0, z0) = (u as f32 * CELL + drift, v as f32 * CELL);
+            // (From above, one right below the camera filled the view wherever there is no land: there they show from a way
+            // off only.)
+            let off = (x0 + CELL * 0.5 - eye[0]).hypot(z0 + CELL * 0.5 - eye[2]).hypot(eye[1] - HEIGHT);
+            let fade = if eye[1] > HEIGHT { fade * (off / 50.0 - 1.0).clamp(0.0, 1.0) } else { fade };
             let corners = [[x0, HEIGHT, z0], [x0 + CELL, HEIGHT, z0], [x0 + CELL, HEIGHT, z0 + CELL], [x0, HEIGHT, z0 + CELL]];
             let pts: Option<Vec<Pos2>> = corners.iter().map(|c| cam.project(*c).map(|(p, _)| p)).collect();
             let Some(pts) = pts else { continue };
@@ -2206,6 +2190,28 @@ mod atlas_tests {
         draw(&mut atlas, &mut gpu, 0.15);
         assert!(gpu == want(1), "not all of it went again");
         assert!(atlas.whole() == want(0)[0], "drawn without the GPU it is another picture");
+    }
+}
+
+#[cfg(test)]
+mod plant_tests {
+    use super::*;
+
+    /// Seen from above a plant's two pictures lie on one another, both the right way round, whichever way the view is turned.
+    #[test]
+    fn crossed_pictures_lie_the_right_way_round() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 320.0));
+        let slot = Slot { uv: Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), tint: [1.0; 3] };
+        for k in 0..11 {
+            let cam = Camera { target: [0.5; 3], yaw: k as f32 * 0.6, pitch: std::f32::consts::FRAC_PI_2, dist: 20.0, rect, fov: 0.2 };
+            let mut b = Builder { view: cam.view(), mesh: egui::Mesh::default(), clip: rect };
+            cross_quads(&mut b, [0.0; 3], slot, 1.0, cam.lay(1.0));
+            assert_eq!(b.mesh.vertices.len(), 8, "turned {}", cam.yaw);
+            for v in &b.mesh.vertices {
+                let at = v.pos - rect.center();
+                assert!((at.x < 0.0) == (v.uv.x < 0.5) && (at.y < 0.0) == (v.uv.y < 0.5), "turned {}: {v:?}", cam.yaw);
+            }
+        }
     }
 }
 

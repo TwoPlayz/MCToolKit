@@ -8,7 +8,9 @@
 //!                            points (r: with the right button, m: only moves the pointer there, w: turns the wheel
 //!                            by x,y there where it is, t:text types it, k:Enter or k:ctrl+Z presses a key,
 //!                            d:x,y,x2,y2 drags from the one place to the other, z:ms only waits; w:x,y,ms and
-//!                            d:x,y,x2,y2,ms go on for that long, the same however fast the frames come)
+//!                            d:x,y,x2,y2,ms go on for that long, the same however fast the frames come;
+//!                            v:x=1,z=2,tilt=0.3 puts the map's camera there (see `MapView::dev_preset`), and s:
+//!                            takes a picture before the last one, saved with its number after the name)
 //! MCTK_DEV_FRAMES=<file.csv> how long each frame took and what was still to load is written there at the end, a line
 //!                            a frame, to count a run's stutters
 //! MCTK_DEV_SIZE, MCTK_DEV_POS  the window's size and place (another monitor, say)
@@ -33,6 +35,10 @@ pub struct Shot {
     frame: u8,
     began: Option<Instant>,
     clicked: Option<Instant>,
+    /// Where the map's camera is to go next, and the pictures taken before the last (one is on its way: `between`).
+    pub view: Option<String>,
+    between: bool,
+    taken: usize,
     frames: Option<Frames>,
 }
 
@@ -89,7 +95,7 @@ impl Shot {
         let path = PathBuf::from(std::env::var_os("MCTK_DEV_SHOT")?);
         let seconds = std::env::var("MCTK_DEV_WAIT").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
         let clicks = std::env::var("MCTK_DEV_CLICKS").unwrap_or_default().split(';').map(str::to_string).filter(|s| !s.is_empty()).collect();
-        Some(Shot { path, wait: Duration::from_secs(seconds), started: Instant::now(), settle: std::env::var_os("MCTK_DEV_SETTLED").is_some(), asked: false, clicks, frame: 0, began: None, clicked: None, frames: Frames::from_env() })
+        Some(Shot { path, wait: Duration::from_secs(seconds), started: Instant::now(), settle: std::env::var_os("MCTK_DEV_SETTLED").is_some(), asked: false, clicks, frame: 0, began: None, clicked: None, view: None, between: false, taken: 0, frames: Frames::from_env() })
     }
 
     /// Before each frame: makes the next click of `MCTK_DEV_CLICKS` once the wait is over, as the mouse would (moved
@@ -105,6 +111,12 @@ impl Shot {
         let mut done = true;
         match (kind, at(rest)) {
             ("z", _) => done = since >= rest.trim().parse().unwrap_or(0.0),
+            ("v", _) => self.view = Some(rest.replace(',', ";")),
+            // (Asked for in the first of its frames; the last is the one its picture came in, see `tick`.)
+            ("s", _) => {
+                self.between |= self.frame == 0;
+                done = !self.between;
+            }
             ("t", _) => input.events.push(egui::Event::Text(rest.to_string())),
             ("k", _) => {
                 let (modifiers, name) = match rest.strip_prefix("ctrl+") {
@@ -168,9 +180,10 @@ impl Shot {
         }
         self.frame = if done { 0 } else { self.frame.saturating_add(1) };
         if done {
+            // (Only what was clicked may open something first.)
+            self.clicked = (!matches!(kind, "v" | "s")).then(Instant::now);
             self.clicks.pop_front();
             self.began = None;
-            self.clicked = Some(Instant::now());
         }
     }
 
@@ -202,10 +215,21 @@ impl Shot {
             }
             // (The window is opaque; its see-through rounded corners stay as drawn.)
             let pixels: Vec<u8> = picture.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
-            let saved = image::RgbaImage::from_raw(w as u32, h as u32, pixels).map(|i| i.save(&self.path));
+            let mut path = self.path.clone();
+            if self.between {
+                let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                path.set_file_name(format!("{name}-{:02}.png", self.taken));
+                self.taken += 1;
+            }
+            let saved = image::RgbaImage::from_raw(w as u32, h as u32, pixels).map(|i| i.save(&path));
             match saved {
-                Some(Ok(())) => eprintln!("screenshot: {} ({w}x{h})", self.path.display()),
-                other => eprintln!("screenshot: could not save {}: {other:?}", self.path.display()),
+                Some(Ok(())) => eprintln!("screenshot: {} ({w}x{h})", path.display()),
+                other => eprintln!("screenshot: could not save {}: {other:?}", path.display()),
+            }
+            if std::mem::take(&mut self.between) {
+                self.asked = false;
+                ctx.request_repaint();
+                return;
             }
             if let Some(f) = &mut self.frames {
                 f.save();
@@ -219,7 +243,7 @@ impl Shot {
             self.started = Instant::now();
         }
         let clicked = self.clicks.is_empty() && self.clicked.is_none_or(|t| t.elapsed() >= Duration::from_millis(1200));
-        if !self.asked && !self.settle && clicked && self.started.elapsed() >= self.wait {
+        if !self.asked && !self.settle && (clicked || self.between) && self.started.elapsed() >= self.wait {
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
             self.asked = true;
         }

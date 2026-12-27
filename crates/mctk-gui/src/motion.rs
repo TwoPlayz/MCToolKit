@@ -3,6 +3,7 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use eframe::egui::{self, Align2, Color32, Id, Painter, Rect, Response, Ui, Vec2, vec2};
 
@@ -22,15 +23,16 @@ pub fn reduced() -> bool {
 /// Takes the setting, once a frame: egui's own fades, folds and scrolling follow it too.
 pub fn apply(ctx: &egui::Context, reduce: bool) {
     REDUCED.store(reduce, Ordering::Relaxed);
-    let time = secs(FAST);
+    // (Nor does a text field's cursor blink while the screens are off: see `go_on`.)
+    let (time, blink) = (secs(FAST), !reduce && !crate::pace::dark());
     let style = ctx.style();
-    if style.animation_time == time && style.visuals.text_cursor.blink != reduce {
+    if style.animation_time == time && style.visuals.text_cursor.blink == blink {
         return;
     }
     ctx.style_mut(|s| {
         s.animation_time = time;
         s.scroll_animation = if reduce { egui::style::ScrollAnimation::none() } else { Default::default() };
-        s.visuals.text_cursor.blink = !reduce;
+        s.visuals.text_cursor.blink = blink;
     });
 }
 
@@ -42,6 +44,14 @@ pub fn secs(seconds: f32) -> f32 {
 /// The time for pictures that move by themselves (water, clouds): stopped with Reduce Motion.
 pub fn clock(ctx: &egui::Context) -> f64 {
     if reduced() { 0.0 } else { ctx.input(|i| i.time) }
+}
+
+/// Asks for the next frame of what goes on for long, such pictures or how far a conversion has come. Not while the screens
+/// are off (see `pace::dark`): one is drawn when they come on, and with that it goes on.
+pub fn go_on(ctx: &egui::Context, after: Duration) {
+    if !crate::pace::dark() {
+        ctx.request_repaint_after(after);
+    }
 }
 
 /// Quick to start, gentle to arrive.
@@ -148,9 +158,9 @@ pub fn glide(ctx: &egui::Context, id: Id, target: f32) -> f32 {
     ctx.animate_value_with_time(id, target, secs(FAST))
 }
 
-/// egui's spinner, standing still with Reduce Motion.
+/// egui's spinner, standing still with Reduce Motion and while the screens are off.
 pub fn spinner(ui: &Ui, rect: Rect, color: Color32) {
-    if !reduced() {
+    if !reduced() && !crate::pace::dark() {
         egui::Spinner::new().size(rect.height()).color(color).paint_at(ui, rect);
         return;
     }

@@ -52,10 +52,6 @@ pub enum Edit {
     Change { index: usize, id: String },
     SetCount { index: usize, count: i64 },
     SetDamage { index: usize, damage: i64 },
-    /// Give an enchantment a level, or take it off with `None` (the screen's menu now sends
-    /// [`Edit::Stack`]; kept for callers that name an enchantment).
-    #[allow(dead_code)]
-    Enchant { index: usize, id: String, level: Option<i64> },
     /// Anything else the stack's menu changes (name, attributes, adventure-mode blocks...).
     Stack { index: usize, edit: crate::item_edit::StackEdit },
 }
@@ -384,7 +380,7 @@ pub fn show(
             );
             let ui = &mut inner;
             ui.style_mut().interaction.selectable_labels = false;
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let grid_and_card = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(0.0);
             let (area, _) = ui.allocate_exact_size(vec2(PANEL * k, grid * k), Sense::hover());
             // The layout counts from the top of the whole screen, whose first slots are at 26.
@@ -607,6 +603,10 @@ pub fn show(
             }
             ui.add_space(16.0);
             });
+            // (Not inside another screen: that one has its own.)
+            if !state.bare {
+                crate::season::fall_beside(ui.painter(), full.with_min_y(bar.bottom()), vec![crate::season::scrolled(&grid_and_card)]);
+            }
         }
     }
     (edits, open)
@@ -679,6 +679,11 @@ mod tests {
                     });
                 });
                 assert!(result.1 && result.0.is_empty());
+                // (Snow falls beside it only: it says where it is, under the bar and in the middle.)
+                let (page, filled) = crate::season::filled(&ctx).expect("the screen was drawn");
+                let [it] = filled[..] else { panic!("{filled:?}") };
+                assert!(page.contains_rect(it) && it.top() > page.top() && it.height() > 200.0 && it.width() > 200.0, "{page:?} {it:?}");
+                assert!((it.center().x - page.center().x).abs() < 20.0 && it.width() < page.width() - 200.0, "{page:?} {it:?}");
             }
         }
     }

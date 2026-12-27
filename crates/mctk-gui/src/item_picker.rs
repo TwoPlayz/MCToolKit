@@ -110,7 +110,6 @@ pub fn items() -> &'static [Item] {
 /// The search box and the list. Gives the id of the item picked, once, and closes the menu.
 /// `numeric` is for worlds that name items by number: only items that have one are listed, with
 /// that number, and the search finds by it.
-#[allow(dead_code)]
 pub fn show(ui: &mut Ui, current: &str, numeric: bool) -> Option<String> {
     show_list(ui, current, numeric, false, None).and_then(|(id, _)| id)
 }

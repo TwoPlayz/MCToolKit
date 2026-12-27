@@ -49,12 +49,15 @@ suppaftp = "6"
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "24", default-features = false, features = ["dx12", "wgsl", "metal"] }
 
-# The viewer's worker threads run below the drawing's, and Windows' light or dark mode is read (Windows).
+# The viewer's worker threads run below the drawing's, Windows' light or dark mode is read, and the window is resized with
+# its picture (Windows; see src/pace.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Registry"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_UI_WindowsAndMessaging"] }
 # The window drawn with Direct3D 11 (see src/dx11.rs), for PCs with nothing newer. The versions eframe and
 # wgpu already use.
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
+# Vulkan started by the app (see src/vulkan.rs), with the version wgpu uses.
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 winit = { version = "0.30", default-features = false }
 egui-winit = { version = "=0.31.1", default-features = false, features = ["accesskit", "clipboard", "links"] }
 

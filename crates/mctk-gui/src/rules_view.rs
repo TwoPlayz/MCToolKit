@@ -519,16 +519,18 @@ pub fn show(ui: &mut Ui, root: &mut Tag, state: &mut State, title: &str) -> bool
         open = false;
     }
 
-    let body = Rect::from_min_max(pos2(full.left() + 12.0, bar.bottom() + 10.0), full.max - vec2(10.0, 6.0));
+    let body = Rect::from_min_max(pos2(full.left() + 12.0, bar.bottom() + 10.0), full.max - vec2(10.0, crate::season::ROOM));
+    crate::season::below(ui.painter(), full, body);
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body));
     inner.set_clip_rect(body);
-    egui::ScrollArea::vertical().id_salt("rules-page").auto_shrink(false).show(&mut inner, |ui| {
-        ui.set_width((body.width() - 14.0).min(620.0));
+    let cards = egui::ScrollArea::vertical().id_salt("rules-page").auto_shrink(false).show(&mut inner, |ui| {
+        ui.set_max_width((body.width() - 14.0).min(620.0));
         if kind != Kind::JavaRules {
             world_card(ui, root, kind);
         }
         rules_card(ui, root, kind, state);
     });
+    crate::season::fall_beside(ui.painter(), full.with_min_y(bar.bottom()), vec![crate::season::scrolled(&cards)]);
     open
 }
 

@@ -193,11 +193,13 @@ struct FixedView {
     lift: f32,
 }
 
+mod land;
 mod rule_boxes;
 mod sheets;
 pub(crate) mod shrunk;
 mod whole;
 pub use rule_boxes::{Corners, Push, RuleBox, RuleView};
+use land::High;
 use sheets::{Pixels, Sheets};
 use shrunk::{Show, Shrunk};
 use whole::Whole;
@@ -441,8 +443,13 @@ pub struct MapView {
     picked: Option<Hit>,
     /// The entity under the pointer in the 3D view (its saved data), shown in a card.
     hover_entity: Option<std::sync::Arc<mctk_nbt::Tag>>,
-    /// The extra tilt keeping the eye out of blocks right around it (eased).
+    /// How much higher the camera is, so that nothing is in its way or right around its eye (eased).
     lift: f32,
+    /// How high things stand in view, while the camera looks down at them, and how much higher it is for that.
+    high: [Option<High>; 2],
+    raised: f32,
+    /// How much plants are laid down where the view looks down on them (see [`MapView::plants_lie`]).
+    lie: f32,
     /// The 3D views' real blocks on the GPU (when the app draws with wgpu), how many chunks
     /// around the camera they reach, and whether they are drawn evenly lit (Full Bright) rather
     /// than by the sky's and the glowing blocks' light.
@@ -454,7 +461,7 @@ pub struct MapView {
     time_of_day: TimeOfDay,
     world_time: Option<Option<i64>>,
     /// Street view: the free camera (no rising over the land, no keeping out of blocks; the
-    /// height looked at stays put, moved with E and Q), whether scrolling zooms the lens rather
+    /// height looked at stays put, moved with Space and Ctrl), whether scrolling zooms the lens rather
     /// than moving the camera, and how far the lens is zoomed in (1: as normal), with the lens
     /// scroll still to be eased in.
     pub noclip: bool,
@@ -470,6 +477,9 @@ pub struct MapView {
     /// lower than it is at (it steps down only after a moment).
     drop_wait: f32,
     lift_wait: f32,
+    /// How fast the height looked at and `lift` go up (blocks a second).
+    look_speed: f32,
+    lift_speed: f32,
     lens: f32,
     /// Easing back down to the Top-down view (the Top-down button), more slowly than a scroll.
     homing: bool,
@@ -830,6 +840,9 @@ impl MapView {
             picked: None,
             hover_entity: None,
             lift: 0.0,
+            high: [None; 2],
+            raised: 0.0,
+            lie: 1.0,
             gpu: None,
             render_distance: crate::gpu_world::RADIUS,
             full_bright: false,
@@ -842,6 +855,8 @@ impl MapView {
             flew: false,
             drop_wait: 0.0,
             lift_wait: 0.0,
+            look_speed: 0.0,
+            lift_speed: 0.0,
             lens: 1.0,
             homing: false,
             home_step: None,
@@ -904,6 +919,7 @@ impl MapView {
         self.pending_zoom = 0.0;
         self.momentum = Vec2::ZERO;
         self.lift = 0.0;
+        self.high = [None; 2];
     }
 
     /// Turns the view to a dimension and puts the camera as `preset` says (see `dev_preset`).
@@ -1166,6 +1182,7 @@ impl MapView {
         self.dolly = 1.0;
         self.camera = None;
         self.lift = 0.0;
+        self.high = [None; 2];
         self.lens = 1.0;
         // The height looked at follows the land again (the free camera may have flown off).
         self.look_y = None;
@@ -1191,7 +1208,10 @@ impl MapView {
         let s = s * s * (3.0 - 2.0 * s);
         let narrow = (ORTHO_FOV * 0.5).tan();
         let wide = narrow + (full - narrow) * s;
-        Camera { target: [self.center.x, look_y, self.center.y], yaw: self.yaw, pitch, dist: dist * full / wide, rect, fov: 2.0 * wide.atan() }
+        // (Top-down has the rulers along two of its sides, so its middle is not that of this view: over to it as little by
+        // little, or the land would jump by half a ruler.)
+        let by = turn(Vec2::splat(-RULER * 0.5 / TOP_MAX * self.dolly), -self.yaw) * (1.0 - s);
+        Camera { target: [self.center.x + by.x, look_y, self.center.y + by.y], yaw: self.yaw, pitch, dist: dist * full / wide, rect, fov: 2.0 * wide.atan() }
     }
 
     /// The camera's tilt for the street view's tilt alone (before any turned by hand): straight
@@ -1200,6 +1220,18 @@ impl MapView {
     fn base_pitch(&self) -> f32 {
         let e = self.tilt * self.tilt * (3.0 - 2.0 * self.tilt);
         (90.0 + (34.0 - 90.0) * e) * std::f32::consts::PI / 180.0
+    }
+
+    /// How much plants are laid down where the view looks down on them (see `Camera::lay`): for the free camera they stand,
+    /// as they do in the game. (They get up and lie down again little by little.)
+    fn plants_lie(&mut self, ctx: &egui::Context) -> f32 {
+        let want = if self.noclip && self.tilt > 0.0 { 0.0 } else { 1.0 };
+        if self.lie != want {
+            let step = if crate::motion::reduced() { 1.0 } else { ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1) * 4.0 };
+            self.lie += (want - self.lie).clamp(-step, step);
+            ctx.request_repaint();
+        }
+        self.lie
     }
 
     /// The above view: the flat map zoomed in, drawn in 3D straight down, at the same scale as the
@@ -1251,7 +1283,7 @@ impl MapView {
         }
         // (Blocks that move, water and fire, once they show. While they are only read in, that asks for frames itself.)
         if look.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            crate::motion::go_on(ctx, Duration::from_millis(50));
         }
     }
 
@@ -1260,9 +1292,8 @@ impl MapView {
     fn ease_look_y(&mut self, ctx: &egui::Context) -> f32 {
         // Gliding back to Top-down, the height looked at arrives with the camera: left to the
         // end it jumped to the land's height as the glide finished.
-        if let (Some(k), Some(y), Some((img, _))) = (self.home_step, self.look_y, &self.image) {
-            let median = self.street.ground_near(img, self.center.x, self.center.y).unwrap_or(64.0);
-            let want = median.max(self.street.surface_at(img, self.center.x, self.center.y).unwrap_or(median));
+        if let (Some(k), Some(y)) = (self.home_step, self.look_y) {
+            let want = self.look_here().unwrap_or(y);
             let y = y + (want - y) * k;
             self.look_y = Some(y);
             return y;
@@ -1282,9 +1313,8 @@ impl MapView {
         if !drawn && (self.drawing || to_come()) {
             return self.look_y.unwrap_or(64.0);
         }
-        let median = self.street.ground_near(img, self.center.x, self.center.y).unwrap_or(64.0);
-        let here = self.street.surface_at(img, self.center.x, self.center.y).unwrap_or(median);
-        let want = median.max(here);
+        // (Over nothing it stays as it is. The free camera is flown by its height: it needs one there too.)
+        let want = self.look_here().or(self.look_y).unwrap_or(64.0);
         // Up quickly (so the camera never sinks into a hill it moves onto); down only once the
         // land has stayed lower a moment, and gently (crossing a gap a block or two wide, it
         // does not dip down and back up).
@@ -1295,7 +1325,15 @@ impl MapView {
             ctx.request_repaint();
             return self.look_y.unwrap_or(want);
         }
-        let y = self.look_y.map_or(want, |y| y + (want - y) * if want > y { 0.2 } else { 0.05 });
+        let (y, speed) = match self.look_y {
+            None => (want, 0.0),
+            Some(y) if want > y => {
+                let (left, speed) = land::eased(y - want, self.look_speed, land::UP, dt);
+                (want + left, speed)
+            }
+            Some(y) => (y + (want - y) * 0.05, 0.0),
+        };
+        self.look_speed = speed;
         // Settles exactly, so a still camera stays the same and its land is not built again.
         let y = if (want - y).abs() > 0.05 {
             ctx.request_repaint();
@@ -1388,6 +1426,11 @@ impl MapView {
     /// Whether the view is in 3D (tilted), where the tools are: not the flat map, nor Top-down.
     pub fn in_3d(&self) -> bool {
         self.tilt > 0.0
+    }
+
+    /// Whether the last frame had blocks in it, drawn in 3D (from above too).
+    pub fn draws_blocks(&self) -> bool {
+        self.camera.is_some()
     }
 
     /// Where Box Select is in making a box, for the toolbar to say what to do next.
@@ -2433,33 +2476,11 @@ impl MapView {
             }
         }
 
+        // Tilted into 3D.
+        let tilted = (self.image.is_some() && self.tilt > 0.0 && can_3d).then(|| self.clear_camera(&ctx, rect, look.unwrap_or(64.0)));
+        let lie = self.plants_lie(&ctx);
         if let Some((img, sheets)) = &self.image {
-            let street = self.tilt > 0.0 && can_3d;
-            if street {
-                let mut cam = self.street_camera(rect, look.unwrap_or(64.0));
-                // Walls and hills in the way never clip the view: the whole camera rises straight
-                // up over them (its angle and distance stay as the user set them; it never pulls
-                // in or tilts by itself). Not the free camera, which goes where it is put.
-                let want = if self.noclip { 0.0 } else { self.street.clear_lift(img, &cam) };
-                // Up out of blocks at once; down again eased, once the way has stayed clear a
-                // moment (so passing over a lone block or gap does not bob the camera).
-                let dt = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
-                let lower = want < self.lift - 0.02;
-                self.lift_wait = if lower { self.lift_wait + dt } else { 0.0 };
-                self.lift = if let Some(k) = self.home_step {
-                    // (Down with the glide home, for the same reason as the height looked at.)
-                    self.lift * (1.0 - k)
-                } else if want > self.lift || (want - self.lift).abs() <= 0.02 {
-                    want
-                } else if self.lift_wait < 0.5 {
-                    self.lift
-                } else {
-                    self.lift + (want - self.lift) * 0.08
-                };
-                if self.home_step.is_none() && self.lift != want {
-                    ctx.request_repaint();
-                }
-                cam.target[1] += self.lift;
+            if let Some(cam) = tilted {
                 self.camera = Some(cam);
                 let clip = painter.with_clip_rect(rect);
                 match self.gpu.as_mut() {
@@ -2469,7 +2490,7 @@ impl MapView {
                             crate::street_view::sky(&clip, &cam, daylight, ticks, &self.dimension, secs, self.sky_biome.as_deref());
                             // (The clouds drift.)
                             if !crate::motion::reduced() && (self.dimension == DIMS[0] || self.sky_biome.is_some()) {
-                                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                                crate::motion::go_on(&ctx, Duration::from_millis(100));
                             }
                         }
                         let began = Instant::now();
@@ -2483,11 +2504,11 @@ impl MapView {
                         }
                         self.perf_update_ms = self.perf_update_ms * 0.9 + began.elapsed().as_secs_f32() * 1000.0 * 0.1;
                         if crate::gpu_world::World::can_paint(&cam) {
-                            clip.add(egui::Shape::Callback(w.paint(&cam, crate::motion::clock(&ctx), self.full_bright, daylight)));
+                            clip.add(egui::Shape::Callback(w.paint(&cam, lie, crate::motion::clock(&ctx), self.full_bright, daylight)));
                         }
-                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                        crate::motion::go_on(&ctx, Duration::from_millis(50));
                     }
-                    None => self.street.draw(&ctx, &clip, img, &cam),
+                    None => self.street.draw(&ctx, &clip, img, &cam, lie),
                 }
                 #[cfg(debug_assertions)]
                 {
@@ -2564,11 +2585,11 @@ impl MapView {
                         }
                         self.perf_update_ms = self.perf_update_ms * 0.9 + began.elapsed().as_secs_f32() * 1000.0 * 0.1;
                         if crate::gpu_world::World::can_paint(&cam) {
-                            clip.add(egui::Shape::Callback(w.paint(&cam, crate::motion::clock(&ctx), self.full_bright, daylight)));
+                            clip.add(egui::Shape::Callback(w.paint(&cam, lie, crate::motion::clock(&ctx), self.full_bright, daylight)));
                         }
-                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                        crate::motion::go_on(&ctx, Duration::from_millis(50));
                     }
-                    None => self.street.draw(&ctx, &clip, img, &cam),
+                    None => self.street.draw(&ctx, &clip, img, &cam, lie),
                 }
                 #[cfg(debug_assertions)]
                 {
@@ -3930,14 +3951,21 @@ impl MapView {
             self.tilt = 0.001;
         } else {
             self.pitch_hand = Some(self.pitch_hand.unwrap_or_else(|| self.base_pitch()));
-            // (A rise over a hill is taken into the height looked at.)
-            self.look_y = self.look_y.map(|y| y + self.lift);
         }
         self.noclip = true;
-        self.lift = 0.0;
         // (Its wheel does not zoom, so a zoomed lens is made up for by coming nearer.)
         self.dolly = (self.dolly / self.lens).max(self.min_dolly(rect));
         self.lens = 1.0;
+        // (Raised over something tall, as the view was: not inside a tower, or right against its roof. A rise over a hill in
+        // the way comes on top.)
+        let lift = std::mem::take(&mut self.lift);
+        if let Some(y) = self.look_y.or_else(|| self.look_here()) {
+            let over = self.start_higher(rect, y);
+            self.pitch_hand = Some(over.pitch);
+            let (eye, now) = (over.eye(), self.street_camera(rect, y).eye());
+            self.center += vec2(eye[0] - now[0], eye[2] - now[2]);
+            self.look_y = Some(y + eye[1] - now[1] + lift);
+        }
         self.pending_zoom = 0.0;
         self.zoom_anchor = None;
         self.homing = false;
@@ -4307,7 +4335,7 @@ impl MapView {
                     self.draw_mob_effects(&inside, &cam, frame.rect, time)
                 };
                 if (clouds || swirls) && !crate::motion::reduced() {
-                    ui.ctx().request_repaint();
+                    crate::motion::go_on(ui.ctx(), Duration::ZERO);
                 }
             }
             #[cfg(debug_assertions)]

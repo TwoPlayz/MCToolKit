@@ -18,7 +18,7 @@ conversion and keeps `_MCTBackup` copies when saving, but keep your own backup a
 
 ## Setting up
 
-Follow *Building from source* in the [README](README.md): Rust 1.85 or newer, a C compiler,
+Follow *Building from source* in the [README](README.md): Rust 1.89 or newer, a C compiler,
 then `cargo build --release`. Use `--release` when trying the app; conversion and map
 rendering are far slower in a debug build.
 

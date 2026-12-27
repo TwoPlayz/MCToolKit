@@ -1065,8 +1065,10 @@ impl PruneTools {
             }
         }        // The chosen layer's outline marches (a dashed white line moving over a black
         // one); the others are plain red lines, joined where shapes overlap.
-        let time = ui.input(|i| i.time);
-        ui.ctx().request_repaint();
+        let time = crate::motion::clock(ui.ctx());
+        if !crate::motion::reduced() {
+            crate::motion::go_on(ui.ctx(), std::time::Duration::ZERO);
+        }
         let view = frame.rect.expand(40.0);
         let ants = |p: &egui::Painter, pts: &[Pos2], closed: bool| {
             let pts: Vec<Pos2> = if pts.len() == 2 {

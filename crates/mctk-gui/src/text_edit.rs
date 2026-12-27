@@ -162,7 +162,7 @@ pub fn show(ui: &mut Ui, st: &mut State, title: &str) -> Option<Done> {
     let ui = &mut inner;
     let mut insert: Option<String> = None;
     let mut last = st.last;
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    let fields = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         match &mut st.draft {
             Draft::Sign { sides, face } => sign_body(ui, sides, face, &mut last),
@@ -182,6 +182,7 @@ pub fn show(ui: &mut Ui, st: &mut State, title: &str) -> Option<Done> {
         });
         ui.add_space(16.0);
     });
+    crate::season::fall_beside(ui.painter(), full.with_min_y(bar.bottom()), vec![crate::season::scrolled(&fields)]);
     st.last = last;
     if let Some(code) = insert {
         match &mut st.draft {

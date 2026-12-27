@@ -504,8 +504,8 @@ enum Action {
     DeleteDocument,
     /// Open this array tag in the hex editor.
     OpenHex(TagPath),
-    /// Open this array tag as a picture (the map editor, light layers, ...).
-    OpenPicture(TagPath, array_view::Picture),
+    /// Open a map's colors, this array tag, in the map editor.
+    EditMap(TagPath),
 }
 
 /// What has happened to a tag since the document was opened or last saved.
@@ -1264,6 +1264,11 @@ fn seg_name(p: &TagPath) -> String {
     }
 }
 
+/// Whether a tag has the colors of a map: 128 x 128 of them.
+fn is_map(tag: &Tag) -> bool {
+    matches!(tag, Tag::ByteArray(a) if a.len() == 128 * 128)
+}
+
 /// An array tag open in the hex editor.
 struct HexState {
     path: TagPath,
@@ -1272,8 +1277,8 @@ struct HexState {
     seen: u64,
     /// When the bytes last changed (egui time), so a burst of typing is one undo step.
     last_change: f64,
-    /// Showing a picture of the array (the map editor, ...) instead of the hex dump.
-    picture: Option<array_view::Picture>,
+    /// Showing the map whose colors the array has (the map editor) instead of the hex dump.
+    map: bool,
 }
 
 /// What undo and redo bring back: the tree and its marks.
@@ -1283,6 +1288,8 @@ struct Snap {
     marks: Marks,
     /// What the edit made after this state was, in a few words, for the Undo and Redo messages.
     note: String,
+    /// The tree's `generation` as this was taken.
+    generation: u64,
 }
 
 /// One open NBT document.
@@ -1652,6 +1659,7 @@ impl NbtTree {
             root: self.root.clone(),
             marks: self.marks.clone(),
             note: String::new(),
+            generation: self.generation,
         }
     }
 
@@ -3526,6 +3534,9 @@ impl NbtTree {
                 }
             }
         });
+        if !(copy || cut || paste || all) {
+            return;
+        }
         let selected = self.selected.clone().filter(|p| !p.is_empty());
         let whole = self.selected.clone().unwrap_or_default();
         self.frame_start = Some(self.snap());
@@ -3626,19 +3637,19 @@ impl NbtTree {
                         ed: crate::hex_editor::HexEditor::new(bytes, width),
                         seen: self.generation,
                         last_change: 0.0,
-                        picture: None,
+                        map: false,
                     });
                 }
                 return;
             }
-            Action::OpenPicture(p, pic) => {
+            Action::EditMap(p) => {
                 if let Some((bytes, width)) = self.array_bytes(&p) {
                     self.hex = Some(HexState {
                         path: p,
                         ed: crate::hex_editor::HexEditor::new(bytes, width),
                         seen: self.generation,
                         last_change: 0.0,
-                        picture: Some(pic),
+                        map: true,
                     });
                 }
                 return;
@@ -4133,9 +4144,6 @@ impl NbtTree {
         self.apply(Action::ChangedAt(at));
     }
 
-    /// Opens the map picture editor on this document's map colors; false when it has none.
-    /// For a player's file or record: its inventory opened as the inventory screen. False when it
-    /// has none.
     /// Changes the document's root (a player's file) as its menu would: one step to undo.
     pub fn edit_root(&mut self, e: crate::mob_edit::MobEdit) {
         self.frame_start = Some(self.snap());
@@ -4368,6 +4376,7 @@ impl NbtTree {
         }
     }
 
+    /// For a player's file or record: its inventory opened as the inventory screen. False when it has none.
     pub fn open_player_inventory(&mut self) -> bool {
         if !matches!(self.root.tag.get("Inventory"), Some(Tag::List(_))) {
             return false;
@@ -4469,12 +4478,13 @@ impl NbtTree {
         }
     }
 
+    /// Opens the map editor, if there are a map's colors in this file. Says whether there are.
     pub fn open_map_editor(&mut self) -> bool {
         fn find(t: &Tag, at: &mut TagPath) -> bool {
             let Tag::Compound(c) = t else { return false };
             for (k, v) in c {
                 at.push(Seg::Key(k.clone()));
-                if k == "colors" && matches!(v, Tag::ByteArray(a) if a.len() == 128 * 128) {
+                if k == "colors" && is_map(v) {
                     return true;
                 }
                 if find(v, at) {
@@ -4488,7 +4498,7 @@ impl NbtTree {
         if !find(&self.root.tag, &mut at) {
             return false;
         }
-        self.apply_open(Action::OpenPicture(at, array_view::Picture::Map));
+        self.apply_open(Action::EditMap(at));
         true
     }
 
@@ -4507,35 +4517,23 @@ impl NbtTree {
         }
     }
 
-    /// One of the array's pictures, in the area under the hex editor's toolbar.
-    fn picture_ui(&mut self, ui: &mut Ui, area: Rect, p: &TagPath, name: &str, pic: array_view::Picture, locked: bool) {
-        let key = path_key(p);
-        let typing = Cell::new(false);
-        let panel = array_view::Panel {
-            key: &key,
-            name,
-            indent: 12.0,
-            width: area.width(),
-            read_only: locked,
-            typing: &typing,
-        };
+    /// The map whose colors an array has, in the area under its bar.
+    fn map_ui(&mut self, ui: &mut Ui, area: Rect, p: &TagPath, panel: &array_view::Panel) {
+        // (What clearing the map or a new picture on it is undone to.)
+        self.frame_start = Some(self.snap());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         let mut out = array_view::Outcome::default();
         egui::ScrollArea::vertical().auto_shrink(false).id_salt("array-picture").show(&mut child, |ui| {
             ui.add_space(8.0);
             ui.horizontal_top(|ui| {
                 ui.add_space(12.0);
-                ui.vertical(|ui| match get_mut(&mut self.root.tag, p) {
-                    Some(Tag::ByteArray(a)) => out = array_view::show_picture(ui, &panel, a, pic),
-                    Some(Tag::IntArray(a)) => out = array_view::show_picture(ui, &panel, a, pic),
-                    Some(Tag::LongArray(a)) => out = array_view::show_picture(ui, &panel, a, pic),
-                    _ => {}
+                ui.vertical(|ui| {
+                    if let Some(Tag::ByteArray(a)) = get_mut(&mut self.root.tag, p).filter(|t| is_map(t)) {
+                        out = array_view::show(ui, panel, a);
+                    }
                 });
             });
         });
-        // Edits to the array are not the hex editor's, so its bytes are read again afterwards.
-        let before = self.snap();
-        self.frame_start = Some(before);
         if out.snapshot {
             self.apply(Action::Snapshot);
         }
@@ -4564,7 +4562,6 @@ impl NbtTree {
         }
     }
 
-    /// The hex editor, in place of the toolbar and the tags.
     /// The stacks of an inventory list as the screen shows them (deleted ones are not there).
     fn inventory_slots(&self, list: &TagPath) -> Vec<crate::inventory::SlotInfo> {
         let mut out: Vec<crate::inventory::SlotInfo> = Vec::new();
@@ -4940,8 +4937,8 @@ impl NbtTree {
             _ => t!("nbt_view.trades_2", who = who),
         };
         let (edits, open) = crate::trades::show(ui, &list, &title, version);
-        self.frame_start = Some(self.snap());
         for e in edits {
+            self.frame_start = Some(self.snap());
             self.apply(Action::EditMob(path.clone(), crate::mob_edit::MobEdit::Trades(e)));
         }
         if !open {
@@ -5091,17 +5088,6 @@ impl NbtTree {
                 let v = same_type(&p, damage, &self.root.tag);
                 self.apply(Action::SetValues(vec![(p, v)], t!("nbt_view.changed_the_durability").into()));
             }
-            Edit::Enchant { index, id, level } => {
-                let path = stack_at(index);
-                let Some(mut c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
-                let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
-                crate::enchant::set(&mut c, &id, level, version);
-                let note = match level {
-                    Some(l) => t!("common.gave", value = crate::enchant::name(&id), value2 = crate::enchant::level_text(l)),
-                    None => t!("common.removed", value = crate::enchant::name(&id)),
-                };
-                self.apply(Action::SetValues(vec![(path, Tag::Compound(c))], note));
-            }
             Edit::Paste { slot, stack } => {
                 let into = target(half(slot));
                 let (want_bedrock, modern, legacy_count, empty) = match get_ref(&self.root.tag, &into) {
@@ -5229,6 +5215,7 @@ impl NbtTree {
         Some(c)
     }
 
+    /// The hex editor, or the map editor, in place of the toolbar and the tags.
     fn hex_ui(&mut self, ui: &mut Ui) {
         let Some(mut h) = self.hex.take() else { return };
         // Undo, Redo or anything else that changed the tag since: read its bytes again.
@@ -5241,12 +5228,11 @@ impl NbtTree {
         }
         let name = seg_name(&h.path);
         let locked = self.read_only || self.under_gone(&h.path);
-        // A picture of the array (opened from its menu) has a bar of its own and no hex dump.
-        let out = if let Some(pic) = h.picture {
+        // The map editor has a bar of its own and no hex dump.
+        let out = if h.map {
             let full = ui.max_rect();
-            // The map's bar is taller: it holds the dimension buttons.
-            let bar_h = if pic == array_view::Picture::Map { 56.0 } else { 40.0 };
-            let bar = Rect::from_min_size(full.min, vec2(full.width(), bar_h));
+            // (It holds the dimension buttons.)
+            let bar = Rect::from_min_size(full.min, vec2(full.width(), 56.0));
             ui.painter().rect_filled(bar, 0.0, theme::bg());
             ui.painter().line_segment(
                 [bar.left_bottom(), bar.right_bottom()],
@@ -5269,27 +5255,17 @@ impl NbtTree {
             }
             right.spacing_mut().item_spacing.x = 8.0;
             // A map says which dimension it shows; pick it as in the chunk locator.
-            if let Some(cur) = self.map_dimension(&h.path).filter(|_| pic == array_view::Picture::Map) {
+            if let Some(cur) = self.map_dimension(&h.path) {
                 if let Some(i) = widgets::dimension_buttons(&mut right, cur, !locked) {
                     self.set_map_dimension(&h.path, i);
                 }
             }
-            if pic == array_view::Picture::Map {
-                let key = path_key(&h.path);
-                let typing = Cell::new(false);
-                let panel = array_view::Panel {
-                    key: &key,
-                    name: &name,
-                    indent: 12.0,
-                    width: full.width(),
-                    read_only: locked,
-                    typing: &typing,
-                };
-                let blank = matches!(get_ref(&self.root.tag, &h.path), Some(Tag::ByteArray(a)) if a.iter().all(|b| *b == 0));
-                array_view::map_bar(&mut left, &panel, blank);
-            }
+            let key = path_key(&h.path);
+            let panel = array_view::Panel { key: &key, name: &name, read_only: locked };
+            let blank = matches!(get_ref(&self.root.tag, &h.path), Some(Tag::ByteArray(a)) if a.iter().all(|b| *b == 0));
+            array_view::map_bar(&mut left, &panel, blank);
             let body = Rect::from_min_max(pos2(full.left(), bar.bottom()), full.max);
-            self.picture_ui(ui, body, &h.path, &name, pic, locked);
+            self.map_ui(ui, body, &h.path, &panel);
             out
         } else {
             h.ed.ui(ui, &name, locked, &[t!("common.hex")], &mut 0)
@@ -5406,7 +5382,13 @@ impl NbtTree {
         if let Some(d) = wheel.filter(|d| *d != 0.0) {
             set_tree_scale(ui.ctx(), (tree_scale(ui.ctx()) + d.signum() * 0.05).clamp(0.6, 2.5));
         }
-        self.frame_start = Some(self.snap());
+        // (What this frame's edit is undone to. The last frame's copy does while nothing was changed or pressed since: a big
+        // document takes a while to copy, and snow beside it asks for 30 frames a second.)
+        let same = self.frame_start.as_ref().is_some_and(|s| s.generation == self.generation);
+        let idle = ui.input(|i| !i.pointer.any_down() && i.events.iter().all(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::MouseWheel { .. })));
+        if !same || !idle {
+            self.frame_start = Some(self.snap());
+        }
         let mut actions = Vec::new();
         let find = self.find.clone();
         let scroll_to = self.scroll_to.take();
@@ -5474,12 +5456,17 @@ impl NbtTree {
                     0,
                     &mut actions,
                 );
+                // (Room for what `season` lets come down at the window's lower edge.)
+                ui.add_space(10.0);
             });
         let rows = rows.into_inner();
         self.typing = typing.get();
         self.row_order = rows.iter().map(|r| r.path.clone()).collect();
         self.chests.1 = chests;
         self.drag_select(ui, out.inner_rect, top.get(), &rows);
+        // (A row goes all the way across: beside its tag the page is not empty.)
+        let view = Rect::from_min_max(out.inner_rect.min, ui.max_rect().max);
+        let mut filled = vec![view.with_max_y(rows.last().map_or(view.top(), |r| r.rect.bottom()))];
         for a in actions {
             self.apply(a);
         }
@@ -5499,6 +5486,7 @@ impl NbtTree {
             let at = pos2(back.left() - 8.0 - text.size().x, back.center().y - text.size().y / 2.0);
             let behind = Rect::from_min_max(pos2(at.x - 8.0, back.top() - 3.0), corner + vec2(3.0, 3.0));
             ui.painter().rect_filled(behind, theme::radius(5), theme::deep());
+            filled.push(behind);
             ui.painter().galley(at, text, theme::text_muted());
             let previous = widgets::square_icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(back)), Icon::ArrowUp, t!("nbt_view.previous_match_shift_enter"));
             let next = widgets::square_icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(on)), Icon::ArrowDown, t!("nbt_view.next_match_enter"));
@@ -5507,6 +5495,7 @@ impl NbtTree {
                 ui.ctx().request_repaint();
             }
         }
+        crate::season::fall_beside(ui.painter(), view, filled);
     }
 }
 #[cfg(test)]
@@ -5608,6 +5597,127 @@ mod tests {
         assert!(t.root.tag.get("renamed").is_some());
         assert_eq!(t.undo.len(), 3);
         assert!(t.dirty);
+    }
+
+    /// A frame in which nothing is done copies no document, and the first edit after such frames is undone to what was there.
+    #[test]
+    fn frames_with_nothing_done_copy_nothing() {
+        let mut c = Compound::new();
+        c.insert("bytes".into(), Tag::ByteArray(vec![1; 64]));
+        c.insert("n".into(), Tag::Int(1));
+        let mut t = NbtTree::new(NamedTag { name: String::new(), tag: Tag::Compound(c) });
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        // Where the bytes of the copy are after a frame.
+        let frame = |t: &mut NbtTree, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| t.ui(ui, false));
+            });
+            let Some(Tag::ByteArray(bytes)) = t.frame_start.as_ref().and_then(|s| s.root.tag.get("bytes")) else { panic!("no copy") };
+            bytes.as_ptr()
+        };
+        let moved = |x: f32| vec![egui::Event::PointerMoved(pos2(x, 200.0))];
+        let first = frame(&mut t, moved(100.0));
+        assert!(frame(&mut t, vec![]) == first && frame(&mut t, moved(140.0)) == first);
+        let key = egui::Event::Key { key: egui::Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        assert!(frame(&mut t, vec![key]) != first);
+        // Changed by another part of the app, and then here.
+        let mut new = t.root.tag.clone();
+        *get_mut(&mut new, &[Seg::Key("n".into())]).unwrap() = Tag::Int(2);
+        t.replace_tag(new.clone(), false);
+        frame(&mut t, vec![]);
+        t.apply(Action::Delete(vec![Seg::Key("bytes".into())]));
+        assert!(t.marks.list.iter().any(|m| m.kind == Kind::Gone));
+        t.undo();
+        assert!(t.root.tag == new && t.marks.list.iter().all(|m| m.kind != Kind::Gone));
+    }
+
+    /// Snow falls where the list has no tag: below the last one, and nowhere in a list that fills the page.
+    #[test]
+    fn the_list_is_filled_down_to_its_last_tag() {
+        let mut inside = Compound::new();
+        inside.extend((0..60).map(|i| (format!("n{i}"), Tag::Int(i))));
+        let mut c = Compound::new();
+        c.insert("a".into(), Tag::Int(1));
+        c.insert("inside".into(), Tag::Compound(inside));
+        let mut t = NbtTree::new(NamedTag { name: String::new(), tag: Tag::Compound(c) });
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let time = Cell::new(0.0);
+        let frame = |t: &mut NbtTree| {
+            // (A second after the last one: a list that goes to a tag is there by then.)
+            time.set(time.get() + 1.0);
+            let window = Rect::from_min_size(Pos2::ZERO, vec2(700.0, 400.0));
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(window), time: Some(time.get()), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| t.ui(ui, false));
+            });
+            crate::season::filled(&ctx).expect("the list was drawn")
+        };
+        // The root and two tags in it.
+        let (view, filled) = frame(&mut t);
+        assert!(view.top() > 0.0 && view.max == pos2(700.0, 400.0), "from under the toolbar to the window's corner: {view:?}");
+        assert_eq!(filled, [view.with_max_y(view.top() + 3.0 * ROW * tree_scale(&ctx) / ctx.zoom_factor())], "all the way across");
+        // The box with how many were found is not empty either.
+        t.find = "a".into();
+        let (_, found) = frame(&mut t);
+        assert!(found.len() == 2 && found[0] == filled[0] && found[1].right() > 680.0 && found[1].bottom() > 380.0, "{found:?}");
+        t.find.clear();
+        // Unfolded it goes on past the window's edge, until it is scrolled to its end: only the room below it is left there.
+        t.expanded.insert(path_key(&vec![Seg::Key("inside".into())]));
+        frame(&mut t);
+        let last = t.row_order.len() - 1;
+        for to in [1, last / 2, last] {
+            t.scroll_to = Some(t.row_order[to].clone());
+            for _ in 0..3 {
+                frame(&mut t);
+            }
+            let (view, filled) = crate::season::filled(&ctx).unwrap();
+            let past = filled[0].bottom() - view.bottom();
+            assert!(if to == last { (past + 10.0).abs() < 1.0 } else { past > 100.0 }, "{to} of {last}: {past}");
+        }
+    }
+
+    /// The map editor shows a map's colors as its picture, and the button in its bar clears them: one step to undo.
+    #[test]
+    fn the_map_editor_shows_a_map_and_clears_it() {
+        let colors: Vec<i8> = (0..128 * 128).map(|i| (i % 100) as i8).collect();
+        let mut data = Compound::new();
+        data.insert("dimension".into(), Tag::String("minecraft:the_nether".into()));
+        data.insert("colors".into(), Tag::ByteArray(colors.clone()));
+        let mut c = Compound::new();
+        c.insert("data".into(), Tag::Compound(data));
+        let mut t = NbtTree::new(NamedTag { name: String::new(), tag: Tag::Compound(c) });
+        assert!(t.open_map_editor());
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let frame = |t: &mut NbtTree, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 500.0))), events, ..Default::default() };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| t.ui(ui, false));
+            });
+            out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>()
+        };
+        let shapes = frame(&mut t, vec![]);
+        let picture = |s: &egui::Shape| matches!(s, egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() && m.calc_bounds().size().min_elem() >= 256.0);
+        assert!(shapes.iter().any(picture), "no picture of the map");
+        let clear = shapes.iter().find_map(|s| match s {
+            egui::Shape::Text(w) if w.galley.text() == t!("array_view.clear_map") => Some(w.pos + w.galley.size() / 2.0),
+            _ => None,
+        });
+        let pos = clear.expect("the button that clears the map");
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for events in [vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
+            frame(&mut t, events);
+        }
+        let now = |t: &NbtTree| match get_ref(&t.root.tag, &[Seg::Key("data".into()), Seg::Key("colors".into())]) {
+            Some(Tag::ByteArray(a)) => a.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(now(&t).iter().all(|c| *c == 0), "the map was not cleared");
+        t.undo();
+        assert!(now(&t) == colors, "clearing it was not undone");
+        assert!(frame(&mut t, vec![]).iter().any(picture));
     }
 
     #[test]
@@ -5917,7 +6027,9 @@ mod tests {
         let left = get_ref(&t.root.tag, &[Seg::Key("Inventory".into()), Seg::Index(0)]).and_then(Tag::as_compound).expect("slot 0");
         assert_eq!((left.get("Name"), left.get("Slot")), (Some(&Tag::String(String::new())), Some(&Tag::Byte(0))));
         // Enchanting writes Bedrock''s numbers; removing the item empties the slot, not the list.
-        run(&mut t, Edit::Enchant { index: 1 << 16, id: "minecraft:sharpness".into(), level: Some(3) });
+        for edit in [crate::enchant::EnchantEdit::Add("minecraft:sharpness".into()), crate::enchant::EnchantEdit::Level(0, 3)] {
+            run(&mut t, Edit::Stack { index: 1 << 16, edit: crate::item_edit::StackEdit::Enchant(edit) });
+        }
         let slots = t.inventory_slots(&path);
         assert_eq!(slots[0].enchants, vec![("minecraft:sharpness".to_string(), 3)]);
         run(&mut t, Edit::Add { slot: 2, id: "minecraft:apple".into(), count: 1 });

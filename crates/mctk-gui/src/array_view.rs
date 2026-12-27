@@ -1,13 +1,6 @@
-//! How the NBT editor shows byte, int and long arrays: a paged grid (or hex dump) instead of
-//! one row per value, range tools (fill, zero, resize, edit as text, copy, import, export),
-//! and pictures for arrays whose name and size say what they hold (map colors, light
-//! levels, heightmaps and other 16 x 16 planes).
+//! The map editor: a map's colors (an array of 128 x 128 color ids) as the picture they are, with a picture of the user's
+//! made into map colors, or the map cleared. Other arrays open in the hex editor (`hex_editor`).
 
-// Arrays open in the hex editor (hex_editor); its View switch shows the pictures here (map colors with
-// picture import, light layers, 16 x 16 planes). The old inline hex, grid and tools views are not used.
-#![allow(dead_code)]
-
-use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -15,112 +8,22 @@ use eframe::egui::{self, Color32, Sense, TextureHandle, Ui, vec2};
 
 use crate::theme;
 
-/// A value an array holds: `i8` (byte arrays), `i32` (int arrays) or `i64` (long arrays).
-pub trait Elem: eframe::emath::Numeric {
-    /// Values on one page.
-    const PAGE: usize;
-    /// Most columns in a grid row.
-    const COLS: usize;
-    /// Width of one value box.
-    const CELL: f32;
-    /// Size in bytes, which is also how it is exported.
-    const WIDTH: usize;
-    const LO: i64;
-    const HI: i64;
-    fn get(self) -> i64;
-    fn make(v: i64) -> Self;
-    fn push_be(self, out: &mut Vec<u8>);
-    fn from_be(b: &[u8]) -> Self;
-}
-
-macro_rules! elem {
-    ($t:ty, $page:expr, $cols:expr, $cell:expr) => {
-        impl Elem for $t {
-            const PAGE: usize = $page;
-            const COLS: usize = $cols;
-            const CELL: f32 = $cell;
-            const WIDTH: usize = std::mem::size_of::<$t>();
-            const LO: i64 = <$t>::MIN as i64;
-            const HI: i64 = <$t>::MAX as i64;
-            fn get(self) -> i64 {
-                self as i64
-            }
-            fn make(v: i64) -> Self {
-                v as $t
-            }
-            fn push_be(self, out: &mut Vec<u8>) {
-                out.extend_from_slice(&self.to_be_bytes());
-            }
-            fn from_be(b: &[u8]) -> Self {
-                <$t>::from_be_bytes(b.try_into().unwrap_or_default())
-            }
-        }
-    };
-}
-elem!(i8, 256, 16, 40.0);
-elem!(i32, 128, 8, 84.0);
-elem!(i64, 64, 4, 150.0);
-
-const CELL_H: f32 = 18.0;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum View {
-    Grid,
-    Hex,
-    /// 128 x 128 map color ids drawn as the map.
-    Map,
-    /// Two 4-bit light levels per byte, shown one 16 x 16 layer at a time.
-    Nibbles,
-    /// A 16 x 16 plane of values: a heightmap's packed 9-bit heights, or 256 ints.
-    Plane,
-}
-
-impl View {
-    fn label(self) -> &'static str {
-        match self {
-            View::Grid => t!("array_view.grid"),
-            View::Hex => t!("common.hex"),
-            View::Map => t!("array_view.map_image"),
-            View::Nibbles => t!("array_view.light_layers"),
-            View::Plane => "16 x 16",
-        }
-    }
-}
-
-#[derive(Clone)]
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
-    view: Option<View>,
-    page: usize,
-    goto: usize,
-    from: usize,
-    /// End of the range the tools use; `None` is the end of the array.
-    to: Option<usize>,
-    fill: i64,
-    new_len: Option<usize>,
-    layer: usize,
-    /// A picture being imported into a map, while its preview window is open.
+    /// A picture being imported into a map, while its options are open.
     draft: Option<Draft>,
-    tools: bool,
     /// Asked for by the buttons in the editor's bar, done on the next draw.
     import: bool,
     clear: bool,
-    /// The "edit as text" window, with its text, while it is open.
-    text: Option<String>,
 }
 
-
-/// Where and how an array is drawn.
+/// Which map is drawn.
 pub struct Panel<'a> {
-    /// Identifies the array (its path), so each keeps its own page and view.
+    /// Identifies the array (its path), so each keeps the picture being imported into it.
     pub key: &'a str,
-    /// The tag's name, which decides what the array probably holds.
+    /// The tag's name.
     pub name: &'a str,
-    pub indent: f32,
-    pub width: f32,
     pub read_only: bool,
-    /// Set while a value box or the text window has keyboard focus.
-    pub typing: &'a Cell<bool>,
 }
 
 /// What the page has to do after drawing: an undo step, a style refresh, a message.
@@ -131,322 +34,15 @@ pub struct Outcome {
     pub note: Option<String>,
 }
 
-/// How values are packed into the array, for the picture views.
-#[derive(Clone, Copy)]
-enum Packing {
-    /// Two 4-bit values per byte, low nibble first.
-    Nibble,
-    /// 9-bit heights, seven to a long (the format since 1.16).
-    Height9,
-    Direct,
-}
-
-fn read<E: Elem>(v: &[E], pk: Packing, i: usize) -> i64 {
-    match pk {
-        Packing::Nibble => {
-            let b = v[i / 2].get() as u8;
-            (if i % 2 == 0 { b & 15 } else { b >> 4 }) as i64
-        }
-        Packing::Height9 => ((v[i / 7].get() as u64 >> ((i % 7) * 9)) & 0x1FF) as i64,
-        Packing::Direct => v[i].get(),
-    }
-}
-
-fn write<E: Elem>(v: &mut [E], pk: Packing, i: usize, val: i64) {
-    match pk {
-        Packing::Nibble => {
-            let b = v[i / 2].get() as u8;
-            let val = (val as u8) & 15;
-            let b = if i % 2 == 0 { (b & 0xF0) | val } else { (b & 0x0F) | (val << 4) };
-            v[i / 2] = E::make(b as i8 as i64);
-        }
-        Packing::Height9 => {
-            let shift = (i % 7) * 9;
-            let l = (v[i / 7].get() as u64 & !(0x1FFu64 << shift)) | (((val as u64) & 0x1FF) << shift);
-            v[i / 7] = E::make(l as i64);
-        }
-        Packing::Direct => v[i] = E::make(val),
-    }
-}
-
-fn is_light(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.contains("light") || name == "Data"
-}
-
-fn is_heightmap(name: &str) -> bool {
-    matches!(
-        name,
-        "MOTION_BLOCKING" | "MOTION_BLOCKING_NO_LEAVES" | "WORLD_SURFACE" | "OCEAN_FLOOR"
-            | "WORLD_SURFACE_WG" | "OCEAN_FLOOR_WG"
-    )
-}
-
-/// The views that make sense for this array, the first being the plain table: hex for bytes,
-/// numbers for the wider types.
-fn views<E: Elem>(name: &str, len: usize) -> Vec<View> {
-    let mut v = vec![if E::WIDTH == 1 { View::Hex } else { View::Grid }];
-    if E::WIDTH == 1 {
-        if len == 128 * 128 {
-            v.push(View::Map);
-        }
-        if len == 2048 && is_light(name) {
-            v.push(View::Nibbles);
-        }
-    }
-    if (E::WIDTH == 8 && len == 37 && is_heightmap(name)) || (E::WIDTH == 4 && len == 256) {
-        v.push(View::Plane);
-    }
-    v
-}
-
-/// The view an array opens in: its picture when its name says what it is.
-fn default_view(avail: &[View], name: &str) -> View {
-    let wanted = if name == "colors" {
-        View::Map
-    } else if is_light(name) {
-        View::Nibbles
-    } else if is_heightmap(name) {
-        View::Plane
-    } else {
-        avail[0]
-    };
-    if avail.contains(&wanted) { wanted } else { avail[0] }
-}
-
-/// A picture of an array's contents, offered beside the hex editor.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Picture {
-    /// 128 x 128 map color ids drawn as the map, with picture import.
-    Map,
-    /// Two 4-bit light levels per byte, one 16 x 16 layer at a time.
-    Light,
-    /// A 16 x 16 plane of values (a heightmap, or 256 ints).
-    Plane,
-}
-
-impl Picture {
-    pub fn label(self) -> &'static str {
-        match self {
-            Picture::Map => t!("array_view.map"),
-            Picture::Light => t!("array_view.light_layers"),
-            Picture::Plane => "16 x 16",
-        }
-    }
-}
-
-/// The pictures that make sense for an array of this name and length.
-pub fn pictures<E: Elem>(name: &str, len: usize) -> Vec<Picture> {
-    views::<E>(name, len)
-        .into_iter()
-        .filter_map(|v| match v {
-            View::Map => Some(Picture::Map),
-            View::Nibbles => Some(Picture::Light),
-            View::Plane => Some(Picture::Plane),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Draws one picture of the array, with nothing around it.
-pub fn show_picture<E: Elem>(ui: &mut Ui, p: &Panel, values: &mut [E], picture: Picture) -> Outcome {
+/// Draws the map, with nothing around it.
+pub fn show(ui: &mut Ui, p: &Panel, values: &mut [i8]) -> Outcome {
     let id = egui::Id::new(("array-view", p.key));
     let mut st: State = ui.data(|d| d.get_temp(id)).unwrap_or_default();
     let mut out = Outcome::default();
     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-    if values.is_empty() {
-        ui.label(egui::RichText::new(t!("array_view.empty_array")).color(theme::text_dim()));
-    } else {
-        match picture {
-            Picture::Map => map(ui, p, &mut st, values, &mut out),
-            Picture::Light => {
-                ui.horizontal(|ui| {
-                    ui.label(t!("array_view.layer_y"));
-                    ui.add(egui::Slider::new(&mut st.layer, 0..=15));
-                    ui.label(egui::RichText::new(t!("array_view.columns_are_x_rows_are_z")).color(theme::text_dim()));
-                });
-                let base = st.layer.min(15) * 256;
-                plane(ui, p, values, Packing::Nibble, base, 15, &mut out);
-            }
-            Picture::Plane => {
-                let pk = if E::WIDTH == 8 { Packing::Height9 } else { Packing::Direct };
-                let max = if E::WIDTH == 8 { 511 } else { E::HI };
-                ui.label(egui::RichText::new(t!("array_view.columns_are_x_rows_are_z")).color(theme::text_dim()));
-                plane(ui, p, values, pk, 0, max, &mut out);
-            }
-        }
-    }
+    map(ui, p, &mut st, values, &mut out);
     ui.data_mut(|d| d.insert_temp(id, st));
     out
-}
-pub fn show<E: Elem>(ui: &mut Ui, p: &Panel, values: &mut Vec<E>) -> Outcome {
-    let id = egui::Id::new(("array-view", p.key));
-    let mut st: State = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    let mut out = Outcome::default();
-    let avail = views::<E>(p.name, values.len());
-    let view = st
-        .view
-        .filter(|v| avail.contains(v))
-        .unwrap_or_else(|| default_view(&avail, p.name));
-    ui.horizontal_top(|ui| {
-        ui.add_space(p.indent);
-        ui.vertical(|ui| {
-            ui.set_max_width((p.width - p.indent - 12.0).max(240.0));
-            ui.add_space(2.0);
-            body(ui, p, &mut st, view, &avail, values, &mut out);
-            ui.add_space(4.0);
-        });
-    });
-    ui.data_mut(|d| d.insert_temp(id, st));
-    out
-}
-
-fn body<E: Elem>(
-    ui: &mut Ui,
-    p: &Panel,
-    st: &mut State,
-    view: View,
-    avail: &[View],
-    values: &mut Vec<E>,
-    out: &mut Outcome,
-) {
-    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-    // View choice and tools toggle.
-    ui.horizontal(|ui| {
-        if avail.len() > 1 {
-            for v in avail {
-                if ui.selectable_label(view == *v, v.label()).clicked() {
-                    st.view = Some(*v);
-                    st.page = 0;
-                }
-            }
-            ui.separator();
-        }
-        if ui.selectable_label(st.tools, t!("common.tools")).clicked() {
-            st.tools = !st.tools;
-        }
-    });
-    if st.tools {
-        tools(ui, p, st, values, out);
-    }
-    if values.is_empty() {
-        ui.label(egui::RichText::new(t!("array_view.empty_array")).color(theme::text_dim()));
-        return;
-    }
-    match view {
-        View::Grid | View::Hex => {
-            paging::<E>(ui, st, values.len());
-            grid(ui, p, st, values, view == View::Hex, out);
-        }
-        View::Map => map(ui, p, st, values, out),
-        View::Nibbles => {
-            ui.horizontal(|ui| {
-                ui.label(t!("array_view.layer_y"));
-                ui.add(egui::Slider::new(&mut st.layer, 0..=15));
-                ui.label(egui::RichText::new(t!("array_view.columns_are_x_rows_are_z")).color(theme::text_dim()));
-            });
-            let base = st.layer.min(15) * 256;
-            plane(ui, p, values, Packing::Nibble, base, 15, out);
-        }
-        View::Plane => {
-            let pk = if E::WIDTH == 8 { Packing::Height9 } else { Packing::Direct };
-            let max = if E::WIDTH == 8 { 511 } else { E::HI };
-            ui.label(
-                egui::RichText::new(t!("array_view.columns_are_x_rows_are_z"))
-                    .color(theme::text_dim()),
-            );
-            plane(ui, p, values, pk, 0, max, out);
-        }
-    }
-}
-
-fn paging<E: Elem>(ui: &mut Ui, st: &mut State, len: usize) {
-    let pages = len.div_ceil(E::PAGE).max(1);
-    st.page = st.page.min(pages - 1);
-    let (start, end) = (st.page * E::PAGE, ((st.page + 1) * E::PAGE).min(len));
-    ui.horizontal(|ui| {
-        if ui.add_enabled(st.page > 0, egui::Button::new("\u{2039}")).clicked() {
-            st.page -= 1;
-        }
-        ui.label(t!("array_view.of", start = start, value = end.saturating_sub(1), len = len));
-        if ui.add_enabled(st.page + 1 < pages, egui::Button::new("\u{203A}")).clicked() {
-            st.page += 1;
-        }
-        ui.separator();
-        ui.label(t!("array_view.go_to"));
-        ui.add(egui::DragValue::new(&mut st.goto).range(0..=len.saturating_sub(1)));
-        if ui.button(t!("array_view.go")).clicked() {
-            st.page = st.goto / E::PAGE;
-        }
-    });
-}
-
-/// A value box styled like the editor's other fields.
-fn flat(ui: &mut Ui) {
-    let s = ui.style_mut();
-    s.spacing.item_spacing = vec2(3.0, 2.0);
-    s.spacing.interact_size.y = CELL_H;
-    s.spacing.button_padding = vec2(4.0, 0.0);
-    s.visuals.widgets.inactive.weak_bg_fill = theme::field();
-    s.visuals.widgets.inactive.bg_fill = theme::field();
-    s.override_font_id = Some(theme::regular(13.0));
-}
-
-fn note_edit(resp: &egui::Response, p: &Panel, out: &mut Outcome) {
-    if resp.has_focus() {
-        p.typing.set(true);
-    }
-    if resp.drag_started() || resp.gained_focus() {
-        out.snapshot = true;
-    }
-    if resp.changed() {
-        out.changed = true;
-    }
-}
-
-fn grid<E: Elem>(ui: &mut Ui, p: &Panel, st: &State, values: &mut [E], hex: bool, out: &mut Outcome) {
-    let cell = if hex { 30.0 } else { E::CELL };
-    let label = 58.0;
-    let ascii = if hex { 150.0 } else { 0.0 };
-    let cols = (((ui.available_width() - label - ascii) / (cell + 3.0)).floor() as usize)
-        .clamp(1, E::COLS);
-    let len = values.len();
-    let end = ((st.page + 1) * E::PAGE).min(len);
-    let mut i = st.page * E::PAGE;
-    ui.spacing_mut().item_spacing.y = 2.0;
-    while i < end {
-        let row_end = (i + cols).min(end);
-        ui.horizontal(|ui| {
-            flat(ui);
-            ui.add_sized(
-                [label, CELL_H],
-                egui::Label::new(
-                    egui::RichText::new(i.to_string()).monospace().color(theme::text_muted()),
-                ),
-            );
-            for v in &mut values[i..row_end] {
-                let mut dv = egui::DragValue::new(v);
-                if hex {
-                    dv = dv.hexadecimal(2, false, true);
-                }
-                let resp = ui
-                    .add_enabled_ui(!p.read_only, |ui| ui.add_sized([cell, CELL_H], dv))
-                    .inner;
-                note_edit(&resp, p, out);
-            }
-            if hex {
-                let text: String = values[i..row_end]
-                    .iter()
-                    .map(|v| match v.get() as u8 {
-                        c @ 0x20..=0x7E => c as char,
-                        _ => '.',
-                    })
-                    .collect();
-                ui.label(egui::RichText::new(text).monospace().color(theme::text_dim()));
-            }
-        });
-        i = row_end;
-    }
 }
 
 /// Map color ids are `base * 4 + shade`; the bases are the game's block colors.
@@ -533,7 +129,7 @@ fn map_rgba(id: u8) -> [u8; 4] {
     ]
 }
 
-fn map<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut [E], out: &mut Outcome) {
+fn map(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut [i8], out: &mut Outcome) {
     let mut draft = st.draft.take();
     let (mut apply, mut cancel, mut other) = (false, false, false);
     // The Import image and Clear map buttons are in the editor's bar (see `map_bar`).
@@ -582,9 +178,7 @@ fn map<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut [E], out: &
         None => {
             let hash = {
                 let mut h = DefaultHasher::new();
-                for v in values.iter() {
-                    v.get().hash(&mut h);
-                }
+                values.hash(&mut h);
                 h.finish()
             };
             let tex_id = egui::Id::new(("array-map", p.key));
@@ -594,7 +188,7 @@ fn map<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut [E], out: &
                 _ => {
                     let mut px = Vec::with_capacity(values.len() * 4);
                     for v in values.iter() {
-                        px.extend_from_slice(&map_rgba(v.get() as u8));
+                        px.extend_from_slice(&map_rgba(*v as u8));
                     }
                     let image = egui::ColorImage::from_rgba_unmultiplied([128, 128], &px);
                     let t = ui.ctx().load_texture(
@@ -637,7 +231,7 @@ fn map<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut [E], out: &
     };
     if draft.is_none() {
         if let Some(i) = resp.hover_pos().and_then(at) {
-            let id = values[i].get() as u8;
+            let id = values[i] as u8;
             resp.clone().on_hover_text(t!("array_view.x_z_id_color_shade", value = i % 128, value2 = i / 128, id = id, value3 = id >> 2, value4 = id & 3));
         }
     } else if let Some(d) = draft.as_ref() {
@@ -646,9 +240,7 @@ fn map<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut [E], out: &
     if clear {
         out.snapshot = true;
         out.changed = true;
-        for v in values.iter_mut() {
-            *v = E::make(0);
-        }
+        values.fill(0);
         out.note = Some(t!("array_view.map_cleared").into());
     }
     if apply {
@@ -656,7 +248,7 @@ fn map<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut [E], out: &
             out.snapshot = true;
             out.changed = true;
             for (v, id) in values.iter_mut().zip(ids.iter()) {
-                *v = E::make(*id as i8 as i64);
+                *v = *id as i8;
             }
             out.note = Some(t!("array_view.picture_imported_as_map_colors").into());
         }
@@ -1150,321 +742,9 @@ fn refresh(ctx: &egui::Context, p: &Panel, d: &mut Draft) {
     ctx.request_repaint();
 }
 
-/// A 16 x 16 block of editable values starting at `base`, shaded from dark (lowest) to light.
-fn plane<E: Elem>(
-    ui: &mut Ui,
-    p: &Panel,
-    values: &mut [E],
-    pk: Packing,
-    base: usize,
-    max: i64,
-    out: &mut Outcome,
-) {
-    let count = match pk {
-        Packing::Nibble => values.len() * 2,
-        Packing::Height9 => values.len() * 7,
-        Packing::Direct => values.len(),
-    };
-    let top = (0..256)
-        .filter(|k| base + k < count)
-        .map(|k| read(values, pk, base + k))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let cell = if max > 99 { 40.0 } else { 34.0 };
-    ui.spacing_mut().item_spacing.y = 2.0;
-    for z in 0..16 {
-        ui.horizontal(|ui| {
-            flat(ui);
-            for x in 0..16 {
-                let i = base + z * 16 + x;
-                if i >= count {
-                    break;
-                }
-                let mut val = read(values, pk, i);
-                let t = (val.max(0) as f32 / top as f32).clamp(0.0, 1.0);
-                let fill = Color32::from_rgb(
-                    (28.0 + 60.0 * t) as u8,
-                    (40.0 + 120.0 * t) as u8,
-                    (56.0 + 50.0 * t) as u8,
-                );
-                let resp = ui
-                    .scope(|ui| {
-                        ui.style_mut().visuals.widgets.inactive.weak_bg_fill = fill;
-                        ui.style_mut().visuals.widgets.inactive.bg_fill = fill;
-                        ui.add_enabled_ui(!p.read_only, |ui| {
-                            ui.add_sized(
-                                [cell, CELL_H],
-                                egui::DragValue::new(&mut val).range(0..=max),
-                            )
-                        })
-                        .inner
-                    })
-                    .inner;
-                note_edit(&resp, p, out);
-                if resp.changed() {
-                    write(values, pk, i, val);
-                }
-            }
-        });
-    }
-}
-
-/// The range the tools work on, clamped to the array.
-fn range(st: &State, len: usize) -> (usize, usize) {
-    let to = st.to.unwrap_or(len).min(len);
-    (st.from.min(to), to)
-}
-
-fn text_of<E: Elem>(values: &[E]) -> String {
-    let mut s = String::with_capacity(values.len() * 4);
-    for (i, v) in values.iter().enumerate() {
-        if i > 0 {
-            s.push(if i % 16 == 0 { '\n' } else { ' ' });
-        }
-        s.push_str(&v.get().to_string());
-    }
-    s
-}
-
-fn parse_numbers<E: Elem>(text: &str) -> Result<Vec<E>, String> {
-    let mut out = Vec::new();
-    for tok in text.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()) {
-        let n = match tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
-            Some(h) => i64::from_str_radix(h, 16),
-            None => tok.parse::<i64>(),
-        }
-        .map_err(|_| t!("array_view.could_not_read_as_a_number", tok = tok))?;
-        if !(E::LO..=E::HI).contains(&n) {
-            return Err(t!("array_view.does_not_fit_to", n = n, lo = E::LO, hi = E::HI));
-        }
-        out.push(E::make(n));
-    }
-    Ok(out)
-}
-
-fn tools<E: Elem>(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut Vec<E>, out: &mut Outcome) {
-    let len = values.len();
-    st.from = st.from.min(len);
-    let mut to = st.to.unwrap_or(len).min(len);
-    let editable = !p.read_only;
-    egui::Frame::new()
-        .fill(theme::field())
-        .corner_radius(theme::radius(4))
-        .inner_margin(egui::Margin::same(6))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(t!("array_view.range"));
-                ui.add(egui::DragValue::new(&mut st.from).range(0..=to));
-                ui.label(t!("common.to"));
-                ui.add(egui::DragValue::new(&mut to).range(st.from..=len));
-                st.to = (to != len).then_some(to);
-                if ui.small_button(t!("array_view.all")).clicked() {
-                    st.from = 0;
-                    st.to = None;
-                }
-            });
-            let (from, to) = range(st, len);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(t!("array_view.value"));
-                ui.add(egui::DragValue::new(&mut st.fill).range(E::LO..=E::HI));
-                if ui.add_enabled(editable, egui::Button::new(t!("array_view.fill_range"))).clicked() {
-                    out.snapshot = true;
-                    out.changed = true;
-                    values[from..to].fill(E::make(st.fill));
-                }
-                if ui.add_enabled(editable, egui::Button::new(t!("array_view.zero_all"))).clicked() {
-                    out.snapshot = true;
-                    out.changed = true;
-                    values.fill(E::make(0));
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                let mut n = st.new_len.unwrap_or(len);
-                ui.label(t!("array_view.length"));
-                ui.add(egui::DragValue::new(&mut n).range(0..=u32::MAX as usize));
-                st.new_len = (n != len).then_some(n);
-                if ui
-                    .add_enabled(editable && n != len, egui::Button::new(t!("array_view.resize")))
-                    .on_hover_text(t!("array_view.new_values_are_zero_a_shorter_array_drops"))
-                    .clicked()
-                {
-                    out.snapshot = true;
-                    out.changed = true;
-                    values.resize(n, E::make(0));
-                    st.new_len = None;
-                    st.to = None;
-                    st.page = 0;
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(t!("array_view.edit_as_text")).clicked() {
-                    st.text = Some(text_of(&values[from..to]));
-                }
-                if ui.button(t!("common.copy")).on_hover_text(t!("array_view.the_range_as_numbers")).clicked() {
-                    ui.ctx().copy_text(text_of(&values[from..to]));
-                    out.note = Some(tn!("array_view.copied_values", to - from, from = to - from));
-                }
-                if ui
-                    .add_enabled(editable, egui::Button::new(t!("common.import")))
-                    .on_hover_text(t!("array_view.replace_the_array_with_a_file_of_byte_big", width = E::WIDTH))
-                    .clicked()
-                {
-                    import(p, values, st, out);
-                }
-                if ui
-                    .button(t!("array_view.export"))
-                    .on_hover_text(t!("array_view.save_the_array_as_byte_big_endian_values", width = E::WIDTH))
-                    .clicked()
-                {
-                    export(p, values, out);
-                }
-            });
-        });
-    text_window(ui, p, st, values, out);
-}
-
-fn import<E: Elem>(p: &Panel, values: &mut Vec<E>, st: &mut State, out: &mut Outcome) {
-    let Some(path) = rfd::FileDialog::new().set_title(t!("array_view.import_array")).pick_file() else {
-        return;
-    };
-    match std::fs::read(&path) {
-        Err(e) => out.note = Some(t!("common.could_not_read_the_file", e = e)),
-        Ok(b) if b.len() % E::WIDTH != 0 => {
-            out.note = Some(t!("common.the_file_is_bytes_not_a_whole_number_of", b = b.len(), width = E::WIDTH));
-        }
-        Ok(b) => {
-            out.snapshot = true;
-            out.changed = true;
-            *values = b.chunks_exact(E::WIDTH).map(E::from_be).collect();
-            out.note = Some(tn!("array_view.imported_values_into", values.len(), values = values.len(), name = p.name));
-            st.page = 0;
-            st.to = None;
-            st.new_len = None;
-        }
-    }
-}
-
-fn export<E: Elem>(p: &Panel, values: &[E], out: &mut Outcome) {
-    let name = if p.name.is_empty() { "array" } else { p.name };
-    let Some(path) = rfd::FileDialog::new()
-        .set_title(t!("array_view.export_array"))
-        .set_file_name(format!("{name}.bin"))
-        .save_file()
-    else {
-        return;
-    };
-    let mut bytes = Vec::with_capacity(values.len() * E::WIDTH);
-    for v in values {
-        v.push_be(&mut bytes);
-    }
-    out.note = Some(match std::fs::write(&path, &bytes) {
-        Ok(()) => t!("array_view.exported_values", values = values.len()),
-        Err(e) => t!("common.could_not_write_the_file", e = e),
-    });
-}
-
-/// The range as editable text; Apply swaps the range for what the text says.
-fn text_window<E: Elem>(
-    ui: &mut Ui,
-    p: &Panel,
-    st: &mut State,
-    values: &mut Vec<E>,
-    out: &mut Outcome,
-) {
-    let Some(mut text) = st.text.take() else {
-        return;
-    };
-    p.typing.set(true);
-    let (from, to) = range(st, values.len());
-    let (mut open, mut apply, mut cancel) = (true, false, false);
-    egui::Window::new(t!("array_view.as_text", name = p.name))
-        .id(egui::Id::new(("array-text", p.key)))
-        .open(&mut open)
-        .default_width(560.0)
-        .collapsible(false)
-        .show(ui.ctx(), |ui| {
-            ui.label(
-                egui::RichText::new(t!("array_view.values_to_numbers_separated_by_spaces", from = from, to = to))
-                .color(theme::text_muted()),
-            );
-            egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut text)
-                        .font(egui::FontId::monospace(13.0))
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(14),
-                );
-            });
-            ui.horizontal(|ui| {
-                apply = ui
-                    .add_enabled(!p.read_only, egui::Button::new(t!("common.apply")))
-                    .clicked();
-                cancel = ui.button(t!("common.cancel")).clicked();
-            });
-        });
-    if apply {
-        match parse_numbers::<E>(&text) {
-            Ok(new) => {
-                out.snapshot = true;
-                out.changed = true;
-                let n = new.len();
-                values.splice(from..to, new);
-                out.note = Some(tn!("array_view.values_written", n, n = n));
-                st.to = None;
-                st.new_len = None;
-                return;
-            }
-            Err(e) => {
-                out.note = Some(e);
-            }
-        }
-    }
-    if open && !cancel && !apply {
-        st.text = Some(text);
-    } else if apply {
-        // Left open so the mistake can be fixed.
-        st.text = Some(text);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nibbles_pack_low_first() {
-        let mut v = vec![0i8; 2];
-        write(&mut v, Packing::Nibble, 0, 5);
-        write(&mut v, Packing::Nibble, 1, 12);
-        write(&mut v, Packing::Nibble, 2, 15);
-        assert_eq!(v[0] as u8, 0xC5);
-        assert_eq!(read(&v, Packing::Nibble, 1), 12);
-        assert_eq!(read(&v, Packing::Nibble, 2), 15);
-        assert_eq!(read(&v, Packing::Nibble, 3), 0);
-    }
-
-    #[test]
-    fn heights_pack_seven_to_a_long() {
-        let mut v = vec![0i64; 37];
-        for i in 0..256 {
-            write(&mut v, Packing::Height9, i, (i as i64 * 2) % 400);
-        }
-        for i in 0..256 {
-            assert_eq!(read(&v, Packing::Height9, i), (i as i64 * 2) % 400);
-        }
-        // The top bit of each long is unused.
-        assert!(v.iter().all(|l| *l >= 0));
-    }
-
-    #[test]
-    fn text_round_trips() {
-        let v: Vec<i32> = vec![1, -2, 300, 0];
-        assert_eq!(parse_numbers::<i32>(&text_of(&v)).unwrap(), v);
-        assert_eq!(parse_numbers::<i8>("0x7f -128").unwrap(), vec![127, -128]);
-        assert!(parse_numbers::<i8>("200").is_err());
-        assert!(parse_numbers::<i8>("x").is_err());
-    }
 
     #[test]
     fn map_ids_split_into_color_and_shade() {
@@ -1524,14 +804,5 @@ mod tests {
             let a = Adjust { fit, ..Adjust::default() };
             assert_eq!(alpha(&place(&red, &a), 3, 3), 255);
         }
-    }
-
-    #[test]
-    fn views_follow_name_and_size() {
-        assert!(views::<i8>("colors", 16384).contains(&View::Map));
-        assert!(views::<i8>("SkyLight", 2048).contains(&View::Nibbles));
-        assert!(views::<i64>("MOTION_BLOCKING", 37).contains(&View::Plane));
-        assert_eq!(views::<i8>("other", 10), vec![View::Hex]);
-        assert_eq!(default_view(&views::<i8>("colors", 16384), "colors"), View::Map);
     }
 }

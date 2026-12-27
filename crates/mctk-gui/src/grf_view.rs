@@ -340,11 +340,12 @@ pub fn show(ui: &mut Ui, root: &mut Tag, state: &mut State, title: &str) -> bool
         y += 38.0;
     }
 
-    let body = Rect::from_min_max(pos2(nav.right() + 10.0, bar.bottom() + 10.0), full.max - vec2(8.0, 6.0));
+    let body = Rect::from_min_max(pos2(nav.right() + 10.0, bar.bottom() + 10.0), full.max - vec2(8.0, crate::season::ROOM));
+    crate::season::below(ui.painter(), full, body);
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body));
     inner.set_clip_rect(body);
-    egui::ScrollArea::vertical().id_salt(("grf-page", state.page as u8)).auto_shrink(false).show(&mut inner, |ui| {
-        ui.set_width(body.width() - 12.0);
+    let cards = egui::ScrollArea::vertical().id_salt(("grf-page", state.page as u8)).auto_shrink(false).show(&mut inner, |ui| {
+        ui.set_max_width(body.width() - 12.0);
         match state.page {
             Page::World => world_page(ui, root),
             Page::Player => player_page(ui, root, state),
@@ -352,6 +353,7 @@ pub fn show(ui: &mut Ui, root: &mut Tag, state: &mut State, title: &str) -> bool
             Page::Advanced => advanced_page(ui, root, state),
         }
     });
+    crate::season::fall_beside(ui.painter(), Rect::from_min_max(nav.right_top(), full.max), vec![crate::season::scrolled(&cards)]);
     open
 }
 

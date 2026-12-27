@@ -239,6 +239,8 @@ fn bake_model(name: &str, rx: f32, ry: f32, uvlock: bool) -> Option<Model> {
         let (Some(from), Some(to)) = (num3(&e["from"]), num3(&e["to"])) else { continue };
         let (f, t) = (from.map(|v| v / 16.0), to.map(|v| v / 16.0));
         let shade_on = e["shade"].as_bool().unwrap_or(true);
+        // (As bright as if it faced this way: plants, torches and the like in newer versions of the game.)
+        let shade_as = e["shade_direction_override"].as_str().and_then(|s| SIDES.iter().position(|side| *side == s)).map(|k| DIRS[k]);
         // The box's own turn.
         let rot = &e["rotation"];
         let erot = rot["angle"].as_f64().map(|a| {
@@ -319,6 +321,7 @@ fn bake_model(name: &str, rx: f32, ry: f32, uvlock: bool) -> Option<Model> {
                 };
                 pos.iter().all(|p| (p[axis] - end).abs() < 1e-4)
             });
+            let n = shade_as.unwrap_or(n);
             let shade = if shade_on { (n[0] * n[0] * 0.6 + n[1] * n[1] * ((3.0 + n[1]) / 4.0) + n[2] * n[2] * 0.8).min(1.0) } else { 1.0 };
             quads.push(Quad { pos, uv, tex, tint: face["tintindex"].as_i64().is_some_and(|t| t >= 0), cull, shade, face: facing, on_side });
         }

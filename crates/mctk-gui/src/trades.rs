@@ -56,7 +56,7 @@ pub fn show(ui: &mut Ui, trades: &[Trade], title: &str, data_version: Option<i64
     );
     let ui = &mut inner;
     ui.style_mut().interaction.selectable_labels = false;
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    let rows = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         if trades.is_empty() {
             ui.label(egui::RichText::new(t!("trades.no_trades_yet")).color(crate::theme::text_dim()));
@@ -72,6 +72,7 @@ pub fn show(ui: &mut Ui, trades: &[Trade], title: &str, data_version: Option<i64
         ui.label(egui::RichText::new(t!("trades.right_click_a_stack_to_change_the_item_or")).color(crate::theme::text_muted()).size(12.0));
         ui.add_space(16.0);
     });
+    crate::season::fall_beside(ui.painter(), full.with_min_y(bar.bottom()), vec![crate::season::scrolled(&rows)]);
     (edits, open)
 }
 

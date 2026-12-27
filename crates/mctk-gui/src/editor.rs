@@ -23,6 +23,8 @@ pub struct EditorPage {
     /// Showing the "Select a World to Edit" chooser while worlds are open ("+").
     pub choosing: bool,
     more_open: bool,
+    /// Where the list of the world's files ended in the last frame.
+    list_end: f32,
     confirm_close: bool,
     /// The "Save changes?" dialog is up.
     confirm_save: bool,
@@ -189,6 +191,11 @@ impl EditorPage {
         self.opening.is_some() || self.workspaces.is_empty() || self.choosing
     }
 
+    /// Whether the world open is shown in 3D.
+    pub fn shows_3d(&self) -> bool {
+        self.workspaces.get(self.current).is_some_and(|ws| ws.show_explorer && ws.map.draws_blocks())
+    }
+
     /// Switches to the open workspace for `found` and says it was already open.
     fn already_open(&mut self, found: usize, what: &str) {
         self.current = found;
@@ -287,6 +294,14 @@ impl EditorPage {
             if let Ok(spec) = std::env::var("MCTK_DEV_TOOL") {
                 crate::explorer_ui::dev_tool(ws, &spec);
             }
+        }
+    }
+
+    /// For screenshots (developer builds): puts the open world's map where a preset says (see `MapView::dev_preset`).
+    #[cfg(debug_assertions)]
+    pub fn dev_view(&mut self, preset: &str) {
+        if let Some(ws) = self.workspaces.get_mut(self.current) {
+            ws.map.dev_preset(preset);
         }
     }
 
@@ -640,7 +655,7 @@ impl EditorPage {
         } else {
             tabs(&mut child, ws, full_precision, settings, &mut self.status);
         }
-        crate::motion::veil(ui.painter(), area, arriving);
+        crate::season::veil(ui.painter(), area, area, arriving);
         request
     }
 
@@ -799,13 +814,15 @@ impl EditorPage {
         let full = ui.max_rect();
         let panel = Rect::from_min_size(full.min, vec2(LEFT_PANEL, full.height()));
         ui.painter().rect_filled(panel, 0.0, theme::bg());
+        // (Its texts end where the list does, as that was in the last frame.)
+        crate::season::behind(ui.painter(), panel, panel.with_max_y(self.list_end), 1.0);
         // Inside the panel's last pixel column, so the page beside it does not cover half of it.
         ui.painter().line_segment(
             [panel.right_top() - vec2(0.5, 0.0), panel.right_bottom() - vec2(0.5, 0.0)],
             Stroke::new(1.0_f32, theme::separator()),
         );
         let mut child =
-            ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink2(vec2(6.0, 6.0))));
+            ui.new_child(egui::UiBuilder::new().max_rect(panel.shrink(6.0).with_max_y(panel.bottom() - crate::season::ROOM)));
         child.set_clip_rect(panel.intersect(ui.clip_rect()));
         let ui = &mut child;
         // World selector and "+".
@@ -1105,6 +1122,7 @@ impl EditorPage {
             Stroke::new(1.0_f32, theme::border()),
         );
         ui.add_space(6.0);
+        self.list_end = ui.cursor().top();
         if ws.is_single_file() {
             return;
         }
@@ -1141,6 +1159,7 @@ impl EditorPage {
                 theme::regular(16.0),
                 theme::text(),
             );
+            crate::season::on_card(ui.painter(), rect, 3);
             resp.clicked()
         };
         if big(ui, Icon::ChunkGrid, t!("editor.world_explorer"), ws.show_explorer) {
@@ -1264,6 +1283,7 @@ impl EditorPage {
                     }
                 }
             });
+        self.list_end = rows_top.get().y + scrolled.content_size.y;
         file_select(ui, ws, scrolled.inner_rect, rows_top.get());
         sidebar_shortcuts(ui, ws);
         file_rename_dialog(ui, ws);
@@ -2628,8 +2648,10 @@ fn tabs(
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("doc", salt)));
     let mut map_request = None;
     let mut locate = None;
+    let mut texts = body;
     match ws.active.and_then(|i| ws.docs.get_mut(i)) {
         Some(d) => {
+            crate::season::below(ui.painter(), body, texts);
             d.tree.deletable = matches!(
                 d.source,
                 DocSource::File(_) | DocSource::BedrockKey(_) | DocSource::ConsoleEntry(_)
@@ -2645,16 +2667,13 @@ fn tabs(
             locate = d.tree.locate_request.take();
         }
         None => {
-            child.painter().text(
-                body.center(),
-                Align2::CENTER_CENTER,
-                t!("editor.open_level_dat_a_player_a_map_or_any_file"),
-                theme::regular(14.0),
-                theme::text_dim(),
-            );
+            let hint = ui.painter().layout_no_wrap(t!("editor.open_level_dat_a_player_a_map_or_any_file").into(), theme::regular(14.0), theme::text_dim());
+            texts = Rect::from_center_size(body.center(), hint.size());
+            crate::season::behind(ui.painter(), body, texts, 1.0);
+            child.painter().galley(texts.min, hint, theme::text_dim());
         }
     }
-    crate::motion::veil(ui.painter(), body, arriving);
+    crate::season::veil(ui.painter(), body, texts, arriving);
     // "Locate in Explorer": the World Explorer opens at that place, in the dimension of the chunk it is in (the map may
     // show another by now).
     if let Some((dimension, at)) = locate {
