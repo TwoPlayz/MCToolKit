@@ -84,6 +84,7 @@ fn section(y: i8, form: Form, blocks: &PalettedContainer<BlockState>, biomes: &P
 
 fn chunk(sections: Vec<Tag>) -> Compound {
     let tick = compound(vec![("i", text("minecraft:water")), ("t", Tag::Int(3))]);
+    let sign = compound(vec![("id", text("minecraft:sign")), ("x", Tag::Int(83)), ("text", list(TagType::String, vec![text("h\u{e9}")]))]);
     let root = compound(vec![
         ("DataVersion", Tag::Int(3953)),
         ("Status", text("minecraft:full")),
@@ -91,6 +92,7 @@ fn chunk(sections: Vec<Tag>) -> Compound {
         ("zPos", Tag::Int(-5)),
         ("Heightmaps", compound(vec![("WORLD_SURFACE", Tag::LongArray(vec![7; 37]))])),
         ("sections", list(TagType::Compound, sections)),
+        ("block_entities", list(TagType::Compound, vec![sign.clone(), sign])),
         ("block_ticks", list(TagType::Compound, vec![tick])),
         ("PostProcessing", list(TagType::List, vec![list(TagType::End, vec![])])),
     ]);
@@ -116,6 +118,7 @@ fn found(bytes: &[u8]) -> bool {
     let mut buffer = ScanBuffer::default();
     let Some(found) = buffer.scan(bytes) else { return false };
     let whole = mctk_nbt::from_bytes(bytes, Flavor::Java).expect("reads");
+    assert_eq!(found.block_entities().as_ref(), whole.tag.get("block_entities").filter(|t| t.as_list().is_some()));
     let whole = Chunk::from_nbt(whole).expect("is a chunk");
     assert_eq!(whole.era, ChunkEra::Modern);
     assert_eq!(found.sections.len(), whole.sections.len());

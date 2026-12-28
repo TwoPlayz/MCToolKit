@@ -215,7 +215,6 @@ impl DxWorld {
         let at = info.viewport_in_pixels();
         let clip = info.clip_rect_in_pixels();
         let uniform = paint.uniform();
-        let mut lod_indices = 0u64;
         let c = &self.context;
         // SAFETY: all that is bound is held by `self` past the drawing; the meshes drawn lie inside their pages, and
         // the uniform's data is as long as its buffer.
@@ -232,36 +231,15 @@ impl DxWorld {
             c.PSSetShaderResources(0, Some(&[Some(self.view.clone())]));
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
 
-            let mut page = usize::MAX;
-            let mut mesh = |to: usize, count: u32, base: u32| {
-                let Some(corners) = self.pages.get(to).and_then(Option::as_ref) else { return };
-                if page != to {
-                    page = to;
-                    self.corners(corners);
-                }
-                c.DrawIndexed(count, 0, base as i32);
-            };
             // (In wgpu's order, see `Paint::paint`.)
-            self.look(&self.looks.solid);
-            for &(pg, first, count) in &draws.solid_runs {
-                for &[n, _, _, base, _] in &draws.args[first as usize..(first + count) as usize] {
-                    mesh(pg, n, base);
-                }
-            }
-            self.look(&self.looks.lod);
-            for g in paint.lods_in_view(&self.held).filter(|g| g.solid > 0) {
-                lod_indices += u64::from(g.solid);
-                mesh(g.page, g.solid, g.vbase);
-            }
-            self.look(&self.looks.lod_water);
-            for g in paint.lods_in_view(&self.held).filter(|g| g.water > 0) {
-                lod_indices += u64::from(g.water);
-                mesh(g.page, g.water, g.water_base());
-            }
-            self.look(&self.looks.water);
-            for &(pg, first, count) in &draws.water_runs {
-                for &[n, _, _, base, _] in &draws.args[first as usize..(first + count) as usize] {
-                    mesh(pg, n, base);
+            for (look, runs) in [&self.looks.solid, &self.looks.lod, &self.looks.lod_water, &self.looks.water].into_iter().zip(&draws.runs) {
+                self.look(look);
+                for &(page, first, count) in runs {
+                    let Some(corners) = self.pages.get(page).and_then(Option::as_ref) else { continue };
+                    self.corners(corners);
+                    for &[n, _, _, base, _] in &draws.args[first as usize..(first + count) as usize] {
+                        c.DrawIndexed(n, 0, base as i32);
+                    }
                 }
             }
             if !self.ghost.is_empty() {
@@ -285,7 +263,6 @@ impl DxWorld {
                 c.Draw(*count, 0);
             }
         }
-        STATS.lod_indices.store(lod_indices, Ordering::Relaxed);
         STATS.paint_us.store(began.elapsed().as_micros() as u32, Ordering::Relaxed);
         refused.map_or(Ok(()), Err)
     }

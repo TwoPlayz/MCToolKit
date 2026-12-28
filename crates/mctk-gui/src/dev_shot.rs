@@ -45,9 +45,9 @@ pub struct Shot {
 /// Set by the map once the 3D view has all of its blocks (see `MapView::note_loading`).
 pub static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The chunks still to come, of the flat map and of the 3D view, as the map last said (see `MapView::note_loading`), and
-/// the pictures of a list that the frame before had not got yet.
-pub static LEFT: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// The chunks still to come, of the flat map and of the 3D view, as the map last said (see `MapView::note_loading`), the
+/// pictures of a list that the frame before had not got yet, and what `World::dev_left` says.
+pub static LEFT: [AtomicU32; 9] = [const { AtomicU32::new(0) }; 9];
 
 /// `MCTK_DEV_FRAMES`: a line for each frame, written when the run ends.
 struct Frames {
@@ -62,7 +62,9 @@ impl Frames {
         let path = PathBuf::from(std::env::var_os("MCTK_DEV_FRAMES")?);
         // (The frame's time is from the start of the one before it to its own; the app's thread and what was sent to
         // the GPU are the frame before's too.)
-        let lines = "ms,frame_ms,app_ms,send_ms,flat_left,blocks_left,steps_left,pictures_left\n".to_string();
+        let lines = "ms,frame_ms,app_ms,send_ms,flat_left,blocks_left,steps_left,pictures_left,far_left,to_read,to_mesh,to_boil,at_work,holes,near_mtris,far_mtris\n".to_string();
+        // (Whoever started the app has another clock: by this line the two are put together.)
+        eprintln!("frames: timed from here");
         Some(Frames { path, began: Instant::now(), last: Instant::now(), lines })
     }
 
@@ -72,7 +74,11 @@ impl Frames {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
         let s = &crate::gpu_world::STATS;
         let (app, send) = (s.cpu_us.load(Relaxed) as f32 / 1000.0, s.prepare_us.swap(0, Relaxed) as f32 / 1000.0);
-        let _ = writeln!(self.lines, "{:.2},{:.2},{app:.2},{send:.2},{},{},{steps},{}", ms(now - self.began), ms(now - self.last), LEFT[0].load(Relaxed), LEFT[1].load(Relaxed), LEFT[2].swap(0, Relaxed));
+        let _ = write!(self.lines, "{:.2},{:.2},{app:.2},{send:.2},{},{},{steps},{}", ms(now - self.began), ms(now - self.last), LEFT[0].load(Relaxed), LEFT[1].load(Relaxed), LEFT[2].swap(0, Relaxed));
+        LEFT[3..].iter().for_each(|n| _ = write!(self.lines, ",{}", n.load(Relaxed) as i32));
+        // (The triangles in view, in millions.)
+        [&s.indices, &s.lod_indices].iter().for_each(|n| _ = write!(self.lines, ",{:.2}", n.load(Relaxed) as f32 / 3.0e6));
+        self.lines.push('\n');
         self.last = now;
     }
 

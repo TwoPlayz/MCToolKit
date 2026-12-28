@@ -40,6 +40,15 @@ impl<K: Eq + std::hash::Hash, V: Clone> Once<K, V> {
         };
         once.get_or_init(make).clone()
     }
+
+    /// What was worked out for a key, if it was.
+    pub fn known<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(key)?.get().cloned()
+    }
 }
 
 /// One face of a model, in the block's space.

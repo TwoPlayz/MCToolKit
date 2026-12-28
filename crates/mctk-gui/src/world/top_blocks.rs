@@ -77,10 +77,10 @@ struct Biome {
 }
 
 /// What was worked out for the palette entries met so far, by their bytes.
-struct Known<T> {
+pub(crate) struct Known<T> {
     /// (Strings and compounds apart: the same bytes could be either.)
     numbers: [HashMap<Box<[u8]>, usize>; 2],
-    list: Vec<T>,
+    pub(crate) list: Vec<T>,
 }
 
 impl<T> Default for Known<T> {
@@ -91,7 +91,7 @@ impl<T> Default for Known<T> {
 
 impl<T> Known<T> {
     /// The number of a palette entry; `make` works out what is kept for one not met before.
-    fn number(&mut self, entry: PaletteEntry, make: impl FnOnce() -> T) -> usize {
+    pub(crate) fn number(&mut self, entry: PaletteEntry, make: impl FnOnce() -> T) -> usize {
         let numbers = &mut self.numbers[usize::from(entry.kind == TagType::Compound)];
         if let Some(n) = numbers.get(entry.bytes) {
             return *n;
@@ -104,7 +104,7 @@ impl<T> Known<T> {
 }
 
 /// The most block states kept (each thread has its own, and a world full of mods has no end of them).
-const MOST_KNOWN: usize = 10_000;
+pub(crate) const MOST_KNOWN: usize = 10_000;
 
 impl Tops {
     fn paint(&mut self, chunk: &ChunkScan, max_y: i32, min_y: i32) -> Box<Painted> {
@@ -244,7 +244,7 @@ impl Biomes {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mctk_anvil::{ChunkCompression, RawChunk, RegionBuilder, RegionPos};
     use mctk_java::{BlockStorage, Chunk, PaletteStyle, PalettedContainer, Section, block_index};
@@ -285,7 +285,7 @@ mod tests {
     }
 
     /// Chunks of real land, from a converted console save.
-    fn land() -> Vec<Chunk> {
+    pub(crate) fn land() -> Vec<Chunk> {
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("mctk-console").join("tests/fixtures/v12");
         let read = |n: usize| {
             let v12 = mctk_console::ChunkV12::parse(&std::fs::read(fixtures.join(format!("chunk{n}.bin"))).unwrap()).unwrap();
@@ -309,10 +309,10 @@ mod tests {
     }
 
     /// The numbers of a made-up world: always the same ones.
-    struct Dice(u64);
+    pub(crate) struct Dice(pub(crate) u64);
 
     impl Dice {
-        fn roll(&mut self, n: usize) -> usize {
+        pub(crate) fn roll(&mut self, n: usize) -> usize {
             self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             (self.0 >> 33) as usize % n
         }
@@ -340,7 +340,7 @@ mod tests {
     }
 
     /// A chunk of odd blocks one over the other: some columns with nothing in them, others with one thing many deep.
-    fn odd_chunk(d: &mut Dice, style: PaletteStyle) -> NamedTag {
+    pub(crate) fn odd_chunk(d: &mut Dice, style: PaletteStyle) -> NamedTag {
         let (blocks, foot) = (odd_blocks(), -64);
         let mut stack = vec![BlockState::air(); 256 * 256];
         for column in 0..256 {

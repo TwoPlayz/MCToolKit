@@ -17,12 +17,16 @@ pub use mctk_world::Edition;
 use crate::tile_cache::Shards;
 
 mod top_blocks;
+#[cfg(test)]
+pub(crate) use top_blocks::tests as made_chunks;
+pub(crate) use top_blocks::{Known, MOST_KNOWN};
 
 /// Approximate map color for a block name (no game textures are used).
 pub fn block_color(name: &str) -> [u8; 3] {
     let n = name.trim_start_matches("minecraft:");
     const TABLE: &[(&str, [u8; 3])] = &[
         ("water", [63, 118, 228]),
+        ("dried_kelp", [50, 58, 38]),
         ("kelp", [63, 118, 228]),
         ("seagrass", [63, 118, 228]),
         ("lava", [207, 92, 15]),
@@ -572,9 +576,10 @@ fn paint(cols: &[Option<Column>; 256], mut biome_at: impl FnMut(usize, usize, i3
     p
 }
 /// The average color of a block's texture in the resource pack, if the pack has one. Worked
-/// out once per name (the decoding is done without holding the shared list).
+/// out once per name. (While a world comes in, a dozen threads want the same ones at the same time: when each worked out all of
+/// them for itself, it took them longer than to read the chunks.)
 fn texture_info(name: &str) -> Option<([u8; 3], f32)> {
-    type Averages = std::collections::HashMap<String, Option<([u8; 3], f32)>>;
+    type Averages = Arc<crate::models::Once<String, Option<([u8; 3], f32)>>>;
     /// The folder of the pack, and a file of it if it is there.
     type Pack = (Option<std::path::PathBuf>, Option<std::path::PathBuf>);
     static CACHE: std::sync::LazyLock<Mutex<(Pack, Averages)>> = std::sync::LazyLock::new(Default::default);
@@ -583,24 +588,26 @@ fn texture_info(name: &str) -> Option<([u8; 3], f32)> {
         let cache = CACHE.lock().ok()?;
         // (What came out of a texture stays right while the folder is the same. Whether the pack is there is looked up on
         // the disk: done for every block on every thread, it took a fifth of the time a map needs to be drawn.)
-        if let Some(found @ Some(_)) = cache.1.get(name).filter(|_| cache.0.0 == folder) {
-            return *found;
+        if let Some(found @ Some(_)) = cache.1.known(name).filter(|_| cache.0.0 == folder) {
+            return found;
         }
     }
     let pack = (folder, crate::icons::pack_texture("block/stone.png"));
-    {
+    let averages = {
         let mut cache = CACHE.lock().ok()?;
         if cache.0 != pack {
-            *cache = (pack.clone(), Averages::new());
+            *cache = (pack, Averages::default());
         }
-        if let Some(c) = cache.1.get(name) {
-            return *c;
-        }
-    }
+        cache.1.clone()
+    };
+    averages.get(name, || average_of(name))
+}
+
+/// See [`texture_info`].
+fn average_of(name: &str) -> Option<([u8; 3], f32)> {
     // "oak_log#x": a block on its side, seen from above as its side texture.
     let (base, sided) = name.split_once('#').map_or((name, false), |(b, _)| (b, true));
-    let files = texture_files(base, sided);
-    let found = files
+    texture_files(base, sided)
         .iter()
         .find_map(|f| crate::icons::pack_texture(f))
         .and_then(|f| image::open(f).ok())
@@ -615,9 +622,7 @@ fn texture_info(name: &str) -> Option<([u8; 3], f32)> {
             }
             let cover = n as f32 / img.pixels().len().max(1) as f32;
             (n > 0).then(|| ([0, 1, 2].map(|k| (sum[k] / n) as u8), cover))
-        });
-    CACHE.lock().ok()?.1.insert(name.to_string(), found);
-    found
+        })
 }
 
 /// The pack files a block's top might be drawn from, best first (a block on its side shows its
@@ -700,7 +705,7 @@ fn tinted_color(n: &str, average: Option<[u8; 3]>) -> [u8; 3] {
     let plain = bare(n);
     let biome = n.split_once('@').map(|(_, b)| b);
     let tinted = plain == "grass_block"
-        || plain.ends_with("grass")
+        || plain.ends_with("grass") && !plain.ends_with("seagrass")
         || plain.ends_with("fern")
         || plain == "vine"
         || plain == "lily_pad"
@@ -1854,7 +1859,7 @@ pub(crate) fn legacy_java_state(id: u16, data: u8) -> mctk_java::BlockState {
 /// Whether a block name is water or grows in it, so the map shows water over it.
 pub(crate) fn is_water(name: &str) -> bool {
     let n = name.trim_start_matches("minecraft:");
-    n == "water" || n == "flowing_water" || n == "bubble_column" || n.contains("kelp") || n.contains("seagrass")
+    n == "water" || n == "flowing_water" || n == "bubble_column" || n.contains("kelp") && n != "dried_kelp_block" || n.contains("seagrass")
 }
 
 /// The map's name for a Java block: its id, with the states the map draws by ("oak_log#x" for a

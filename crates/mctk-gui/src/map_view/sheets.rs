@@ -55,6 +55,11 @@ impl Pixels<'_> {
     }
 }
 
+/// The square a part is in.
+fn sheet_of(part: (i32, i32)) -> (i32, i32) {
+    (part.0.div_euclid(SHEET / PART), part.1.div_euclid(SHEET / PART))
+}
+
 #[derive(Default)]
 pub struct Sheets {
     /// The squares there are, and where the first pixel of each is (less than a whole square at the sides of a picture
@@ -74,13 +79,17 @@ impl Sheets {
         }
     }
 
+    /// Whether something changed that was not sent yet.
+    pub fn unsent(&self) -> bool {
+        !self.changed.is_empty()
+    }
+
     /// Sends what changed, the parts nearest `middle` (in the picture's pixels) first and no more than goes in a frame. Unless
     /// this is the `last` of it, a part sent before waits a moment for more. Gives how long it is till there is more to send,
     /// if any is left.
     pub fn send(&mut self, ctx: &egui::Context, img: &Pixels, middle: Vec2, last: bool, time: &FrameTime) -> Option<Duration> {
         crate::lap!("stream: sheets");
         let across = SHEET / PART;
-        let sheet_of = |part: (i32, i32)| (part.0.div_euclid(across), part.1.div_euclid(across));
         let far = |part: &(i32, i32)| (vec2(part.0 as f32 + 0.5, part.1 as f32 + 0.5) * PART as f32 - middle).length_sq();
         let wait = |sheets: &Self, part: (i32, i32), since: Instant| match last || !sheets.made.contains_key(&sheet_of(part)) {
             true => Duration::ZERO,
@@ -90,7 +99,7 @@ impl Sheets {
         parts.sort_by(|a, b| far(a).total_cmp(&far(b)));
         let mut room = PARTS_A_FRAME;
         for part in parts {
-            if room == 0 || room < PARTS_A_FRAME && time.began.elapsed() >= FrameTime::ALL {
+            if room == 0 || room < PARTS_A_FRAME && time.began.elapsed() >= time.all {
                 break;
             }
             // (Not one that has gone with the rest of its new sheet.)
@@ -113,9 +122,16 @@ impl Sheets {
     }
 
     /// The picture is of another part of the world now. The squares it no longer has stay (they are still what the world
-    /// looks like there) until there are too many of them.
+    /// looks like there) until there are too many of them. One that not all of was sent goes: that is no longer there to send.
     pub fn moved(&mut self, img: &Pixels) {
-        self.changed.retain(|p, _| img.reaches(p.0 * PART, p.1 * PART, PART));
+        let Sheets { made, changed } = self;
+        changed.retain(|p, _| {
+            let there = img.reaches(p.0 * PART, p.1 * PART, PART);
+            if !there {
+                made.remove(&sheet_of(*p));
+            }
+            there
+        });
         let middle = (img.at.0 + img.width as i32 / 2, img.at.1 + img.height as i32 / 2);
         let far = |s: &(i32, i32)| (s.0 * SHEET + SHEET / 2).abs_diff(middle.0).max((s.1 * SHEET + SHEET / 2).abs_diff(middle.1));
         let mut left: Vec<(i32, i32)> = self.made.keys().copied().filter(|s| !img.reaches(s.0 * SHEET, s.1 * SHEET, SHEET)).collect();
@@ -150,7 +166,7 @@ mod tests {
     /// Sends some of what changed, as in one frame. How long till there is more, if that was not all.
     fn frame(ctx: &egui::Context, card: &mut Textures, sheets: &mut Sheets, img: &Pixels, last: bool) -> Option<Duration> {
         let mut left = None;
-        let o = ctx.run(egui::RawInput::default(), |ctx| left = sheets.send(ctx, img, vec2(700.0, 300.0), last, &FrameTime::start()));
+        let o = ctx.run(egui::RawInput::default(), |ctx| left = sheets.send(ctx, img, vec2(700.0, 300.0), last, &FrameTime::start(true)));
         let sent: usize = o.textures_delta.set.iter().filter(|(id, _)| *id != TextureId::default()).map(|(_, d)| d.image.width() * d.image.height()).sum();
         assert!(sent <= (PARTS_A_FRAME + 16) * (PART * PART) as usize, "{sent} pixels in one frame");
         card.apply(&o.textures_delta);
@@ -217,7 +233,9 @@ mod tests {
         let img = Pixels { at: (0, 0), width: w, height: h, rgba: &vec![9; w * h * 4] };
         sheets.changed((0, 0), (16, 16), Instant::now());
         assert_eq!(frame(&ctx, &mut card, &mut sheets, &img, false), None);
+        assert!(!sheets.unsent());
         sheets.changed((16, 0), (16, 16), Instant::now());
+        assert!(sheets.unsent());
         sheets.changed((SHEET, 0), (16, 16), Instant::now());
         let wait = frame(&ctx, &mut card, &mut sheets, &img, false).expect("the first square's part waits");
         assert!(sheets.made.len() == 2 && !wait.is_zero() && wait <= AGAIN_AFTER, "the next frame is in {wait:?}");
@@ -248,5 +266,9 @@ mod tests {
             assert_eq!(there.len(), MOST.min(16 + 4 * step as usize));
             assert!(there.iter().all(|r| r.right() as i32 > at.0 + 4 * SHEET - MOST as i32 / 4 * SHEET), "the nearest stay");
         }
+        // One that not all of was sent does not.
+        sheets.changed((49 * SHEET, -2 * SHEET), (16, 16), Instant::now());
+        sheets.moved(&Pixels { at: (50 * SHEET, -2 * SHEET), width: ACROSS, height: ACROSS, rgba: &[] });
+        assert!(!sheets.unsent() && !sheets.made.contains_key(&(49, -2)) && sheets.made.contains_key(&(49, -1)));
     }
 }

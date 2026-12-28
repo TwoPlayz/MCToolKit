@@ -62,10 +62,14 @@ pub fn temp_folders() -> usize {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return 0 };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        let ours = name.starts_with("mctk-") && name != "mctk-snapshot-pack";
+        // (First of all: what others keep there can be a great deal, and looking through all of it kept a processor core busy
+        // for many seconds at every start.)
+        if !name.starts_with("mctk-") || name == "mctk-snapshot-pack" {
+            continue;
+        }
         // (Not one a run going on now made: only those untouched for a day.)
         let stale = newest(&e.path()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(24 * 3600));
-        if ours && stale && e.path().is_dir() && std::fs::remove_dir_all(e.path()).is_ok() {
+        if stale && e.path().is_dir() && std::fs::remove_dir_all(e.path()).is_ok() {
             gone += 1;
         }
     }
