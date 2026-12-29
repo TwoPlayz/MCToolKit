@@ -1,4 +1,4 @@
-# Read off a converted console save of a probe world (one stack of every item / one of every mob)
+# How the current console games hold the items of Java: the names and numbers their own program registers them by
 # java item<TAB>id as the save holds it (a number for block items, a name otherwise)<TAB>damage
 acacia_boat	minecraft:acacia_boat	0
 acacia_button	306	0
@@ -143,8 +143,8 @@ cobblestone_wall	139	0
 cobweb	30	0
 cocoa_beans	minecraft:dye	3
 cod	minecraft:fish	0
-cod_bucket	minecraft:cod_bucket	0
-cod_spawn_egg	minecraft:spawn_egg	0
+cod_bucket	minecraft:fish_bucket	0
+cod_spawn_egg	minecraft:spawn_egg	107
 comparator	minecraft:comparator	0
 compass	minecraft:compass	0
 conduit	256	0
@@ -224,17 +224,17 @@ diorite	1	3
 dirt	3	0
 dirt_path	208	0
 dispenser	23	0
-dolphin_spawn_egg	minecraft:spawn_egg	0
-donkey_spawn_egg	minecraft:spawn_egg	0
+dolphin_spawn_egg	minecraft:spawn_egg	39
+donkey_spawn_egg	minecraft:spawn_egg	31
 dragon_breath	minecraft:dragon_breath	0
 dragon_egg	122	0
 dragon_head	minecraft:skull	5
 dried_kelp	minecraft:dried_kelp	0
 dried_kelp_block	269	0
 dropper	158	0
-drowned_spawn_egg	minecraft:spawn_egg	0
+drowned_spawn_egg	minecraft:spawn_egg	111
 egg	minecraft:egg	0
-elder_guardian_spawn_egg	minecraft:spawn_egg	0
+elder_guardian_spawn_egg	minecraft:spawn_egg	4
 elytra	minecraft:elytra	0
 emerald	minecraft:emerald	0
 emerald_block	133	0
@@ -252,7 +252,7 @@ ender_eye	minecraft:ender_eye	0
 ender_pearl	minecraft:ender_pearl	0
 enderman_spawn_egg	minecraft:spawn_egg	58
 endermite_spawn_egg	minecraft:spawn_egg	67
-evoker_spawn_egg	minecraft:spawn_egg	0
+evoker_spawn_egg	minecraft:spawn_egg	34
 experience_bottle	minecraft:experience_bottle	0
 farmland	60	0
 feather	minecraft:feather	0
@@ -333,7 +333,7 @@ horn_coral	minecraft:coral	4
 horn_coral_block	259	4
 horn_coral_fan	264	4
 horse_spawn_egg	minecraft:spawn_egg	100
-husk_spawn_egg	minecraft:spawn_egg	0
+husk_spawn_egg	minecraft:spawn_egg	23
 ice	79	0
 infested_chiseled_stone_bricks	97	5
 infested_cobblestone	97	1
@@ -431,7 +431,7 @@ lime_stained_glass_pane	160	5
 lime_terracotta	159	5
 lime_wool	35	5
 lingering_potion	minecraft:lingering_potion	0
-llama_spawn_egg	minecraft:spawn_egg	0
+llama_spawn_egg	minecraft:spawn_egg	103
 magenta_banner	minecraft:banner	13
 magenta_bed	minecraft:bed	2
 magenta_carpet	171	2
@@ -457,7 +457,7 @@ mooshroom_spawn_egg	minecraft:spawn_egg	96
 mossy_cobblestone	48	0
 mossy_cobblestone_wall	139	1
 mossy_stone_bricks	98	1
-mule_spawn_egg	minecraft:spawn_egg	0
+mule_spawn_egg	minecraft:spawn_egg	32
 mushroom_stem	minecraft:brown_mushroom_block	10
 mushroom_stew	minecraft:mushroom_stew	0
 music_disc_11	minecraft:record_11	0
@@ -522,10 +522,10 @@ oxeye_daisy	38	8
 packed_ice	174	0
 painting	minecraft:painting	0
 paper	minecraft:paper	0
-parrot_spawn_egg	minecraft:spawn_egg	0
+parrot_spawn_egg	minecraft:spawn_egg	105
 peony	175	5
 phantom_membrane	minecraft:phantom_membrane	0
-phantom_spawn_egg	minecraft:spawn_egg	0
+phantom_spawn_egg	minecraft:spawn_egg	112
 pig_spawn_egg	minecraft:spawn_egg	90
 pink_banner	minecraft:banner	9
 pink_bed	minecraft:bed	6
@@ -544,7 +544,7 @@ piston	33	0
 player_head	minecraft:skull	3
 podzol	3	2
 poisonous_potato	minecraft:poisonous_potato	0
-polar_bear_spawn_egg	minecraft:spawn_egg	0
+polar_bear_spawn_egg	minecraft:spawn_egg	102
 polished_andesite	1	6
 polished_diorite	1	4
 polished_granite	1	2
@@ -563,8 +563,8 @@ prismarine_shard	minecraft:prismarine_shard	0
 prismarine_slab	312	0
 prismarine_stairs	291	3
 pufferfish	minecraft:fish	3
-pufferfish_bucket	minecraft:pufferfish_bucket	0
-pufferfish_spawn_egg	minecraft:spawn_egg	0
+pufferfish_bucket	minecraft:puffer_bucket	0
+pufferfish_spawn_egg	minecraft:spawn_egg	108
 pumpkin	257	0
 pumpkin_pie	minecraft:pumpkin_pie	0
 pumpkin_seeds	minecraft:pumpkin_seeds	0
@@ -626,7 +626,7 @@ rotten_flesh	minecraft:rotten_flesh	0
 saddle	minecraft:saddle	0
 salmon	minecraft:fish	1
 salmon_bucket	minecraft:salmon_bucket	0
-salmon_spawn_egg	minecraft:spawn_egg	0
+salmon_spawn_egg	minecraft:spawn_egg	109
 sand	12	0
 sandstone	24	0
 sandstone_slab	44	1
@@ -640,7 +640,7 @@ short_grass	31	1
 shulker_shell	minecraft:shulker_shell	0
 shulker_spawn_egg	minecraft:spawn_egg	69
 silverfish_spawn_egg	minecraft:spawn_egg	60
-skeleton_horse_spawn_egg	minecraft:spawn_egg	0
+skeleton_horse_spawn_egg	minecraft:spawn_egg	28
 skeleton_skull	minecraft:skull	0
 skeleton_spawn_egg	minecraft:spawn_egg	51
 slime_ball	minecraft:slime_ball	0
@@ -656,6 +656,7 @@ snow_block	80	0
 snowball	minecraft:snowball	0
 soul_sand	88	0
 spawner	52	0
+spectral_arrow	minecraft:spectral_arrow	0
 spider_eye	minecraft:spider_eye	0
 spider_spawn_egg	minecraft:spawn_egg	52
 splash_potion	minecraft:splash_potion	0
@@ -690,7 +691,7 @@ stone_shovel	minecraft:stone_shovel	0
 stone_slab	44	0
 stone_stairs	minecraft:stone_stairs	0
 stone_sword	minecraft:stone_sword	0
-stray_spawn_egg	minecraft:spawn_egg	0
+stray_spawn_egg	minecraft:spawn_egg	6
 string	minecraft:string	0
 stripped_acacia_log	298	0
 stripped_birch_log	296	0
@@ -712,18 +713,18 @@ trapped_chest	146	2
 trident	minecraft:trident	0
 tripwire_hook	131	2
 tropical_fish	minecraft:fish	2
-tropical_fish_bucket	minecraft:tropical_fish_bucket	0
-tropical_fish_spawn_egg	minecraft:spawn_egg	0
+tropical_fish_bucket	minecraft:tropical_bucket	0
+tropical_fish_spawn_egg	minecraft:spawn_egg	106
 tube_coral	263	0
 tube_coral_block	259	0
 tube_coral_fan	264	0
 turtle_egg	279	0
 turtle_helmet	minecraft:turtle_helmet	0
 turtle_scute	minecraft:turtle_shell_piece	0
-turtle_spawn_egg	minecraft:spawn_egg	0
-vex_spawn_egg	minecraft:spawn_egg	0
+turtle_spawn_egg	minecraft:spawn_egg	110
+vex_spawn_egg	minecraft:spawn_egg	35
 villager_spawn_egg	minecraft:spawn_egg	120
-vindicator_spawn_egg	minecraft:spawn_egg	0
+vindicator_spawn_egg	minecraft:spawn_egg	36
 vine	106	15
 water_bucket	minecraft:water_bucket	0
 wet_sponge	19	1
@@ -743,7 +744,7 @@ white_tulip	38	6
 white_wool	35	0
 witch_spawn_egg	minecraft:spawn_egg	66
 wither_skeleton_skull	minecraft:skull	1
-wither_skeleton_spawn_egg	minecraft:spawn_egg	0
+wither_skeleton_spawn_egg	minecraft:spawn_egg	5
 wolf_spawn_egg	minecraft:spawn_egg	95
 wooden_axe	minecraft:wooden_axe	0
 wooden_hoe	minecraft:wooden_hoe	0
@@ -765,6 +766,7 @@ yellow_stained_glass_pane	160	4
 yellow_terracotta	159	4
 yellow_wool	35	4
 zombie_head	minecraft:skull	2
-zombie_horse_spawn_egg	minecraft:spawn_egg	0
+zombie_horse_spawn_egg	minecraft:spawn_egg	29
 zombie_spawn_egg	minecraft:spawn_egg	54
-zombified_piglin_spawn_egg	minecraft:spawn_egg	0
+zombie_villager_spawn_egg	minecraft:spawn_egg	27
+zombified_piglin_spawn_egg	minecraft:spawn_egg	57

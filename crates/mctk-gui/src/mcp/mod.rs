@@ -11,7 +11,7 @@ mod clouds;
 pub(crate) use clouds::put as put_cloud;
 mod mobs;
 pub(crate) mod riders;
-mod safety;
+pub(crate) mod safety;
 mod session;
 mod tools;
 mod view3d;

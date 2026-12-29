@@ -14,6 +14,17 @@ pub fn console_block_index(x: usize, y: usize, z: usize) -> usize {
     (y / 128) * 32768 + (y % 128) + z * 128 + x * 2048
 }
 
+/// A block's data value in Java 1.12, from the one a console chunk has. They are the same for every block but the
+/// cauldron: its water goes from 0 to 6 there and from 0 to 3 in Java.
+pub fn java_data(id: u8, data: u8) -> u8 {
+    if id == 118 { data.div_ceil(2).min(3) } else { data }
+}
+
+/// The inverse of [`java_data`].
+pub fn console_data(id: u8, data: u8) -> u8 {
+    if id == 118 { (data * 2).min(6) } else { data }
+}
+
 /// A console chunk, kept as its NBT tree with typed access to blocks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConsoleChunk {

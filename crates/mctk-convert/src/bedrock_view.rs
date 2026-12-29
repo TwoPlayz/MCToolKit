@@ -15,27 +15,17 @@ use mctk_mapping::mappings;
 use mctk_nbt::Tag;
 use mctk_registry::{BlockCheck, BlockDef, Edition, Registry};
 
-/// The Java blocks and states of the mapping whose Bedrock form is exact in `bedrock`.
+/// The Java blocks and states of the mapping whose Bedrock form is exact in `bedrock`. (That version's own spelling of
+/// them, whatever version a conversion is writing for meanwhile.)
 pub fn bedrock_view(bedrock: &Registry) -> Registry {
     let m = mappings();
+    let older = mctk_mapping::Spellings::of(bedrock);
     let mut reg = Registry::new(Edition::Java, format!("Bedrock {}", bedrock.version));
     let mut values: IndexMap<String, IndexMap<String, Vec<String>>> = IndexMap::new();
     for java in m.java_states() {
-        let Some(b) = m.java_to_bedrock(java) else { continue };
-        let props: Vec<(String, String)> = b
-            .states
-            .iter()
-            .map(|(k, v)| {
-                let text = match v {
-                    Tag::Byte(n) => format!("b:{n}"),
-                    Tag::Int(n) => format!("i:{n}"),
-                    Tag::String(s) => format!("s:{s}"),
-                    other => format!("?:{other}"),
-                };
-                (k.clone(), text)
-            })
-            .collect();
-        if bedrock.check_block(&b.name, props.iter().map(|(k, v)| (k.as_str(), v.as_str()))) != BlockCheck::Exact {
+        let Some(b) = m.java_to_bedrock_newest(java) else { continue };
+        let b = older.get(b).unwrap_or(b).to_state();
+        if bedrock.check_block(&b.name, b.properties.iter().map(|(k, v)| (k.as_str(), v.as_str()))) != BlockCheck::Exact {
             continue;
         }
         let entry = values.entry(java.name.clone()).or_default();
@@ -154,5 +144,27 @@ mod tests {
         assert!(!view.has_block("minecraft:test_block") || view.blocks["minecraft:test_block"].properties.is_empty());
         // The plain stone slab is there whole, double too (Bedrock's normal stone slab).
         assert_eq!(view.check_block("minecraft:stone_slab", [("type", "double"), ("waterlogged", "false")]), BlockCheck::Exact);
+    }
+
+    /// An older version has a block under the name it gave it then. (Nothing has to be converted to it before.)
+    #[test]
+    fn a_view_of_an_older_version_has_the_blocks_it_names_otherwise() {
+        let view = bedrock_view(&mctk_registry::builtin::bedrock("1.20.0.01").unwrap());
+        for block in ["minecraft:grass_block", "minecraft:andesite", "minecraft:oak_planks"] {
+            assert!(view.has_block(block), "{block}");
+        }
+        assert!(!view.has_block("minecraft:trial_spawner"));
+    }
+
+    /// Both halves of its doors, open and shut, whichever way they face.
+    #[test]
+    fn a_view_of_an_older_version_has_its_doors_fences_and_stairs_in_every_state() {
+        let view = |version| bedrock_view(&mctk_registry::builtin::bedrock(version).unwrap()).blocks;
+        let (older, newest) = (view("1.19.50.02"), view("1.26.61.1"));
+        for (kind, least) in [("_door", 10), ("_fence_gate", 9), ("_fence", 10), ("_stairs", 40), ("_wall", 15), ("_pane", 17)] {
+            let of_kind: Vec<_> = older.iter().filter(|(name, _)| name.ends_with(kind)).collect();
+            assert!(of_kind.len() >= least, "{} {kind}", of_kind.len());
+            of_kind.iter().for_each(|(name, block)| assert_eq!(block.properties, newest[*name].properties, "{name}"));
+        }
     }
 }

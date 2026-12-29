@@ -194,7 +194,7 @@ fn open(t: &TargetArgs) -> Result<(Source, NamedTag)> {
         let (rx, rz) = (x.div_euclid(32), z.div_euclid(32));
         let entry = save.archive.regions().into_iter().find(|(d, x, z, _)| *d == t.dimension && *x == rx && *z == rz).ok_or("no chunk there")?.3;
         let name = entry.name.clone();
-        let region = ConsoleRegion::parse(entry.data.clone())?;
+        let region = ConsoleRegion::parse(entry.data.clone())?.of_save(save.archive.original_version);
         let root = region.raw_chunk(x.rem_euclid(32) as usize, z.rem_euclid(32) as usize)?.ok_or("no chunk there")?.nbt()?;
         return Ok((Source::ConsoleChunk { save: Box::new(save), entry: name, x, z }, root));
     }
@@ -221,7 +221,7 @@ fn write_console(mut save: ConsoleSave, name: &str, data: Vec<u8>) -> Result<Pat
         mctk_console::write_package(&target, &bytes, &details, None, keys.as_ref())?;
     } else {
         back_up(&target)?;
-        std::fs::write(&target, bytes)?;
+        mctk_nbt::write_whole(&target, bytes)?;
     }
     // A PS3 save folder's signature covers the file.
     if save.platform == Platform::Ps3 {
@@ -236,12 +236,12 @@ fn write(source: Source, root: &NamedTag) -> Result<PathBuf> {
         Source::File(path, format) => {
             let bytes = format.encode(root)?;
             back_up(&path)?;
-            std::fs::write(&path, bytes)?;
+            mctk_nbt::write_whole(&path, bytes)?;
             // A Bedrock world's name is kept twice, in level.dat and in levelname.txt.
             let txt = path.with_file_name("levelname.txt");
             if matches!(format, Format::Bedrock(_)) && path.file_name().is_some_and(|n| n == "level.dat") && txt.is_file() {
                 if let Some(name) = root.tag.get("LevelName").and_then(Tag::as_str) {
-                    std::fs::write(txt, name)?;
+                    mctk_nbt::write_whole(txt, name)?;
                 }
             }
             Ok(path)
@@ -252,14 +252,22 @@ fn write(source: Source, root: &NamedTag) -> Result<PathBuf> {
             let pos = ChunkPos::new(x, z);
             let (lx, lz) = pos.local();
             builder.set(lx, lz, Some(RawChunk::encode(root, ChunkCompression::Zlib, now)?));
+            // (To this very file, whatever its name.)
+            let region = file.file_name().and_then(|n| n.to_str()).and_then(mctk_anvil::RegionPos::from_file_name).unwrap_or(pos.region());
             back_up(&file)?;
-            builder.write(file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")), pos.region())?;
+            for (name, data) in builder.external(region) {
+                let big = file.with_file_name(name);
+                if std::fs::read(&big).is_ok_and(|old| old != data) {
+                    back_up(&big)?;
+                }
+            }
+            builder.write_to(&file, region)?;
             Ok(file)
         }
         Source::Entry { save, name, format } => write_console(*save, &name, format.encode(root)?),
         Source::ConsoleChunk { save, entry, x, z } => {
             let data = &save.archive.entries.iter().find(|e| e.name == entry).ok_or("region missing")?.data;
-            let region = ConsoleRegion::parse(data.clone())?;
+            let region = ConsoleRegion::parse(data.clone())?.of_save(save.archive.original_version);
             let mut builder = ConsoleRegionBuilder::default();
             for (lx, lz) in region.chunks().collect::<Vec<_>>() {
                 builder.set(lx, lz, region.raw_chunk(lx, lz)?);

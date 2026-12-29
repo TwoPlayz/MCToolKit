@@ -546,7 +546,12 @@ pub fn place_cloud(ed: &mut Editor, cloud: &crate::cloud::Cloud, pos: [f64; 3]) 
 /// The data version of the Java chunk at a place (0 if there is none), to write things for.
 pub(crate) fn chunk_version(ed: &mut Editor, pos: [f64; 3]) -> i64 {
     let (cx, cz) = ((pos[0].floor() as i32).div_euclid(16), (pos[2].floor() as i32).div_euclid(16));
-    ed.java(cx, cz).and_then(|jc| jc.root.as_ref().and_then(|r| r.tag.get("DataVersion")).and_then(Tag::as_i64)).unwrap_or(0)
+    ed.java(cx, cz).map_or(0, |jc| version_of(&jc))
+}
+
+/// The data version of a Java chunk. From 2724 on (1.17) its entities are in a record of their own.
+fn version_of(jc: &JavaChunk) -> i64 {
+    jc.root.as_ref().and_then(|r| r.tag.get("DataVersion")).and_then(Tag::as_i64).unwrap_or(0)
 }
 
 /// A new entity of a Java id standing at `pos`, looking south, with an identity of its own.
@@ -807,6 +812,9 @@ pub fn turn_box(ed: &mut Editor, b: Bounds, turns: u8) -> Done {
     if unmapped > 0 {
         return Done { unmapped, ..Done::default() };
     }
+    if !mobs_have_place(ed, &clip, origin, place) {
+        return Done { refused: true, ..Done::default() };
+    }
     delete_blocks(ed, b);
     delete_entities(ed, b);
     let done = paste(ed, &clip, origin, place, true);
@@ -838,7 +846,7 @@ pub fn no_place_for(ed: &Editor, clip: &Clipboard, origin: [i32; 3], place: Plac
     if !matches!(ed.base, Base::Console { .. }) {
         return 0;
     }
-    let newer: Vec<bool> = clip.palette.iter().map(|s| mctk_convert::view::console_extended_value(s).is_some()).collect();
+    let newer: Vec<bool> = clip.palette.iter().map(mctk_convert::view::console_newest_only).collect();
     if !newer.contains(&true) {
         return 0;
     }
@@ -859,6 +867,18 @@ pub fn no_place_for(ed: &Editor, clip: &Clipboard, origin: [i32; 3], place: Plac
         }
     }
     not
+}
+
+/// Whether the chunks that the mobs of a copy would go to can take them: one whose mobs cannot be read takes none (see
+/// [`add_entities`]). What moves a box asks this too before it takes anything up. A note says which chunk it is.
+pub fn mobs_have_place(ed: &mut Editor, clip: &Clipboard, origin: [i32; 3], place: Placement) -> bool {
+    let chunk = |p: [f64; 3]| ((p[0].floor() as i32).div_euclid(16), (p[2].floor() as i32).div_euclid(16));
+    let chunks: std::collections::BTreeSet<_> = placed_entities(ed, clip, origin, place).iter().filter_map(entity_pos).map(chunk).collect();
+    let closed = chunks.into_iter().find(|(cx, cz)| ed.java(*cx, *cz).is_some_and(|jc| version_of(&jc) >= 2724 && ed.java_entities(*cx, *cz, &jc).is_err()));
+    if let Some((cx, cz)) = closed {
+        ed.notes.push(t!("edit_tools.chunk_could_not_be_read", cx = cx, cz = cz));
+    }
+    closed.is_none()
 }
 
 /// Moves one block (with what it holds) from one place to another, leaving air behind.
@@ -918,7 +938,7 @@ fn java_entities_out(ed: &mut Editor, cx: i32, cz: i32, hit: &dyn Fn(&Compound) 
         gone = retain_list(level, "Entities", |c| !hit(c));
     }
     if gone == 0 {
-        if let Some(mut record) = ed.java_entities(cx, cz, &jc) {
+        if let Ok(Some(mut record)) = ed.java_entities(cx, cz, &jc) {
             if let Some(c) = record.tag.as_compound_mut() {
                 gone = retain_list(c, "Entities", |c| !hit(c));
             }
@@ -989,6 +1009,8 @@ pub struct Done {
     pub chunks: usize,
     pub blocks: usize,
     pub unmapped: usize,
+    /// Nothing was done, or something would have been lost. A note says what.
+    pub refused: bool,
 }
 
 /// Sets every block in the box that `pick` chooses (given its state now) to what it gives.
@@ -1318,7 +1340,7 @@ pub fn entities_in(ed: &Editor, b: Bounds) -> Vec<Compound> {
                 let Some(jc) = ed.java(cx, cz) else { continue };
                 let own = jc.root.as_ref().and_then(|r| r.tag.get("Level")).and_then(|l| l.get("Entities")).and_then(Tag::as_list).map(|l| l.iter().filter_map(Tag::as_compound).cloned().collect::<Vec<_>>()).unwrap_or_default();
                 if own.is_empty() {
-                    ed.java_entities(cx, cz, &jc).and_then(|r| r.tag.get("Entities").and_then(Tag::as_list).map(|l| l.iter().filter_map(Tag::as_compound).cloned().collect())).unwrap_or_default()
+                    ed.java_entities(cx, cz, &jc).ok().flatten().and_then(|r| r.tag.get("Entities").and_then(Tag::as_list).map(|l| l.iter().filter_map(Tag::as_compound).cloned().collect())).unwrap_or_default()
                 } else {
                     own
                 }
@@ -1420,12 +1442,17 @@ pub fn add_entities(ed: &mut Editor, list: Vec<Compound>) -> usize {
             Base::Java { .. } => {
                 let Some(mut jc) = ed.java(cx, cz) else { continue };
                 // Before 1.17, in the chunk itself; after, in the entities' record.
-                let version = jc.root.as_ref().and_then(|r| r.tag.get("DataVersion")).and_then(Tag::as_i64).unwrap_or(0);
+                let version = version_of(&jc);
                 if version < 2724 {
                     let Some(level) = jc.root.as_mut().and_then(|r| r.tag.as_compound_mut()).and_then(|c| c.get_mut("Level")).and_then(Tag::as_compound_mut) else { continue };
                     push_list(level, "Entities", items);
                 } else {
-                    let mut record = ed.java_entities(cx, cz, &jc).unwrap_or_else(|| {
+                    // (In the place of one that cannot be read, a new one would be without all that is in that.)
+                    let Ok(stored) = ed.java_entities(cx, cz, &jc) else {
+                        ed.notes.push(t!("edit_tools.chunk_could_not_be_read", cx = cx, cz = cz));
+                        continue;
+                    };
+                    let mut record = stored.unwrap_or_else(|| {
                         let mut c = Compound::new();
                         c.insert("DataVersion".into(), Tag::Int(version as i32));
                         c.insert("Position".into(), Tag::IntArray(vec![cx, cz]));
@@ -1482,12 +1509,16 @@ fn push_list(parent: &mut Compound, key: &str, items: Vec<Compound>) {
 /// The clipboard's entities placed with it (at `origin`, turned and mirrored), each with a new
 /// identity; only into the kind of world they came from.
 pub fn paste_entities(ed: &mut Editor, clip: &Clipboard, origin: [i32; 3], place: Placement) -> usize {
-    if clip.edition != edition_of(ed) || clip.entities.is_empty() {
-        return 0;
+    let items = placed_entities(ed, clip, origin, place);
+    add_entities(ed, items)
+}
+
+fn placed_entities(ed: &Editor, clip: &Clipboard, origin: [i32; 3], place: Placement) -> Vec<Compound> {
+    if clip.edition != edition_of(ed) {
+        return Vec::new();
     }
     let (sx, sz) = (clip.size[0] as f64, clip.size[2] as f64);
-    let items: Vec<Compound> = clip
-        .entities
+    clip.entities
         .iter()
         .map(|(p, e)| {
             let (mut x, y, mut z) = (p[0], p[1], p[2]);
@@ -1502,8 +1533,7 @@ pub fn paste_entities(ed: &mut Editor, clip: &Clipboard, origin: [i32; 3], place
             let pos = [origin[0] as f64 + x, origin[1] as f64 + y, origin[2] as f64 + z];
             placed_entity(e, pos, place, origin, clip.size, |t| [t[0] - clip.origin[0], t[1] - clip.origin[1], t[2] - clip.origin[2]])
         })
-        .collect();
-    add_entities(ed, items)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1904,6 +1934,41 @@ mod change_tests {
         assert_eq!(kinds(&ed), [("minecraft:pig".to_string(), 0.0)], "one removed, the other stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Where a chunk's entities cannot be read, none is added: written with only that one, the others would be gone.
+    #[test]
+    fn a_mob_is_not_put_over_entities_that_cannot_be_read() {
+        let dir = std::env::temp_dir().join(format!("mctk-unread-mobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (regions, entities) = (dir.join("region"), dir.join("entities"));
+        let [chunk, old] = [3700, 2586].map(|version| {
+            let chunk = Compound::from([("DataVersion".to_string(), Tag::Int(version))]);
+            mctk_anvil::RawChunk::encode(&NamedTag { name: String::new(), tag: Tag::Compound(chunk) }, mctk_anvil::ChunkCompression::Zlib, 0).unwrap()
+        });
+        let damaged = mctk_anvil::RawChunk { data: b"no longer whole".to_vec(), ..chunk.clone() };
+        for (folder, chunks) in [(&regions, [&chunk, &chunk, &old]), (&entities, [&damaged, &chunk, &damaged])] {
+            std::fs::create_dir_all(folder).unwrap();
+            let mut b = mctk_anvil::RegionBuilder::default();
+            chunks.into_iter().enumerate().for_each(|(x, c)| b.set(x, 0, Some(c.clone())));
+            b.write(folder, mctk_anvil::ChunkPos::new(0, 0).region()).unwrap();
+        }
+        let mut layer = crate::edit::EditLayer::default();
+        let mut ed = Editor { layer: &mut layer, base: Base::Java { region_dir: regions, entities_dir: entities.clone() }, dim: "minecraft:overworld".into(), notes: Vec::new() };
+        let pigs = |x: f64| vec![new_entity("minecraft:pig", [x, 64.0, 2.5])];
+        assert!(add_entities(&mut ed, pigs(1.5)) == 0 && ed.notes.len() == 1 && ed.layer.java.is_empty());
+        // (Beside it, and with no file of entities at all, one is.)
+        assert_eq!((add_entities(&mut ed, pigs(17.5)), ed.notes.len()), (1, 1));
+        // Nor is that one moved there, or turned there with the blocks around it: it would be taken up and not put down again.
+        let around = ([10, 64, 0], [17, 64, 7]);
+        let clip = copy(&ed, around);
+        // (A chunk from before 1.17 keeps its own in itself.)
+        assert_eq!([0, 11, 32].map(|x| mobs_have_place(&mut ed, &clip, [x, 64, 0], Placement::default())), [false, true, true]);
+        assert!(turn_box(&mut ed, around, 1).refused && ed.notes.len() == 3 && entities_in(&ed, ([17, 64, 2], [17, 64, 2])).len() == 1);
+        ed.notes.truncate(1);
+        std::fs::remove_dir_all(entities).unwrap();
+        assert_eq!((add_entities(&mut ed, pigs(1.5)), ed.notes.len()), (1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The blocks of the newest console games that the one-byte ids of a chunk's tree cannot say.
@@ -1953,7 +2018,7 @@ mod console_tests {
 
     /// A chunk of the newest format as it is once the edits are saved, and as it was.
     fn saved(ed: &Editor, save: &ConsoleSave, cx: i32) -> (ChunkV12, ChunkV12) {
-        let region = ConsoleRegion::parse(save.archive.regions()[0].3.data.clone()).unwrap();
+        let region = ConsoleRegion::parse(save.archive.regions()[0].3.data.clone()).unwrap().of_save(save.archive.original_version);
         let was = region.raw_chunk(cx as usize, 0).unwrap().unwrap();
         let now = RawConsoleChunk::encode_over(&ed.console(cx, 0).unwrap(), &region, cx as usize, 0, save.platform.chunk_codec(), 0).unwrap();
         (now.v12().unwrap().unwrap(), was.v12().unwrap().unwrap())
@@ -2107,10 +2172,10 @@ mod console_tests {
         let legacy = mctk_mapping::legacy::legacy();
         for (id, d) in (1..=255u16).flat_map(|id| (0..16u8).map(move |d| (id, d))) {
             let dry = crate::world::legacy_java_state(id, d);
-            assert_eq!(mctk_convert::view::console_extended_value(&dry), None, "{id}:{d} is {dry:?}");
+            assert!(!mctk_convert::view::console_newest_only(&dry), "{id}:{d} is {dry:?}");
             if maps.complete_java(&dry).properties.contains_key("waterlogged") {
                 let wet = dry.clone().with("waterlogged", "true");
-                assert_eq!(mctk_convert::view::console_extended_value(&wet), None, "{id}:{d} is {dry:?}");
+                assert!(!mctk_convert::view::console_newest_only(&wet), "{id}:{d} is {dry:?}");
                 assert_eq!(legacy.numeric_state(&wet), legacy.numeric_state(&dry), "{id}:{d} is {dry:?}");
             }
         }
@@ -2140,7 +2205,7 @@ mod console_tests {
         ws.run_edit(EditTool::MoveBlock([4, 100, 5], [6, 100, 5])).unwrap();
         ws.save().expect("saves");
         let chunk = |save: &ConsoleSave, x: usize| {
-            let region = ConsoleRegion::parse(save.archive.regions()[0].3.data.clone()).unwrap();
+            let region = ConsoleRegion::parse(save.archive.regions()[0].3.data.clone()).unwrap().of_save(save.archive.original_version);
             region.raw_chunk(x, 0).unwrap().unwrap()
         };
         let (now, was) = (ConsoleSave::open(&path).unwrap(), world());
@@ -2151,6 +2216,10 @@ mod console_tests {
             let mut tree = chunk(save, x).nbt().unwrap();
             let level = tree.tag.as_compound_mut().unwrap().get_mut("Level").unwrap().as_compound_mut().unwrap();
             assert!(["SkyLight", "BlockLight"].iter().all(|k| level.shift_remove(*k).is_some()));
+            // (The one of plain tags goes back as one like those beside it: read, it has a list of the newest blocks now, and none in it.)
+            if level.get(V12_VIEW_KEY) == Some(&mctk_nbt::Tag::IntArray(Vec::new())) {
+                level.shift_remove(V12_VIEW_KEY);
+            }
             tree
         };
         for x in [1, 2] {

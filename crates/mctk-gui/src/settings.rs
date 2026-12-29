@@ -354,7 +354,7 @@ fn folder_row(ui: &mut Ui, settings: &mut Settings, which: usize, title: &str, t
             6 => &mut settings.ps3_worlds,
             _ => &mut settings.working_dir,
         };
-        changed |= widgets::text_field(ui, value, 510.0).changed();
+        changed |= widgets::text_field(ui, value, 510.0f32.min(ui.available_width() - 88.0)).changed();
         if widgets::button(ui, None, t!("settings.browse"), 80.0, true).clicked() {
             if let Some(p) = rfd::FileDialog::new().set_title(title).pick_folder() {
                 *value = p.display().to_string();
@@ -519,7 +519,7 @@ pub fn page(ui: &mut Ui, settings: &mut Settings, updates: &mut crate::update_ui
     egui::ScrollArea::vertical().auto_shrink(false).drag_to_scroll(false).show(ui, |ui| {
         ui.add_space(6.0);
         egui::Frame::new().inner_margin(egui::Margin::symmetric(BESIDE, 0)).show(ui, |ui| {
-            ui.set_max_width(WIDE);
+            ui.set_max_width(WIDE.min(ui.available_width()));
             heading(ui, t!("common.general"));
             titled(ui, t!("settings.language"), t!("settings.the_language_the_application_is_shown"));
             ui.add_space(-12.0);

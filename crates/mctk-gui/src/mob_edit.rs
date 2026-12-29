@@ -34,18 +34,23 @@ fn is_bedrock(c: &Compound) -> bool {
 const DV_EQUIPMENT: i64 = 4325;
 /// Java 1.20.5 (data version 3837), where item stacks became `{id, count}` with components.
 const DV_COMPONENTS: i64 = 3837;
+/// Java 1.12.2 (data version 1343), the last where a damage beside an item's id says which kind it is.
+const DV_NUMBERED: i64 = 1343;
 
 // ---------------------------------------------------------------------------------------------
 // Item stacks
 // ---------------------------------------------------------------------------------------------
 
 /// How a world writes an item stack.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum StackForm {
     /// Java 1.20.5 on: `{id, count}` (an int).
+    #[default]
     Components,
-    /// Java 1.8 to 1.20.4: `{id, Count}` (a byte).
+    /// Java 1.13 to 1.20.4: `{id, Count}` (a byte).
     Counted,
+    /// Java 1.9 to 1.12 (its `DataVersion`) and the newer console games: `{id, Count, Damage}`, the id a name of then.
+    Named(Option<i64>),
     /// Console editions and old Java: `{id, Count, Damage}`, the id a number.
     Numeric,
     /// Bedrock: `{Name, Count, Damage, WasPickedUp}`.
@@ -56,12 +61,22 @@ impl StackForm {
     /// The form for stacks inside `c` (a mob, a villager...), from the stacks it already has,
     /// else from its edition and version.
     pub fn of(c: &Compound, data_version: Option<i64>) -> StackForm {
-        if is_bedrock(c) {
+        if is_bedrock(c) || c.contains_key("isMovable") || is_bedrock_stack(c) {
             return StackForm::Bedrock;
         }
-        if let Some(found) = first_stack(&Tag::Compound(c.clone())) {
+        // (What a newer console game saves has a UUID that is text. Its players say a version of Java too.)
+        let console = matches!(c.get("UUID"), Some(Tag::String(_)));
+        if let Some(found) = first_stack(c) {
+            if is_bedrock_stack(found) {
+                return StackForm::Bedrock;
+            }
             if matches!(found.get("id"), Some(Tag::Short(_) | Tag::Int(_))) {
                 return StackForm::Numeric;
+            }
+            if old_stack(found) {
+                // (Only they write a number as text.)
+                let number = found.get("id").and_then(Tag::as_str).is_some_and(|i| i.parse::<u16>().is_ok());
+                return StackForm::Named(data_version.filter(|_| !console && !number));
             }
             if found.contains_key("count") {
                 return StackForm::Components;
@@ -71,28 +86,56 @@ impl StackForm {
             }
         }
         match data_version {
+            _ if console => StackForm::Named(None),
             Some(v) if v >= DV_COMPONENTS => StackForm::Components,
-            Some(_) => StackForm::Counted,
-            // No version: a console save (ids like `Pig`), unless its id is namespaced.
-            None if c.get("id").and_then(Tag::as_str).is_some_and(|i| i.contains(':')) => StackForm::Counted,
+            Some(v) if v > DV_NUMBERED => StackForm::Counted,
+            Some(v) => StackForm::Named(Some(v)),
+            // No version: a console save, an older one (ids like `Pig`) unless its id is namespaced.
+            None if c.get("id").and_then(Tag::as_str).is_some_and(|i| i.contains(':')) => StackForm::Named(None),
             None => StackForm::Numeric,
+        }
+    }
+
+    /// Whether a world that writes its stacks this way has an item (Java's `minecraft:...` name).
+    pub fn has(self, id: &str) -> bool {
+        match self {
+            StackForm::Numeric => mctk_mapping::legacy::legacy().numeric_item(id).is_some(),
+            StackForm::Named(version) => mctk_convert::single::old_items(version).contains(id),
+            _ => true,
         }
     }
 }
 
-/// The first non-empty item stack anywhere under a tag.
-fn first_stack(t: &Tag) -> Option<Compound> {
-    match t {
-        Tag::Compound(c) => {
-            let has_id = matches!(c.get("id"), Some(Tag::String(_) | Tag::Short(_) | Tag::Int(_))) || matches!(c.get("Name"), Some(Tag::String(s)) if !s.is_empty());
-            if has_id && (c.contains_key("count") || c.contains_key("Count")) {
-                return Some(c.clone());
-            }
-            c.values().find_map(first_stack)
-        }
-        Tag::List(l) => l.iter().find_map(first_stack),
-        _ => None,
+/// Bedrock's stacks have a `Name` instead of an id (an empty one where nothing is).
+fn is_bedrock_stack(c: &Compound) -> bool {
+    matches!(c.get("Name"), Some(Tag::String(_))) && c.contains_key("Count") && !c.contains_key("id")
+}
+
+/// Whether a stack is saved as until Java 1.12 and on the console editions, with a damage beside its id (a number, or a name of then).
+/// What hangs on it is written the old way there too: enchantments by number, and a name as plain text.
+pub fn old_stack(c: &Compound) -> bool {
+    match c.get("id") {
+        Some(Tag::Short(_) | Tag::Int(_)) => true,
+        Some(Tag::String(_)) => matches!(c.get("Damage"), Some(Tag::Short(_))),
+        _ => false,
     }
+}
+
+/// The first non-empty item stack anywhere in `c`, or `c` itself when it is one. (Looked for in place: a player is asked for
+/// this in every frame it is pointed at, and can carry thousands of tags.)
+fn first_stack(c: &Compound) -> Option<&Compound> {
+    fn within(t: &Tag) -> Option<&Compound> {
+        match t {
+            Tag::Compound(c) => first_stack(c),
+            Tag::List(l) => l.iter().find_map(within),
+            _ => None,
+        }
+    }
+    let has_id = matches!(c.get("id"), Some(Tag::String(_) | Tag::Short(_) | Tag::Int(_))) || matches!(c.get("Name"), Some(Tag::String(s)) if !s.is_empty());
+    if has_id && (c.contains_key("count") || c.contains_key("Count")) {
+        return Some(c);
+    }
+    c.values().find_map(within)
 }
 
 /// A stack of `count` of item `id` (Java's `minecraft:...` name) in a form.
@@ -106,6 +149,11 @@ pub fn make_stack(form: StackForm, id: &str, count: i64) -> Compound {
         }
         StackForm::Counted => {
             c.insert("id".into(), Tag::String(id));
+            c.insert("Count".into(), Tag::Byte(count as i8));
+        }
+        StackForm::Named(version) => {
+            let as_then = mctk_convert::single::old_stack_of(&id, version);
+            c.extend(as_then.unwrap_or_else(|| Compound::from([("id".to_string(), Tag::String(id)), ("Damage".to_string(), Tag::Short(0))])));
             c.insert("Count".into(), Tag::Byte(count as i8));
         }
         StackForm::Numeric => {
@@ -145,6 +193,7 @@ pub fn stack_of(c: &Compound) -> Option<(String, i64)> {
     let count = c.get("count").or_else(|| c.get("Count")).and_then(Tag::as_i64).unwrap_or(1);
     let damage = c.get("Damage").and_then(Tag::as_i64).unwrap_or(0);
     let id = match (c.get("id"), c.get("Name")) {
+        (Some(Tag::String(s)), _) if old_stack(c) => mctk_convert::single::item_of_old_stack(c).unwrap_or_else(|| s.clone()),
         (Some(Tag::String(s)), _) => s.clone(),
         (Some(Tag::Short(n)), _) => mctk_mapping::legacy::legacy().item(*n as u16, damage as u16)?.to_string(),
         (Some(Tag::Int(n)), _) => mctk_mapping::legacy::legacy().item(*n as u16, damage as u16)?.to_string(),
@@ -153,7 +202,7 @@ pub fn stack_of(c: &Compound) -> Option<(String, i64)> {
         }
         _ => return None,
     };
-    if id.is_empty() || id.ends_with(":air") || count <= 0 {
+    if id.is_empty() || id == "0" || id.ends_with(":air") || count <= 0 {
         return None;
     }
     Some((id, count))
@@ -478,10 +527,20 @@ pub fn set_equipment(c: &mut Compound, slot: Slot, item: Option<(&str, i64)>, da
     let form = StackForm::of(c, data_version);
     let before = slot_stack(c, slot, data_version).filter(|s| stack_of(s).is_some()).cloned();
     let stack = item.map(|(id, n)| {
+        // (The same item again: only its count is another. Its damage can be its wear.)
+        if let Some(b) = before.as_ref().filter(|b| stack_of(b).is_some_and(|(now, _)| now == id)) {
+            return with_count(b, n.max(1));
+        }
         let mut s = make_stack(form, id, n.max(1));
         for (k, v) in before.iter().flatten() {
             if !s.contains_key(k) && !matches!(k.as_str(), "id" | "Name" | "Count" | "count" | "Damage" | "Block") {
                 s.insert(k.clone(), v.clone());
+            }
+        }
+        // (An egg of 1.9 to 1.12 says its mob in `tag`: what else is there stays beside that.)
+        if let (Some(Tag::Compound(new)), Some(Tag::Compound(old))) = (s.get_mut("tag"), before.as_ref().and_then(|b| b.get("tag"))) {
+            for (k, v) in old {
+                new.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
         s
@@ -530,6 +589,8 @@ pub struct Trade {
     /// The most a stack's count can be in this edition: 99 where it is an int (Java 1.20.5 on,
     /// as the game reads it), 127 where it is a byte.
     pub max_count: i64,
+    /// How its stacks are written, which says what items there are.
+    pub form: StackForm,
 }
 
 /// A change to a villager's trades.
@@ -566,7 +627,8 @@ fn recipes(c: &Compound) -> Vec<Compound> {
 /// A villager's trades.
 pub fn trades(c: &Compound, data_version: Option<i64>) -> Vec<Trade> {
     let keys = trade_keys(is_bedrock(c));
-    let max_count = if StackForm::of(c, data_version) == StackForm::Components { 99 } else { 127 };
+    let form = StackForm::of(c, data_version);
+    let max_count = if form == StackForm::Components { 99 } else { 127 };
     recipes(c)
         .iter()
         .map(|r| Trade {
@@ -575,6 +637,7 @@ pub fn trades(c: &Compound, data_version: Option<i64>) -> Vec<Trade> {
             max_uses: r.get("maxUses").and_then(Tag::as_i64).unwrap_or(12),
             stacks: keys.map(|k| r.get(k).and_then(Tag::as_compound).filter(|s| stack_of(s).is_some()).cloned()),
             max_count,
+            form,
         })
         .collect()
 }
@@ -1407,6 +1470,76 @@ mod tests {
         assert_eq!(armor.len(), 4);
         assert_eq!(armor.get(1).and_then(|c| c.get("Name")), Some(&s("minecraft:diamond_chestplate")));
         assert_eq!(armor.get(0).and_then(|c| c.get("Name")), Some(&s("")));
+    }
+
+    /// A world from before 1.13 and a newer console game call an item by its name of then, with a damage that says which kind it is.
+    /// An egg of 1.9 to 1.12 says its mob in `tag`: the name beside that stays when its count or its mob is changed. A tool keeps its wear.
+    #[test]
+    fn an_egg_a_mob_holds_keeps_its_name() {
+        let tag = of(&[("EntityTag", Tag::Compound(of(&[("id", s("minecraft:pig"))]))), ("display", Tag::Compound(of(&[("Name", s("Bob"))])))]);
+        let egg = of(&[("id", s("minecraft:spawn_egg")), ("Damage", Tag::Short(0)), ("Count", Tag::Byte(1)), ("tag", Tag::Compound(tag))]);
+        let held_in = |stack: &Compound, item: &str, count: i64| {
+            let mut c = mob_java();
+            c.insert("HandItems".into(), Tag::List(List::from_tags(TagType::Compound, vec![Tag::Compound(stack.clone()), Tag::Compound(Compound::new())]).unwrap()));
+            set_equipment(&mut c, Slot::MainHand, Some((item, count)), Some(1343));
+            let held = slot_stack(&c, Slot::MainHand, Some(1343)).unwrap().clone();
+            assert_eq!(stack_of(&held), Some((item.to_string(), count)));
+            held
+        };
+        for (item, count) in [("minecraft:pig_spawn_egg", 2), ("minecraft:cow_spawn_egg", 1)] {
+            let held = held_in(&egg, item, count);
+            assert_eq!(held.get("tag").and_then(|t| t.get("display")).and_then(|d| d.get("Name")), Some(&s("Bob")), "{item}");
+        }
+        let sword = of(&[("id", s("minecraft:iron_sword")), ("Damage", Tag::Short(40)), ("Count", Tag::Byte(1))]);
+        assert_eq!(held_in(&sword, "minecraft:iron_sword", 2).get("Damage"), Some(&Tag::Short(40)));
+        assert_eq!(held_in(&sword, "minecraft:diamond_sword", 1).get("Damage"), Some(&Tag::Short(0)));
+    }
+
+    #[test]
+    fn items_get_the_names_an_old_world_knows() {
+        for (id, version, then, damage) in [
+            ("minecraft:spruce_planks", None, "5", 1),
+            ("minecraft:spruce_planks", Some(1343), "minecraft:planks", 1),
+            ("minecraft:lime_dye", Some(922), "minecraft:dye", 10),
+            ("minecraft:lime_dye", None, "minecraft:dye", 10),
+            ("minecraft:red_concrete", Some(1343), "minecraft:concrete", 14),
+            ("minecraft:diamond_sword", None, "minecraft:diamond_sword", 0),
+            ("minecraft:donkey_spawn_egg", Some(1343), "minecraft:spawn_egg", 0),
+        ] {
+            let stack = make_stack(StackForm::Named(version), id, 3);
+            assert_eq!((stack.get("id"), stack.get("Damage"), stack.get("Count")), (Some(&s(then)), Some(&Tag::Short(damage)), Some(&Tag::Byte(3))), "{id}");
+            assert_eq!(stack_of(&stack), Some((id.to_string(), 3)), "{stack:?}");
+        }
+        // What is not there yet is not offered.
+        let [console, combat, last] = [None, Some(184), Some(1343)].map(StackForm::Named);
+        assert_eq!([console, combat, last, StackForm::Numeric, StackForm::Counted].map(|f| f.has("minecraft:red_concrete")), [true, false, true, false, true]);
+        assert!([console, combat, last, StackForm::Numeric].iter().all(|f| !f.has("minecraft:netherite_ingot") && f.has("minecraft:diamond")));
+
+        // How the world is known: by its version, a console game's by its names and by a UUID that is text.
+        let zombie = |id: &str, uuid: Option<Tag>| of(&uuid.into_iter().map(|u| ("UUID", u)).chain([("id", s(id))]).collect::<Vec<_>>());
+        let by = [(Some(4500), StackForm::Components), (Some(1519), StackForm::Counted), (Some(1343), last), (None, console)];
+        assert!(by.iter().all(|(v, want)| StackForm::of(&zombie("minecraft:zombie", None), *v) == *want));
+        assert_eq!(StackForm::of(&zombie("Zombie", None), None), StackForm::Numeric);
+        assert_eq!(StackForm::of(&zombie("minecraft:zombie", Some(s("ent4711"))), Some(922)), console);
+        assert_eq!(StackForm::of(&of(&[("id", s("Chest")), ("isMovable", Tag::Byte(1))]), None), StackForm::Bedrock);
+        assert_eq!(StackForm::of(&make_stack(console, "minecraft:stone", 1), Some(922)), console);
+
+        // What hangs on it is written the old way as well.
+        for form in [console, last] {
+            let mut sword = make_stack(form, "minecraft:diamond_sword", 1);
+            crate::enchant::set(&mut sword, "minecraft:sharpness", Some(5), None);
+            crate::naming::set_item_name(&mut sword, Some("Blade"), None);
+            let tag = sword.get("tag").unwrap();
+            let sharp = tag.get("ench").and_then(Tag::as_list).and_then(|l| l.get(0)).and_then(|e| e.get("id"));
+            assert_eq!((sharp, tag.get("display").and_then(|d| d.get("Name"))), (Some(&Tag::Short(16)), Some(&s("Blade"))));
+        }
+        // A trade shows and offers what that world has.
+        let mut v = of(&[("id", s("minecraft:villager")), ("Pos", Tag::List(List::new(TagType::Double)))]);
+        edit_trades(&mut v, TradeEdit::Add, None);
+        edit_trades(&mut v, TradeEdit::Item { n: 0, which: 2, id: Some("minecraft:lime_wool".into()) }, None);
+        let t = &trades(&v, None)[0];
+        assert_eq!((t.form, t.items[2].clone()), (console, Some(("minecraft:lime_wool".to_string(), 1))));
+        assert_eq!(t.stacks[2].as_ref().and_then(|s| s.get("Damage")), Some(&Tag::Short(5)));
     }
 
     #[test]

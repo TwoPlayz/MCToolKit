@@ -3,13 +3,15 @@
 //! the blocks the target version cannot hold, the chunk layout and the version numbers. Every other record stays
 //! as it was.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use mctk_bedrock::{BedrockWorld, BlockStorage, BiomeStorage, ChunkKey, ChunkTag, Data3D, Dimension, Key, SubChunk, SubChunkBody};
 use mctk_mapping::{BedrockBlock, mappings};
-use mctk_nbt::{Compound, Flavor, List, NamedTag, Tag, TagType};
+use mctk_nbt::{Compound, Flavor, List, Tag, TagType};
 use mctk_registry::{BlockCheck, Registry};
+use mctk_replace::Action;
 
 use crate::bedrock_layout::Layout;
 use crate::depth::DepthMode;
@@ -77,49 +79,62 @@ type Changed = Option<(BedrockBlock, Option<(String, bool)>)>;
 
 impl Blocks<'_> {
     fn exact(&self, b: &BedrockBlock) -> bool {
-        let states: Vec<(String, String)> = b
-            .states
-            .iter()
-            .map(|(k, v)| {
-                let text = match v {
-                    Tag::Byte(n) => format!("b:{n}"),
-                    Tag::Int(n) => format!("i:{n}"),
-                    Tag::String(s) => format!("s:{s}"),
-                    other => format!("?:{other}"),
-                };
-                (k.clone(), text)
-            })
-            .collect();
-        self.target.check_block(&b.name, states.iter().map(|(k, v)| (k.as_str(), v.as_str()))) == BlockCheck::Exact
+        let b = b.to_state();
+        self.target.check_block(&b.name, b.properties.iter().map(|(k, v)| (k.as_str(), v.as_str()))) == BlockCheck::Exact
     }
 
-    /// `None` when the block stays as it is. The second part is the report line, and whether it is a block with
-    /// no counterpart at all.
-    fn change(&self, b: &BedrockBlock) -> Changed {
-        // The older version's own spelling of this very block, and failing one, whether it has it as it is.
-        let older = mctk_mapping::downgraded(b);
-        if older.is_none() && self.exact(b) {
+    /// What becomes of a block: `saved` as the world spells it, `now` as the block it is today. `age` is its number
+    /// against the one of the version written. `None` when it stays as it is. The second part is the report line, and
+    /// whether it is a block with no counterpart at all.
+    fn change(&self, saved: &BedrockBlock, now: &BedrockBlock, age: Ordering) -> Changed {
+        // The older version's own spelling of this very block, and failing one, whether it has it as it is. (An old spelling
+        // stays where it has that too, and with as many states: a head had one more for a while.)
+        let older = mctk_mapping::downgraded(now);
+        if older.is_none_or(|new| now != saved && new.states.len() == saved.states.len()) && self.exact(saved) {
             return None;
         }
-        let respelled = older.map(|new| (new.clone(), None));
+        let renamed = || (now != saved && self.exact(now)).then_some(now);
+        let respelled = older.or_else(renamed).map(|new| (new.clone(), None));
         let air = || BedrockBlock { name: "minecraft:air".into(), states: Compound::new() };
-        let Some(java) = mappings().bedrock_to_java(&b.name, &b.states) else {
+        let Some(java) = mappings().bedrock_to_java(&now.name, &now.states) else {
             // A block of an add-on, or one the tables do not know: kept, the game decides.
             return respelled;
         };
+        // What an older version saved the game brings up to date itself, by its number: it stays, unless the user chose
+        // another block for it. So does a name with a capital where today's is not known: that version still has it.
+        let capital = || respelled.is_none() && saved.name.contains(|c: char| c.is_ascii_uppercase());
+        let chose = || self.replace.map.chosen(java).is_some_and(|a| *a != Action::Keep);
+        if now != saved && (age.is_lt() || capital()) && !chose() {
+            return None;
+        }
         let (state, chosen) = self.replace.apply(java);
         if chosen.is_none() && respelled.is_some() {
             return respelled;
         }
         if state.is_air() {
-            return (b.name != "minecraft:air").then(|| (air(), Some((format!("{java} -> air"), false))));
+            return (now.name != "minecraft:air").then(|| (air(), Some((format!("{java} -> air"), false))));
         }
         match mappings().java_to_bedrock(&state) {
-            Some(new) if new.name == b.name && new.states == b.states => None,
+            Some(new) if new == saved => None,
             Some(new) => Some((new.clone(), chosen.map(|to| (format!("{java} -> {to}"), false)))),
             None => Some((air(), Some((java.to_string(), true)))),
         }
     }
+}
+
+/// Gives an item stack the name that the version being written has for it, when that is another. (The block it places is spelled as it was then
+/// already.) Says whether it changed.
+fn stack_of_then(c: &mut Compound) -> bool {
+    let name = c.get("Name").and_then(Tag::as_str).filter(|_| c.contains_key("Count") && c.contains_key("Damage"));
+    let Some((name, data, block)) = name.and_then(mctk_mapping::old_bedrock::item_of_then) else { return false };
+    c.insert("Name".into(), Tag::String(name));
+    if data != 0 {
+        c.insert("Damage".into(), Tag::Short(data));
+    }
+    if let (false, Some(block)) = (c.contains_key("Block"), block) {
+        c.insert("Block".into(), block.to_nbt().tag);
+    }
+    true
 }
 
 /// One worker's memory of what each block became, and what it reported.
@@ -140,11 +155,13 @@ impl Worker {
 
     /// Rewrites a `{name, states, version}` compound, counting it `n` times. Says whether it changed.
     fn entry(&mut self, c: &mut Compound, blocks: &Blocks, n: usize) -> bool {
-        let tag = NamedTag { name: String::new(), tag: Tag::Compound(c.clone()) };
-        let Some(block) = BedrockBlock::from_nbt(&tag) else { return false };
-        let key = format!("{}{:?}", block.name, block.states);
-        let changed = self.seen.entry(key).or_insert_with(|| blocks.change(&block)).clone();
-        let newer = c.get("version").and_then(Tag::as_i64).is_some_and(|v| v > i64::from(blocks.version));
+        let Some(saved) = BedrockBlock::as_saved(c) else { return false };
+        let number = c.get("version").and_then(Tag::as_i64).unwrap_or(0);
+        let age = number.cmp(&blocks.version.into());
+        let changed = self.seen.entry(format!("{}{:?}{number}", saved.name, saved.states)).or_insert_with(|| {
+            let now = BedrockBlock::from_compound(c);
+            blocks.change(&saved, now.as_ref().unwrap_or(&saved), age)
+        }).clone();
         match changed {
             Some((new, line)) => {
                 self.count(&line, n);
@@ -154,7 +171,7 @@ impl Worker {
                 c.insert("version".into(), Tag::Int(blocks.version));
                 true
             }
-            None if newer => {
+            None if age.is_gt() => {
                 c.insert("version".into(), Tag::Int(blocks.version));
                 true
             }
@@ -162,7 +179,7 @@ impl Worker {
         }
     }
 
-    /// Every block state anywhere in a tree: items' blocks, falling and carried blocks, pistons, pending ticks.
+    /// Every block state anywhere in a tree: items' blocks, falling and carried blocks, pistons, pending ticks. Items and signs with it.
     fn tree(&mut self, tag: &mut Tag, blocks: &Blocks) -> bool {
         match tag {
             Tag::Compound(c) => {
@@ -173,7 +190,11 @@ impl Worker {
                 for (_, v) in c.iter_mut() {
                     changed |= self.tree(v, blocks);
                 }
-                changed
+                if matches!(c.get("id").and_then(Tag::as_str), Some("Sign" | "HangingSign")) && let Some(back) = crate::block_entities::sign_of_then(c) {
+                    self.report.skip(crate::block_entity::BACK_OF_A_SIGN, back.into());
+                    changed = true;
+                }
+                changed | stack_of_then(c)
             }
             Tag::List(list) if matches!(list.element_type(), TagType::Compound | TagType::List) => {
                 let mut tags: Vec<Tag> = list.iter().cloned().collect();
@@ -492,4 +513,28 @@ pub(crate) fn edit_bedrock_world(
     world.save_to_folder(out)?;
     progress.chunks_done.fetch_add(columns.len(), std::sync::atomic::Ordering::Relaxed);
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mctk_replace::ReplacementMap;
+
+    /// The tables of the versions up to 1.18.12 have no sea lantern: its name had a capital then.
+    #[test]
+    fn a_name_with_a_capital_stays_where_todays_is_not_known() {
+        let block = |name: &str| BedrockBlock { name: format!("minecraft:{name}"), states: Compound::new() };
+        let becomes = |version: &str, map: ReplacementMap| {
+            let target = mctk_registry::builtin::bedrock(version).unwrap();
+            let replace = BedrockReplacements::new(map, &target);
+            let blocks = Blocks { target: &target, replace: &replace, version: 17_959_425 };
+            blocks.change(&block("seaLantern"), &block("sea_lantern"), Ordering::Equal).map(|(new, _)| new)
+        };
+        assert_eq!(becomes("1.18.12.01", ReplacementMap::default()), None);
+        assert_eq!(becomes("1.18.33.02", ReplacementMap::default()), Some(block("sea_lantern")));
+        // What the user chose for it is done.
+        let mut map = ReplacementMap::default();
+        map.set("minecraft:sea_lantern", Action::Block("minecraft:glowstone".into()));
+        assert_eq!(becomes("1.18.12.01", map), Some(block("glowstone")));
+    }
 }

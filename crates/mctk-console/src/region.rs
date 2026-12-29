@@ -6,11 +6,18 @@ use std::io::{Read, Write};
 
 use mctk_nbt::{Flavor, NamedTag};
 
+use crate::compressed::PLAIN;
 use crate::{Error, bad, rle_decode, rle_encode, xmem_compress, xmem_decompress_all};
 
 const SECTOR: usize = 4096;
 const RLE_FLAG: u32 = 0x8000_0000;
 const V12_FLAG: u32 = 0x4000_0000;
+
+/// The first archive version whose saves have no chunks of plain tags (see [`ConsoleRegion::of_save`]).
+const ALWAYS_COMPRESSED: u16 = 8;
+
+/// The arrays of a chunk of plain tags take this much, unpacked. Hardly any chunk of another form is that large.
+const PLAIN_ARRAYS: u32 = 65536 + 3 * 32768 + 2 * 256;
 
 /// How a platform compresses chunk payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,12 +62,13 @@ pub struct RawConsoleChunk {
     pub decompressed_len: u32,
     pub payload: Vec<u8>,
     pub timestamp: u32,
-    /// Record flag bit 30, set on some chunks in the Version 12 layout (it starts with `u16 BE 12`, not an
-    /// NBT compound). It is not a reliable marker: one PS3 save flags every Version 12 chunk, another flags
-    /// 493 of 2,922 and stores the rest unflagged (a Tutorial world the current Wii U game made in Cemu
-    /// flags 493 of 3,024), and the older Wii U and Xbox 360 saves checked hold only unflagged NBT chunks. The layout is read from the decompressed bytes. Kept as read so a rewritten
-    /// region keeps it.
+    /// Record flag bit 30: the chunk is not plain tags but in the compressed form (version 8 to 11, or the Version 12
+    /// layout). The game looks at it only in a save that began before archive version 8 (`original_version`); in every
+    /// other save it takes all chunks for compressed ones, flagged or not (one PS3 save flags every Version 12 chunk,
+    /// another 493 of 2,922). So the form is read from the decompressed bytes here, and the flag kept as read.
     pub v12_layout: bool,
+    /// The version whose numbers the blocks have if this is a chunk of plain tags that does not say its own (see [`ConsoleRegion::of_save`]).
+    pub plain: i16,
 }
 
 impl RawConsoleChunk {
@@ -178,7 +186,7 @@ impl RawConsoleChunk {
                 e.finish()?
             }
         };
-        Ok(RawConsoleChunk { rle: true, decompressed_len: raw.len() as u32, payload, timestamp, v12_layout: false })
+        Ok(RawConsoleChunk { rle: true, decompressed_len: raw.len() as u32, payload, timestamp, v12_layout: false, plain: PLAIN })
     }
 
     /// The same chunk compressed with `codec`, its layout untouched.
@@ -214,7 +222,8 @@ impl RawConsoleChunk {
 
     /// A chunk's tags packed for its region, over the chunk `region` holds now. A Version 12 chunk is written back
     /// in its own layout over what was read, so the blocks the tree cannot hold (water layers, ids above 255) and
-    /// every untouched cell stay as the game wrote them.
+    /// every untouched cell stay as the game wrote them. Any other goes back in the form and version it had, a new one in those of
+    /// the chunk nearest to it, and so does one of plain tags where the game reads none (see [`ConsoleRegion::of_save`]).
     pub fn encode_over(tag: &NamedTag, region: &ConsoleRegion, lx: usize, lz: usize, codec: ChunkCodec, timestamp: u32) -> Result<Self, Error> {
         let read = region.raw_chunk(lx, lz).ok().flatten();
         let original = read.as_ref().and_then(|c| Some((c.v12().ok().flatten()?, c.v12_layout)));
@@ -227,9 +236,29 @@ impl RawConsoleChunk {
             // (A chunk the save did not have yet, made from one of its Version 12 chunks, is written as one.)
             None => match crate::ChunkV12::from_new_tree(tag)? {
                 Some(v12) => Self::from_v12(&v12, codec, timestamp),
-                None => Self::encode(tag, codec, timestamp),
+                None => {
+                    let reads_plain = region.began < ALWAYS_COMPRESSED;
+                    let form = match read.as_ref().map(Self::form) {
+                        Some(None) if reads_plain => None,
+                        own => own.flatten().or_else(|| region.form_near(lx, lz)).or((!reads_plain).then(|| (region.first_version(), false))),
+                    };
+                    match form {
+                        None => Self::encode(tag, codec, timestamp),
+                        Some((12.., _)) => Self::encode_v12(tag, codec, timestamp),
+                        Some((version, flagged)) => {
+                            let chunk = Self::encode_compressed(tag, version, codec, timestamp)?;
+                            Ok(RawConsoleChunk { v12_layout: flagged, ..chunk })
+                        }
+                    }
+                }
             },
         }
+    }
+
+    /// Its version, and whether its record says that it is of the compressed form; `None` for one of plain tags.
+    fn form(&self) -> Option<(i16, bool)> {
+        let bytes = self.decompress().ok()?;
+        crate::compressed::is_compressed(&bytes).then(|| (crate::compressed::version_of(&bytes), self.v12_layout))
     }
 
     pub fn nbt(&self) -> Result<NamedTag, Error> {
@@ -246,12 +275,15 @@ impl RawConsoleChunk {
         if let Some(level) = tree.tag.as_compound_mut().and_then(|r| r.get_mut("Level")).and_then(mctk_nbt::Tag::as_compound_mut) {
             level.shift_remove(crate::v12::VIEW_KEY);
         }
+        crate::compressed::renumber_plain(&mut tree, self.plain, true);
         Ok(tree)
     }
 
     /// Compresses chunk NBT the way `codec`'s platform stores it (RLE, then the codec).
     pub fn encode(tag: &NamedTag, codec: ChunkCodec, timestamp: u32) -> Result<Self, Error> {
-        let raw = mctk_nbt::to_bytes(tag, Flavor::Java)?;
+        let mut tag = tag.clone();
+        crate::compressed::renumber_plain(&mut tag, PLAIN, false);
+        let raw = mctk_nbt::to_bytes(&tag, Flavor::Java)?;
         let rle = rle_encode(&raw);
         let payload = match codec {
             ChunkCodec::Deflate => {
@@ -276,6 +308,7 @@ impl RawConsoleChunk {
             payload,
             timestamp,
             v12_layout: false,
+            plain: PLAIN,
         })
     }
 }
@@ -285,6 +318,8 @@ pub struct ConsoleRegion {
     data: Vec<u8>,
     /// Windows 64, PS4, Vita and Xbox One regions are little-endian; PS3 and Xbox 360 big-endian.
     little: bool,
+    /// The archive version its save began with (see [`ConsoleRegion::of_save`]).
+    began: u16,
 }
 
 /// Whether every location in the table points past the headers and inside the file.
@@ -308,7 +343,27 @@ impl ConsoleRegion {
         }
         // The byte order is the one whose location table makes sense.
         let little = !data.is_empty() && !locations_fit(&data, false) && locations_fit(&data, true);
-        Ok(ConsoleRegion { data, little })
+        Ok(ConsoleRegion { data, little, began: 0 })
+    }
+
+    /// The region as one of a save that began with this archive version (`original_version`). From [`ALWAYS_COMPRESSED`] on the game takes every
+    /// chunk for one of the compressed form, and one of plain tags is lost to it: an edited chunk was written as such here until 2.0.0. Its
+    /// blocks have the numbers of the version it was of. Nothing in it says which, so the chunk nearest to it tells.
+    pub fn of_save(mut self, began: u16) -> Self {
+        self.began = began;
+        self
+    }
+
+    /// The version of the first chunks of a save that has none of plain tags.
+    fn first_version(&self) -> i16 {
+        self.began.clamp(ALWAYS_COMPRESSED, 11) as i16
+    }
+
+    /// The form ([`RawConsoleChunk::form`]) of the chunk nearest to this place that is not of plain tags.
+    fn form_near(&self, lx: usize, lz: usize) -> Option<(i16, bool)> {
+        let mut others: Vec<(usize, usize)> = self.chunks().filter(|&at| at != (lx, lz)).collect();
+        others.sort_by_key(|&(x, z)| x.abs_diff(lx).pow(2) + z.abs_diff(lz).pow(2));
+        others.into_iter().filter_map(|(x, z)| self.record(x, z).ok()?).filter(|c| c.decompressed_len < PLAIN_ARRAYS).take(24).find_map(|c| c.form())
     }
 
     pub fn chunks(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -318,6 +373,17 @@ impl ConsoleRegion {
     }
 
     pub fn raw_chunk(&self, lx: usize, lz: usize) -> Result<Option<RawConsoleChunk>, Error> {
+        let mut chunk = self.record(lx, lz)?;
+        if let Some(chunk) = &mut chunk
+            && self.began >= ALWAYS_COMPRESSED
+            && chunk.decompressed_len >= PLAIN_ARRAYS
+        {
+            chunk.plain = self.form_near(lx, lz).map_or_else(|| self.first_version(), |(version, _)| version);
+        }
+        Ok(chunk)
+    }
+
+    fn record(&self, lx: usize, lz: usize) -> Result<Option<RawConsoleChunk>, Error> {
         assert!(
             lx < 32 && lz < 32,
             "local chunk coordinates must be below 32"
@@ -347,6 +413,7 @@ impl ConsoleRegion {
             payload: payload.to_vec(),
             timestamp: word(&self.data, SECTOR + 4 * i, self.little),
             v12_layout: head & V12_FLAG != 0,
+            plain: PLAIN,
         }))
     }
 }

@@ -46,8 +46,8 @@ const NOT_CONVERTED: [&str; 6] = [
     "minecraft:area_effect_cloud",
 ];
 
-/// Height of a standing player's eyes above their feet.
-const BEDROCK_PLAYER_EYE_HEIGHT: f64 = 1.62;
+/// Height of a standing player's eyes above their feet. Where Bedrock says that a player is, their eyes are.
+pub const BEDROCK_PLAYER_EYE_HEIGHT: f64 = 1.62;
 
 /// The `UniqueID` the converted local player gets.
 pub(crate) const PLAYER_ID: i64 = -4_294_967_295;
@@ -178,6 +178,33 @@ fn common_fields(actor: &Compound, offset: (i32, i32), out: &mut Compound) {
     }
 }
 
+/// What a Bedrock actor is: its identifier, which up to 1.8 was a number.
+fn identifier_of(actor: &Compound) -> Option<String> {
+    let numbered = || mctk_mapping::old_bedrock::mob(i64_of(actor, "id")?);
+    actor.get("identifier").and_then(Tag::as_str).map(str::to_string).or_else(numbered)
+}
+
+/// Whether a Bedrock actor is a young one. What makes it so is named for that (`+baby`, `+minecraft:cow_baby`, `+minecraft:baby_drowned`); `baby_wild`
+/// and `baby_scared` only say how it feels, also once it is grown.
+fn is_young(actor: &Compound) -> bool {
+    let mut young = i64_of(actor, "IsBaby").is_some_and(|b| b != 0);
+    for definition in actor.get("definitions").and_then(Tag::as_list).map(List::iter).into_iter().flatten().filter_map(Tag::as_str) {
+        let name = definition.trim_start_matches(['+', '-']).trim_start_matches("minecraft:");
+        if name == "baby" || name.ends_with("_baby") || name.ends_with("baby_drowned") || name == "convert_to_baby_zombie" {
+            young = definition.starts_with('+');
+        }
+    }
+    young
+}
+
+/// Whether a kind of Java's stays as young as it is, and says so. The others have an age below 0.
+fn says_it_is_a_baby(id: &str) -> bool {
+    matches!(
+        id.trim_start_matches("minecraft:"),
+        "zombie" | "husk" | "drowned" | "zombie_villager" | "zombified_piglin" | "piglin" | "zoglin"
+    )
+}
+
 /// Converts one Bedrock actor to a Java entity (`None` for kinds Java does not have, after
 /// counting them in `report`).
 pub(crate) fn actor_to_java(
@@ -185,7 +212,11 @@ pub(crate) fn actor_to_java(
     offset: (i32, i32),
     report: &mut EditionReport,
 ) -> Option<Compound> {
-    let ident = actor.get("identifier").and_then(Tag::as_str)?;
+    let Some(ident) = identifier_of(actor) else {
+        report.skip("entities that do not say what they are", 1);
+        return None;
+    };
+    let ident = ident.as_str();
     let Some(id) = java_entity_id(ident) else {
         report.skip(&format!("entities: {ident}"), 1);
         return None;
@@ -213,12 +244,12 @@ pub(crate) fn actor_to_java(
     if let Some(h) = attribute(actor, "minecraft:health") {
         out.insert("Health".into(), Tag::Float(h as f32));
     }
-    let baby = actor
-        .get("definitions")
-        .and_then(Tag::as_list)
-        .is_some_and(|d| d.iter().any(|t| t.as_str() == Some("+baby")));
-    if baby {
-        out.insert("Age".into(), Tag::Int(-24000));
+    if is_young(actor) {
+        if says_it_is_a_baby(&id) {
+            out.insert("IsBaby".into(), Tag::Byte(1));
+        } else {
+            out.insert("Age".into(), Tag::Int(-24000));
+        }
     }
     match ident {
         "minecraft:sheep" => {
@@ -254,8 +285,7 @@ pub(crate) fn actor_to_java(
                 report.skip("entities: minecraft:falling_block (no block saved in it)", 1);
                 return None;
             };
-            let states = block.get("states").and_then(Tag::as_compound).cloned().unwrap_or_default();
-            let found = block.get("name").and_then(Tag::as_str).and_then(|n| mctk_mapping::mappings().bedrock_to_java(n, &states));
+            let found = mctk_mapping::BedrockBlock::from_compound(block).and_then(|b| mctk_mapping::mappings().bedrock_to_java(&b.name, &b.states));
             let Some(state) = found else {
                 report.skip("entities: minecraft:falling_block (a block Java has no form for)", 1);
                 return None;
@@ -396,6 +426,8 @@ pub(crate) fn player_to_java(
             .expect("compounds"),
         ),
     );
+    let ender: Vec<Tag> = stacks("EnderChestInventory", report).into_iter().flatten().map(Tag::Compound).collect();
+    out.insert("EnderItems".into(), Tag::List(List::from_tags(TagType::Compound, ender).expect("compounds")));
     // Armor and off hand live in `equipment` (head, chest, legs, feet, offhand).
     let mut equipment = Compound::new();
     for (slot, item) in ["head", "chest", "legs", "feet"]
@@ -655,17 +687,9 @@ fn carrier_to_actor(
             }
         }
     } else {
-        // The block: `BlockState` ({Name, Properties}; `block_state` too, should a version name
-        // it so), or before 1.13 `Block` (a name) or `TileID` (a number).
-        let state = if let Some(bs) = java.get("BlockState").or_else(|| java.get("block_state")).and_then(Tag::as_compound) {
-            let mut state = mctk_java::BlockState::new(bs.get("Name").and_then(Tag::as_str).unwrap_or("minecraft:sand"));
-            if let Some(props) = bs.get("Properties").and_then(Tag::as_compound) {
-                for (k, v) in props.iter() {
-                    if let Some(v) = v.as_str() {
-                        state.properties.insert(k.clone(), v.to_string());
-                    }
-                }
-            }
+        // The block: `BlockState` ({Name, Properties}, today a name or {id, properties}; `block_state`
+        // too, should a version name it so), or before 1.13 `Block` (a name) or `TileID` (a number).
+        let state = if let Some(state) = java.get("BlockState").or_else(|| java.get("block_state")).and_then(mctk_java::BlockState::from_palette_entry) {
             state
         } else if let Some(name) = java.get("Block").and_then(Tag::as_str) {
             let name = if name.contains(':') { name.to_string() } else { format!("minecraft:{name}") };
@@ -836,7 +860,7 @@ pub(crate) fn entity_to_actor(
         report.skip(&format!("entities: {java_id}"), 1);
         return None;
     };
-    let baby = java.get("Age").and_then(Tag::as_i64).is_some_and(|a| a < 0);
+    let baby = i64_of(java, "IsBaby").is_some_and(|b| b != 0) || i64_of(java, "Age").is_some_and(|a| a < 0);
     let definitions = java
         .contains_key("Health")
         .then(|| mctk_mapping::bedrock_entity_definitions(&ident, baby))
@@ -1320,6 +1344,52 @@ mod tests {
         assert_ne!(a.key, baby.key);
     }
 
+    /// Every kind that Bedrock's table has young ones of stays young there and back.
+    #[test]
+    fn young_mobs_stay_young_both_ways() {
+        let mut report = EditionReport::default();
+        let young = |j: &Compound| (i64_of(j, "Age").is_some_and(|a| a < 0), i64_of(j, "IsBaby") == Some(1));
+        let mut count = 0;
+        for name in [
+            "cow", "pig", "sheep", "chicken", "wolf", "cat", "fox", "goat", "panda", "bee", "horse", "donkey", "mule", "llama", "mooshroom", "rabbit", "turtle",
+            "axolotl", "hoglin", "strider", "camel", "sniffer", "armadillo", "polar_bear", "ocelot", "villager", "happy_ghast", "zombie", "husk", "drowned",
+            "zombie_villager", "zombified_piglin", "piglin", "zoglin", "zombie_horse", "skeleton_horse",
+        ] {
+            let mut j = java_cow(0);
+            j.insert("id".into(), Tag::String(format!("minecraft:{name}")));
+            let ident = bedrock_type(&format!("minecraft:{name}")).unwrap();
+            let grown = mctk_mapping::bedrock_entity_definitions(&ident, false).unwrap();
+            for old in [false, true] {
+                let by_word = says_it_is_a_baby(&format!("minecraft:{name}"));
+                j.shift_remove("Age");
+                j.shift_remove("IsBaby");
+                match (old, by_word) {
+                    (true, _) => None,
+                    (false, true) => j.insert("IsBaby".into(), Tag::Byte(1)),
+                    (false, false) => j.insert("Age".into(), Tag::Int(-300)),
+                };
+                let actor = entity_to_actor(&j, (0, 0), &mut ActorIds::default(), &mut report).unwrap().nbt;
+                let back = actor_to_java(&actor, (0, 0), &mut report).unwrap();
+                let can = mctk_mapping::bedrock_entity_definitions(&ident, true).unwrap() != grown;
+                count += usize::from(can && !old);
+                assert_eq!(young(&back), (can && !old && !by_word, can && !old && by_word), "{name}, grown: {old}");
+            }
+        }
+        assert!(count >= 30, "{count}");
+        // As a server saves them: the definitions alone say it.
+        let of = |ident: &str, definitions: &[&str]| {
+            let list = definitions.iter().map(|d| Tag::String(d.to_string())).collect();
+            let mut a = rabbit();
+            a.insert("identifier".into(), Tag::String(ident.into()));
+            a.insert("definitions".into(), Tag::List(List::from_tags(TagType::String, list).unwrap()));
+            young(&actor_to_java(&a, (0, 0), &mut EditionReport::default()).unwrap())
+        };
+        assert_eq!(of("minecraft:cow", &["+minecraft:cow", "-minecraft:cow_adult", "+minecraft:cow_baby"]), (true, false));
+        assert_eq!(of("minecraft:cow", &["+minecraft:cow", "+minecraft:cow_adult", "-minecraft:cow_baby"]), (false, false));
+        assert_eq!(of("minecraft:drowned", &["+minecraft:drowned", "+minecraft:baby_drowned"]), (false, true));
+        assert_eq!(of("minecraft:polar_bear", &["+minecraft:polar_bear", "+minecraft:baby_wild", "-minecraft:baby", "+minecraft:adult"]), (false, false));
+    }
+
     #[test]
     fn actor_ids_stay_valid_strings_for_many_actors() {
         let mut ids = ActorIds::default();
@@ -1420,12 +1490,17 @@ mod tests {
         sand.insert("BlockState".into(), Tag::Compound(bs));
         sand.insert("Time".into(), Tag::Int(7));
         let mut report = EditionReport::default();
-        let a = entity_to_actor(&sand, (0, 0), &mut ActorIds::default(), &mut report).expect("to Bedrock");
+        let mut a = entity_to_actor(&sand, (0, 0), &mut ActorIds::default(), &mut report).expect("to Bedrock");
         let back = actor_to_java(&a.nbt, (0, 0), &mut report).expect("back to Java");
         assert_eq!(back.get("id").and_then(Tag::as_str), Some("minecraft:falling_block"));
-        let state = back.get("BlockState").and_then(Tag::as_compound).expect("its block");
-        assert_eq!(state.get("Name").and_then(Tag::as_str), Some("minecraft:red_sand"));
+        let name = |back: &Compound| back.get("BlockState").and_then(|b| b.get("Name")).and_then(Tag::as_str).map(str::to_string);
+        assert_eq!(name(&back).as_deref(), Some("minecraft:red_sand"));
         assert_eq!(back.get("Time").and_then(Tag::as_i64), Some(7));
+        // As an older version has it.
+        let red = Compound::from([("sand_type".to_string(), Tag::String("red".into()))]);
+        let old = Compound::from([("name".to_string(), Tag::String("minecraft:sand".into())), ("states".to_string(), Tag::Compound(red))]);
+        a.nbt.insert("FallingBlock".into(), Tag::Compound(old));
+        assert_eq!(name(&actor_to_java(&a.nbt, (0, 0), &mut report).unwrap()).as_deref(), Some("minecraft:red_sand"));
         assert!(report.skipped.is_empty(), "{:?}", report.skipped);
     }
 
@@ -1457,10 +1532,12 @@ mod tests {
         stack.insert("Slot".into(), Tag::Byte(3));
         stack.insert("id".into(), Tag::String("minecraft:diamond_pickaxe".into()));
         stack.insert("count".into(), Tag::Int(1));
-        java.insert(
-            "Inventory".into(),
-            Tag::List(List::from_tags(TagType::Compound, vec![Tag::Compound(stack)]).unwrap()),
-        );
+        for list in ["Inventory", "EnderItems"] {
+            java.insert(
+                list.into(),
+                Tag::List(List::from_tags(TagType::Compound, vec![Tag::Compound(stack.clone())]).unwrap()),
+            );
+        }
         let mut report = EditionReport::default();
         let b = player_to_bedrock(&java, 0, (0, 0), &mut report);
         let inv = b.get("Inventory").and_then(Tag::as_list).unwrap();
@@ -1478,8 +1555,11 @@ mod tests {
         assert_eq!(back.get("foodLevel"), Some(&Tag::Int(17)));
         assert_eq!(back.get("XpLevel"), Some(&Tag::Int(9)));
         assert_eq!(back.get("SelectedItemSlot"), Some(&Tag::Int(3)));
-        let stack = back.get("Inventory").and_then(Tag::as_list).unwrap().get(0).unwrap();
-        assert_eq!(stack.get("id").and_then(Tag::as_str), Some("minecraft:diamond_pickaxe"));
+        for list in ["Inventory", "EnderItems"] {
+            let there = back.get(list).and_then(Tag::as_list).unwrap();
+            let stack = there.get(0).unwrap();
+            assert_eq!((there.len(), stack.get("Slot"), stack.get("id").and_then(Tag::as_str)), (1, Some(&Tag::Byte(3)), Some("minecraft:diamond_pickaxe")));
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -30,6 +30,14 @@ fn read_line(stream: &TcpStream) -> std::io::Result<String> {
     let mut line = String::new();
     BufReader::new(stream.take(MOST)).read_line(&mut line)?;
     Ok(line)
+}
+
+/// The arguments of a call about the world at `path`, for the app: it knows its worlds by their paths, not by the AI server's
+/// names. (That goes in `world`: `path` is the tool's own, a tag's.)
+pub fn for_world(path: &Path, args: &Value) -> Value {
+    let mut args = if args.is_object() { args.clone() } else { json!({}) };
+    args["world"] = path.display().to_string().into();
+    args
 }
 
 /// Asks the app at `link` (its port and token) to run a tool.
@@ -244,8 +252,12 @@ impl Live {
             shown.push(Shown::Settings);
             return Ok(json!({"set": args["name"]}));
         }
-        let path = PathBuf::from(tools::text(args, "path")?);
+        let path = PathBuf::from(tools::text(args, "world")?);
         let find = |editor: &EditorPage| editor.workspaces.iter().position(|w| !w.is_single_file() && same_path(&w.original, &path));
+        // (A question about a world stays with that world: no other comes in front of it.)
+        if matches!(tool, "open_world" | "show_3d") && editor.asking() {
+            return Err("the window is asking the user about saving or closing a world; try again once they have answered".into());
+        }
         if tool == "open_world" {
             if find(editor).is_none() {
                 open(editor, settings, path.clone(), tools::text(args, "edition")?)?;
@@ -286,8 +298,15 @@ impl Live {
                 if !ws.dirty() {
                     return Err("there is nothing to save".into());
                 }
+                if ws.changed_on_disk() {
+                    return Err("something else (the game or another program) wrote to the world since the app opened it, so nothing was saved. That is the user's to decide: Save in the app asks them whether to save over it".into());
+                }
                 let backed_up = self.backups.entry(safety::normal(&ws.original)).or_default();
                 let out = session::save_workspace(&self.app_dir, ws, backed_up, args["export_to"].as_str())?;
+                // (The user's own .bin still has the world as it was: whether that is to change is asked when they save or close it.)
+                if ws.from_package.is_some() {
+                    ws.still_unsaved();
+                }
                 shown.push(Shown::Saved(ws.name.clone()));
                 Ok(out)
             }
@@ -335,6 +354,35 @@ mod tests {
         let (first, again) = client.join().unwrap();
         assert_eq!((ran, &first["ok"], &again["ok"]), (1, &json!(1), &json!(1)));
     }
+
+    /// A tag's path gets to the app beside the world's, and is not taken for it.
+    #[test]
+    fn a_tags_path_goes_to_the_app_beside_the_worlds() {
+        use mctk_nbt::{Compound, NamedTag, Tag};
+        let dir = std::env::temp_dir().join(format!("mctk-mcp-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = Compound::from([("DataVersion".to_string(), Tag::Int(3465)), ("GameType".to_string(), Tag::Int(0))]);
+        let root = Compound::from([("Data".to_string(), Tag::Compound(data))]);
+        let level = mctk_nbt::to_bytes(&NamedTag { name: String::new(), tag: Tag::Compound(root) }, mctk_nbt::Flavor::Java).unwrap();
+        std::fs::write(dir.join("level.dat"), level).unwrap();
+        let mut settings = Settings { working_dir: dir.join("work").display().to_string(), ..Settings::default() };
+        let (mut live, mut editor) = (Live::new(dir.clone()), EditorPage::default());
+        let mut call = |tool: &str, args: Value| {
+            let mut open = |editor: &mut EditorPage, settings: &Settings, path: PathBuf, edition: &str| {
+                editor.open_world(&path, session::edition_named(edition)?, settings);
+                Ok(())
+            };
+            live.one(tool, &for_world(&dir, &args), &mut editor, &mut settings, &mut open, &mut Vec::new())
+        };
+        call("open_world", json!({"edition": "java"})).unwrap();
+        let tag = json!({"document": "level", "path": "Data/GameType"});
+        assert_eq!(call("nbt_get", tag.clone()).unwrap()["snbt"], "0");
+        call("nbt_set", json!({"document": "level", "path": "Data/GameType", "value": "1"})).unwrap();
+        assert_eq!(call("nbt_get", tag).unwrap()["snbt"], "1");
+        assert_eq!(call("nbt_get", json!({"document": "level"})).unwrap()["keys"], json!(["Data"]), "and nothing beside it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The app's side of the link without a window, on a copy of a Java world:
     /// `MCTK_MCP_WORLD=<folder> cargo test -p mctk-gui live_link -- --ignored`.
     #[test]
@@ -356,7 +404,7 @@ mod tests {
         let done = finished.clone();
         let client = std::thread::spawn(move || {
             let call = |tool: &str, mut args: Value| {
-                args["path"] = path.clone().into();
+                args["world"] = path.clone().into();
                 request(&link, tool, &args)
             };
             let info = call("open_world", json!({"edition": "java"})).unwrap();

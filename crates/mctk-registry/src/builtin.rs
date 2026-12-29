@@ -326,6 +326,13 @@ pub fn bedrock(version: &str) -> Option<Registry> {
     Some(Registry::from_text(text).expect("built-in registry is valid"))
 }
 
+/// The rows of every Bedrock version with how it spells blocks of the newest: the text of its [`Registry::downgrades`], which
+/// stands at the end of its table.
+pub fn bedrock_downgrades() -> impl Iterator<Item = &'static str> {
+    let rows = |text: &'static str| text.find("\nD ").map_or("", |at| &text[at..]);
+    bedrock_tables().iter().flat_map(move |(_, text, _)| rows(text).lines()).filter_map(|l| l.strip_prefix("D "))
+}
+
 /// Bedrock biome numeric ids (`(name, id)`) that were read back from the real server's saved
 /// chunks. Only biomes the server located and saved are listed.
 pub fn bedrock_biome_ids(version: &str) -> Vec<(&'static str, i32)> {
@@ -431,6 +438,12 @@ mod tests {
         // Ids that are not blocks are not in the table.
         assert!(!r.has_block("minecraft:pig") && !r.has_block("minecraft:black_wool_double_slab"));
         assert_eq!(r.default_state("minecraft:oak_log").unwrap()["pillar_axis"], "s:y");
+    }
+
+    #[test]
+    fn the_rows_of_all_versions_are_those_of_their_registries() {
+        let all = bedrock_versions().into_iter().flat_map(|v| bedrock(v).unwrap().downgrades);
+        assert!(all.map(|(newest, this)| format!("{newest}\t{this}")).eq(bedrock_downgrades()));
     }
 
     #[test]

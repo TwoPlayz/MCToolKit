@@ -980,10 +980,15 @@ pub fn progress_bar(ui: &mut Ui, fraction: f32, width: f32) {
 /// In place of a picture that is still being made (`id` tells it from others): a small spinner, but only after a
 /// moment, so that nothing flickers where the picture comes at once.
 pub fn waiting(ui: &Ui, r: Rect, id: &str) {
+    waiting_on(ui.painter(), r, id);
+}
+
+/// [`waiting`] for what is painted without a `Ui` of its own.
+pub fn waiting_on(p: &egui::Painter, r: Rect, id: &str) {
     const MOMENT: f64 = 0.12;
     #[cfg(debug_assertions)]
     crate::dev_shot::LEFT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let ctx = ui.ctx();
+    let ctx = p.ctx();
     let (key, now, pass) = (Id::new(("picture-wait", id)), ctx.input(|i| i.time), ctx.cumulative_pass_nr());
     // Since when it has been missing on screen, and the pass it was last missing in.
     let (since, last) = ctx.data(|d| d.get_temp::<(f64, u64)>(key)).unwrap_or((now, pass));
@@ -995,7 +1000,7 @@ pub fn waiting(ui: &Ui, r: Rect, id: &str) {
         return;
     }
     let side = (r.size().min_elem() * 0.75).clamp(12.0, 16.0);
-    motion::spinner(ui, Rect::from_center_size(r.center(), vec2(side, side)), theme::text_muted());
+    motion::spinner(p, Rect::from_center_size(r.center(), vec2(side, side)), theme::text_muted());
 }
 
 /// Dark single-line text field.

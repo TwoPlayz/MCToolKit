@@ -269,7 +269,10 @@ impl Ps3Dialog {
         let Some((folder, was, _)) = &self.folder else { return Err(t!("ps3_save.the_world_has_no_save_folder").into()) };
         let e = |e: std::io::Error| e.to_string();
         let mctk = |e: mctk_console::Error| e.to_string();
-        back_up(folder)?;
+        // (The save just before this has kept them already: what lies there now is that save's own work.)
+        if !folder.join(format!("PARAM.SFO_MCTBackup_{}", mctk_console::backup_stamp())).exists() {
+            back_up(folder)?;
+        }
         let mut sfo = read_case_insensitive(folder, "PARAM.SFO").ok_or(t!("ps3_save.the_save_folder_has_no_param_sfo"))?;
         mctk_console::patch_sfo_ids(&mut sfo, &self.ids()).map_err(mctk)?;
         mctk_console::patch_sfo_detail(&mut sfo, mctk_console::PS3_DETAIL).map_err(mctk)?;
@@ -283,5 +286,39 @@ impl Ps3Dialog {
             mctk_console::unprotect_save_folder(folder).map_err(mctk)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saving a world into its own save folder keeps each of its files once, as it was before: put back, they are a whole save.
+    #[test]
+    fn a_save_folder_is_kept_once_and_whole() {
+        let dir = std::env::temp_dir().join(format!("mctk-ps3-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let made = mctk_convert::route::ps3_save_folder(vec![7; 5000], default_ps3_icon(), default_png(32, 32), Ps3Region::ALL[0], "World", &Default::default());
+        let folder = mctk_console::write_save_folder(&dir, &made.unwrap()).unwrap();
+        let gamedata = folder.join("GAMEDATA");
+        {
+            // (As the Save dialog does it: the world, then its folder.)
+            let _stamp = mctk_console::pin_backup_stamp();
+            mctk_console::back_up_file(&gamedata).unwrap();
+            std::fs::write(&gamedata, vec![8; 6000]).unwrap();
+            resign_after_change(&gamedata).unwrap();
+            Ps3Dialog::for_save("World".into(), &gamedata).update_folder().unwrap();
+        }
+        assert_eq!(mctk_console::verify_save_folder(&folder).unwrap(), 6000);
+        let back = dir.join("back");
+        std::fs::create_dir_all(&back).unwrap();
+        for e in std::fs::read_dir(&folder).unwrap().flatten() {
+            if let Some((name, _)) = e.file_name().to_string_lossy().split_once("_MCTBackup_") {
+                assert!(!back.join(name).exists(), "{name} is there twice");
+                std::fs::copy(e.path(), back.join(name)).unwrap();
+            }
+        }
+        assert_eq!(mctk_console::verify_save_folder(&back).unwrap(), 5000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

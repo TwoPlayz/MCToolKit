@@ -19,7 +19,7 @@ const DEFAULT_CONSUME_SECONDS: f32 = 1.6;
 
 /// Components that `hide_additional_tooltip` hid, in the order 1.21.5 lists them. Only the ones
 /// on the stack are written to `hidden_components`.
-const ADDITIONAL_TOOLTIP: [&str; 19] = [
+pub(crate) const ADDITIONAL_TOOLTIP: [&str; 19] = [
     "minecraft:banner_patterns", "minecraft:bees", "minecraft:block_entity_data",
     "minecraft:block_state", "minecraft:bundle_contents", "minecraft:charged_projectiles",
     "minecraft:container", "minecraft:container_loot", "minecraft:firework_explosion",
@@ -42,8 +42,10 @@ fn text(t: &Tag) -> Tag {
 
 /// Converts the components of one stack (and the stacks inside it) in place.
 pub(crate) fn era_up_item(item: &mut Compound) {
+    let id = item.get("id").and_then(Tag::as_str).unwrap_or("").to_string();
     let Some(Tag::Compound(comps)) = item.get_mut("components") else { return };
     nested_stacks(comps);
+    crate::java_items::looks_up(&id, comps);
     for key in ["minecraft:custom_name", "minecraft:item_name"] {
         if let Some(t) = comps.get(key) {
             let new = text(t);
@@ -75,7 +77,7 @@ pub(crate) fn era_up_item(item: &mut Compound) {
 }
 
 /// The stacks that sit in a component: container slots, a bundle, loaded projectiles and what
-/// is left after use.
+/// is left after use; and the bees in a hive and the mob of an egg, which may have a name.
 fn nested_stacks(comps: &mut Compound) {
     for key in ["minecraft:container", "minecraft:bundle_contents", "minecraft:charged_projectiles"] {
         if let Some(Tag::List(l)) = comps.get_mut(key) {
@@ -89,6 +91,16 @@ fn nested_stacks(comps: &mut Compound) {
     }
     if let Some(Tag::Compound(i)) = comps.get_mut("minecraft:use_remainder") {
         era_up_item(i);
+    }
+    if let Some(Tag::Compound(mob)) = comps.get_mut("minecraft:entity_data") {
+        let bare = crate::java_entities::bare_on_purpose(mob);
+        crate::java_entities::era_up_entity(mob, &mut Default::default());
+        mob.extend(bare);
+    }
+    if let Some(Tag::List(l)) = comps.get_mut("minecraft:bees") {
+        for bee in l.iter_mut().filter_map(|b| b.as_compound_mut()?.get_mut("entity_data")?.as_compound_mut()) {
+            crate::java_entities::era_up_entity(bee, &mut Default::default());
+        }
     }
 }
 
@@ -467,6 +479,27 @@ mod tests {
             .and_then(|c| c.get("minecraft:enchantments"))
             .expect("enchantments");
         assert_eq!(enchants, &comp(vec![("minecraft:mending", Tag::Int(1))]));
+    }
+
+    #[test]
+    fn a_bee_in_a_hive_keeps_its_name() {
+        let bee = comp(vec![("ticks_in_hive", Tag::Int(5)), ("entity_data", comp(vec![("id", s("minecraft:bee")), ("CustomName", s("{\"text\":\"Buzz\"}"))]))]);
+        let c = up(vec![("minecraft:bees", list(vec![bee]))]);
+        let bee = c.get("minecraft:bees").and_then(Tag::as_list).and_then(|l| l.get(0)).and_then(|b| b.get("entity_data")).expect("a bee");
+        assert_eq!(bee.get("CustomName"), Some(&s("Buzz")));
+    }
+
+    /// The same for the mob of an egg, and what an animal in a bucket looks like has components of its own.
+    #[test]
+    fn what_an_item_says_of_a_mob_changes_form() {
+        let sword = list(vec![comp(vec![("id", s("minecraft:iron_sword")), ("count", Tag::Int(1))]), comp(vec![])]);
+        let c = up(vec![("minecraft:entity_data", comp(vec![("id", s("minecraft:zombie")), ("CustomName", s("{\"text\":\"Bob\"}")), ("HandItems", sword)]))]);
+        let mob = c.get("minecraft:entity_data").unwrap();
+        assert_eq!((mob.get("CustomName"), mob.get("HandItems")), (Some(&s("Bob")), None));
+        assert!(mob.get("equipment").is_some_and(|e| e.get("mainhand").is_some()));
+        let mut bucket = Compound::from([("id".to_string(), s("minecraft:axolotl_bucket")), ("components".to_string(), comp(vec![("minecraft:bucket_entity_data", comp(vec![("Variant", Tag::Int(4)), ("Age", Tag::Int(0))]))]))]);
+        era_up_item(&mut bucket);
+        assert_eq!(bucket.get("components"), Some(&comp(vec![("minecraft:bucket_entity_data", comp(vec![("Age", Tag::Int(0))])), ("minecraft:axolotl/variant", s("blue"))])));
     }
 
     #[test]

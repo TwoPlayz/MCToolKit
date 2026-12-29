@@ -83,7 +83,7 @@ B minecraft:carpet	color=s:black|s:blue|s:brown|s:cyan|s:gray|s:green|s:light_bl
 B minecraft:carrots	growth=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7	growth=i:0
 B minecraft:cartography_table		
 B minecraft:carved_pumpkin	direction=i:0|i:1|i:2|i:3	direction=i:0
-B minecraft:cauldron	cauldron_liquid=s:lava|s:water,fill_level=i:0|i:1|i:2|i:3|i:4|i:5|i:6	cauldron_liquid=s:water,fill_level=i:0
+B minecraft:cauldron	cauldron_liquid=s:lava|s:powder_snow|s:water,fill_level=i:0|i:1|i:2|i:3|i:4|i:5|i:6	cauldron_liquid=s:water,fill_level=i:0
 B minecraft:cave_vines	growing_plant_age=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12|i:13|i:14|i:15|i:16|i:17|i:18|i:19|i:20|i:21|i:22|i:23|i:24|i:25	growing_plant_age=i:25
 B minecraft:cave_vines_body_with_berries	growing_plant_age=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12|i:13|i:14|i:15|i:16|i:17|i:18|i:19|i:20|i:21|i:22|i:23|i:24|i:25	growing_plant_age=i:0
 B minecraft:cave_vines_head_with_berries	growing_plant_age=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12|i:13|i:14|i:15|i:16|i:17|i:18|i:19|i:20|i:21|i:22|i:23|i:24|i:25	growing_plant_age=i:24
@@ -217,10 +217,12 @@ B minecraft:exposed_double_cut_copper_slab	top_slot_bit=b:0|b:1	top_slot_bit=b:0
 B minecraft:farmland	moisturized_amount=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7	moisturized_amount=i:0
 B minecraft:fence	wood_type=s:acacia|s:birch|s:dark_oak|s:jungle|s:oak|s:spruce	wood_type=s:oak
 B minecraft:fence_gate	direction=i:0|i:1|i:2|i:3,in_wall_bit=b:0|b:1,open_bit=b:0|b:1	direction=i:0,in_wall_bit=b:0,open_bit=b:0
-B minecraft:fire	age=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12|i:13|i:14|i:15,minecraft:connection_east=b:1,minecraft:connection_north=b:1,minecraft:connection_south=b:1,minecraft:connection_up=b:1,minecraft:connection_west=b:1	age=i:0,minecraft:connection_east=b:1,minecraft:connection_north=b:1,minecraft:connection_south=b:1,minecraft:connection_up=b:1,minecraft:connection_west=b:1
+B minecraft:fire	age=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12|i:13|i:14|i:15	age=i:0
 B minecraft:fletching_table		
 B minecraft:flower_pot	update_bit=b:0|b:1	update_bit=b:0
 B minecraft:flowering_azalea		
+B minecraft:flowing_lava	liquid_depth=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12|i:13|i:14|i:15	liquid_depth=i:1
+B minecraft:flowing_water	liquid_depth=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12|i:13|i:14|i:15	liquid_depth=i:1
 B minecraft:frame	facing_direction=i:0|i:1|i:2|i:3|i:4|i:5,item_frame_map_bit=b:0|b:1,item_frame_photo_bit=b:0|b:1	facing_direction=i:5,item_frame_map_bit=b:0,item_frame_photo_bit=b:0
 B minecraft:frog_spawn		
 B minecraft:frosted_ice	age=i:0|i:1|i:2|i:3	age=i:0
@@ -229,7 +231,7 @@ B minecraft:gilded_blackstone
 B minecraft:glass		
 B minecraft:glass_pane		
 B minecraft:glow_frame	facing_direction=i:0|i:1|i:2|i:3|i:4|i:5,item_frame_map_bit=b:0|b:1,item_frame_photo_bit=b:0|b:1	facing_direction=i:0,item_frame_map_bit=b:0,item_frame_photo_bit=b:0
-B minecraft:glow_lichen	multi_face_direction_bits=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12|i:13|i:14|i:15|i:16|i:17|i:18|i:19|i:20|i:21|i:22|i:23|i:24|i:25|i:26|i:27|i:28|i:29|i:30|i:31|i:63	multi_face_direction_bits=i:63
+B minecraft:glow_lichen	multi_face_direction_bits=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12|i:13|i:14|i:15|i:16|i:17|i:18|i:19|i:20|i:21|i:22|i:23|i:24|i:25|i:26|i:27|i:28|i:29|i:30|i:31|i:32|i:33|i:34|i:35|i:36|i:37|i:38|i:39|i:40|i:41|i:42|i:43|i:44|i:45|i:46|i:47|i:48|i:49|i:50|i:51|i:52|i:53|i:54|i:55|i:56|i:57|i:58|i:59|i:60|i:61|i:62|i:63	multi_face_direction_bits=i:63
 B minecraft:glowstone		
 B minecraft:gold_block		
 B minecraft:gold_ore		
@@ -400,7 +402,7 @@ B minecraft:portal	portal_axis=s:unknown|s:x|s:z	portal_axis=s:unknown
 B minecraft:potatoes	growth=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7	growth=i:0
 B minecraft:powder_snow		
 B minecraft:powered_comparator	direction=i:0|i:1|i:2|i:3,output_lit_bit=b:0|b:1,output_subtract_bit=b:0|b:1	direction=i:0,output_lit_bit=b:0,output_subtract_bit=b:0
-B minecraft:powered_repeater	minecraft:cardinal_direction=s:north,repeater_delay=i:0|i:1|i:2|i:3	minecraft:cardinal_direction=s:north,repeater_delay=i:0
+B minecraft:powered_repeater	direction=i:0|i:1|i:2|i:3,repeater_delay=i:0|i:1|i:2|i:3	direction=i:0,repeater_delay=i:0
 B minecraft:prismarine	prismarine_block_type=s:bricks|s:dark|s:default	prismarine_block_type=s:default
 B minecraft:prismarine_bricks_stairs	upside_down_bit=b:0|b:1,weirdo_direction=i:0|i:1|i:2|i:3	upside_down_bit=b:0,weirdo_direction=i:0
 B minecraft:prismarine_stairs	upside_down_bit=b:0|b:1,weirdo_direction=i:0|i:1|i:2|i:3	upside_down_bit=b:0,weirdo_direction=i:0
@@ -447,17 +449,17 @@ B minecraft:sculk
 B minecraft:sculk_catalyst	bloom=b:0|b:1	bloom=b:0
 B minecraft:sculk_sensor	powered_bit=b:0|b:1	powered_bit=b:0
 B minecraft:sculk_shrieker	active=b:0|b:1,can_summon=b:0|b:1	active=b:0,can_summon=b:0
-B minecraft:sculk_vein	multi_face_direction_bits=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12|i:13|i:14|i:15|i:16|i:17|i:18|i:19|i:20|i:21|i:22|i:23|i:24|i:25|i:26|i:27|i:28|i:29|i:30|i:31|i:63	multi_face_direction_bits=i:63
+B minecraft:sculk_vein	multi_face_direction_bits=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12|i:13|i:14|i:15|i:16|i:17|i:18|i:19|i:20|i:21|i:22|i:23|i:24|i:25|i:26|i:27|i:28|i:29|i:30|i:31|i:32|i:33|i:34|i:35|i:36|i:37|i:38|i:39|i:40|i:41|i:42|i:43|i:44|i:45|i:46|i:47|i:48|i:49|i:50|i:51|i:52|i:53|i:54|i:55|i:56|i:57|i:58|i:59|i:60|i:61|i:62|i:63	multi_face_direction_bits=i:63
 B minecraft:sea_lantern		
 B minecraft:sea_pickle	cluster_count=i:0|i:1|i:2|i:3,dead_bit=b:0|b:1	cluster_count=i:0,dead_bit=b:0
-B minecraft:seagrass	sea_grass_type=s:default	sea_grass_type=s:default
+B minecraft:seagrass	sea_grass_type=s:default|s:double_bot|s:double_top	sea_grass_type=s:default
 B minecraft:shroomlight		
 B minecraft:shulker_box	color=s:black|s:blue|s:brown|s:cyan|s:gray|s:green|s:light_blue|s:lime|s:magenta|s:orange|s:pink|s:purple|s:red|s:silver|s:white|s:yellow	color=s:white
 B minecraft:silver_glazed_terracotta	facing_direction=i:0|i:1|i:2|i:3|i:4|i:5	facing_direction=i:0
 B minecraft:skull	facing_direction=i:0|i:1|i:2|i:3|i:4|i:5	facing_direction=i:0
 B minecraft:slime		
 B minecraft:small_amethyst_bud	facing_direction=i:0|i:1|i:2|i:3|i:4|i:5	facing_direction=i:1
-B minecraft:small_dripleaf_block	minecraft:cardinal_direction=s:north,upper_block_bit=b:0|b:1	minecraft:cardinal_direction=s:north,upper_block_bit=b:1
+B minecraft:small_dripleaf_block	direction=i:0|i:1|i:2|i:3,upper_block_bit=b:0|b:1	direction=i:3,upper_block_bit=b:1
 B minecraft:smithing_table		
 B minecraft:smoker	facing_direction=i:0|i:1|i:2|i:3|i:4|i:5	facing_direction=i:3
 B minecraft:smooth_basalt		
@@ -472,7 +474,7 @@ B minecraft:soul_fire	age=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12
 B minecraft:soul_lantern	hanging=b:0|b:1	hanging=b:0
 B minecraft:soul_sand		
 B minecraft:soul_soil		
-B minecraft:soul_torch	torch_facing_direction=s:top|s:unknown|s:west	torch_facing_direction=s:west
+B minecraft:soul_torch	torch_facing_direction=s:east|s:north|s:south|s:top|s:unknown|s:west	torch_facing_direction=s:west
 B minecraft:sponge	sponge_type=s:dry|s:wet	sponge_type=s:dry
 B minecraft:spore_blossom		
 B minecraft:spruce_button	button_pressed_bit=b:0|b:1,facing_direction=i:0|i:1|i:2|i:3|i:4|i:5	button_pressed_bit=b:0,facing_direction=i:0
@@ -513,7 +515,7 @@ B minecraft:stripped_oak_log	pillar_axis=s:x|s:y|s:z	pillar_axis=s:y
 B minecraft:stripped_spruce_log	pillar_axis=s:x|s:y|s:z	pillar_axis=s:y
 B minecraft:stripped_warped_hyphae	pillar_axis=s:x|s:y|s:z	pillar_axis=s:y
 B minecraft:stripped_warped_stem	pillar_axis=s:x|s:y|s:z	pillar_axis=s:y
-B minecraft:structure_block	structure_block_type=s:save	structure_block_type=s:save
+B minecraft:structure_block	structure_block_type=s:corner|s:data|s:load|s:save	structure_block_type=s:save
 B minecraft:structure_void	structure_void_type=s:air|s:void	structure_void_type=s:void
 B minecraft:sweet_berry_bush	growth=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7	growth=i:1
 B minecraft:tallgrass	tall_grass_type=s:default|s:fern|s:snow|s:tall	tall_grass_type=s:default
@@ -530,7 +532,7 @@ B minecraft:turtle_egg	cracked_state=s:cracked|s:max_cracked|s:no_cracks,turtle_
 B minecraft:twisting_vines	twisting_vines_age=i:0|i:1|i:2|i:3|i:4|i:5|i:6|i:7|i:8|i:9|i:10|i:11|i:12|i:13|i:14|i:15|i:16|i:17|i:18|i:19|i:20|i:21|i:22|i:23|i:24|i:25	twisting_vines_age=i:8
 B minecraft:undyed_shulker_box		
 B minecraft:unknown		
-B minecraft:unlit_redstone_torch	torch_facing_direction=s:top|s:unknown|s:west	torch_facing_direction=s:top
+B minecraft:unlit_redstone_torch	torch_facing_direction=s:east|s:north|s:south|s:top|s:unknown|s:west	torch_facing_direction=s:top
 B minecraft:unpowered_comparator	direction=i:0|i:1|i:2|i:3,output_lit_bit=b:0|b:1,output_subtract_bit=b:0|b:1	direction=i:0,output_lit_bit=b:0,output_subtract_bit=b:0
 B minecraft:unpowered_repeater	direction=i:0|i:1|i:2|i:3,repeater_delay=i:0|i:1|i:2|i:3	direction=i:0,repeater_delay=i:0
 B minecraft:verdant_froglight	pillar_axis=s:x|s:y|s:z	pillar_axis=s:y
@@ -802,6 +804,7 @@ D minecraft:campfire|extinguished=b:0,minecraft:cardinal_direction=s:south	minec
 D minecraft:white_carpet|	minecraft:carpet|color=s:white
 D minecraft:iron_chain|pillar_axis=s:y	minecraft:chain|pillar_axis=s:y
 D minecraft:chest|minecraft:cardinal_direction=s:north	minecraft:chest|facing_direction=i:2
+D minecraft:chorus_plant|minecraft:connection_down=b:0,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:chorus_plant|
 D minecraft:cobbled_deepslate_double_slab|minecraft:vertical_half=s:bottom	minecraft:cobbled_deepslate_double_slab|top_slot_bit=b:0
 D minecraft:cobblestone_wall|wall_connection_type_east=s:tall,wall_connection_type_north=s:tall,wall_connection_type_south=s:tall,wall_connection_type_west=s:tall,wall_post_bit=b:1	minecraft:cobblestone_wall|wall_block_type=s:cobblestone,wall_connection_type_east=s:tall,wall_connection_type_north=s:tall,wall_connection_type_south=s:tall,wall_connection_type_west=s:tall,wall_post_bit=b:1
 D minecraft:white_concrete|	minecraft:concrete|color=s:white
@@ -841,6 +844,7 @@ D minecraft:exposed_cut_copper_stairs|minecraft:corner=s:none,upside_down_bit=b:
 D minecraft:exposed_double_cut_copper_slab|minecraft:vertical_half=s:bottom	minecraft:exposed_double_cut_copper_slab|top_slot_bit=b:0
 D minecraft:oak_fence|minecraft:connection_east=b:1,minecraft:connection_north=b:1,minecraft:connection_south=b:1,minecraft:connection_west=b:1	minecraft:fence|wood_type=s:oak
 D minecraft:fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0	minecraft:fence_gate|direction=i:0,in_wall_bit=b:0,open_bit=b:0
+D minecraft:fire|age=i:0,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:0
 D minecraft:furnace|minecraft:cardinal_direction=s:south	minecraft:furnace|facing_direction=i:3
 D minecraft:glass_pane|minecraft:connection_east=b:1,minecraft:connection_north=b:1,minecraft:connection_south=b:1,minecraft:connection_west=b:1	minecraft:glass_pane|
 D minecraft:granite_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:0	minecraft:granite_stairs|upside_down_bit=b:0,weirdo_direction=i:0
@@ -849,15 +853,15 @@ D minecraft:jungle_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,
 D minecraft:jungle_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0	minecraft:jungle_fence_gate|direction=i:0,in_wall_bit=b:0,open_bit=b:0
 D minecraft:jungle_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:0	minecraft:jungle_stairs|upside_down_bit=b:0,weirdo_direction=i:0
 D minecraft:large_amethyst_bud|minecraft:block_face=s:up	minecraft:large_amethyst_bud|facing_direction=i:1
-D minecraft:cauldron|cauldron_liquid=s:water,fill_level=i:0	minecraft:lava_cauldron|cauldron_liquid=s:water,fill_level=i:0
 D minecraft:oak_leaves|persistent_bit=b:0,update_bit=b:0	minecraft:leaves|old_leaf_type=s:oak,persistent_bit=b:0,update_bit=b:0
 D minecraft:acacia_leaves|persistent_bit=b:0,update_bit=b:0	minecraft:leaves2|new_leaf_type=s:acacia,persistent_bit=b:0,update_bit=b:0
 D minecraft:lectern|minecraft:cardinal_direction=s:south,powered_bit=b:0	minecraft:lectern|direction=i:0,powered_bit=b:0
 D minecraft:light_block_0|	minecraft:light_block|block_light_level=i:0
 D minecraft:lightning_rod|facing_direction=i:0,powered_bit=b:0	minecraft:lightning_rod|facing_direction=i:0
-D minecraft:deepslate_redstone_ore|	minecraft:lit_deepslate_redstone_ore|
+D minecraft:lit_blast_furnace|minecraft:cardinal_direction=s:south	minecraft:lit_blast_furnace|facing_direction=i:3
+D minecraft:lit_furnace|minecraft:cardinal_direction=s:south	minecraft:lit_furnace|facing_direction=i:3
 D minecraft:lit_pumpkin|minecraft:cardinal_direction=s:south	minecraft:lit_pumpkin|direction=i:0
-D minecraft:smoker|minecraft:cardinal_direction=s:south	minecraft:lit_smoker|facing_direction=i:3
+D minecraft:lit_smoker|minecraft:cardinal_direction=s:south	minecraft:lit_smoker|facing_direction=i:3
 D minecraft:oak_log|pillar_axis=s:y	minecraft:log|old_log_type=s:oak,pillar_axis=s:y
 D minecraft:acacia_log|pillar_axis=s:y	minecraft:log2|new_log_type=s:acacia,pillar_axis=s:y
 D minecraft:mangrove_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:0	minecraft:mangrove_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
@@ -895,6 +899,7 @@ D minecraft:polished_deepslate_stairs|minecraft:corner=s:none,upside_down_bit=b:
 D minecraft:polished_diorite_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:0	minecraft:polished_diorite_stairs|upside_down_bit=b:0,weirdo_direction=i:0
 D minecraft:polished_granite_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:0	minecraft:polished_granite_stairs|upside_down_bit=b:0,weirdo_direction=i:0
 D minecraft:powered_comparator|minecraft:cardinal_direction=s:south,output_lit_bit=b:0,output_subtract_bit=b:0	minecraft:powered_comparator|direction=i:0,output_lit_bit=b:0,output_subtract_bit=b:0
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:south,repeater_delay=i:0	minecraft:powered_repeater|direction=i:0,repeater_delay=i:0
 D minecraft:unpowered_repeater|minecraft:cardinal_direction=s:south,repeater_delay=i:0	minecraft:unpowered_repeater|direction=i:0,repeater_delay=i:0
 D minecraft:prismarine|	minecraft:prismarine|prismarine_block_type=s:default
 D minecraft:prismarine_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:0	minecraft:prismarine_stairs|upside_down_bit=b:0,weirdo_direction=i:0
@@ -908,7 +913,14 @@ D minecraft:sand|	minecraft:sand|sand_type=s:normal
 D minecraft:sculk_sensor|sculk_sensor_phase=i:0	minecraft:sculk_sensor|powered_bit=b:0
 D minecraft:white_shulker_box|	minecraft:shulker_box|color=s:white
 D minecraft:skeleton_skull|facing_direction=i:0	minecraft:skull|facing_direction=i:0
+D minecraft:wither_skeleton_skull|facing_direction=i:0	minecraft:skull|facing_direction=i:0
+D minecraft:zombie_head|facing_direction=i:0	minecraft:skull|facing_direction=i:0
+D minecraft:player_head|facing_direction=i:0	minecraft:skull|facing_direction=i:0
+D minecraft:creeper_head|facing_direction=i:0	minecraft:skull|facing_direction=i:0
+D minecraft:dragon_head|facing_direction=i:0	minecraft:skull|facing_direction=i:0
 D minecraft:small_amethyst_bud|minecraft:block_face=s:up	minecraft:small_amethyst_bud|facing_direction=i:1
+D minecraft:small_dripleaf_block|minecraft:cardinal_direction=s:east,upper_block_bit=b:1	minecraft:small_dripleaf_block|direction=i:3,upper_block_bit=b:1
+D minecraft:smoker|minecraft:cardinal_direction=s:south	minecraft:smoker|facing_direction=i:3
 D minecraft:smooth_quartz_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:0	minecraft:smooth_quartz_stairs|upside_down_bit=b:0,weirdo_direction=i:0
 D minecraft:smooth_sandstone_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:0	minecraft:smooth_sandstone_stairs|upside_down_bit=b:0,weirdo_direction=i:0
 D minecraft:soul_campfire|extinguished=b:0,minecraft:cardinal_direction=s:south	minecraft:soul_campfire|direction=i:0,extinguished=b:0
@@ -926,7 +938,6 @@ D minecraft:mossy_stone_brick_slab|minecraft:vertical_half=s:bottom	minecraft:st
 D minecraft:stone_brick_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:0	minecraft:stone_brick_stairs|upside_down_bit=b:0,weirdo_direction=i:0
 D minecraft:stone_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:0	minecraft:stone_stairs|upside_down_bit=b:0,weirdo_direction=i:0
 D minecraft:stone_bricks|	minecraft:stonebrick|stone_brick_type=s:default
-D minecraft:stonecutter_block|minecraft:cardinal_direction=s:north	minecraft:stonecutter_block|facing_direction=i:0
 D minecraft:structure_void|	minecraft:structure_void|structure_void_type=s:void
 D minecraft:short_grass|	minecraft:tallgrass|tall_grass_type=s:default
 D minecraft:tnt|explode_bit=b:0	minecraft:tnt|allow_underwater_bit=b:0,explode_bit=b:0
@@ -955,6 +966,7 @@ D minecraft:acacia_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:north,
 D minecraft:acacia_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0,upper_block_bit=b:0	minecraft:acacia_door|direction=i:3,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
 D minecraft:acacia_door|door_hinge_bit=b:1,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:0	minecraft:acacia_door|direction=i:0,door_hinge_bit=b:1,open_bit=b:0,upper_block_bit=b:0
 D minecraft:acacia_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:1,upper_block_bit=b:0	minecraft:acacia_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:1,upper_block_bit=b:0
+D minecraft:acacia_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:1	minecraft:acacia_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:1
 D minecraft:acacia_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:west,open_bit=b:0	minecraft:acacia_fence_gate|direction=i:1,in_wall_bit=b:0,open_bit=b:0
 D minecraft:acacia_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:north,open_bit=b:0	minecraft:acacia_fence_gate|direction=i:2,in_wall_bit=b:0,open_bit=b:0
 D minecraft:acacia_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0	minecraft:acacia_fence_gate|direction=i:3,in_wall_bit=b:0,open_bit=b:0
@@ -988,6 +1000,7 @@ D minecraft:deprecated_anvil|minecraft:cardinal_direction=s:south	minecraft:anvi
 D minecraft:deprecated_anvil|minecraft:cardinal_direction=s:west	minecraft:anvil|damage=s:broken,direction=i:1
 D minecraft:deprecated_anvil|minecraft:cardinal_direction=s:north	minecraft:anvil|damage=s:broken,direction=i:2
 D minecraft:deprecated_anvil|minecraft:cardinal_direction=s:east	minecraft:anvil|damage=s:broken,direction=i:3
+D minecraft:bamboo_sapling|age_bit=b:0	minecraft:bamboo_sapling|age_bit=b:0,sapling_type=s:oak
 D minecraft:big_dripleaf|big_dripleaf_head=b:0,big_dripleaf_tilt=s:none,minecraft:cardinal_direction=s:south	minecraft:big_dripleaf|big_dripleaf_head=b:0,big_dripleaf_tilt=s:none,direction=i:0
 D minecraft:big_dripleaf|big_dripleaf_head=b:1,big_dripleaf_tilt=s:full_tilt,minecraft:cardinal_direction=s:south	minecraft:big_dripleaf|big_dripleaf_head=b:1,big_dripleaf_tilt=s:full_tilt,direction=i:0
 D minecraft:big_dripleaf|big_dripleaf_head=b:1,big_dripleaf_tilt=s:partial_tilt,minecraft:cardinal_direction=s:south	minecraft:big_dripleaf|big_dripleaf_head=b:1,big_dripleaf_tilt=s:partial_tilt,direction=i:0
@@ -1000,6 +1013,7 @@ D minecraft:birch_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:north,o
 D minecraft:birch_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0,upper_block_bit=b:0	minecraft:birch_door|direction=i:3,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
 D minecraft:birch_door|door_hinge_bit=b:1,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:0	minecraft:birch_door|direction=i:0,door_hinge_bit=b:1,open_bit=b:0,upper_block_bit=b:0
 D minecraft:birch_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:1,upper_block_bit=b:0	minecraft:birch_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:1,upper_block_bit=b:0
+D minecraft:birch_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:1	minecraft:birch_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:1
 D minecraft:birch_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:west,open_bit=b:0	minecraft:birch_fence_gate|direction=i:1,in_wall_bit=b:0,open_bit=b:0
 D minecraft:birch_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:north,open_bit=b:0	minecraft:birch_fence_gate|direction=i:2,in_wall_bit=b:0,open_bit=b:0
 D minecraft:birch_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0	minecraft:birch_fence_gate|direction=i:3,in_wall_bit=b:0,open_bit=b:0
@@ -1106,6 +1120,11 @@ D minecraft:dead_brain_coral|	minecraft:coral|coral_color=s:pink,dead_bit=b:1
 D minecraft:dead_bubble_coral|	minecraft:coral|coral_color=s:purple,dead_bit=b:1
 D minecraft:dead_fire_coral|	minecraft:coral|coral_color=s:red,dead_bit=b:1
 D minecraft:dead_horn_coral|	minecraft:coral|coral_color=s:yellow,dead_bit=b:1
+D minecraft:tube_coral|	minecraft:coral|coral_color=s:blue,dead_bit=b:0
+D minecraft:brain_coral|	minecraft:coral|coral_color=s:pink,dead_bit=b:0
+D minecraft:bubble_coral|	minecraft:coral|coral_color=s:purple,dead_bit=b:0
+D minecraft:fire_coral|	minecraft:coral|coral_color=s:red,dead_bit=b:0
+D minecraft:horn_coral|	minecraft:coral|coral_color=s:yellow,dead_bit=b:0
 D minecraft:dead_tube_coral_block|	minecraft:coral_block|coral_color=s:blue,dead_bit=b:1
 D minecraft:brain_coral_block|	minecraft:coral_block|coral_color=s:pink,dead_bit=b:0
 D minecraft:bubble_coral_block|	minecraft:coral_block|coral_color=s:purple,dead_bit=b:0
@@ -1126,22 +1145,29 @@ D minecraft:bubble_coral_fan|coral_fan_direction=i:1	minecraft:coral_fan|coral_c
 D minecraft:fire_coral_fan|coral_fan_direction=i:1	minecraft:coral_fan|coral_color=s:red,coral_fan_direction=i:1
 D minecraft:horn_coral_fan|coral_fan_direction=i:1	minecraft:coral_fan|coral_color=s:yellow,coral_fan_direction=i:1
 D minecraft:dead_tube_coral_fan|coral_fan_direction=i:0	minecraft:coral_fan_dead|coral_color=s:blue,coral_fan_direction=i:0
+D minecraft:dead_tube_coral_fan|coral_fan_direction=i:1	minecraft:coral_fan_dead|coral_color=s:blue,coral_fan_direction=i:1
 D minecraft:dead_brain_coral_fan|coral_fan_direction=i:0	minecraft:coral_fan_dead|coral_color=s:pink,coral_fan_direction=i:0
 D minecraft:dead_bubble_coral_fan|coral_fan_direction=i:0	minecraft:coral_fan_dead|coral_color=s:purple,coral_fan_direction=i:0
 D minecraft:dead_fire_coral_fan|coral_fan_direction=i:0	minecraft:coral_fan_dead|coral_color=s:red,coral_fan_direction=i:0
 D minecraft:dead_horn_coral_fan|coral_fan_direction=i:0	minecraft:coral_fan_dead|coral_color=s:yellow,coral_fan_direction=i:0
+D minecraft:dead_brain_coral_fan|coral_fan_direction=i:1	minecraft:coral_fan_dead|coral_color=s:pink,coral_fan_direction=i:1
+D minecraft:dead_bubble_coral_fan|coral_fan_direction=i:1	minecraft:coral_fan_dead|coral_color=s:purple,coral_fan_direction=i:1
+D minecraft:dead_fire_coral_fan|coral_fan_direction=i:1	minecraft:coral_fan_dead|coral_color=s:red,coral_fan_direction=i:1
+D minecraft:dead_horn_coral_fan|coral_fan_direction=i:1	minecraft:coral_fan_dead|coral_color=s:yellow,coral_fan_direction=i:1
 D minecraft:tube_coral_wall_fan|coral_direction=i:0	minecraft:coral_fan_hang|coral_direction=i:0,coral_hang_type_bit=b:0,dead_bit=b:0
 D minecraft:tube_coral_wall_fan|coral_direction=i:1	minecraft:coral_fan_hang|coral_direction=i:1,coral_hang_type_bit=b:0,dead_bit=b:0
 D minecraft:tube_coral_wall_fan|coral_direction=i:2	minecraft:coral_fan_hang|coral_direction=i:2,coral_hang_type_bit=b:0,dead_bit=b:0
 D minecraft:tube_coral_wall_fan|coral_direction=i:3	minecraft:coral_fan_hang|coral_direction=i:3,coral_hang_type_bit=b:0,dead_bit=b:0
 D minecraft:brain_coral_wall_fan|coral_direction=i:0	minecraft:coral_fan_hang|coral_direction=i:0,coral_hang_type_bit=b:1,dead_bit=b:0
 D minecraft:dead_tube_coral_wall_fan|coral_direction=i:0	minecraft:coral_fan_hang|coral_direction=i:0,coral_hang_type_bit=b:0,dead_bit=b:1
+D minecraft:dead_brain_coral_wall_fan|coral_direction=i:0	minecraft:coral_fan_hang|coral_direction=i:0,coral_hang_type_bit=b:1,dead_bit=b:1
 D minecraft:bubble_coral_wall_fan|coral_direction=i:0	minecraft:coral_fan_hang2|coral_direction=i:0,coral_hang_type_bit=b:0,dead_bit=b:0
 D minecraft:bubble_coral_wall_fan|coral_direction=i:1	minecraft:coral_fan_hang2|coral_direction=i:1,coral_hang_type_bit=b:0,dead_bit=b:0
 D minecraft:bubble_coral_wall_fan|coral_direction=i:2	minecraft:coral_fan_hang2|coral_direction=i:2,coral_hang_type_bit=b:0,dead_bit=b:0
 D minecraft:bubble_coral_wall_fan|coral_direction=i:3	minecraft:coral_fan_hang2|coral_direction=i:3,coral_hang_type_bit=b:0,dead_bit=b:0
 D minecraft:fire_coral_wall_fan|coral_direction=i:0	minecraft:coral_fan_hang2|coral_direction=i:0,coral_hang_type_bit=b:1,dead_bit=b:0
 D minecraft:dead_bubble_coral_wall_fan|coral_direction=i:0	minecraft:coral_fan_hang2|coral_direction=i:0,coral_hang_type_bit=b:0,dead_bit=b:1
+D minecraft:dead_fire_coral_wall_fan|coral_direction=i:0	minecraft:coral_fan_hang2|coral_direction=i:0,coral_hang_type_bit=b:1,dead_bit=b:1
 D minecraft:horn_coral_wall_fan|coral_direction=i:0	minecraft:coral_fan_hang3|coral_direction=i:0,coral_hang_type_bit=b:0,dead_bit=b:0
 D minecraft:horn_coral_wall_fan|coral_direction=i:1	minecraft:coral_fan_hang3|coral_direction=i:1,coral_hang_type_bit=b:0,dead_bit=b:0
 D minecraft:horn_coral_wall_fan|coral_direction=i:2	minecraft:coral_fan_hang3|coral_direction=i:2,coral_hang_type_bit=b:0,dead_bit=b:0
@@ -1152,6 +1178,7 @@ D minecraft:crimson_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:north
 D minecraft:crimson_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0,upper_block_bit=b:0	minecraft:crimson_door|direction=i:3,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
 D minecraft:crimson_door|door_hinge_bit=b:1,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:0	minecraft:crimson_door|direction=i:0,door_hinge_bit=b:1,open_bit=b:0,upper_block_bit=b:0
 D minecraft:crimson_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:1,upper_block_bit=b:0	minecraft:crimson_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:1,upper_block_bit=b:0
+D minecraft:crimson_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:1	minecraft:crimson_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:1
 D minecraft:crimson_double_slab|minecraft:vertical_half=s:top	minecraft:crimson_double_slab|top_slot_bit=b:1
 D minecraft:crimson_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:west,open_bit=b:0	minecraft:crimson_fence_gate|direction=i:1,in_wall_bit=b:0,open_bit=b:0
 D minecraft:crimson_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:north,open_bit=b:0	minecraft:crimson_fence_gate|direction=i:2,in_wall_bit=b:0,open_bit=b:0
@@ -1165,6 +1192,9 @@ D minecraft:crimson_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_di
 D minecraft:cut_copper_slab|minecraft:vertical_half=s:top	minecraft:cut_copper_slab|top_slot_bit=b:1
 D minecraft:exposed_cut_copper_stairs|minecraft:corner=s:none,upside_down_bit=b:1,weirdo_direction=i:0	minecraft:exposed_cut_copper_stairs|upside_down_bit=b:1,weirdo_direction=i:0
 D minecraft:weathered_cut_copper_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:1	minecraft:weathered_cut_copper_stairs|upside_down_bit=b:0,weirdo_direction=i:1
+D minecraft:cut_copper_stairs|minecraft:corner=s:none,upside_down_bit=b:1,weirdo_direction=i:0	minecraft:cut_copper_stairs|upside_down_bit=b:1,weirdo_direction=i:0
+D minecraft:cut_copper_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:1	minecraft:cut_copper_stairs|upside_down_bit=b:0,weirdo_direction=i:1
+D minecraft:cut_copper_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:3	minecraft:cut_copper_stairs|upside_down_bit=b:0,weirdo_direction=i:3
 D minecraft:cut_copper_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:2	minecraft:cut_copper_stairs|upside_down_bit=b:0,weirdo_direction=i:2
 D minecraft:exposed_cut_copper_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:3	minecraft:exposed_cut_copper_stairs|upside_down_bit=b:0,weirdo_direction=i:3
 D minecraft:dark_oak_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:west,open_bit=b:0,upper_block_bit=b:0	minecraft:dark_oak_door|direction=i:1,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
@@ -1172,6 +1202,7 @@ D minecraft:dark_oak_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:nort
 D minecraft:dark_oak_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0,upper_block_bit=b:0	minecraft:dark_oak_door|direction=i:3,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
 D minecraft:dark_oak_door|door_hinge_bit=b:1,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:0	minecraft:dark_oak_door|direction=i:0,door_hinge_bit=b:1,open_bit=b:0,upper_block_bit=b:0
 D minecraft:dark_oak_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:1,upper_block_bit=b:0	minecraft:dark_oak_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:1,upper_block_bit=b:0
+D minecraft:dark_oak_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:1	minecraft:dark_oak_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:1
 D minecraft:dark_oak_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0	minecraft:dark_oak_fence_gate|direction=i:0,in_wall_bit=b:0,open_bit=b:0
 D minecraft:dark_oak_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:west,open_bit=b:0	minecraft:dark_oak_fence_gate|direction=i:1,in_wall_bit=b:0,open_bit=b:0
 D minecraft:dark_oak_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:north,open_bit=b:0	minecraft:dark_oak_fence_gate|direction=i:2,in_wall_bit=b:0,open_bit=b:0
@@ -1298,11 +1329,24 @@ D minecraft:fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:west,open_
 D minecraft:fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:north,open_bit=b:0	minecraft:fence_gate|direction=i:2,in_wall_bit=b:0,open_bit=b:0
 D minecraft:fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0	minecraft:fence_gate|direction=i:3,in_wall_bit=b:0,open_bit=b:0
 D minecraft:fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:1	minecraft:fence_gate|direction=i:0,in_wall_bit=b:0,open_bit=b:1
-D minecraft:frame|facing_direction=i:0,item_frame_map_bit=b:0,item_frame_photo_bit=b:0	minecraft:frame|facing_direction=i:0,item_frame_map_bit=b:1,item_frame_photo_bit=b:0
+D minecraft:fire|age=i:1,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:1
+D minecraft:fire|age=i:10,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:10
+D minecraft:fire|age=i:11,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:11
+D minecraft:fire|age=i:12,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:12
+D minecraft:fire|age=i:13,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:13
+D minecraft:fire|age=i:14,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:14
+D minecraft:fire|age=i:15,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:15
+D minecraft:fire|age=i:2,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:2
+D minecraft:fire|age=i:3,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:3
+D minecraft:fire|age=i:4,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:4
+D minecraft:fire|age=i:5,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:5
+D minecraft:fire|age=i:6,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:6
+D minecraft:fire|age=i:7,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:7
+D minecraft:fire|age=i:8,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:8
+D minecraft:fire|age=i:9,minecraft:connection_east=b:0,minecraft:connection_north=b:0,minecraft:connection_south=b:0,minecraft:connection_up=b:0,minecraft:connection_west=b:0	minecraft:fire|age=i:9
 D minecraft:furnace|minecraft:cardinal_direction=s:west	minecraft:furnace|facing_direction=i:4
 D minecraft:furnace|minecraft:cardinal_direction=s:north	minecraft:furnace|facing_direction=i:2
 D minecraft:furnace|minecraft:cardinal_direction=s:east	minecraft:furnace|facing_direction=i:5
-D minecraft:glow_frame|facing_direction=i:0,item_frame_map_bit=b:0,item_frame_photo_bit=b:0	minecraft:glow_frame|facing_direction=i:0,item_frame_map_bit=b:1,item_frame_photo_bit=b:0
 D minecraft:granite_stairs|minecraft:corner=s:none,upside_down_bit=b:1,weirdo_direction=i:0	minecraft:granite_stairs|upside_down_bit=b:1,weirdo_direction=i:0
 D minecraft:granite_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:1	minecraft:granite_stairs|upside_down_bit=b:0,weirdo_direction=i:1
 D minecraft:granite_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:2	minecraft:granite_stairs|upside_down_bit=b:0,weirdo_direction=i:2
@@ -1313,11 +1357,13 @@ D minecraft:iron_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:north,op
 D minecraft:iron_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0,upper_block_bit=b:0	minecraft:iron_door|direction=i:3,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
 D minecraft:iron_door|door_hinge_bit=b:1,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:0	minecraft:iron_door|direction=i:0,door_hinge_bit=b:1,open_bit=b:0,upper_block_bit=b:0
 D minecraft:iron_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:1,upper_block_bit=b:0	minecraft:iron_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:1,upper_block_bit=b:0
+D minecraft:iron_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:1	minecraft:iron_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:1
 D minecraft:jungle_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:west,open_bit=b:0,upper_block_bit=b:0	minecraft:jungle_door|direction=i:1,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
 D minecraft:jungle_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:north,open_bit=b:0,upper_block_bit=b:0	minecraft:jungle_door|direction=i:2,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
 D minecraft:jungle_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0,upper_block_bit=b:0	minecraft:jungle_door|direction=i:3,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
 D minecraft:jungle_door|door_hinge_bit=b:1,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:0	minecraft:jungle_door|direction=i:0,door_hinge_bit=b:1,open_bit=b:0,upper_block_bit=b:0
 D minecraft:jungle_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:1,upper_block_bit=b:0	minecraft:jungle_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:1,upper_block_bit=b:0
+D minecraft:jungle_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:1	minecraft:jungle_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:1
 D minecraft:jungle_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:west,open_bit=b:0	minecraft:jungle_fence_gate|direction=i:1,in_wall_bit=b:0,open_bit=b:0
 D minecraft:jungle_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:north,open_bit=b:0	minecraft:jungle_fence_gate|direction=i:2,in_wall_bit=b:0,open_bit=b:0
 D minecraft:jungle_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0	minecraft:jungle_fence_gate|direction=i:3,in_wall_bit=b:0,open_bit=b:0
@@ -1331,12 +1377,6 @@ D minecraft:large_amethyst_bud|minecraft:block_face=s:north	minecraft:large_amet
 D minecraft:large_amethyst_bud|minecraft:block_face=s:south	minecraft:large_amethyst_bud|facing_direction=i:3
 D minecraft:large_amethyst_bud|minecraft:block_face=s:west	minecraft:large_amethyst_bud|facing_direction=i:4
 D minecraft:large_amethyst_bud|minecraft:block_face=s:east	minecraft:large_amethyst_bud|facing_direction=i:5
-D minecraft:cauldron|cauldron_liquid=s:water,fill_level=i:1	minecraft:lava_cauldron|cauldron_liquid=s:water,fill_level=i:1
-D minecraft:cauldron|cauldron_liquid=s:water,fill_level=i:2	minecraft:lava_cauldron|cauldron_liquid=s:water,fill_level=i:2
-D minecraft:cauldron|cauldron_liquid=s:water,fill_level=i:3	minecraft:lava_cauldron|cauldron_liquid=s:water,fill_level=i:3
-D minecraft:cauldron|cauldron_liquid=s:water,fill_level=i:4	minecraft:lava_cauldron|cauldron_liquid=s:water,fill_level=i:4
-D minecraft:cauldron|cauldron_liquid=s:water,fill_level=i:5	minecraft:lava_cauldron|cauldron_liquid=s:water,fill_level=i:5
-D minecraft:cauldron|cauldron_liquid=s:water,fill_level=i:6	minecraft:lava_cauldron|cauldron_liquid=s:water,fill_level=i:6
 D minecraft:cauldron|cauldron_liquid=s:lava,fill_level=i:0	minecraft:lava_cauldron|cauldron_liquid=s:lava,fill_level=i:0
 D minecraft:cauldron|cauldron_liquid=s:lava,fill_level=i:1	minecraft:lava_cauldron|cauldron_liquid=s:lava,fill_level=i:1
 D minecraft:cauldron|cauldron_liquid=s:lava,fill_level=i:2	minecraft:lava_cauldron|cauldron_liquid=s:lava,fill_level=i:2
@@ -1348,6 +1388,10 @@ D minecraft:oak_leaves|persistent_bit=b:1,update_bit=b:0	minecraft:leaves|old_le
 D minecraft:spruce_leaves|persistent_bit=b:0,update_bit=b:0	minecraft:leaves|old_leaf_type=s:spruce,persistent_bit=b:0,update_bit=b:0
 D minecraft:birch_leaves|persistent_bit=b:0,update_bit=b:0	minecraft:leaves|old_leaf_type=s:birch,persistent_bit=b:0,update_bit=b:0
 D minecraft:jungle_leaves|persistent_bit=b:0,update_bit=b:0	minecraft:leaves|old_leaf_type=s:jungle,persistent_bit=b:0,update_bit=b:0
+D minecraft:oak_leaves|persistent_bit=b:0,update_bit=b:1	minecraft:leaves|old_leaf_type=s:oak,persistent_bit=b:0,update_bit=b:1
+D minecraft:jungle_leaves|persistent_bit=b:0,update_bit=b:1	minecraft:leaves|old_leaf_type=s:jungle,persistent_bit=b:0,update_bit=b:1
+D minecraft:birch_leaves|persistent_bit=b:0,update_bit=b:1	minecraft:leaves|old_leaf_type=s:birch,persistent_bit=b:0,update_bit=b:1
+D minecraft:spruce_leaves|persistent_bit=b:0,update_bit=b:1	minecraft:leaves|old_leaf_type=s:spruce,persistent_bit=b:0,update_bit=b:1
 D minecraft:spruce_leaves|persistent_bit=b:1,update_bit=b:0	minecraft:leaves|old_leaf_type=s:spruce,persistent_bit=b:1,update_bit=b:0
 D minecraft:birch_leaves|persistent_bit=b:1,update_bit=b:0	minecraft:leaves|old_leaf_type=s:birch,persistent_bit=b:1,update_bit=b:0
 D minecraft:jungle_leaves|persistent_bit=b:1,update_bit=b:0	minecraft:leaves|old_leaf_type=s:jungle,persistent_bit=b:1,update_bit=b:0
@@ -1357,6 +1401,8 @@ D minecraft:birch_leaves|persistent_bit=b:1,update_bit=b:1	minecraft:leaves|old_
 D minecraft:jungle_leaves|persistent_bit=b:1,update_bit=b:1	minecraft:leaves|old_leaf_type=s:jungle,persistent_bit=b:1,update_bit=b:1
 D minecraft:acacia_leaves|persistent_bit=b:1,update_bit=b:0	minecraft:leaves2|new_leaf_type=s:acacia,persistent_bit=b:1,update_bit=b:0
 D minecraft:dark_oak_leaves|persistent_bit=b:0,update_bit=b:0	minecraft:leaves2|new_leaf_type=s:dark_oak,persistent_bit=b:0,update_bit=b:0
+D minecraft:acacia_leaves|persistent_bit=b:0,update_bit=b:1	minecraft:leaves2|new_leaf_type=s:acacia,persistent_bit=b:0,update_bit=b:1
+D minecraft:dark_oak_leaves|persistent_bit=b:0,update_bit=b:1	minecraft:leaves2|new_leaf_type=s:dark_oak,persistent_bit=b:0,update_bit=b:1
 D minecraft:dark_oak_leaves|persistent_bit=b:1,update_bit=b:0	minecraft:leaves2|new_leaf_type=s:dark_oak,persistent_bit=b:1,update_bit=b:0
 D minecraft:acacia_leaves|persistent_bit=b:1,update_bit=b:1	minecraft:leaves2|new_leaf_type=s:acacia,persistent_bit=b:1,update_bit=b:1
 D minecraft:dark_oak_leaves|persistent_bit=b:1,update_bit=b:1	minecraft:leaves2|new_leaf_type=s:dark_oak,persistent_bit=b:1,update_bit=b:1
@@ -1384,12 +1430,18 @@ D minecraft:lightning_rod|facing_direction=i:2,powered_bit=b:0	minecraft:lightni
 D minecraft:lightning_rod|facing_direction=i:3,powered_bit=b:0	minecraft:lightning_rod|facing_direction=i:3
 D minecraft:lightning_rod|facing_direction=i:4,powered_bit=b:0	minecraft:lightning_rod|facing_direction=i:4
 D minecraft:lightning_rod|facing_direction=i:5,powered_bit=b:0	minecraft:lightning_rod|facing_direction=i:5
+D minecraft:lit_blast_furnace|minecraft:cardinal_direction=s:west	minecraft:lit_blast_furnace|facing_direction=i:4
+D minecraft:lit_blast_furnace|minecraft:cardinal_direction=s:north	minecraft:lit_blast_furnace|facing_direction=i:2
+D minecraft:lit_blast_furnace|minecraft:cardinal_direction=s:east	minecraft:lit_blast_furnace|facing_direction=i:5
+D minecraft:lit_furnace|minecraft:cardinal_direction=s:west	minecraft:lit_furnace|facing_direction=i:4
+D minecraft:lit_furnace|minecraft:cardinal_direction=s:north	minecraft:lit_furnace|facing_direction=i:2
+D minecraft:lit_furnace|minecraft:cardinal_direction=s:east	minecraft:lit_furnace|facing_direction=i:5
 D minecraft:lit_pumpkin|minecraft:cardinal_direction=s:west	minecraft:lit_pumpkin|direction=i:1
 D minecraft:lit_pumpkin|minecraft:cardinal_direction=s:north	minecraft:lit_pumpkin|direction=i:2
 D minecraft:lit_pumpkin|minecraft:cardinal_direction=s:east	minecraft:lit_pumpkin|direction=i:3
-D minecraft:smoker|minecraft:cardinal_direction=s:west	minecraft:lit_smoker|facing_direction=i:4
-D minecraft:smoker|minecraft:cardinal_direction=s:north	minecraft:lit_smoker|facing_direction=i:2
-D minecraft:smoker|minecraft:cardinal_direction=s:east	minecraft:lit_smoker|facing_direction=i:5
+D minecraft:lit_smoker|minecraft:cardinal_direction=s:west	minecraft:lit_smoker|facing_direction=i:4
+D minecraft:lit_smoker|minecraft:cardinal_direction=s:north	minecraft:lit_smoker|facing_direction=i:2
+D minecraft:lit_smoker|minecraft:cardinal_direction=s:east	minecraft:lit_smoker|facing_direction=i:5
 D minecraft:oak_log|pillar_axis=s:x	minecraft:log|old_log_type=s:oak,pillar_axis=s:x
 D minecraft:oak_log|pillar_axis=s:z	minecraft:log|old_log_type=s:oak,pillar_axis=s:z
 D minecraft:spruce_log|pillar_axis=s:y	minecraft:log|old_log_type=s:spruce,pillar_axis=s:y
@@ -1416,6 +1468,7 @@ D minecraft:mangrove_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:nort
 D minecraft:mangrove_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0,upper_block_bit=b:0	minecraft:mangrove_door|direction=i:3,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
 D minecraft:mangrove_door|door_hinge_bit=b:1,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:0	minecraft:mangrove_door|direction=i:0,door_hinge_bit=b:1,open_bit=b:0,upper_block_bit=b:0
 D minecraft:mangrove_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:1,upper_block_bit=b:0	minecraft:mangrove_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:1,upper_block_bit=b:0
+D minecraft:mangrove_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:1	minecraft:mangrove_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:1
 D minecraft:mangrove_double_slab|minecraft:vertical_half=s:top	minecraft:mangrove_double_slab|top_slot_bit=b:1
 D minecraft:mangrove_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:west,open_bit=b:0	minecraft:mangrove_fence_gate|direction=i:1,in_wall_bit=b:0,open_bit=b:0
 D minecraft:mangrove_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:north,open_bit=b:0	minecraft:mangrove_fence_gate|direction=i:2,in_wall_bit=b:0,open_bit=b:0
@@ -1516,6 +1569,21 @@ D minecraft:powered_comparator|minecraft:cardinal_direction=s:north,output_lit_b
 D minecraft:powered_comparator|minecraft:cardinal_direction=s:east,output_lit_bit=b:0,output_subtract_bit=b:0	minecraft:powered_comparator|direction=i:3,output_lit_bit=b:0,output_subtract_bit=b:0
 D minecraft:powered_comparator|minecraft:cardinal_direction=s:south,output_lit_bit=b:1,output_subtract_bit=b:0	minecraft:powered_comparator|direction=i:0,output_lit_bit=b:1,output_subtract_bit=b:0
 D minecraft:powered_comparator|minecraft:cardinal_direction=s:south,output_lit_bit=b:0,output_subtract_bit=b:1	minecraft:powered_comparator|direction=i:0,output_lit_bit=b:0,output_subtract_bit=b:1
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:south,repeater_delay=i:1	minecraft:powered_repeater|direction=i:0,repeater_delay=i:1
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:south,repeater_delay=i:2	minecraft:powered_repeater|direction=i:0,repeater_delay=i:2
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:south,repeater_delay=i:3	minecraft:powered_repeater|direction=i:0,repeater_delay=i:3
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:west,repeater_delay=i:0	minecraft:powered_repeater|direction=i:1,repeater_delay=i:0
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:north,repeater_delay=i:0	minecraft:powered_repeater|direction=i:2,repeater_delay=i:0
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:east,repeater_delay=i:0	minecraft:powered_repeater|direction=i:3,repeater_delay=i:0
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:west,repeater_delay=i:1	minecraft:powered_repeater|direction=i:1,repeater_delay=i:1
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:north,repeater_delay=i:1	minecraft:powered_repeater|direction=i:2,repeater_delay=i:1
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:east,repeater_delay=i:1	minecraft:powered_repeater|direction=i:3,repeater_delay=i:1
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:west,repeater_delay=i:2	minecraft:powered_repeater|direction=i:1,repeater_delay=i:2
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:north,repeater_delay=i:2	minecraft:powered_repeater|direction=i:2,repeater_delay=i:2
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:east,repeater_delay=i:2	minecraft:powered_repeater|direction=i:3,repeater_delay=i:2
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:west,repeater_delay=i:3	minecraft:powered_repeater|direction=i:1,repeater_delay=i:3
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:north,repeater_delay=i:3	minecraft:powered_repeater|direction=i:2,repeater_delay=i:3
+D minecraft:powered_repeater|minecraft:cardinal_direction=s:east,repeater_delay=i:3	minecraft:powered_repeater|direction=i:3,repeater_delay=i:3
 D minecraft:unpowered_repeater|minecraft:cardinal_direction=s:south,repeater_delay=i:1	minecraft:unpowered_repeater|direction=i:0,repeater_delay=i:1
 D minecraft:unpowered_repeater|minecraft:cardinal_direction=s:south,repeater_delay=i:2	minecraft:unpowered_repeater|direction=i:0,repeater_delay=i:2
 D minecraft:unpowered_repeater|minecraft:cardinal_direction=s:south,repeater_delay=i:3	minecraft:unpowered_repeater|direction=i:0,repeater_delay=i:3
@@ -1643,11 +1711,46 @@ D minecraft:skeleton_skull|facing_direction=i:2	minecraft:skull|facing_direction
 D minecraft:skeleton_skull|facing_direction=i:3	minecraft:skull|facing_direction=i:3
 D minecraft:skeleton_skull|facing_direction=i:4	minecraft:skull|facing_direction=i:4
 D minecraft:skeleton_skull|facing_direction=i:5	minecraft:skull|facing_direction=i:5
+D minecraft:wither_skeleton_skull|facing_direction=i:1	minecraft:skull|facing_direction=i:1
+D minecraft:zombie_head|facing_direction=i:1	minecraft:skull|facing_direction=i:1
+D minecraft:player_head|facing_direction=i:1	minecraft:skull|facing_direction=i:1
+D minecraft:creeper_head|facing_direction=i:1	minecraft:skull|facing_direction=i:1
+D minecraft:dragon_head|facing_direction=i:1	minecraft:skull|facing_direction=i:1
+D minecraft:wither_skeleton_skull|facing_direction=i:2	minecraft:skull|facing_direction=i:2
+D minecraft:zombie_head|facing_direction=i:2	minecraft:skull|facing_direction=i:2
+D minecraft:player_head|facing_direction=i:2	minecraft:skull|facing_direction=i:2
+D minecraft:creeper_head|facing_direction=i:2	minecraft:skull|facing_direction=i:2
+D minecraft:dragon_head|facing_direction=i:2	minecraft:skull|facing_direction=i:2
+D minecraft:wither_skeleton_skull|facing_direction=i:3	minecraft:skull|facing_direction=i:3
+D minecraft:zombie_head|facing_direction=i:3	minecraft:skull|facing_direction=i:3
+D minecraft:player_head|facing_direction=i:3	minecraft:skull|facing_direction=i:3
+D minecraft:creeper_head|facing_direction=i:3	minecraft:skull|facing_direction=i:3
+D minecraft:dragon_head|facing_direction=i:3	minecraft:skull|facing_direction=i:3
+D minecraft:wither_skeleton_skull|facing_direction=i:4	minecraft:skull|facing_direction=i:4
+D minecraft:zombie_head|facing_direction=i:4	minecraft:skull|facing_direction=i:4
+D minecraft:player_head|facing_direction=i:4	minecraft:skull|facing_direction=i:4
+D minecraft:creeper_head|facing_direction=i:4	minecraft:skull|facing_direction=i:4
+D minecraft:dragon_head|facing_direction=i:4	minecraft:skull|facing_direction=i:4
+D minecraft:wither_skeleton_skull|facing_direction=i:5	minecraft:skull|facing_direction=i:5
+D minecraft:zombie_head|facing_direction=i:5	minecraft:skull|facing_direction=i:5
+D minecraft:player_head|facing_direction=i:5	minecraft:skull|facing_direction=i:5
+D minecraft:creeper_head|facing_direction=i:5	minecraft:skull|facing_direction=i:5
+D minecraft:dragon_head|facing_direction=i:5	minecraft:skull|facing_direction=i:5
 D minecraft:small_amethyst_bud|minecraft:block_face=s:down	minecraft:small_amethyst_bud|facing_direction=i:0
 D minecraft:small_amethyst_bud|minecraft:block_face=s:north	minecraft:small_amethyst_bud|facing_direction=i:2
 D minecraft:small_amethyst_bud|minecraft:block_face=s:south	minecraft:small_amethyst_bud|facing_direction=i:3
 D minecraft:small_amethyst_bud|minecraft:block_face=s:west	minecraft:small_amethyst_bud|facing_direction=i:4
 D minecraft:small_amethyst_bud|minecraft:block_face=s:east	minecraft:small_amethyst_bud|facing_direction=i:5
+D minecraft:small_dripleaf_block|minecraft:cardinal_direction=s:south,upper_block_bit=b:1	minecraft:small_dripleaf_block|direction=i:0,upper_block_bit=b:1
+D minecraft:small_dripleaf_block|minecraft:cardinal_direction=s:west,upper_block_bit=b:1	minecraft:small_dripleaf_block|direction=i:1,upper_block_bit=b:1
+D minecraft:small_dripleaf_block|minecraft:cardinal_direction=s:north,upper_block_bit=b:1	minecraft:small_dripleaf_block|direction=i:2,upper_block_bit=b:1
+D minecraft:small_dripleaf_block|minecraft:cardinal_direction=s:east,upper_block_bit=b:0	minecraft:small_dripleaf_block|direction=i:3,upper_block_bit=b:0
+D minecraft:small_dripleaf_block|minecraft:cardinal_direction=s:south,upper_block_bit=b:0	minecraft:small_dripleaf_block|direction=i:0,upper_block_bit=b:0
+D minecraft:small_dripleaf_block|minecraft:cardinal_direction=s:west,upper_block_bit=b:0	minecraft:small_dripleaf_block|direction=i:1,upper_block_bit=b:0
+D minecraft:small_dripleaf_block|minecraft:cardinal_direction=s:north,upper_block_bit=b:0	minecraft:small_dripleaf_block|direction=i:2,upper_block_bit=b:0
+D minecraft:smoker|minecraft:cardinal_direction=s:west	minecraft:smoker|facing_direction=i:4
+D minecraft:smoker|minecraft:cardinal_direction=s:north	minecraft:smoker|facing_direction=i:2
+D minecraft:smoker|minecraft:cardinal_direction=s:east	minecraft:smoker|facing_direction=i:5
 D minecraft:smooth_quartz_stairs|minecraft:corner=s:none,upside_down_bit=b:1,weirdo_direction=i:0	minecraft:smooth_quartz_stairs|upside_down_bit=b:1,weirdo_direction=i:0
 D minecraft:smooth_quartz_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:1	minecraft:smooth_quartz_stairs|upside_down_bit=b:0,weirdo_direction=i:1
 D minecraft:smooth_quartz_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:2	minecraft:smooth_quartz_stairs|upside_down_bit=b:0,weirdo_direction=i:2
@@ -1661,7 +1764,6 @@ D minecraft:smooth_sandstone_stairs|minecraft:corner=s:none,upside_down_bit=b:1,
 D minecraft:smooth_sandstone_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:1	minecraft:smooth_sandstone_stairs|upside_down_bit=b:0,weirdo_direction=i:1
 D minecraft:smooth_sandstone_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:2	minecraft:smooth_sandstone_stairs|upside_down_bit=b:0,weirdo_direction=i:2
 D minecraft:smooth_sandstone_stairs|minecraft:corner=s:none,upside_down_bit=b:0,weirdo_direction=i:3	minecraft:smooth_sandstone_stairs|upside_down_bit=b:0,weirdo_direction=i:3
-D minecraft:snow_layer|covered_bit=b:0,height=i:6	minecraft:snow_layer|covered_bit=b:0,height=i:7
 D minecraft:soul_campfire|extinguished=b:0,minecraft:cardinal_direction=s:west	minecraft:soul_campfire|direction=i:1,extinguished=b:0
 D minecraft:soul_campfire|extinguished=b:0,minecraft:cardinal_direction=s:north	minecraft:soul_campfire|direction=i:2,extinguished=b:0
 D minecraft:soul_campfire|extinguished=b:0,minecraft:cardinal_direction=s:east	minecraft:soul_campfire|direction=i:3,extinguished=b:0
@@ -1672,6 +1774,7 @@ D minecraft:spruce_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:north,
 D minecraft:spruce_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0,upper_block_bit=b:0	minecraft:spruce_door|direction=i:3,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
 D minecraft:spruce_door|door_hinge_bit=b:1,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:0	minecraft:spruce_door|direction=i:0,door_hinge_bit=b:1,open_bit=b:0,upper_block_bit=b:0
 D minecraft:spruce_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:1,upper_block_bit=b:0	minecraft:spruce_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:1,upper_block_bit=b:0
+D minecraft:spruce_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:1	minecraft:spruce_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:1
 D minecraft:spruce_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:west,open_bit=b:0	minecraft:spruce_fence_gate|direction=i:1,in_wall_bit=b:0,open_bit=b:0
 D minecraft:spruce_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:north,open_bit=b:0	minecraft:spruce_fence_gate|direction=i:2,in_wall_bit=b:0,open_bit=b:0
 D minecraft:spruce_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0	minecraft:spruce_fence_gate|direction=i:3,in_wall_bit=b:0,open_bit=b:0
@@ -1799,7 +1902,7 @@ D minecraft:chiseled_stone_bricks|	minecraft:stonebrick|stone_brick_type=s:chise
 D minecraft:stonecutter_block|minecraft:cardinal_direction=s:south	minecraft:stonecutter_block|facing_direction=i:3
 D minecraft:stonecutter_block|minecraft:cardinal_direction=s:west	minecraft:stonecutter_block|facing_direction=i:4
 D minecraft:stonecutter_block|minecraft:cardinal_direction=s:east	minecraft:stonecutter_block|facing_direction=i:5
-D minecraft:sweet_berry_bush|growth=i:3	minecraft:sweet_berry_bush|growth=i:2
+D minecraft:stonecutter_block|minecraft:cardinal_direction=s:north	minecraft:stonecutter_block|facing_direction=i:2
 D minecraft:fern|	minecraft:tallgrass|tall_grass_type=s:fern
 D minecraft:underwater_tnt|explode_bit=b:0	minecraft:tnt|allow_underwater_bit=b:1,explode_bit=b:0
 D minecraft:tnt|explode_bit=b:1	minecraft:tnt|allow_underwater_bit=b:0,explode_bit=b:1
@@ -1816,6 +1919,7 @@ D minecraft:warped_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:north,
 D minecraft:warped_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:east,open_bit=b:0,upper_block_bit=b:0	minecraft:warped_door|direction=i:3,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:0
 D minecraft:warped_door|door_hinge_bit=b:1,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:0	minecraft:warped_door|direction=i:0,door_hinge_bit=b:1,open_bit=b:0,upper_block_bit=b:0
 D minecraft:warped_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:1,upper_block_bit=b:0	minecraft:warped_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:1,upper_block_bit=b:0
+D minecraft:warped_door|door_hinge_bit=b:0,minecraft:cardinal_direction=s:south,open_bit=b:0,upper_block_bit=b:1	minecraft:warped_door|direction=i:0,door_hinge_bit=b:0,open_bit=b:0,upper_block_bit=b:1
 D minecraft:warped_double_slab|minecraft:vertical_half=s:top	minecraft:warped_double_slab|top_slot_bit=b:1
 D minecraft:warped_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:west,open_bit=b:0	minecraft:warped_fence_gate|direction=i:1,in_wall_bit=b:0,open_bit=b:0
 D minecraft:warped_fence_gate|in_wall_bit=b:0,minecraft:cardinal_direction=s:north,open_bit=b:0	minecraft:warped_fence_gate|direction=i:2,in_wall_bit=b:0,open_bit=b:0

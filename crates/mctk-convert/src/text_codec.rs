@@ -115,6 +115,17 @@ pub fn to_plain(tag: &Tag) -> String {
     strip(&to_legacy(tag))
 }
 
+/// The key of a name that the game puts in its own words (`filled_map.mansion`, an explorer map's), when it has no other text. Versions before 1.13
+/// and the other editions do not know such a name.
+pub(crate) fn own_words(name: &Tag) -> Option<String> {
+    let name = match name {
+        Tag::String(json) => crate::java_text::json_to_nbt(json),
+        other => other.clone(),
+    };
+    let key = name.get("translate").and_then(Tag::as_str)?;
+    to_plain(&name).is_empty().then(|| key.to_string())
+}
+
 fn strip(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars();

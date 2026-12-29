@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::{GzEncoder, ZlibEncoder};
 use flate2::{Decompress, FlushDecompress, Status};
-use mctk_nbt::{Flavor, NamedTag};
+use mctk_nbt::{Flavor, NamedTag, write_whole};
 
 pub const SECTOR: usize = 4096;
 const HEADER_SECTORS: usize = 2;
@@ -331,7 +331,7 @@ impl Region {
             let dir = self.dir.as_ref().ok_or(Error::NoExternalDir(lx, lz))?;
             let pos = self.pos.ok_or(Error::NoExternalDir(lx, lz))?.chunk(lx, lz);
             Cow::Owned(std::fs::read(
-                dir.join(format!("c.{}.{}.mcc", pos.x, pos.z)),
+                dir.join(external_name(pos)),
             )?)
         } else {
             Cow::Borrowed(&self.data[offset + 5..offset + 4 + len])
@@ -346,6 +346,17 @@ impl Region {
     /// Reads and decodes a chunk's NBT.
     pub fn read_chunk(&self, lx: usize, lz: usize) -> Result<Option<NamedTag>, Error> {
         self.raw_chunk(lx, lz)?.map(|c| c.nbt()).transpose()
+    }
+}
+
+/// The file beside its region that holds a chunk too big for it.
+fn external_name(chunk: ChunkPos) -> String {
+    format!("c.{}.{}.mcc", chunk.x, chunk.z)
+}
+
+impl RawChunk {
+    fn is_external(&self) -> bool {
+        (self.data.len() + 5).div_ceil(SECTOR) > MAX_SECTORS_PER_CHUNK
     }
 }
 
@@ -389,6 +400,14 @@ impl RegionBuilder {
         self.chunks[lx + lz * 32].as_ref()
     }
 
+    /// The files that hold the chunks too big for region `pos` itself, beside it: their names and what goes into them.
+    pub fn external(&self, pos: RegionPos) -> impl Iterator<Item = (String, &[u8])> {
+        self.chunks.iter().enumerate().filter_map(move |(i, slot)| {
+            let chunk = slot.as_ref().filter(|c| c.is_external())?;
+            Some((external_name(pos.chunk(i % 32, i / 32)), &chunk.data[..]))
+        })
+    }
+
     /// Serializes the region. Oversized chunks are written to `c.x.z.mcc` files in
     /// `external_dir` (required only if such chunks exist) for region `pos`.
     pub fn build(&self, pos: RegionPos, external_dir: Option<&Path>) -> Result<Vec<u8>, Error> {
@@ -398,10 +417,13 @@ impl RegionBuilder {
             let (lx, lz) = (i % 32, i / 32);
             let mut id = chunk.compression.id();
             let mut payload: &[u8] = &chunk.data;
-            if (chunk.data.len() + 5).div_ceil(SECTOR) > MAX_SECTORS_PER_CHUNK {
+            if chunk.is_external() {
                 let dir = external_dir.ok_or(Error::NoExternalDir(lx, lz))?;
-                let c = pos.chunk(lx, lz);
-                std::fs::write(dir.join(format!("c.{}.{}.mcc", c.x, c.z)), &chunk.data)?;
+                let file = dir.join(external_name(pos.chunk(lx, lz)));
+                // (One that is there as it is to be is left alone.)
+                if !std::fs::read(&file).is_ok_and(|old| old == chunk.data) {
+                    write_whole(file, &chunk.data)?;
+                }
                 id |= EXTERNAL_FLAG;
                 payload = &[];
             }
@@ -418,11 +440,21 @@ impl RegionBuilder {
         Ok(out)
     }
 
-    /// Writes the region to `dir/r.x.z.mca`, placing external chunks beside it.
+    /// Writes the region to the file `path`, placing external chunks beside it. What is there stays until the new one is whole.
+    pub fn write_to(&self, path: impl AsRef<Path>, pos: RegionPos) -> Result<(), Error> {
+        let path = path.as_ref();
+        // (Whether it may be written is found out before any of those is.)
+        if path.exists() {
+            std::fs::OpenOptions::new().write(true).open(path)?;
+        }
+        let bytes = self.build(pos, Some(path.parent().unwrap_or(Path::new("."))))?;
+        Ok(write_whole(path, bytes)?)
+    }
+
+    /// Writes the region to `dir/r.x.z.mca` (see [`RegionBuilder::write_to`]).
     pub fn write(&self, dir: impl AsRef<Path>, pos: RegionPos) -> Result<PathBuf, Error> {
-        let dir = dir.as_ref();
-        let path = dir.join(pos.file_name());
-        std::fs::write(&path, self.build(pos, Some(dir))?)?;
+        let path = dir.as_ref().join(pos.file_name());
+        self.write_to(&path, pos)?;
         Ok(path)
     }
 }

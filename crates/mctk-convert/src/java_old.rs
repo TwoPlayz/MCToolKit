@@ -97,8 +97,8 @@ fn list(ty: TagType, tags: Vec<Tag>) -> Tag {
 }
 
 /// The pre-1.18 chunk for a converted chunk: its blocks and biomes (`chunk`), the rest of the
-/// converted 1.18-layout NBT (`top`), and the entities that belong inside it.
-pub fn old_chunk(chunk: &Chunk, top: &Compound, data_version: i32, entities: Vec<Tag>, notes: &mut Notes) -> NamedTag {
+/// converted 1.18-layout NBT (`top`), and the entities that belong inside it. `raised` is how many blocks it was moved up.
+pub fn old_chunk(chunk: &Chunk, top: &Compound, raised: i32, data_version: i32, entities: Vec<Tag>, notes: &mut Notes) -> NamedTag {
     let spanning = data_version < FIRST_NO_SPANNING;
     let mut sections = Vec::new();
     let mut cells: Vec<[i32; 64]> = vec![[1; 64]; 16];
@@ -183,6 +183,11 @@ pub fn old_chunk(chunk: &Chunk, top: &Compound, data_version: i32, entities: Vec
             .collect(),
         _ => Vec::new(),
     };
+    // (What the game still has to do, inside the chunk and at its edges.)
+    if let Some(todo) = top.get("UpgradeData").and_then(Tag::as_compound) {
+        let lowest = top.get("yPos").and_then(Tag::as_i64).unwrap_or(0) as i32 + raised / 16;
+        level.extend(crate::settle::from_zero(todo, lowest).map(|todo| ("UpgradeData".to_string(), todo)));
+    }
     level.insert("TileEntities".into(), list(TagType::Compound, tile_entities));
     level.insert("Entities".into(), list(TagType::Compound, entities));
     level.insert("TileTicks".into(), Tag::List(List::new(TagType::Compound)));

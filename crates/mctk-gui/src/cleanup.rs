@@ -58,19 +58,30 @@ pub fn working_folder(working: &Path, older_than: Duration) -> usize {
 /// Removes the temporary folders (`mctk-...`) left in the system's by runs that did not finish (a conversion scan or a route
 /// check, the unprotect step, an older version's script host), once they are a day old. (The pack the snapshot tests share stays.)
 pub fn temp_folders() -> usize {
+    // (Not one a run going on now made: only those untouched for a day.)
+    let day = Duration::from_secs(24 * 3600);
+    untouched(&std::env::temp_dir(), "mctk-wiiu", day)
+}
+
+/// Removes the folders in `temp` not touched for `older_than`. In `wiiu` are the copies of worlds on a Wii U, which are worked on
+/// and saved there: one that was saved (it has a backup) is the only one there is of that work, and stays.
+fn untouched(temp: &Path, wiiu: &str, older_than: Duration) -> usize {
+    let list = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
     let mut gone = 0;
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return 0 };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
+    for path in list(temp) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
         // (First of all: what others keep there can be a great deal, and looking through all of it kept a processor core busy
         // for many seconds at every start.)
         if !name.starts_with("mctk-") || name == "mctk-snapshot-pack" {
             continue;
         }
-        // (Not one a run going on now made: only those untouched for a day.)
-        let stale = newest(&e.path()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(24 * 3600));
-        if stale && e.path().is_dir() && std::fs::remove_dir_all(e.path()).is_ok() {
-            gone += 1;
+        let each = if path == temp.join(wiiu) { list(&path) } else { vec![path] };
+        for path in each {
+            let stale = newest(&path).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > older_than);
+            let saved = path.parent() == Some(&temp.join(wiiu)) && list(&path).iter().any(|f| f.to_string_lossy().contains("_MCTBackup"));
+            if stale && !saved && path.is_dir() && std::fs::remove_dir_all(&path).is_ok() {
+                gone += 1;
+            }
         }
     }
     gone
@@ -96,6 +107,23 @@ mod tests {
         assert_eq!(working_folder(&base, Duration::ZERO), 1);
         assert!(!ws.join("a 1").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_wii_u_world_that_was_saved_stays() {
+        let temp = std::env::temp_dir().join(format!("mctk-untouched-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        for file in ["mctk-wiiu/1/1", "mctk-wiiu/2/2", "mctk-wiiu/2/2_MCTBackup_2026-12-28_10-00-00", "mctk-scan/x", "others/x"] {
+            let file = temp.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"x").unwrap();
+        }
+        assert_eq!(untouched(&temp, "mctk-wiiu", Duration::from_secs(3600)), 0);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(untouched(&temp, "mctk-wiiu", Duration::ZERO), 2);
+        assert!(temp.join("mctk-wiiu/2/2").is_file() && !temp.join("mctk-wiiu/1").exists() && !temp.join("mctk-scan").exists());
+        assert!(temp.join("others/x").is_file(), "what other programs keep there is not ours");
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]

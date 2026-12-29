@@ -396,6 +396,7 @@ fn change_tool(ws: &mut Workspace, from: Option<RuleTool>, to: Option<RuleTool>)
     drop_picked(ws);
     stop_placing(ws);
     ws.map.rules.clicked = None;
+    ws.map.rules.let_go();
     let map = &mut ws.map;
     if from.is_none() {
         let (sel_box, selected) = (map.sel_box.take(), std::mem::take(&mut map.selected));
@@ -777,7 +778,7 @@ fn number_box(ui: &mut Ui, (text, tip): (&str, &str), v: &mut f64, range: std::o
     // (Under its name where a long one leaves it no room beside it.)
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(text).color(theme::text_muted())).on_hover_text(tip);
-        let r = ui.add(egui::DragValue::new(v).speed(0.02).range(range).clamp_existing_to_range(false).max_decimals(3).update_while_editing(false)).on_hover_text(tip);
+        let r = crate::number::show(ui, v, false, |b| b.speed(0.02).range(range).clamp_existing_to_range(false).max_decimals(3).update_while_editing(false)).on_hover_text(tip);
         *left |= r.lost_focus();
         r.changed()
     })
@@ -825,7 +826,7 @@ fn settings(ui: &mut Ui, ws: &mut Workspace, i: usize, area: &Area, left: &mut b
                     let top = f64::from(area.corners.1[1] + 1);
                     change(ui, ws, i, path, |rule| set(rule, "targetHeight", short(if stops { top } else { 0.0 })));
                 } else if stops {
-                    let r = ui.add(egui::DragValue::new(&mut to).speed(0.2).range(-64.0..=1024.0).clamp_existing_to_range(false).max_decimals(2).update_while_editing(false)).on_hover_text(tip);
+                    let r = crate::number::show(ui, &mut to, false, |b| b.speed(0.2).range(-64.0..=1024.0).clamp_existing_to_range(false).max_decimals(2).update_while_editing(false)).on_hover_text(tip);
                     *left |= r.lost_focus();
                     if r.changed() {
                         change(ui, ws, i, path, |rule| set(rule, "targetHeight", short(to)));
@@ -862,7 +863,7 @@ fn settings(ui: &mut Ui, ws: &mut Workspace, i: usize, area: &Area, left: &mut b
             // (As wide as it is: wrapped, it would be broken up to fit a column that has no width yet.)
             ui.add(egui::Label::new(egui::RichText::new(text).color(theme::text_muted()).size(12.0)).extend());
             for (v, axis) in corner.iter_mut().zip(["X", "Y", "Z"]) {
-                let r = ui.add(egui::DragValue::new(v).speed(0.2).range(-FAR..=FAR).update_while_editing(false)).on_hover_text(axis);
+                let r = crate::number::show(ui, v, true, |b| b.speed(0.2).range(-FAR..=FAR).clamp_existing_to_range(false).update_while_editing(false)).on_hover_text(axis);
                 *left |= r.lost_focus();
                 changed |= r.changed();
             }
@@ -1232,6 +1233,24 @@ mod tests {
         app.ws.undo_any().unwrap();
         assert!(!app.ws.can_undo_any());
         assert_eq!(parameter(&mut app.ws, &path, "x1").as_deref(), Some("9"));
+    }
+
+    /// A handle still held as the tool is put down by its key is let go with it.
+    #[test]
+    fn a_handle_goes_with_its_tool() {
+        let mut app = App::new(world(vec![new_rule("NamedArea", &BOX)]));
+        app.ws.map.dev_preset("x=5;z=-5;zoom=4");
+        app.key(Key::U);
+        app.frame(vec![]);
+        app.click(app.ws.map.rules.label(Some(0)).unwrap().center());
+        app.frame(vec![]);
+        let from = app.ws.map.rules.handle(0, true).unwrap();
+        app.button(from, true);
+        app.frame(vec![Event::PointerMoved(from + vec2(20.0, 0.0))]);
+        assert!(app.ws.map.rules.held());
+        app.key(Key::U);
+        assert!(!app.ws.map.rules_on && !app.ws.map.rules.held());
+        app.button(from, false);
     }
 
     /// A new box follows the pointer till a click puts it down, and is picked then. Esc stops one on

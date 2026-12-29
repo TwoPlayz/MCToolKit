@@ -52,7 +52,8 @@ pub fn value_row(
             .max_rect(Rect::from_min_max(pos2(rect.right() - 34.0 - 60.0, rect.top() + 2.0), pos2(rect.right() - 34.0, rect.bottom() - 2.0)))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    let r = right.add(egui::DragValue::new(value).range(range));
+    // (What the world has stays, also beyond what can be typed here: so for all these boxes.)
+    let r = crate::number::show(&mut right, value, true, |b| b.range(range).clamp_existing_to_range(false));
     // The remove button is as tall as the level box.
     let button = Rect::from_min_max(pos2(rect.right() - 30.0, r.rect.top()), pos2(rect.right() - 6.0, r.rect.bottom()));
     let remove = ui.interact(button, ui.id().with(("remove", label)), Sense::click());
@@ -221,7 +222,7 @@ pub fn number_row(
             .max_rect(Rect::from_min_max(pos2(rect.left() + 104.0, rect.top() + 2.0), pos2(rect.right() - 4.0, rect.bottom() - 2.0)))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    let r = right.add(egui::DragValue::new(value).range(range).suffix(suffix));
+    let r = crate::number::show(&mut right, value, true, |b| b.range(range).clamp_existing_to_range(false).suffix(suffix));
     (r.changed(), r.drag_stopped() || r.lost_focus())
 }
 
@@ -290,7 +291,7 @@ pub fn decimal_row_painted(
             .max_rect(Rect::from_min_max(pos2(rect.left() + 104.0, rect.top() + 2.0), pos2(rect.right() - 4.0, rect.bottom() - 2.0)))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    let r = right.add(egui::DragValue::new(value).range(range).speed(0.5).max_decimals(2));
+    let r = crate::number::show(&mut right, value, false, |b| b.range(range).clamp_existing_to_range(false).speed(0.5).max_decimals(2));
     (r.changed(), r.drag_stopped() || r.lost_focus())
 }
 
@@ -539,7 +540,7 @@ mod tests {
                     context(ui, &resp, |ui, cx| {
                         let _ = item(ui, Icon::Copy, "Copy", "Ctrl+C", true);
                         if with_enchants {
-                            let _ = crate::enchant::menu(ui, cx, &[("minecraft:sharpness".into(), 5)]);
+                            let _ = crate::enchant::menu(ui, cx, &[("minecraft:sharpness".into(), 5)], false);
                         }
                         let _ = item(ui, Icon::Trash, "Delete", "Del", true);
                     });

@@ -13,6 +13,7 @@ use mctk_nbt::{Compound, Compression, Flavor, List, NamedTag, Tag, TagType};
 use crate::array_view;
 use crate::ctx_menu;
 use crate::icons::{self, Icon};
+use crate::number::{self, Number};
 use crate::theme;
 use crate::widgets;
 use crate::workspace::EntityChange;
@@ -214,6 +215,18 @@ fn item_id_key(tag: &Tag) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Of a text that is typed or pasted into the box of a number, only what a number can have stays (the long minus too: what is copied
+/// from a page can have that). Whether anything is left of `e`.
+fn of_a_number(e: &mut egui::Event, floating: bool) -> bool {
+    // (What is typed comes letter by letter: what a comma is there, the box decides by all of it.)
+    if let egui::Event::Paste(s) = &mut *e {
+        *s = if floating { number::pasted(s) } else { number::without_decimals(s).to_string() };
+    }
+    let (egui::Event::Text(s) | egui::Event::Paste(s)) = e else { return true };
+    s.retain(|c| c.is_ascii_digit() || matches!(c, '-' | '\u{2212}' | '+') || floating && matches!(c, '.' | ',' | 'e' | 'E'));
+    !s.is_empty()
 }
 
 fn default_tag(t: TagType) -> Option<Tag> {
@@ -449,6 +462,7 @@ fn hint(key: &str, tag: &Tag) -> Option<(String, bool)> {
 }
 
 enum Action {
+    /// A value may be edited in place from here on: the first [`Action::ChangedAt`] after it is a step of its own to undo.
     Snapshot,
     Select(TagPath),
     /// Ctrl+click: add the tag to the selection, or take it out.
@@ -629,20 +643,17 @@ fn dim_index(v: i32) -> usize {
     }
 }
 
-/// A text item id of the current console games as a number and damage: `"306"`, or a 1.12 name such as
-/// `minecraft:planks` (a current Java item name is no console id).
-fn current_console_item(text: &str) -> Option<(u16, u16)> {
-    let legacy = mctk_mapping::legacy::legacy();
-    if let Ok(n) = text.parse::<u16>() {
-        return Some((n, 0));
-    }
-    if legacy.numeric_item(text).is_some() {
-        return None;
-    }
-    legacy.numeric_id(text).map(|n| (n, 0))
+/// The version of Java a document says it is of. (A schematic can keep it elsewhere, and level.dat has it in `Data`. The players of a newer
+/// console game say one too, but are not saved as that has them: their UUID is text.)
+fn version_of(root: &Tag) -> Option<i64> {
+    let said = |t: &Tag, key: &str| t.get(key).and_then(Tag::as_i64);
+    let inside = || ["Schematic", "Data"].iter().find_map(|k| said(root.get(k)?, "DataVersion"));
+    let version = said(root, "DataVersion").or_else(|| said(root, "MinecraftDataVersion")).or_else(inside);
+    version.filter(|_| !matches!(root.get("UUID"), Some(Tag::String(_))))
 }
 
-/// An item stack: a compound with an `id` (a name, or a number in console and old worlds) or Bedrock\n/// `Name`, and a `count` or `Count`. Gives the id as a name and the count.
+/// An item stack: a compound with an `id` (a name, or a number in console and old worlds) or Bedrock
+/// `Name`, and a `count` or `Count`. Gives the id as Java's name and the count.
 fn item_stack(c: &Compound) -> Option<(String, Option<i64>)> {
     let count = c.get("count").or_else(|| c.get("Count"))?.as_i64();
     let damage = match c.get("Damage") {
@@ -650,12 +661,11 @@ fn item_stack(c: &Compound) -> Option<(String, Option<i64>)> {
         _ => 0,
     };
     let id = match (c.get("id"), c.get("Name")) {
-        // The current console games hold the id as text: the number (`"5"`) or the 1.12 name (`minecraft:planks`).
-        (Some(Tag::String(s)), _) if current_console_item(s).is_some() => {
-            let (n, d) = current_console_item(s)?;
-            mctk_mapping::legacy::legacy().item(n, if d > 0 { d } else { damage })?.to_string()
-        }
-        (Some(Tag::String(s)), _) | (None, Some(Tag::String(s))) => s.clone(),
+        // The current console games hold the id as text: the number (`"5"`) or, as Java 1.8 to 1.12, the name of then
+        // (`minecraft:planks`), and the damage says which kind it is. (Without a damage it is a name of today.)
+        (Some(Tag::String(s)), _) if crate::mob_edit::old_stack(c) || s.parse::<u16>().is_ok() => mctk_convert::single::item_of_old_stack(c).unwrap_or_else(|| s.clone()),
+        (Some(Tag::String(s)), _) => s.clone(),
+        (None, Some(Tag::String(s))) => mctk_mapping::item_mappings().bedrock_to_java(s, damage as i16).map_or_else(|| s.clone(), str::to_string),
         // Console and old worlds give the item as a number (a short), with its damage value.
         (Some(Tag::Short(n)), _) => mctk_mapping::legacy::legacy().item(*n as u16, damage)?.to_string(),
         (Some(Tag::Int(n)), _) => mctk_mapping::legacy::legacy().item(*n as u16, damage)?.to_string(),
@@ -693,12 +703,11 @@ fn thing_of(c: &Compound) -> Option<(String, String)> {
             }
         }
         let icon = match n.as_str() {
-            "falling_block" => c
-                .get("BlockState")
-                .or_else(|| c.get("FallingBlock"))
-                .and_then(|b| b.get("Name").or_else(|| b.get("name")))
-                .and_then(Tag::as_str)
-                .map_or_else(|| "sand".to_string(), str::to_string),
+            "falling_block" => match (c.get("BlockState").and_then(mctk_java::BlockState::from_palette_entry), c.get("FallingBlock")) {
+                (Some(state), _) => state.name,
+                (None, Some(b)) => crate::world::bedrock_java_state(&NamedTag { name: String::new(), tag: b.clone() }).name,
+                (None, None) => "sand".to_string(),
+            },
             "experience_orb" => "experience_bottle".into(),
             "player" => "player_head".into(),
             // A mob: its spawn egg (a rabbit is not its meat); a thing with an item of its own
@@ -822,6 +831,7 @@ fn mob_menu(c: &Compound, block_entity: bool, data_version: Option<i64>) -> Opti
             Vec::new()
         },
         data_version,
+        form: m::StackForm::of(c, data_version),
         trades: m::trades_with(&id),
         // (An armor stand's `Items` are what it wears: they are its equipment here.)
         inventory: carried(c).filter(|_| !stand && id != "minecraft:player"),
@@ -843,7 +853,6 @@ fn mob_menu(c: &Compound, block_entity: bool, data_version: Option<i64>) -> Opti
         frame: (!bedrock && id.ends_with("item_frame")).then(|| FrameMenu {
             item: c.get("Item").and_then(Tag::as_compound).and_then(m::stack_of).map(|(i, _)| i),
             fixed: (new_frames || c.contains_key("Fixed")).then(|| flag("Fixed")),
-            numeric: m::StackForm::of(c, data_version) == m::StackForm::Numeric,
         }),
         retype: living && id != "minecraft:player",
         name: Some(crate::naming::mob_name(c).unwrap_or_default()),
@@ -1016,7 +1025,7 @@ fn mob_menu_body(ui: &mut Ui, m: &MobMenu, path: &TagPath) -> Vec<Action> {
         let label = t!("nbt_view.frame_item", value = f.item.as_ref().map_or_else(|| t!("nbt_view.frame_empty").to_string(), |i| crate::item_picker::display_name(i)));
         let shown = f.item.clone().unwrap_or_else(|| "item_frame".into());
         let got = ctx_menu::submenu_painted(ui, &mut inner, ctx_menu::item_icon(&shown), &label, crate::item_picker::WIDTH, crate::item_picker::HEIGHT, |ui| {
-            crate::item_picker::show(ui, f.item.as_deref().unwrap_or(""), f.numeric)
+            crate::item_picker::show(ui, f.item.as_deref().unwrap_or(""), m.form)
         });
         if let Some(item) = got {
             change(&mut out, EntityChange::FrameItem(Some(item)));
@@ -1067,7 +1076,7 @@ fn mob_menu_body(ui: &mut Ui, m: &MobMenu, path: &TagPath) -> Vec<Action> {
                         let (now_id, now_n) = item.clone().unwrap_or_default();
                         let (icon, text) = if item.is_some() { (Icon::Refresh, t!("common.change_item")) } else { (Icon::Plus, t!("common.add_item")) };
                         let picked = ctx_menu::submenu_wide(ui, &mut rows, icon, text, crate::item_picker::WIDTH, crate::item_picker::HEIGHT + 30.0, |ui| {
-                            crate::item_picker::show_counted(ui, &now_id, false, now_n.max(1), 99)
+                            crate::item_picker::show_counted(ui, &now_id, m.form, now_n.max(1), 99)
                         });
                         match picked {
                             Some((Some(id), n)) => got = Some(MobEdit::Equip(*slot, Some((id, n)))),
@@ -1115,7 +1124,6 @@ fn mob_menu_body(ui: &mut Ui, m: &MobMenu, path: &TagPath) -> Vec<Action> {
                 // As a percentage: 100 is always (saved above 1, so it drops as it was).
                 let key = egui::Id::new(("drop-chance", key.to_string(), *slot as u8));
                 let now = (chance.min(1.0) * 100.0 * 100.0).round() / 100.0;
-                let mut v: f64 = ui.ctx().data(|dd| dd.get_temp(key)).unwrap_or(now);
                 // Pictured by what the slot holds (else the slot's own picture), in gray.
                 let held = m.equipment.iter().find(|(s, ..)| s == slot).and_then(|(_, i, _)| i.as_ref().map(|i| i.0.clone()));
                 let empty = slot.empty_picture();
@@ -1128,15 +1136,9 @@ fn mob_menu_body(ui: &mut Ui, m: &MobMenu, path: &TagPath) -> Vec<Action> {
                         icons::paint(p, r, Icon::Rename, ink);
                     }
                 };
-                let (changed, done) = ctx_menu::decimal_row_painted(ui, icon, &format!("{} %", slot.name()), &mut v, 0.0..=100.0);
-                if changed {
-                    ui.ctx().data_mut(|dd| dd.insert_temp(key, v));
-                }
-                if done {
-                    ui.ctx().data_mut(|dd| dd.remove_temp::<f64>(key));
-                    if (v - now).abs() > 1e-9 {
-                        got = Some(MobEdit::DropChance(*slot, if v >= 100.0 { 2.0 } else { v / 100.0 }));
-                    }
+                let new = number::let_go(ui, key, now, |ui, v| ctx_menu::decimal_row_painted(ui, icon, &format!("{} %", slot.name()), v, 0.0..=100.0));
+                if let Some(v) = new {
+                    got = Some(MobEdit::DropChance(*slot, if v >= 100.0 { 2.0 } else { v / 100.0 }));
                 }
             }
             if d.has_loot_table {
@@ -1204,18 +1206,11 @@ fn mob_menu_body(ui: &mut Ui, m: &MobMenu, path: &TagPath) -> Vec<Action> {
     if let Some((at, exact)) = m.gateway {
         for (k, axis) in [t!("nbt_view.exit_x"), t!("nbt_view.exit_y"), t!("nbt_view.exit_z")].iter().enumerate() {
             let key = egui::Id::new(("gateway-exit", key.to_string(), k));
-            let mut v: i64 = ui.ctx().data(|d| d.get_temp(key)).unwrap_or(at[k]);
-            let (changed, done) = ctx_menu::number_row(ui, Icon::Rename, axis, &mut v, -30_000_000..=30_000_000, "");
-            if changed {
-                ui.ctx().data_mut(|d| d.insert_temp(key, v));
-            }
-            if done {
-                ui.ctx().data_mut(|d| d.remove_temp::<i64>(key));
-                if v != at[k] {
-                    let mut to = at;
-                    to[k] = v;
-                    edit(&mut out, MobEdit::GatewayExit(to));
-                }
+            let new = number::let_go(ui, key, at[k], |ui, v| ctx_menu::number_row(ui, Icon::Rename, axis, v, -30_000_000..=30_000_000, ""));
+            if let Some(v) = new {
+                let mut to = at;
+                to[k] = v;
+                edit(&mut out, MobEdit::GatewayExit(to));
             }
         }
         if let Some(on) = exact {
@@ -1279,6 +1274,7 @@ struct HexState {
     last_change: f64,
     /// Showing the map whose colors the array has (the map editor) instead of the hex dump.
     map: bool,
+    pic: array_view::State,
 }
 
 /// What undo and redo bring back: the tree and its marks.
@@ -1313,6 +1309,8 @@ pub struct NbtTree {
     undo: Vec<Snap>,
     redo: Vec<Snap>,
     frame_start: Option<Snap>,
+    /// The next value edited in place is a new step to undo, not part of the last one.
+    new_step: bool,
     expanded: HashSet<String>,
     selected: Option<TagPath>,
     /// Every selected tag (the one in `selected` is among them); cut, copy and delete act on all.
@@ -1537,8 +1535,6 @@ struct FrameMenu {
     item: Option<String>,
     /// Whether it cannot be turned or emptied; `None` where frames have no such thing.
     fixed: Option<bool>,
-    /// Its items are named by number (console and old worlds): only those that have one are offered.
-    numeric: bool,
 }
 
 /// What a mob's (or gateway's) menu offers, and how things are now; None where it does not apply.
@@ -1555,6 +1551,8 @@ struct MobMenu {
     equipment: Vec<(crate::mob_edit::Slot, Option<(String, i64)>, Option<Compound>)>,
     /// The document's DataVersion, for the stacks' menus.
     data_version: Option<i64>,
+    /// How its stacks are written: only items a world has that writes them so are offered.
+    form: crate::mob_edit::StackForm,
     /// A villager or wandering trader.
     trades: bool,
     /// The list of items it carries (its key), for the inventory screen.
@@ -1651,6 +1649,7 @@ impl NbtTree {
             locate_request: None,
             edit_note: String::new(),
             announced: None,
+            new_step: true,
         }
     }
 
@@ -1692,6 +1691,7 @@ impl NbtTree {
         }
         self.redo.clear();
         self.dirty = true;
+        self.new_step = true;
         self.generation += 1;
     }
 
@@ -1766,6 +1766,7 @@ impl NbtTree {
     /// The document was written out: it counts as unchanged from this point of its history.
     pub fn mark_saved(&mut self) {
         self.dirty = false;
+        self.new_step = true;
         self.clean = Some(self.undo.len());
         // (The World Explorer has let go of its changes: going back to them is a change of this document's own.)
         self.adopted = None;
@@ -1962,6 +1963,23 @@ impl NbtTree {
         }
     }
 
+    /// Shows what is in the file (or the database) now, which something else wrote. What was done here before that can no longer be
+    /// undone: it would put the old back over it.
+    pub(crate) fn read_anew(&mut self, tag: Tag) {
+        self.root.tag = tag;
+        self.marks.list.clear();
+        self.undone.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.mark_saved();
+        self.after_history();
+    }
+
+    /// Whether something in the tag `name` at the top is marked deleted, or that tag is.
+    pub(crate) fn deletes_in(&self, name: &str) -> bool {
+        self.marks.list.iter().any(|m| m.kind == Kind::Gone && matches!(m.path.first(), Some(Seg::Key(k)) if k == name))
+    }
+
     pub fn mark_unsaved(&mut self) {
         self.dirty = true;
         self.clean = None;
@@ -1974,6 +1992,7 @@ impl NbtTree {
         self.selected = self.selected.take().filter(|p| get_ref(root, p).is_some());
         // Undoing back to the saved point leaves nothing changed.
         self.dirty = Some(self.undo.len()) != self.clean;
+        self.new_step = true;
         self.generation += 1;
     }
 
@@ -2535,12 +2554,19 @@ impl NbtTree {
             }
             scalar => {
                 gloss = hint(label, scalar);
+                let vid = Id::new(("value-box", &key));
+                let typed_in = ui.data(|d| d.get_temp::<Id>(vid)).is_some_and(|id| ui.memory(|m| m.has_focus(id)));
+                // (While it is typed in, a fraction shows all its digits.)
+                let fraction = |digits: &dyn Fn() -> String| {
+                    let usual = if cx.full_precision { 150.0 } else { 70.0 };
+                    let all = if cx.full_precision || typed_in { digits().len() as f32 * 7.6 + 18.0 } else { 0.0 };
+                    all.max(usual) * k
+                };
                 let text_len = match &*scalar {
                     Tag::String(s) => (s.chars().count().clamp(4, 60) as f32 * 7.2 + 14.0) * k,
                     Tag::Long(v) => (v.to_string().len() as f32 * 7.6 + 16.0) * k,
-                    Tag::Float(_) | Tag::Double(_) => {
-                        (if cx.full_precision { 150.0 } else { 70.0 }) * k
-                    }
+                    Tag::Float(v) => fraction(&|| v.text()),
+                    Tag::Double(v) => fraction(&|| v.text()),
                     other => other
                         .as_i64()
                         .map_or(40.0 * k, |v| (v.to_string().len() as f32 * 7.6 + 18.0) * k),
@@ -2557,38 +2583,19 @@ impl NbtTree {
                 child.style_mut().spacing.interact_size.y = rh - 2.0 * k;
                 child.style_mut().spacing.button_padding = vec2(4.0 * k, 0.0);
                 child.style_mut().override_font_id = Some(theme::regular(13.0 * k));
-                let decimals = if cx.full_precision { 17 } else { 4 };
                 // While a number box is being typed in, only characters a number can have get in.
-                let vid = Id::new(("value-box", &key));
                 let floating = matches!(scalar, Tag::Float(_) | Tag::Double(_));
-                if !matches!(scalar, Tag::String(_))
-                    && ui.data(|d| d.get_temp::<Id>(vid)).is_some_and(|id| ui.memory(|m| m.has_focus(id)))
-                {
-                    let ok = move |c: char| c.is_ascii_digit() || c == '-' || c == '+' || (floating && matches!(c, '.' | 'e' | 'E'));
-                    ui.input_mut(|i| {
-                        i.events.retain_mut(|e| match e {
-                            egui::Event::Text(s) | egui::Event::Paste(s) => {
-                                s.retain(ok);
-                                !s.is_empty()
-                            }
-                            _ => true,
-                        })
-                    });
+                if !matches!(scalar, Tag::String(_)) && typed_in {
+                    ui.input_mut(|i| i.events.retain_mut(|e| of_a_number(e, floating)));
                 }
                 let resp = child
                     .add_enabled_ui(!cx.read_only && !is_gone, |ui| match scalar {
                         Tag::Byte(v) => ui.add_sized(r.size(), egui::DragValue::new(v)),
                         Tag::Short(v) => ui.add_sized(r.size(), egui::DragValue::new(v)),
                         Tag::Int(v) => ui.add_sized(r.size(), egui::DragValue::new(v)),
-                        Tag::Long(v) => ui.add_sized(r.size(), egui::DragValue::new(v)),
-                        Tag::Float(v) => ui.add_sized(
-                            r.size(),
-                            egui::DragValue::new(v).speed(0.1).max_decimals(decimals),
-                        ),
-                        Tag::Double(v) => ui.add_sized(
-                            r.size(),
-                            egui::DragValue::new(v).speed(0.1).max_decimals(decimals),
-                        ),
+                        Tag::Long(v) => ui.add_sized(r.size(), |ui: &mut Ui| number::show(ui, v, true, |b| b)),
+                        Tag::Float(v) => ui.add_sized(r.size(), |ui: &mut Ui| number::show(ui, v, cx.full_precision, |b| b.speed(0.1).max_decimals(4))),
+                        Tag::Double(v) => ui.add_sized(r.size(), |ui: &mut Ui| number::show(ui, v, cx.full_precision, |b| b.speed(0.1).max_decimals(4))),
                         Tag::String(s) => {
                             ui.add_sized(r.size(), egui::TextEdit::singleline(s).frame(false))
                         }
@@ -2596,6 +2603,7 @@ impl NbtTree {
                     })
                     .inner;
                 ui.data_mut(|d| d.insert_temp(vid, resp.id));
+                number::without_old_steps(&resp);
                 if resp.has_focus() {
                     cx.typing.set(true);
                 }
@@ -2686,14 +2694,13 @@ impl NbtTree {
                                 }
                             }
                             let block_entity = c.contains_key("x") && c.contains_key("y") && c.contains_key("z");
-                            let pos: Vec<f64> = c.get("Pos").and_then(Tag::as_list).map(|l| l.iter().filter_map(Tag::as_f64).collect()).unwrap_or_default();
                             if crate::rich_text::is_sign(c) {
                                 e.text = Some(false);
                             } else if crate::rich_text::is_book(c) {
                                 e.text = Some(true);
                             }
-                            if pos.len() == 3 {
-                                e.locate = Some([pos[0], pos[1], pos[2]]);
+                            if let Some(at) = crate::map_view::feet(c) {
+                                e.locate = Some(at);
                             } else if block_entity {
                                 let n = |k: &str| c.get(k).and_then(Tag::as_f64);
                                 if let (Some(x), Some(y), Some(z)) = (n("x"), n("y"), n("z")) {
@@ -2866,10 +2873,10 @@ impl NbtTree {
             ctx_menu::separator(ui);
         }
         // An item stack: what it is and has, together under `Item ▸`.
-        if let Some(key) = item_id_key(tag) {
+        if item_id_key(tag).is_some() {
             let current = tag.as_compound().and_then(item_stack).map(|(id, _)| id).unwrap_or_default();
-            // Console and old worlds name an item by number: only items that have one are offered.
-            let numeric = !matches!(tag.get(key), Some(Tag::String(_)));
+            // Console and old worlds do not have every item, or no name or number for it: only those they have are offered.
+            let form = tag.as_compound().map_or_else(Default::default, |c| crate::mob_edit::StackForm::of(c, extras.data_version));
             let icon = current.clone();
             let chosen = ctx_menu::submenu_painted(ui, cx, move |p, r, ink| {
                 if !icons::item_icon_gray(p, r, &icon) {
@@ -2889,7 +2896,7 @@ impl NbtTree {
                     };
                     let most = if count_key == "count" { 99 } else { 127 };
                     let picked = ctx_menu::submenu_wide(ui, &mut inner, Icon::Refresh, t!("common.change_item"), crate::item_picker::WIDTH, crate::item_picker::HEIGHT + 30.0, |ui| {
-                        crate::item_picker::show_counted(ui, &current, numeric, count, most)
+                        crate::item_picker::show_counted(ui, &current, form, count, most)
                     });
                     // A potion's kind and effects; a shulker box's color.
                     if let Some(e) = crate::item_edit::special_rows(ui, &mut inner, &path_key(path), &current, c, extras.data_version) {
@@ -2910,7 +2917,7 @@ impl NbtTree {
                             out.push(Action::SetValues(vec![(p, value)], t!("nbt_view.set_the_count_to", n = n)));
                         }
                     }
-                    if let Some(e) = crate::enchant::menu(ui, &mut inner, &crate::enchant::read(c)) {
+                    if let Some(e) = crate::enchant::menu(ui, &mut inner, &crate::enchant::read(c), crate::mob_edit::old_stack(c)) {
                         out.push(Action::SetEnchant(path.clone(), e));
                     }
                 }
@@ -3513,7 +3520,7 @@ impl NbtTree {
 
     /// Ctrl+C / X / V / A and Delete on the selected tag.
     fn shortcuts(&mut self, ui: &Ui) {
-        if self.rename.is_some() || self.typing() || !ui.rect_contains_pointer(ui.max_rect()) {
+        if self.rename.is_some() || self.typing() || crate::keys::are_taken(ui.ctx()) || !ui.rect_contains_pointer(ui.max_rect()) {
             return;
         }
         let (mut copy, mut cut, mut paste, mut all) = (false, false, false, false);
@@ -3600,6 +3607,10 @@ impl NbtTree {
                 }
             }
             Action::ChangedAt(p) => {
+                if self.new_step {
+                    self.push_undo(before.clone());
+                    self.new_step = false;
+                }
                 self.generation += 1;
                 self.note_edit(&p, &before);
                 // The value edit began with a Snapshot; name it, and say so once per tag.
@@ -3623,7 +3634,7 @@ impl NbtTree {
             }
             Action::Snapshot => {
                 self.announced = None;
-                self.push_undo(before);
+                self.new_step = true;
                 return;
             }
             Action::DeleteDocument => {
@@ -3638,6 +3649,7 @@ impl NbtTree {
                         seen: self.generation,
                         last_change: 0.0,
                         map: false,
+                        pic: Default::default(),
                     });
                 }
                 return;
@@ -3650,6 +3662,7 @@ impl NbtTree {
                         seen: self.generation,
                         last_change: 0.0,
                         map: true,
+                        pic: Default::default(),
                     });
                 }
                 return;
@@ -3786,7 +3799,7 @@ impl NbtTree {
             }
             Action::EditMob(path, edit) => {
                 let Some(mut c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
-                let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
+                let version = version_of(&self.root.tag);
                 edit.apply(&mut c, version);
                 if get_ref(&self.root.tag, &path) == Some(&Tag::Compound(c.clone())) {
                     return;
@@ -3795,7 +3808,7 @@ impl NbtTree {
             }
             Action::ChangeEntity(path, change) => {
                 let Some(mut c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
-                let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
+                let version = version_of(&self.root.tag);
                 crate::edit::tools::apply_change(&mut c, &change, version);
                 if get_ref(&self.root.tag, &path) == Some(&Tag::Compound(c.clone())) {
                     return;
@@ -3804,7 +3817,7 @@ impl NbtTree {
             }
             Action::EditItem(path, edit) => {
                 let Some(mut c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
-                let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
+                let version = version_of(&self.root.tag);
                 edit.apply(&mut c, version);
                 if get_ref(&self.root.tag, &path) == Some(&Tag::Compound(c.clone())) {
                     return;
@@ -3825,14 +3838,13 @@ impl NbtTree {
             }
             Action::SetUnbreakable(path, on) => {
                 let Some(mut c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
-                let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
-                crate::naming::set_unbreakable(&mut c, on, version);
+                crate::naming::set_unbreakable(&mut c, on, version_of(&self.root.tag));
                 let note = if on { t!("common.made_it_unbreakable") } else { t!("common.made_it_breakable") };
                 return self.apply(Action::SetValues(vec![(path, Tag::Compound(c))], note.into()));
             }
             Action::SetName(path, name) => {
                 let Some(mut c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
-                let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
+                let version = version_of(&self.root.tag);
                 let name = Some(name.trim()).filter(|n| !n.is_empty());
                 // An item stack keeps its name its own way; a mob or a chest in `CustomName`.
                 if item_stack(&c).is_some() {
@@ -3851,9 +3863,8 @@ impl NbtTree {
             }
             Action::SetEnchant(path, edit) => {
                 let Some(mut c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
-                let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
                 let note = edit.note(&crate::enchant::read(&c));
-                crate::enchant::apply(&mut c, &edit, version);
+                crate::enchant::apply(&mut c, &edit, version_of(&self.root.tag));
                 if get_ref(&self.root.tag, &path) == Some(&Tag::Compound(c.clone())) {
                     return;
                 }
@@ -3909,45 +3920,28 @@ impl NbtTree {
                 if self.under_gone(&at) {
                     return;
                 }
-                // What the id tag becomes: the name, or the number (and damage) of that item.
-                let (new_id, new_damage) = match get_ref(&self.root.tag, &at) {
-                    Some(Tag::String(s)) if *s != id => (Tag::String(id.clone()), None),
-                    Some(Tag::Short(_)) | Some(Tag::Int(_)) => {
-                        let Some((n, damage)) = mctk_mapping::legacy::legacy().numeric_item(&id) else {
-                            self.status = t!("nbt_view.that_item_has_no_number_in_this_kind_of").into();
-                            return;
-                        };
-                        let new = match get_ref(&self.root.tag, &at) {
-                            Some(Tag::Int(_)) => Tag::Int(i32::from(n)),
-                            _ => Tag::Short(n as i16),
-                        };
-                        if get_ref(&self.root.tag, &at) == Some(&new) && damage == 0 {
-                            return;
-                        }
-                        (new, Some(damage as i16))
-                    }
-                    _ => return,
-                };
+                let Some(stack) = get_ref(&self.root.tag, &p).and_then(Tag::as_compound).cloned() else { return };
+                // (The same item again changes nothing: a tool keeps its wear.)
+                if item_stack(&stack).is_some_and(|(now, _)| now == id) {
+                    return;
+                }
+                // It becomes what its world calls that item: a name, or a number, with the damage that says which kind it is.
+                let mut new = stack.clone();
+                if !crate::item_edit::set_item_id(&mut new, &id, self.stack_version()) {
+                    self.status = t!("nbt_view.that_item_has_no_number_in_this_kind_of").into();
+                    return;
+                }
                 // An edit of one value, as typing into it is: one undo step, and the tag is marked.
                 self.announced = None;
                 self.edit_note = t!("nbt_view.changed_the_item_to", id = id);
                 self.push_undo(before.clone());
-                if let Some(t) = get_mut(&mut self.root.tag, &at) {
-                    *t = new_id;
+                if let Some(t) = get_mut(&mut self.root.tag, &p) {
+                    *t = Tag::Compound(new);
                 }
-                // The damage value is part of what the number means (dye colors, ...); a tool's
-                // wear starts again.
-                if let Some(damage) = new_damage {
-                    let mut dmg = p.clone();
-                    dmg.push(Seg::Key("Damage".into()));
-                    if let Some(t) = get_mut(&mut self.root.tag, &dmg) {
-                        *t = Tag::Short(damage);
-                        self.note_edit(&dmg, &before);
-                    } else if damage != 0 {
-                        if let Some(Tag::Compound(c)) = get_mut(&mut self.root.tag, &p) {
-                            c.insert("Damage".into(), Tag::Short(damage));
-                        }
-                    }
+                if stack.contains_key("Damage") {
+                    let mut damage = p.clone();
+                    damage.push(Seg::Key("Damage".into()));
+                    self.note_edit(&damage, &before);
                 }
                 self.note_edit(&at, &before);
                 self.status = t!("nbt_view.changed_the_item_to", id = id);
@@ -4252,6 +4246,7 @@ impl NbtTree {
     /// Shows an entity picked in the World Explorer (see [`Self::find_entity`]) in the tree: selected, unfolded and in
     /// view. False when it is not in this chunk.
     pub fn reveal_entity(&mut self, who: Option<&Compound>, at: [f64; 3], seats: &[usize]) -> bool {
+        self.take_in_text();
         let Some(path) = self.find_entity(who, at, seats) else { return false };
         self.reveal(path);
         true
@@ -4259,6 +4254,7 @@ impl NbtTree {
 
     /// The same for the block entity of the block at a world position (a Bedrock item frame is one).
     pub fn reveal_block_entity(&mut self, at: [i32; 3]) -> bool {
+        self.take_in_text();
         let Some(path) = self.block_entity_at(at) else { return false };
         self.reveal(path);
         true
@@ -4305,7 +4301,7 @@ impl NbtTree {
         ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0_f32, theme::border()));
         let y = bar.center().y;
         let font = theme::regular(13.0);
-        let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
+        let version = version_of(&self.root.tag);
         let found = self.selected_entity().and_then(|p| {
             let c = get_ref(&self.root.tag, &p)?.as_compound()?;
             // (A rider saved without a place of its own is where its mount is.)
@@ -4518,7 +4514,7 @@ impl NbtTree {
     }
 
     /// The map whose colors an array has, in the area under its bar.
-    fn map_ui(&mut self, ui: &mut Ui, area: Rect, p: &TagPath, panel: &array_view::Panel) {
+    fn map_ui(&mut self, ui: &mut Ui, area: Rect, p: &TagPath, panel: &array_view::Panel, pic: &mut array_view::State) {
         // (What clearing the map or a new picture on it is undone to.)
         self.frame_start = Some(self.snap());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -4529,7 +4525,7 @@ impl NbtTree {
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
                     if let Some(Tag::ByteArray(a)) = get_mut(&mut self.root.tag, p).filter(|t| is_map(t)) {
-                        out = array_view::show(ui, panel, a);
+                        out = array_view::show(ui, panel, pic, a);
                     }
                 });
             });
@@ -4904,22 +4900,51 @@ impl NbtTree {
     /// Draws the sign or book screen, if one is open; applying it changes the tags as one undo step.
     fn text_screen(&mut self, ui: &mut Ui) {
         let Some((path, mut state)) = self.text_edit.take() else { return };
-        let Some(c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
-        let title = match state.draft {
-            crate::text_edit::Draft::Sign { .. } => t!("text_edit.sign_title"),
-            crate::text_edit::Draft::Book { .. } => t!("text_edit.book_title"),
-        };
+        if get_ref(&self.root.tag, &path).and_then(Tag::as_compound).is_none() {
+            return;
+        }
+        let title = state.title();
         match crate::text_edit::show(ui, &mut state, title) {
-            Some(crate::text_edit::Done::Apply) => {
-                let mut c = c;
-                let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
-                state.apply(&mut c, version);
-                self.frame_start = Some(self.snap());
-                self.apply(Action::SetValues(vec![(path, Tag::Compound(c))], title.to_string()));
-            }
+            Some(crate::text_edit::Done::Apply) => self.put_text(path, &state),
             Some(crate::text_edit::Done::Cancel) => {}
             None => self.text_edit = Some((path, state)),
         }
+    }
+
+    /// Writes a sign's or book's text into its tags, as one step.
+    fn put_text(&mut self, path: TagPath, state: &crate::text_edit::State) {
+        let Some(mut c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
+        let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
+        state.apply(&mut c, version);
+        self.frame_start = Some(self.snap());
+        self.apply(Action::SetValues(vec![(path, Tag::Compound(c))], state.title().to_string()));
+    }
+
+    /// Whether something is being written that [`NbtTree::take_in_text`] would take in.
+    pub fn is_written_in(&self) -> bool {
+        self.rename.as_ref().is_some_and(|(path, name)| *name != seg_name(path)) || self.hex.as_ref().is_some_and(|h| h.pic.has_picture()) || self.text_edit.as_ref().is_some_and(|(_, s)| s.changed())
+    }
+
+    /// Before it is saved or closed: takes in what is being written, as if that had been confirmed. It is another name for a tag, a
+    /// picture for a map, or the text of a sign or book (which stays open).
+    pub fn take_in_text(&mut self) {
+        if let Some((path, name)) = self.rename.take()
+            && name != seg_name(&path)
+        {
+            self.finish_rename(path, name);
+        }
+        if let Some((path, ids)) = self.hex.as_mut().and_then(|h| Some((h.path.clone(), h.pic.take()?))) {
+            self.frame_start = Some(self.snap());
+            self.apply(Action::Snapshot);
+            self.set_array_bytes(&path, &ids);
+            self.apply(Action::ChangedAt(path));
+        }
+        let Some((path, mut state)) = self.text_edit.take() else { return };
+        if state.changed() {
+            self.put_text(path.clone(), &state);
+            state.applied();
+        }
+        self.text_edit = Some((path, state));
     }
 
     /// Draws the trades screen, if one is open, and applies what the user does in it.
@@ -4929,7 +4954,7 @@ impl NbtTree {
             self.trades = None;
             return;
         };
-        let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
+        let version = version_of(&self.root.tag);
         let list = crate::mob_edit::trades(c, version);
         let who = mctk_convert::view::java_entity_id(c).map_or_else(|| t!("nbt_view.villager").to_string(), |id| item_name(&id));
         let title = match crate::naming::mob_name(c) {
@@ -4959,11 +4984,11 @@ impl NbtTree {
         } else {
             self.container_kind(&list)
         };
-        let numeric = self.numbered_items || matches!(get_ref(&self.root.tag, &list), Some(Tag::List(l)) if l.iter().any(|t| matches!(t.get("id"), Some(Tag::Short(_) | Tag::Int(_)))));
+        let form = self.stack_form(&list);
         let _ = name;
         // (A mob's, by whose it is.)
         let title = self.carrier(&list).map_or_else(|| kind.title().to_string(), |id| format!("{}: {}", item_name(&id), t!("common.inventory")));
-        let (edits, open) = crate::inventory::show(ui, &mut state, &slots, &title, kind, numeric, self.root.tag.get("DataVersion").and_then(Tag::as_i64));
+        let (edits, open) = crate::inventory::show(ui, &mut state, &slots, &title, kind, form, version_of(&self.root.tag));
         for edit in edits {
             self.frame_start = Some(self.snap());
             self.inventory_edit(&list, &slots, edit, &mut state);
@@ -5015,10 +5040,7 @@ impl NbtTree {
             Edit::Add { slot, id, count } if bedrock && self.bedrock_slot_path(list, slot).is_some() => {
                 let Some(path) = self.bedrock_slot_path(list, slot) else { return };
                 let Some(mut c) = get_ref(&self.root.tag, &path).and_then(Tag::as_compound).cloned() else { return };
-                c.insert("Name".into(), Tag::String(id));
-                c.insert("Count".into(), Tag::Byte(count.clamp(1, 127) as i8));
-                c.insert("Damage".into(), Tag::Short(0));
-                c.entry("WasPickedUp".to_string()).or_insert(Tag::Byte(0));
+                c.extend(crate::mob_edit::make_stack(crate::mob_edit::StackForm::Bedrock, &id, count.clamp(1, 127)));
                 self.apply(Action::SetValues(vec![(path, Tag::Compound(c))], t!("nbt_view.added_an_item").into()));
                 state.selected = Some(slot);
             }
@@ -5077,7 +5099,7 @@ impl NbtTree {
             Edit::Stack { index, edit } => {
                 let p = stack_at(index);
                 let Some(mut c) = get_ref(&self.root.tag, &p).and_then(Tag::as_compound).cloned() else { return };
-                let version = self.root.tag.get("DataVersion").and_then(Tag::as_i64);
+                let version = version_of(&self.root.tag);
                 edit.apply(&mut c, version);
                 self.apply(Action::SetValues(vec![(p, Tag::Compound(c))], edit.note()));
             }
@@ -5143,73 +5165,41 @@ impl NbtTree {
         }
     }
 
-    /// A new item stack for the list, written like the stacks already in it (or like a world of
-    /// this version when there are none): a number for an id in console and old worlds, `count`
-    /// as an int from 1.20.5 on, `Count` as a byte before.
-    fn new_stack(&mut self, list: &TagPath, slot: i8, id: &str) -> Option<Compound> {
+    /// How a stack put in this list is written: like those in it, else like what holds it (or the whole document) has them or is itself.
+    fn stack_form(&self, list: &TagPath) -> crate::mob_edit::StackForm {
         if self.numbered_items {
-            let Some((n, damage)) = mctk_mapping::legacy::legacy().numeric_item(id) else {
-                self.status = t!("nbt_view.that_item_has_no_number_in_this_kind_of").into();
-                return None;
-            };
-            let mut c = Compound::new();
-            c.insert("id".into(), Tag::Short(n as i16));
-            c.insert("Damage".into(), Tag::Short(damage as i16));
-            c.insert("Count".into(), Tag::Byte(1));
-            c.insert("Slot".into(), Tag::Byte(slot));
-            return Some(c);
+            return crate::mob_edit::StackForm::Numeric;
         }
-        let Some(Tag::List(l)) = get_ref(&self.root.tag, list) else { return None };
-        let existing = l.iter().filter_map(Tag::as_compound);
-        if existing.clone().any(is_bedrock_item) {
-            let mut c = Compound::new();
-            c.insert("Name".into(), Tag::String(id.to_string()));
-            c.insert("Count".into(), Tag::Byte(1));
-            c.insert("Damage".into(), Tag::Short(0));
-            c.insert("WasPickedUp".into(), Tag::Byte(0));
-            c.insert("Slot".into(), Tag::Byte(slot));
-            return Some(c);
-        }
-        let numeric = existing.clone().find_map(|c| match c.get("id") {
-            Some(Tag::Short(_)) => Some(false),
-            Some(Tag::Int(_)) => Some(true),
+        let root = &self.root.tag;
+        let like = (0..=list.len()).rev().find_map(|n| match get_ref(root, &list[..n])? {
+            Tag::List(l) => l.iter().filter_map(Tag::as_compound).find(|c| item_stack(c).is_some()),
+            Tag::Compound(c) => (n == 0 || c.contains_key("id") || c.contains_key("identifier")).then_some(c),
             _ => None,
         });
-        let modern = existing.clone().any(|c| c.contains_key("count"))
-            || (l.is_empty() && self.root.tag.get("DataVersion").and_then(Tag::as_i64).is_some_and(|v| v >= 3837));
-        let mut c = Compound::new();
-        // A list of the current console games: text ids next to a byte `Count` and a short `Damage`.
-        let text_ids = existing.clone().any(|c| {
-            matches!(c.get("id"), Some(Tag::String(s)) if current_console_item(s).is_some()) && matches!(c.get("Damage"), Some(Tag::Short(_)))
-        });
-        if text_ids {
-            let Some((n, damage)) = mctk_mapping::legacy::legacy().numeric_item(id) else {
-                self.status = t!("nbt_view.that_item_has_no_number_in_this_kind_of").into();
-                return None;
-            };
-            c.insert("id".into(), Tag::String(mctk_convert::current_item_text(n as i16)));
-            c.insert("Damage".into(), Tag::Short(damage as i16));
-            c.insert("Count".into(), Tag::Byte(1));
-            c.insert("Slot".into(), Tag::Byte(slot));
-            return Some(c);
+        like.map_or_else(Default::default, |c| crate::mob_edit::StackForm::of(c, self.stack_version()))
+    }
+
+    /// The version whose stacks this has. (Without one it is a chunk, a player or the level.dat of a console game or of Java 1.8. Anything
+    /// else says nothing: it is taken for a newer one.)
+    fn stack_version(&self) -> Option<i64> {
+        let root = &self.root.tag;
+        let world = ["Level", "Inventory", "UUID"].iter().any(|k| root.get(k).is_some()) || matches!(root.get("Data"), Some(Tag::Compound(_)));
+        version_of(root).or_else(|| (!world).then_some(3700))
+    }
+
+    /// A new item stack for the list, written as [`Self::stack_form`] says.
+    fn new_stack(&mut self, list: &TagPath, slot: i8, id: &str) -> Option<Compound> {
+        let form = self.stack_form(list);
+        if !form.has(id) {
+            self.status = t!("nbt_view.that_item_has_no_number_in_this_kind_of").into();
+            return None;
         }
-        match numeric {
-            Some(wide) => {
-                let Some((n, damage)) = mctk_mapping::legacy::legacy().numeric_item(id) else {
-                    self.status = t!("nbt_view.that_item_has_no_number_in_this_kind_of").into();
-                    return None;
-                };
-                c.insert("id".into(), if wide { Tag::Int(i32::from(n)) } else { Tag::Short(n as i16) });
-                c.insert("Damage".into(), Tag::Short(damage as i16));
-            }
-            None => {
-                c.insert("id".into(), Tag::String(id.to_string()));
-            }
-        }
-        if modern {
-            c.insert("count".into(), Tag::Int(1));
-        } else {
-            c.insert("Count".into(), Tag::Byte(1));
+        let mut c = crate::mob_edit::make_stack(form, id, 1);
+        // (Some console worlds have the numbers as ints.)
+        let wide = matches!(get_ref(&self.root.tag, list), Some(Tag::List(l)) if l.iter().any(|t| matches!(t.get("id"), Some(Tag::Int(_)))));
+        if let (true, Some(Tag::Short(n))) = (wide, c.get("id")) {
+            let n = i32::from(*n);
+            c.insert("id".into(), Tag::Int(n));
         }
         c.insert("Slot".into(), Tag::Byte(slot));
         Some(c)
@@ -5263,9 +5253,9 @@ impl NbtTree {
             let key = path_key(&h.path);
             let panel = array_view::Panel { key: &key, name: &name, read_only: locked };
             let blank = matches!(get_ref(&self.root.tag, &h.path), Some(Tag::ByteArray(a)) if a.iter().all(|b| *b == 0));
-            array_view::map_bar(&mut left, &panel, blank);
+            array_view::map_bar(&mut left, &panel, &mut h.pic, blank);
             let body = Rect::from_min_max(pos2(full.left(), bar.bottom()), full.max);
-            self.map_ui(ui, body, &h.path, &panel);
+            self.map_ui(ui, body, &h.path, &panel, &mut h.pic);
             out
         } else {
             h.ed.ui(ui, &name, locked, &[t!("common.hex")], &mut 0)
@@ -5362,11 +5352,17 @@ impl NbtTree {
             } else if keep {
                 self.rename = Some((path, name));
             }
+        } else {
+            // (It may have been taken in by a save.)
+            ui.data_mut(|d| d.remove::<String>(Id::new("rename-seen")));
         }
         if !self.read_only
             && crate::keys::pressed(ui.ctx(), crate::keys::Cmd::Delete)
             && self.rename.is_none()
             && !self.typing()
+            && !crate::keys::are_taken(ui.ctx())
+            // (With the pointer over the files on the left it is for the file chosen there.)
+            && ui.ctx().pointer_latest_pos().is_none_or(|p| p.x >= ui.max_rect().left())
         {
             if let Some(p) = self.selected.clone().filter(|p| !p.is_empty()) {
                 self.frame_start = Some(self.snap());
@@ -5375,8 +5371,8 @@ impl NbtTree {
         }
         self.shortcuts(ui);
         // Ctrl and the wheel over the tree scale it.
+        let over = ui.rect_contains_pointer(ui.max_rect());
         let wheel = ui.input(|i| {
-            let over = i.pointer.hover_pos().is_some_and(|p| ui.max_rect().contains(p));
             (over && i.modifiers.command).then_some(i.raw_scroll_delta.y + i.smooth_scroll_delta.y)
         });
         if let Some(d) = wheel.filter(|d| *d != 0.0) {
@@ -5439,7 +5435,7 @@ impl NbtTree {
                     k: tree_scale(ui.ctx()) / ui.ctx().zoom_factor(),
                     container: &container,
                     chests: &chests,
-                    data_version: self.root.tag.get("DataVersion").and_then(Tag::as_i64),
+                    data_version: self.stack_version(),
                 };
                 let label = if self.root.name.is_empty() {
                     String::new()
@@ -5718,6 +5714,48 @@ mod tests {
         t.undo();
         assert!(now(&t) == colors, "clearing it was not undone");
         assert!(frame(&mut t, vec![]).iter().any(picture));
+        // A picture whose options are still open is taken in before a save, as one step to undo. No other map has it.
+        t.dirty = false;
+        t.hex.as_mut().unwrap().pic = array_view::State::importing([255; 3]);
+        frame(&mut t, vec![]);
+        assert!(!t.dirty && now(&t) == colors);
+        t.take_in_text();
+        assert!(t.dirty && now(&t).iter().all(|c| *c == 34), "white all over");
+        t.undo();
+        assert!(now(&t) == colors);
+        t.take_in_text();
+        assert!(now(&t) == colors, "only once");
+        t.hex.as_mut().unwrap().pic = array_view::State::importing([255; 3]);
+        assert!(t.open_map_editor());
+        frame(&mut t, vec![]);
+        t.take_in_text();
+        assert!(now(&t) == colors);
+    }
+
+    /// A sign's text that is still being written is taken in before a save, as one step to undo, and the screen stays open. With
+    /// nothing written in it there is nothing to take in.
+    #[test]
+    fn a_save_takes_in_the_text_being_written() {
+        let mut c = Compound::new();
+        c.insert("id".into(), Tag::String("minecraft:sign".into()));
+        (1..=4).for_each(|i| drop(c.insert(format!("Text{i}"), Tag::String(r#"{"text":"old"}"#.into()))));
+        let mut t = NbtTree::new(NamedTag { name: String::new(), tag: Tag::Compound(c) });
+        let line = |t: &NbtTree| crate::rich_text::sign_sides(t.root.tag.as_compound().unwrap())[0].lines[1].clone();
+        t.apply_open(Action::OpenText(vec![]));
+        t.take_in_text();
+        assert!(!t.dirty && t.text_edit.is_some());
+        match t.text_edit.as_mut().map(|(_, s)| &mut s.draft) {
+            Some(crate::text_edit::Draft::Sign { sides, .. }) => sides[0].lines[1] = "new".into(),
+            _ => panic!("the sign's screen"),
+        }
+        t.take_in_text();
+        assert!(t.dirty && t.text_edit.is_some());
+        assert_eq!(line(&t), "new");
+        t.dirty = false;
+        t.take_in_text();
+        assert!(!t.dirty, "only once");
+        t.undo();
+        assert_eq!(line(&t), "old");
     }
 
     #[test]
@@ -5786,6 +5824,41 @@ mod tests {
         t.frame_start = Some(t.snap());
         t.apply(Action::SetItem(item.clone(), "minecraft:stone".into()));
         assert!(t.undo.is_empty());
+    }
+
+    /// Today's stone stairs have the name that the cobblestone ones had until 1.12: without a damage beside it, it is today's.
+    #[test]
+    fn a_name_of_today_is_not_read_as_one_of_then() {
+        let stack: Compound = [("id", Tag::String("minecraft:stone_stairs".into())), ("count", Tag::Int(5))].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        assert_eq!(item_stack(&stack), Some(("minecraft:stone_stairs".to_string(), Some(5))));
+        let mut root = Compound::new();
+        root.insert("DataVersion".into(), Tag::Int(3953));
+        root.insert("Items".into(), Tag::List(List::from_tags(TagType::Compound, vec![Tag::Compound(stack)]).unwrap()));
+        let mut t = NbtTree::new(NamedTag { name: String::new(), tag: Tag::Compound(root) });
+        let at: TagPath = vec![Seg::Key("Items".into()), Seg::Index(0)];
+        t.frame_start = Some(t.snap());
+        t.apply(Action::SetItem(at.clone(), "minecraft:cobblestone_stairs".into()));
+        assert_eq!(get_ref(&t.root.tag, &at).and_then(|s| s.get("id")), Some(&Tag::String("minecraft:cobblestone_stairs".into())));
+    }
+
+    /// level.dat says its version in `Data`: an item of the player in it is changed as that version writes it.
+    #[test]
+    fn items_in_level_dat_are_written_as_its_version_has_them() {
+        let of = |pairs: Vec<(&str, Tag)>| Tag::Compound(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+        let text = |t: &str| Tag::String(t.into());
+        let dirt = of(vec![("id", text("minecraft:dirt")), ("Damage", Tag::Short(0)), ("Count", Tag::Byte(1)), ("Slot", Tag::Byte(0))]);
+        let inventory = Tag::List(List::from_tags(TagType::Compound, vec![dirt]).unwrap());
+        let root = of(vec![("Data", of(vec![("DataVersion", Tag::Int(1343)), ("Player", of(vec![("Inventory", inventory)]))]))]);
+        let stack: TagPath = vec![Seg::Key("Data".into()), Seg::Key("Player".into()), Seg::Key("Inventory".into()), Seg::Index(0)];
+        let mut t = NbtTree::new(NamedTag { name: String::new(), tag: root });
+        let mut change = |to: &str| {
+            t.frame_start = Some(t.snap());
+            t.apply(Action::SetItem(stack.clone(), to.into()));
+            get_ref(&t.root.tag, &stack).cloned().unwrap()
+        };
+        assert_eq!(change("minecraft:cobblestone").get("id"), Some(&text("minecraft:cobblestone")));
+        let egg = change("minecraft:pig_spawn_egg");
+        assert_eq!(egg.get("tag").and_then(|t| t.get("EntityTag")).and_then(|e| e.get("id")), Some(&text("minecraft:pig")));
     }
 
     #[test]
@@ -5959,6 +6032,67 @@ mod tests {
         let id_tag = |slot: i8| slots.iter().find(|s| s.slot == slot).and_then(|s| s.stack.get("id").cloned());
         assert_eq!(id_tag(5), Some(Tag::String("minecraft:diamond".into())));
         assert_eq!(id_tag(6), Some(Tag::String("1".into())));
+    }
+
+    /// Items in worlds from before 1.13 and of the console games are shown as what they are, and put in and changed as those worlds call them.
+    #[test]
+    fn items_are_written_as_their_world_calls_them() {
+        use crate::inventory::Edit;
+        let of = |pairs: Vec<(&str, Tag)>| Tag::Compound(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+        let text = |t: &str| Tag::String(t.into());
+        let list = |l: Vec<Tag>| Tag::List(List::from_tags(TagType::Compound, l).unwrap());
+        let chest = |more: Vec<(&str, Tag)>, items: Vec<Tag>| of(more.into_iter().chain([("Items", list(items))]).collect());
+        // (A chunk, with the chest in it.)
+        let chunk = |version: Option<i32>, chest: Tag| of(version.into_iter().map(|v| ("DataVersion", Tag::Int(v))).chain([("Level", of(vec![("TileEntities", list(vec![chest]))]))]).collect());
+        let items: TagPath = vec![Seg::Key("Level".into()), Seg::Key("TileEntities".into()), Seg::Index(0), Seg::Key("Items".into())];
+        let put = |root: Tag, path: &TagPath, slot: i8, id: &str| {
+            let mut t = NbtTree::new(NamedTag { name: String::new(), tag: root });
+            t.frame_start = Some(t.snap());
+            t.inventory_edit(path, &t.inventory_slots(path), Edit::Add { slot, id: id.into(), count: 2 }, &mut crate::inventory::State::default());
+            t
+        };
+        let last = |t: &NbtTree, path: &TagPath| get_ref(&t.root.tag, path).and_then(Tag::as_list).and_then(|l| l.iter().last()).and_then(Tag::as_compound).cloned().unwrap_or_default();
+
+        // An empty chest: Java 1.12 and 1.20, the newer consoles, the older ones, and Bedrock.
+        let named = || vec![("id", text("minecraft:chest"))];
+        for (root, id, damage) in [
+            (chunk(Some(1343), chest(named(), vec![])), text("minecraft:planks"), Some(Tag::Short(1))),
+            (chunk(Some(3463), chest(named(), vec![])), text("minecraft:spruce_planks"), None),
+            (chunk(None, chest(named(), vec![])), text("5"), Some(Tag::Short(1))),
+            (chunk(None, chest(vec![("id", text("Chest"))], vec![])), Tag::Short(5), Some(Tag::Short(1))),
+        ] {
+            let t = put(root, &items, 3, "minecraft:spruce_planks");
+            let made = last(&t, &items);
+            assert_eq!((made.get("id"), made.get("Damage").cloned(), made.get("Count")), (Some(&id), damage, Some(&Tag::Byte(2))));
+            assert_eq!(t.inventory_slots(&items)[0].id, "minecraft:spruce_planks");
+        }
+        let top: TagPath = vec![Seg::Key("Items".into())];
+        let bedrock = put(chest(vec![("id", text("Chest")), ("isMovable", Tag::Byte(1))], vec![]), &top, 0, "minecraft:short_grass");
+        assert_eq!(bedrock.inventory_slots(&top)[0].id, "minecraft:short_grass");
+        assert!(last(&bedrock, &top).get("Name").is_some());
+        // A schematic, and a file that says nothing.
+        let loose = |more| last(&put(chest(more, vec![]), &top, 0, "minecraft:spruce_planks"), &top);
+        assert!([loose(vec![]), loose(named()), loose(vec![("MinecraftDataVersion", Tag::Int(3463))])].iter().all(|made| made.get("id") == Some(&text("minecraft:spruce_planks")) && !made.contains_key("Damage")));
+        // A player of a newer console game, which says a version of Java.
+        let pockets: TagPath = vec![Seg::Key("Inventory".into())];
+        let player = of(vec![("DataVersion", Tag::Int(922)), ("UUID", text("New")), ("Inventory", list(vec![]))]);
+        assert_eq!(last(&put(player, &pockets, 0, "minecraft:red_concrete"), &pockets).get("id"), Some(&text("251")));
+
+        // Changed: another color is only another damage, and what that world does not have changes nothing.
+        let wool = of(vec![("id", text("minecraft:wool")), ("Damage", Tag::Short(5)), ("Count", Tag::Byte(7)), ("Slot", Tag::Byte(0))]);
+        let mut t = NbtTree::new(NamedTag { name: String::new(), tag: chunk(Some(1343), chest(named(), vec![wool])) });
+        assert_eq!(t.inventory_slots(&items)[0].id, "minecraft:lime_wool");
+        let stack: TagPath = items.iter().cloned().chain([Seg::Index(0)]).collect();
+        let mut change = |to: &str| {
+            t.frame_start = Some(t.snap());
+            t.apply(Action::SetItem(stack.clone(), to.into()));
+            let c = get_ref(&t.root.tag, &stack).unwrap();
+            (c.get("id").cloned(), c.get("Damage").cloned(), t.undo.len())
+        };
+        assert_eq!(change("minecraft:netherite_ingot"), (Some(text("minecraft:wool")), Some(Tag::Short(5)), 0));
+        assert_eq!(change("minecraft:white_wool"), (Some(text("minecraft:wool")), Some(Tag::Short(0)), 1));
+        assert_eq!(change("minecraft:polar_bear_spawn_egg"), (Some(text("minecraft:spawn_egg")), Some(Tag::Short(0)), 2));
+        assert_eq!(t.inventory_slots(&items)[0].id, "minecraft:polar_bear_spawn_egg");
     }
 
     #[test]
@@ -6327,6 +6461,7 @@ mod tests {
         t.frame_start = Some(t.snap());
         t.apply(Action::Snapshot);
         *get_mut(&mut t.root.tag, &a).unwrap() = Tag::Int(9);
+        t.apply(Action::ChangedAt(a.clone()));
         t.undo();
         assert_eq!(t.root.tag.get("a"), Some(&Tag::Int(5)));
         assert!(t.undone.iter().any(|u| *u.path() == a));
@@ -6340,6 +6475,7 @@ mod tests {
         t.frame_start = Some(t.snap());
         t.apply(Action::Snapshot);
         *get_mut(&mut t.root.tag, &a).unwrap() = Tag::Int(2);
+        t.apply(Action::ChangedAt(a));
         assert!(t.dirty);
         t.undo();
         assert!(!t.dirty, "back at the opened state");
@@ -6353,6 +6489,93 @@ mod tests {
         t.redo();
         assert!(!t.dirty);
     }
+    /// Delete goes to what is being typed in, or to the dialog that is up, not to the tag selected behind it.
+    #[test]
+    fn delete_is_not_for_the_tag_while_something_else_is_written() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut t = NbtTree::new(NamedTag { name: String::new(), tag: Tag::Compound([("a".to_string(), Tag::Int(1))].into()) });
+        t.selected = Some(vec![Seg::Key("a".into())]);
+        let key = || egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let mut name = String::from("world");
+        let mut deletes = |other: usize| {
+            // (The first frames bring up what the key goes to.)
+            for frame in 0..4 {
+                let input = egui::RawInput { events: (frame == 3).then(key).into_iter().collect(), ..Default::default() };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| t.ui(ui, false));
+                    if other == 1 {
+                        egui::Window::new("name").show(ctx, |ui| ui.text_edit_singleline(&mut name).request_focus());
+                    } else if other == 2 {
+                        egui::Modal::new(Id::new("dialog")).show(ctx, |ui| ui.label("?"));
+                    } else {
+                        ctx.memory_mut(|m| m.focused().map(|id| m.surrender_focus(id)));
+                    }
+                });
+            }
+            t.dirty
+        };
+        assert!(!deletes(1) && !deletes(2) && deletes(0));
+    }
+
+    /// Another name being written for a tag is taken in when the World Explorer shows something else.
+    #[test]
+    fn a_name_being_written_is_kept_when_something_else_is_shown() {
+        let sign = |x: i32| Tag::Compound([("id", Tag::String("minecraft:sign".into())), ("x", Tag::Int(x)), ("y", Tag::Int(64)), ("z", Tag::Int(0))].map(|(k, v)| (k.to_string(), v)).into());
+        let list = Tag::List(List::from_tags(TagType::Compound, vec![sign(1), sign(2)]).unwrap());
+        let mut t = NbtTree::new(NamedTag { name: String::new(), tag: Tag::Compound([("block_entities".to_string(), list)].into()) });
+        t.rename = Some((vec![Seg::Key("block_entities".into()), Seg::Index(0), Seg::Key("x".into())], "xx".into()));
+        assert!(t.reveal_block_entity([2, 64, 0]) && t.rename.is_none());
+        let first = t.root.tag.get("block_entities").and_then(Tag::as_list).and_then(|l| l.get(0).cloned()).unwrap();
+        assert!(first.get("xx").is_some() && first.get("x").is_none());
+    }
+
+    #[test]
+    fn what_gets_into_a_number_box() {
+        use egui::Event::{Paste, Text};
+        for (floating, mut e, want) in [
+            (true, Text(",".into()), Text(",".into())),
+            (true, Paste("12,75 m".into()), Paste("12.75".into())),
+            (true, Paste("1,234.5".into()), Paste("1234.5".into())),
+            (true, Paste("12.75,".into()), Paste("12.75".into())),
+            (false, Paste("\u{2212}1,000.".into()), Paste("\u{2212}1000".into())),
+            (false, Paste("64.0,".into()), Paste("64".into())),
+        ] {
+            assert!(of_a_number(&mut e, floating) && e == want, "{e:?}");
+        }
+        assert!(!of_a_number(&mut Text(",".into()), false) && of_a_number(&mut egui::Event::PointerGone, false));
+    }
+
+    /// A box that was entered and left as it was is no change. What is typed in it is one step to undo, and another one after a
+    /// save or an undo: it would not count as changed otherwise.
+    #[test]
+    fn a_box_counts_once_something_is_typed_in_it() {
+        let mut c = Compound::new();
+        c.insert("a".into(), Tag::Int(1));
+        let mut t = NbtTree::new(NamedTag { name: String::new(), tag: Tag::Compound(c) });
+        let a = vec![Seg::Key("a".into())];
+        let put = |t: &mut NbtTree, n: i32| {
+            t.frame_start = Some(t.snap());
+            *get_mut(&mut t.root.tag, &a).unwrap() = Tag::Int(n);
+            t.apply(Action::ChangedAt(a.clone()));
+        };
+        let is = |t: &NbtTree, n: i64, dirty: bool, steps: usize| assert_eq!((t.root.tag.get("a").and_then(Tag::as_i64), t.dirty, t.undo.len()), (Some(n), dirty, steps));
+        t.apply_open(Action::Snapshot);
+        is(&t, 1, false, 0);
+        put(&mut t, 2);
+        put(&mut t, 25);
+        is(&t, 25, true, 1);
+        t.mark_saved();
+        put(&mut t, 250);
+        is(&t, 250, true, 2);
+        t.undo();
+        is(&t, 25, false, 1);
+        put(&mut t, 3);
+        is(&t, 3, true, 2);
+        t.undo();
+        is(&t, 25, false, 1);
+    }
+
     /// An edit made after undoing past the save, or past the World Explorer's changes, makes another document: it counts as
     /// changed, and by this tab, however many steps there are (it would be let go without a word otherwise).
     #[test]

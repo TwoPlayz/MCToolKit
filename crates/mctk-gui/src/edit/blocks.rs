@@ -153,7 +153,7 @@ impl ChunkEdit {
                 let jc = ed.java(cx, cz)?;
                 let chunk = mctk_java::Chunk::from_nbt(jc.root?).ok()?;
                 // 1.18 (data version 2860) made the world reach from -64 to 319.
-                let tall = chunk.data_version.is_some_and(|v| v >= 2860) || chunk.sections.iter().any(|s| s.y < 0);
+                let tall = chunk.data_version.is_some_and(|v| v >= 2860) || chunk.sections.iter().any(|s| s.y < 0 && s.blocks.is_some());
                 let (lo, hi) = if tall { (-64, 319) } else { (0, 255) };
                 (Kind::Java { chunk: Box::new(chunk), entities: jc.entities }, lo, hi)
             }
@@ -237,7 +237,7 @@ impl ChunkEdit {
                 if let Some(v) = extended.filter(|v| (v & !mctk_console::V12_IN_WATER) >> 4 > 255) {
                     return mctk_convert::view::console_extended_state(v);
                 }
-                let mut s = chunk.block(x, y as usize, z).map_or_else(BlockState::air, |(id, d)| crate::world::legacy_java_state(u16::from(id), d));
+                let mut s = chunk.block(x, y as usize, z).map_or_else(BlockState::air, |(id, d)| crate::world::legacy_java_state(u16::from(id), mctk_console::java_data(id, d)));
                 // ...and that a block stands in water (where Java's can).
                 if extended.is_some() && mctk_mapping::mappings().complete_java(&s).properties.contains_key("waterlogged") {
                     s.properties.insert("waterlogged".into(), "true".into());
@@ -306,7 +306,9 @@ impl ChunkEdit {
                 true
             }
             Kind::Console { chunk } => {
-                let numeric = if state.is_air() { Some((0, 0)) } else { mctk_mapping::legacy::legacy().numeric_state(state) }.filter(|(id, _)| *id <= 255);
+                let numeric = if state.is_air() { Some((0, 0)) } else { mctk_mapping::legacy::legacy().numeric_state(state) }
+                    .filter(|(id, _)| *id <= 255)
+                    .map(|(id, d)| (id, mctk_console::console_data(id as u8, d)));
                 // The newest format has more blocks, and keeps the water a block stands in.
                 let extended = if chunk.holds_extended() && !state.is_air() {
                     let wet = state.properties.get("waterlogged").is_some_and(|v| v == "true");

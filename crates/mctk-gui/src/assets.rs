@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,9 @@ struct State {
     checked: Option<PathBuf>,
     /// Files the server does not have (so they are not asked for again).
     missing: HashSet<String>,
-    /// Files that could not be had, and when that was: they are left alone for a moment (see [`AGAIN_AFTER`]).
-    failed: std::collections::HashMap<String, Instant>,
+    /// Files that could not be had, and when that was: they are left alone for a moment (see [`AGAIN_AFTER`]). And whether it was
+    /// the window's thread that asked: that gives up at once, so the others ask all the same.
+    failed: std::collections::HashMap<String, (Instant, bool)>,
     /// The server could not be reached: only what is kept is used.
     offline: bool,
     /// Each folder's files, from its listing (`_list.json`, kept beside them), so a file the
@@ -32,6 +34,10 @@ struct State {
 /// pictures at every frame. Those of the lists are made again after `icons::RETRY`, which is longer.)
 const AGAIN_AFTER: Duration = Duration::from_secs(8);
 
+/// Whether the last request got no answer to go by: the connection is gone, or the server refuses. (That a file is not there is an
+/// answer.)
+static GONE: AtomicBool = AtomicBool::new(false);
+
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     // (Tests share one folder, whichever runs first.)
     let root = if cfg!(test) { Some(std::env::temp_dir().join("mctk-snapshot-pack")) } else { None };
@@ -40,6 +46,7 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
 
 /// The files in a folder of the assets (`assets/minecraft/textures/item`), from its listing.
 fn listing(root: &Path, dir: &str, offline: bool) -> Option<std::sync::Arc<HashSet<String>>> {
+    let offline = offline || cannot_wait();
     if let Some(l) = STATE.lock().ok()?.lists.get(dir) {
         return l.clone();
     }
@@ -58,7 +65,7 @@ fn listing(root: &Path, dir: &str, offline: bool) -> Option<std::sync::Arc<HashS
         std::sync::Arc::new(names("files").into_iter().chain(names("directories")).collect::<HashSet<String>>())
     });
     // (Not remembered when it could not be had, offline, so it is tried again later.)
-    if list.is_some() || !offline {
+    if list.is_some() || !offline && !cannot_wait() {
         STATE.lock().ok()?.lists.insert(dir.to_string(), list.clone());
     }
     list
@@ -86,6 +93,18 @@ fn agent() -> ureq::Agent {
 thread_local! {
     /// How many files this thread could not get, though the game may well have them (see [`unreached`]).
     static UNREACHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether the window is drawn on this thread.
+    static DRAWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Says that the window is drawn on this thread. It stands still while it waits for the server, so it does not wait long.
+pub fn this_thread_draws() {
+    DRAWS.set(true);
+}
+
+/// Whether this is the window's thread, and the server gives no answer: then it is not asked from here.
+fn cannot_wait() -> bool {
+    DRAWS.get() && GONE.load(Relaxed)
 }
 
 /// How many files this thread could not get for want of an answer from the server (or of room to keep them), not
@@ -94,8 +113,20 @@ pub fn unreached() -> u64 {
     UNREACHED.get()
 }
 
-fn note_unreached() {
+pub(crate) fn note_unreached() {
     UNREACHED.set(UNREACHED.get() + 1);
+}
+
+/// Whether this is the window's thread, which waits for nothing that may take long.
+pub fn draws() -> bool {
+    DRAWS.get()
+}
+
+/// Whether the window's thread got less than it wanted since `before` (see [`unreached`]). It gives up at once, so what it made then
+/// is not to be kept. (What the others made is: they tried for a while, and would work out each block over and over while the
+/// connection is gone.)
+pub fn gave_up(before: u64) -> bool {
+    draws() && unreached() != before
 }
 
 /// Sets the folder the assets are kept in.
@@ -218,15 +249,41 @@ pub fn version() -> Option<String> {
     std::fs::read_to_string(root.join("mcasset_version.txt")).ok().and_then(|v| v.lines().next().map(|l| l.trim().to_string()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Another server for this thread to ask, in a test.
+    static ELSEWHERE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn address(rel: &str) -> String {
+    #[cfg(test)]
+    if let Some(server) = ELSEWHERE.with_borrow(Clone::clone) {
+        return format!("{server}/{rel}");
+    }
+    format!("{BASE}/{rel}")
+}
+
 /// Asks the server for a file: its answer, `None` if it has no such file. A failure that is not that (a dropped
-/// connection, too many at once) is tried again a few times.
+/// connection, too many at once) is tried again a few times. (The window does not wait for that, and never long for an answer.)
 fn ask(rel: &str) -> Result<Option<ureq::Response>, String> {
     let mut tries = 0;
     loop {
-        match agent().get(&format!("{BASE}/{rel}")).call() {
+        let mut request = agent().get(&address(rel));
+        if DRAWS.get() {
+            request = request.timeout(Duration::from_secs(3));
+        }
+        let answer = request.call();
+        let gone = !matches!(answer, Ok(_) | Err(ureq::Error::Status(404, _)));
+        if !gone {
+            GONE.store(false, Relaxed);
+        }
+        match answer {
             Ok(r) => return Ok(Some(r)),
             Err(ureq::Error::Status(404, _)) => return Ok(None),
-            Err(e) if tries >= 3 => return Err(e.to_string()),
+            Err(e) if tries >= 3 || gone && DRAWS.get() => {
+                GONE.store(gone, Relaxed);
+                return Err(e.to_string());
+            }
             Err(_) => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(250 << tries));
@@ -239,11 +296,43 @@ fn ask(rel: &str) -> Result<Option<ureq::Response>, String> {
 /// the kept copy, downloaded first if need be. `None` if the game has no such file (or it
 /// cannot be fetched now).
 pub fn fetch(rel: &str) -> Option<PathBuf> {
+    get(rel, false)
+}
+
+/// What the window's thread could not get is asked for again on a thread of its own, one file after the other.
+fn get_later(rel: &str) {
+    /// The files, the first of them being asked for, and whether the thread is there.
+    static LEFT: Mutex<(Vec<String>, bool)> = Mutex::new((Vec::new(), false));
+    let Ok(mut left) = LEFT.lock() else { return };
+    if !left.0.iter().any(|r| r == rel) {
+        left.0.push(rel.to_string());
+    }
+    if std::mem::replace(&mut left.1, true) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let next = || {
+            let mut left = LEFT.lock().ok()?;
+            let next = left.0.first().cloned();
+            left.1 = next.is_some();
+            next
+        };
+        while let Some(rel) = next() {
+            get(&rel, true);
+            if let Ok(mut left) = LEFT.lock() {
+                left.0.retain(|r| *r != rel);
+            }
+        }
+    });
+}
+
+/// See [`fetch`]. With `again`, also when it could not be had just now.
+fn get(rel: &str, again: bool) -> Option<PathBuf> {
     let (root, lacking, failed) = {
         let mut s = STATE.lock().ok()?;
         let root = s.root.clone()?;
         check(&mut s, &root);
-        (root, s.offline || s.missing.contains(rel) || rel.contains(".."), s.failed.get(rel).is_some_and(|t| t.elapsed() < AGAIN_AFTER))
+        (root, s.offline || s.missing.contains(rel) || rel.contains(".."), !again && s.failed.get(rel).is_some_and(|(at, window)| at.elapsed() < AGAIN_AFTER && (draws() || !window)))
     };
     // (Looked for with nothing locked: many threads ask for many files while a world comes in.)
     let kept = root.join(rel);
@@ -263,7 +352,8 @@ pub fn fetch(rel: &str) -> Option<PathBuf> {
             return None;
         }
     }
-    let why = match ask(rel) {
+    let answer = if cannot_wait() { Err("no answer from the server".to_string()) } else { ask(rel) };
+    let why = match answer {
         Ok(Some(resp)) => match keep(resp, kept) {
             Some(kept) => return Some(kept),
             None => "it broke off, or could not be written".to_string(),
@@ -283,7 +373,10 @@ pub fn fetch(rel: &str) -> Option<PathBuf> {
     };
     eprintln!("assets: could not fetch {rel}: {why}");
     if let Ok(mut s) = STATE.lock() {
-        s.failed.insert(rel.to_string(), Instant::now());
+        s.failed.insert(rel.to_string(), (Instant::now(), draws()));
+    }
+    if DRAWS.get() {
+        get_later(rel);
     }
     note_unreached();
     None
@@ -304,4 +397,66 @@ fn keep(resp: ureq::Response, p: PathBuf) -> Option<PathBuf> {
         let _ = std::fs::remove_file(&tmp);
     }
     p.is_file().then_some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that refuses is as good as gone: the window asks it once, too.
+    #[test]
+    fn the_window_does_not_wait_for_a_server_that_refuses() {
+        use std::io::Write;
+        use std::sync::{Arc, atomic::AtomicUsize};
+        let (server, calls) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(AtomicUsize::new(0)));
+        let (at, taken) = (server.local_addr().unwrap(), calls.clone());
+        std::thread::spawn(move || {
+            for mut call in server.incoming().flatten() {
+                taken.fetch_add(1, Relaxed);
+                let _ = call.read(&mut [0; 2048]);
+                let _ = call.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        std::thread::spawn(move || {
+            ELSEWHERE.set(Some(format!("http://{at}")));
+            this_thread_draws();
+            let began = Instant::now();
+            assert!(ask("a file").is_err());
+            assert!(calls.load(Relaxed) == 1 && began.elapsed() < Duration::from_secs(2), "{} calls, {:?}", calls.load(Relaxed), began.elapsed());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Where the server gives no answer, the window's thread asks once, and then nothing more until another one got an answer.
+    #[test]
+    fn the_window_does_not_wait_for_a_server_that_is_gone() {
+        use std::sync::{Arc, atomic::AtomicUsize};
+        // (It takes the call, and hangs up.)
+        let (server, calls) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(AtomicUsize::new(0)));
+        let (at, taken) = (server.local_addr().unwrap(), calls.clone());
+        std::thread::spawn(move || {
+            for call in server.incoming() {
+                taken.fetch_add(1, Relaxed);
+                drop(call);
+            }
+        });
+        std::thread::spawn(move || {
+            ELSEWHERE.set(Some(format!("http://{at}")));
+            this_thread_draws();
+            let began = Instant::now();
+            assert!(ask("a file").is_err());
+            assert!(calls.load(Relaxed) == 1 && began.elapsed() < Duration::from_secs(2), "{} calls, {:?}", calls.load(Relaxed), began.elapsed());
+            let asks_nothing = || {
+                let before = calls.load(Relaxed);
+                GONE.store(true, Relaxed);
+                let listed = listing(Path::new("no such folder"), "assets/of_a_test", false);
+                GONE.swap(false, Relaxed) && listed.is_none() && calls.load(Relaxed) == before && !STATE.lock().unwrap().lists.contains_key("assets/of_a_test")
+            };
+            // (Whether there was an answer is known to all threads: one that another test got may come in between.)
+            assert!((0..5).any(|_| asks_nothing()));
+        })
+        .join()
+        .unwrap();
+    }
 }

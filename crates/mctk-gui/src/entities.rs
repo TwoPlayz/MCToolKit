@@ -680,10 +680,13 @@ fn pot(b: &mut Builder, props: &str, extra: Option<&Tag>) {
     b.plane(&m, &base, [[1.0, 0.0, 15.0], [15.0, 0.0, 15.0], [15.0, 0.0, 1.0], [1.0, 0.0, 1.0]], [0.0, 13.0, 14.0, 27.0]);
     // The four sides: each the plain side, or the pattern of the sherd set in it (saved as
     // back, left, right, front).
-    let sherds: Vec<String> = extra
-        .and_then(|e| e.get("sherds").and_then(Tag::as_list))
-        .map(|l| l.iter().filter_map(Tag::as_str).map(str::to_string).collect())
-        .unwrap_or_default();
+    let name = |t: Option<&Tag>| t.and_then(|t| t.as_str().or_else(|| t.get("id")?.as_str())).unwrap_or_default().to_string();
+    let sherds: Vec<String> = match extra.and_then(|e| e.get("sherds")) {
+        Some(Tag::List(l)) => l.iter().map(|t| name(Some(t))).collect(),
+        // (Since 26.3 each side by its name.)
+        Some(sides) => ["back", "left", "right", "front"].map(|k| name(sides.get(k))).to_vec(),
+        None => Vec::new(),
+    };
     let side_tex = |k: usize| -> Tex {
         let pattern = sherds.get(k).map(|s| s.rsplit(':').next().unwrap_or(s).to_string()).and_then(|s| s.strip_suffix("_pottery_sherd").map(|p| format!("entity/decorated_pot/{p}_pottery_pattern")));
         Tex::new(&pattern.unwrap_or_else(|| "entity/decorated_pot/decorated_pot_side".to_string()), 16.0, 16.0)

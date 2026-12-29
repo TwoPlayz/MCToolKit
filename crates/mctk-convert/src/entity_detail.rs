@@ -201,7 +201,7 @@ fn java_gear(java: &Compound) -> Compound {
             }
         }
     }
-    for (key, slot) in [("SaddleItem", "saddle"), ("ArmorItem", "body"), ("DecorItem", "body")] {
+    for (key, slot) in [("SaddleItem", "saddle"), ("ArmorItem", "body"), ("DecorItem", "body"), ("body_armor_item", "body")] {
         if let Some(c) = java.get(key).and_then(Tag::as_compound) {
             gear.insert(slot.into(), Tag::Compound(c.clone()));
         }
@@ -251,8 +251,9 @@ fn gear_to_bedrock(java: &Compound, kind: &str, out: &mut Compound, report: &mut
     if let Some(item) = saddle {
         put(0, item);
     }
+    // (Where a horse has its saddle, a llama has its carpet.)
     if let Some(item) = body {
-        put(1, item);
+        put(if matches!(kind, "llama" | "trader_llama") { 0 } else { 1 }, item);
     }
     let chested = int(java, "ChestedHorse") == Some(1);
     if chested {
@@ -484,9 +485,6 @@ pub(crate) fn bedrock_villager_job(actor: &Compound) -> Option<&'static str> {
 
 // ------------------------------------------------------------------ Bedrock → Java
 fn stack_to_java(item: &Compound, report: &mut EditionReport) -> Option<Compound> {
-    if item.get("Name").and_then(Tag::as_str).is_none_or(str::is_empty) {
-        return None;
-    }
     let mut out = item_to_java(item, report)?;
     out.shift_remove("Slot");
     Some(out)
@@ -513,15 +511,19 @@ fn gear_to_java(actor: &Compound, kind: &str, out: &mut Compound, report: &mut E
     }
     if matches!(kind, "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "skeleton_horse" | "zombie_horse" | "camel") {
         let chested = int(actor, "Chested") == Some(1);
+        let llama = matches!(kind, "llama" | "trader_llama");
         let mut items = Vec::new();
+        // (Until 1.9.8 a llama got its carpet where its first stack belongs. That it wears it says its armor.)
+        let carpet = compounds_of(actor, "Armor").nth(4).filter(|worn| llama && worn.contains_key("Name") && compounds_of(actor, "ChestItems").all(|i| int(i, "Slot") != Some(0)));
         for item in compounds_of(actor, "ChestItems") {
             let slot = int(item, "Slot").unwrap_or(0);
             let Some(mut c) = stack_to_java(item, report) else { continue };
             match slot {
+                1 if carpet.is_some_and(|worn| worn.iter().all(|(k, v)| item.get(k) == Some(v))) => {}
                 0 => {
-                    gear.insert("saddle".into(), Tag::Compound(c));
+                    gear.insert(if llama { "body" } else { "saddle" }.into(), Tag::Compound(c));
                 }
-                1 if !matches!(kind, "donkey" | "mule") => {
+                1 if !llama && !matches!(kind, "donkey" | "mule") => {
                     gear.insert("body".into(), Tag::Compound(c));
                 }
                 _ if chested => {
@@ -738,6 +740,34 @@ mod tests {
         let held = back.get("Items").and_then(Tag::as_list).and_then(|l| l.get(0)).unwrap();
         assert_eq!(held.get("Slot"), Some(&Tag::Byte(4)));
         assert_eq!(back.get("Tame"), Some(&Tag::Byte(1)));
+
+        // A llama's carpet is in the first place, and what it carries comes right after.
+        let first = Compound::from([("id".to_string(), s("minecraft:apple")), ("count".to_string(), Tag::Int(3)), ("Slot".to_string(), Tag::Byte(0))]);
+        let worn = Compound::from([("body".to_string(), item("minecraft:red_carpet", 1))]);
+        let llama = mob("minecraft:llama", &[("Tame", Tag::Byte(1)), ("ChestedHorse", Tag::Byte(1)), ("equipment", Tag::Compound(worn)), ("Items", compound_list(vec![first]))]);
+        let (actor, back) = there_and_back(&llama, None);
+        let there: Vec<_> = compounds_of(&actor, "ChestItems").map(|i| (int(i, "Slot"), i.get("Name").and_then(Tag::as_str))).collect();
+        assert_eq!(there, [(Some(0), Some("minecraft:red_carpet")), (Some(1), Some("minecraft:apple"))]);
+        assert_eq!(back.get("equipment").and_then(|e| e.get("body")).and_then(|i| i.get("id")), Some(&s("minecraft:red_carpet")));
+        assert!(back.get("equipment").is_some_and(|e| e.get("saddle").is_none()));
+        let held = back.get("Items").and_then(Tag::as_list).unwrap();
+        assert_eq!((held.len(), held.get(0).and_then(|i| i.get("Slot"))), (1, Some(&Tag::Byte(0))));
+        // Worlds of ours from before have the carpet in the second place, beside what it carries first. One without a carpet keeps all it has.
+        let mut before = actor.clone();
+        if let Some(Tag::List(l)) = before.get_mut("ChestItems") {
+            l.iter_mut().filter_map(Tag::as_compound_mut).for_each(|i| drop(i.insert("Slot".into(), Tag::Byte(1))));
+        }
+        let read = |actor: &Compound| {
+            let mut java = mob("minecraft:llama", &[]);
+            to_java(actor, &mut java, &mut EditionReport::default());
+            let names = compounds_of(&java, "Items").filter_map(|i| i.get("id")?.as_str().map(str::to_string)).collect::<Vec<_>>();
+            (java.get("equipment").is_some_and(|e| e.get("body").is_some()), names)
+        };
+        assert_eq!(read(&before), (true, vec!["minecraft:apple".to_string()]));
+        before.shift_remove("Armor");
+        assert_eq!(read(&before), (false, vec!["minecraft:red_carpet".to_string(), "minecraft:apple".to_string()]));
+        before.insert("Armor".into(), compound_list(vec![Compound::new(); 5]));
+        assert_eq!(read(&before).1.len(), 2);
 
         let gear = Compound::from([("head".to_string(), item("minecraft:iron_helmet", 1)), ("mainhand".to_string(), item("minecraft:iron_sword", 1))]);
         let zombie = mob("minecraft:zombie", &[("equipment", Tag::Compound(gear))]);

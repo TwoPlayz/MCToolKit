@@ -107,6 +107,8 @@ impl Shot {
     /// Before each frame: makes the next click of `MCTK_DEV_CLICKS` once the wait is over, as the mouse would (moved
     /// there, pressed, let go, each in a frame of its own, with a pause after it for what it opens).
     pub fn click(&mut self, input: &mut egui::RawInput) {
+        // (As in a window that has the keyboard; this one leaves it to whoever works meanwhile.)
+        input.focused |= !self.clicks.is_empty();
         let ready = !self.settle && self.started.elapsed() >= self.wait && self.clicked.is_none_or(|t| t.elapsed() >= Duration::from_millis(700));
         let Some(step) = self.clicks.front().filter(|_| ready) else { return };
         let (kind, rest) = step.split_once(':').unwrap_or(("", step));

@@ -11,8 +11,8 @@ mctk-par.workspace = true
 mctk-registry.workspace = true
 mctk-java.workspace = true
 mctk-anvil.workspace = true
-mctk-nbt.workspace = true
 mctk-bedrock.workspace = true
+mctk-mapping.workspace = true
 indexmap.workspace = true
 thiserror.workspace = true
 

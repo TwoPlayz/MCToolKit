@@ -44,26 +44,10 @@ fn edition_of(path: &Path) -> Result<UiEdition, String> {
     }
 }
 
-/// Everything a save of `ws` writes: the world itself and, for a console save kept elsewhere
-/// (an Xbox 360 `.bin`), the file taken out of it.
-pub fn written_by_save(ws: &Workspace) -> Vec<PathBuf> {
-    let mut all = vec![ws.original.clone()];
-    if let Some(file) = ws.console_file()
-        && !safety::overlaps(&file, &ws.original)
-    {
-        all.push(file);
-    }
-    all
-}
-
-fn stamp_of(ws: &Workspace) -> u64 {
-    written_by_save(ws).iter().fold(0, |h, p| h.rotate_left(17) ^ safety::stamp(p))
-}
-
 /// Whether `ws` was unpacked from an Xbox 360 `.bin`: saving writes the unpacked copy, which is in
 /// the temporary folder, so the result has to be copied out.
 fn unpacked(ws: &Workspace) -> bool {
-    written_by_save(ws).len() > 1
+    ws.from_package.is_some()
 }
 
 /// Bedrock's Optimize on Save, when `save_world` asks for it.
@@ -90,16 +74,15 @@ pub fn save_workspace(app_dir: &Path, ws: &mut Workspace, backed_up: &mut Vec<Pa
     } else if unpacked(ws) {
         return Err("this world is inside an Xbox 360 .bin, which is not written here: give export_to, a new savegame.dat file for the changed save (the user packs it into the .bin with the app's Save dialog)".into());
     }
-    for target in written_by_save(ws) {
+    for target in ws.written_by_save() {
         if let Some(why) = safety::game_has_open(&target) {
             return Err(why);
         }
     }
     // (A `.bin` stays as it was, so it needs no backup.)
     if backed_up.is_empty() && !unpacked(ws) {
-        for target in written_by_save(ws) {
-            backed_up.push(safety::back_up(app_dir, &target, &ws.name)?);
-        }
+        // (They count once all of them are there: one that failed is made with the next save, before anything is written.)
+        *backed_up = ws.written_by_save().iter().map(|target| safety::back_up(app_dir, target, &ws.name)).collect::<Result<_, _>>()?;
     }
     let message = ws.save()?;
     let mut out = json!({"saved": message});
@@ -107,13 +90,15 @@ pub fn save_workspace(app_dir: &Path, ws: &mut Workspace, backed_up: &mut Vec<Pa
         out["backup"] = backed_up.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().into();
     }
     if let Some(to) = export_to {
-        if let Some(parent) = Path::new(to).parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let folder = Path::new(to).parent().map_or(Ok(()), std::fs::create_dir_all);
+        if let Err(e) = folder.map_err(|e| e.to_string()).and_then(|()| ws.copy_save_to(Path::new(to))) {
+            ws.still_unsaved();
+            return Err(e);
         }
-        ws.copy_save_to(Path::new(to))?;
+        ws.note_on_disk();
         out["exported_to"] = to.into();
     }
-    if ws.package().is_some() {
+    if ws.package().is_some() || unpacked(ws) {
         out["note"] = "this world came out of an Xbox 360 .bin package, which is unchanged: put the saved savegame.dat into it with the app's Save dialog".into();
     }
     Ok(out)
@@ -121,8 +106,6 @@ pub fn save_workspace(app_dir: &Path, ws: &mut Workspace, backed_up: &mut Vec<Pa
 
 struct Local {
     ws: Box<Workspace>,
-    /// What the files were like when read or last written.
-    stamp: u64,
     backed_up: Vec<PathBuf>,
 }
 
@@ -256,6 +239,8 @@ impl Session {
         if let Some(to) = args["copy_to"].as_str().filter(|p| !p.is_empty()) {
             path = copy_world(&path, Path::new(to))?;
         }
+        // (A Bedrock world whose save was cut off is only one again with its database.)
+        crate::workspace::db_back(&path);
         let edition = match asked {
             Some(e) => e,
             None => edition_of(&path)?,
@@ -270,16 +255,15 @@ impl Session {
         };
         if in_app {
             let link = self.app_link().ok_or("the app is not running with its AI link on: start MCToolKit and turn on Settings > AI assistant > Let AI work in this window")?;
-            let mut out = live::request(&link, "open_world", &json!({"path": path.display().to_string(), "edition": edition_name(edition)}))?;
+            let mut out = live::request(&link, "open_world", &live::for_world(&path, &json!({"edition": edition_name(edition)})))?;
             let id = self.add(Held::App { path, edition: edition_name(edition) });
             out["world"] = id.into();
             out["where"] = "in the running app: the user sees changes as they are made".into();
             return Ok(out);
         }
         let mut ws = Workspace::open(&path, edition, &self.settings, false, false)?;
-        let stamp = stamp_of(&ws);
         let mut out = tools::world_tool(&mut ws, "world_info", &json!({}))?;
-        let id = self.add(Held::Local(Local { ws: Box::new(ws), stamp, backed_up: Vec::new() }));
+        let id = self.add(Held::Local(Local { ws: Box::new(ws), backed_up: Vec::new() }));
         out["world"] = id.into();
         if let Some(why) = safety::game_has_open(&path) {
             out["warning"] = format!("{why} Reading may show old data, and writing is refused until then.").into();
@@ -315,12 +299,7 @@ impl Session {
     /// Sends a call for a world that is open in the running app to it.
     fn forward(&self, path: &Path, name: &str, args: &Value) -> Result<Value, String> {
         let link = self.app_link().ok_or("the app is no longer running with its AI link on; close_world, then open it again")?;
-        let mut args = args.clone();
-        if !args.is_object() {
-            args = json!({});
-        }
-        args["path"] = path.display().to_string().into();
-        live::request(&link, name, &args)
+        live::request(&link, name, &live::for_world(path, args))
     }
 
     fn close_world(&mut self, args: &Value) -> Result<Value, String> {
@@ -351,12 +330,10 @@ impl Session {
             let who = if other.app { "The MCToolKit app" } else { "Another AI server" };
             return Err(format!("{who} has this world open; close it there first (or open it with in_app: true)"));
         }
-        if stamp_of(&l.ws) != l.stamp {
+        if l.ws.changed_on_disk() {
             return Err("the world changed on disk since it was opened (a game or another program wrote to it): close_world with discard: true, open it again and redo the changes".into());
         }
-        let out = save_workspace(&app_dir, &mut l.ws, &mut l.backed_up, args["export_to"].as_str())?;
-        l.stamp = stamp_of(&l.ws);
-        Ok(out)
+        save_workspace(&app_dir, &mut l.ws, &mut l.backed_up, args["export_to"].as_str())
     }
 
     fn undo(&mut self, args: &Value, redo: bool) -> Result<Value, String> {

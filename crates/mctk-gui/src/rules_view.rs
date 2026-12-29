@@ -595,7 +595,7 @@ fn world_card(ui: &mut Ui, root: &mut Compound, kind: Kind) {
             row(ui, t!("grf_view.world_spawn"), |ui| {
                 for (v, name) in at.iter_mut().zip(["X", "Y", "Z"]) {
                     ui.label(egui::RichText::new(name).color(theme::text_muted()));
-                    ui.add(egui::DragValue::new(v).range(-30_000_000..=30_000_000).speed(1.0));
+                    crate::number::show(ui, v, true, |b| b.range(-30_000_000..=30_000_000).clamp_existing_to_range(false).speed(1.0));
                 }
             });
             if at != now {
@@ -637,7 +637,8 @@ fn rules_card(ui: &mut Ui, root: &mut Compound, kind: Kind, state: &mut State) {
                 Val::Num(n) => {
                     let mut v = n;
                     row(ui, r.label, |ui| {
-                        if ui.add(egui::DragValue::new(&mut v).range(0..=i32::MAX).speed(1.0)).changed() {
+                        // (Below 0 cannot be typed, but a world that has such a one keeps it.)
+                        if crate::number::show(ui, &mut v, true, |b| b.range(0..=i32::MAX).clamp_existing_to_range(false).speed(1.0)).changed() {
                             write(c, kind, key, Val::Num(v), r.invert);
                         }
                     });
@@ -713,6 +714,28 @@ mod tests {
         assert_eq!(c.get("disableRaids"), Some(&Tag::String("true".into())));
         write(c, Kind::JavaClassic, "randomTickSpeed", Val::Num(9), false);
         assert_eq!(c.get("randomTickSpeed"), Some(&Tag::String("9".into())));
+    }
+
+    /// Looking at the page changes nothing, whatever numbers the world has.
+    #[test]
+    fn a_number_beyond_what_can_be_typed_stays() {
+        let mut t = classic();
+        let data = t.as_compound_mut().unwrap().get_mut("Data").unwrap().as_compound_mut().unwrap();
+        for (k, v) in [("SpawnX", 40_000_000), ("SpawnY", 64), ("SpawnZ", -40_000_000)] {
+            data.insert(k.into(), Tag::Int(v));
+        }
+        data.get_mut("GameRules").unwrap().as_compound_mut().unwrap().insert("randomTickSpeed".into(), Tag::String("-1".into()));
+        let was = t.clone();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        crate::icons::install_textures(&ctx);
+        let mut state = State::default();
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut t, &mut state, "w"));
+            });
+        }
+        assert_eq!(t, was);
     }
 
     #[test]

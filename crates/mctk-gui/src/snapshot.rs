@@ -952,7 +952,8 @@ fn snapshot_contents_card() {
     let mut tex = Textures::default();
     let (w, h) = (300.0, 400.0);
     let mut last = Vec::new();
-    for _ in 0..3 {
+    // (Their pictures are made by other threads: they get a second for it.)
+    for _ in 0..50 {
         let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))), ..Default::default() };
         let o = ctx.run(input, |ctx| {
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_rgb(90, 120, 150))).show(ctx, |ui| {
@@ -961,6 +962,7 @@ fn snapshot_contents_card() {
         });
         tex.apply(&o.textures_delta);
         last = ctx.tessellate(o.shapes, o.pixels_per_point);
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let img = rasterize(&last, &tex, w as usize, h as usize);
     save(&img, w as usize, h as usize, &out.join("card.png"));

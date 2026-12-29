@@ -20,6 +20,70 @@ pub fn is_compressed(bytes: &[u8]) -> bool {
     bytes.len() > 18 && !(bytes[0] == 0x0a && bytes[1] == 0 && bytes[2] == 0)
 }
 
+/// The version of a chunk in this form.
+pub(crate) fn version_of(bytes: &[u8]) -> i16 {
+    i16::from_be_bytes([bytes[0], bytes[1]])
+}
+
+/// The version the game takes a chunk of plain tags for that does not say its own.
+pub(crate) const PLAIN: i16 = 9;
+
+/// Makes the blocks of a chunk of an older version those of today's, or (`up` false) today's those of the older version, as the game does when it
+/// loads such a chunk: before version 10 the logs of acacia and dark oak had the id their leaves have now and the other way round, and so had
+/// their two fence gates and their two fences; before version 11 a cauldron's water went from 0 to 3, now it goes from 0 to 6.
+/// (A chunk's tree always has today's, whatever the version it is kept in.)
+pub(crate) fn renumber(ids: &mut [u8], data: &mut [u8], version: i16, up: bool) {
+    if version >= 11 {
+        return;
+    }
+    for (i, id) in ids.iter_mut().enumerate() {
+        match *id {
+            161 | 162 | 186 | 187 | 191 | 192 if version < 10 => {
+                *id = match *id {
+                    161 => 162,
+                    162 => 161,
+                    186 => 187,
+                    187 => 186,
+                    191 => 192,
+                    _ => 191,
+                };
+            }
+            118 => {
+                let shift = 4 * (i % 2);
+                let Some(pair) = data.get_mut(i / 2) else { continue };
+                let water = (*pair >> shift) & 15;
+                let water = match water {
+                    1..=3 if up => water * 2,
+                    1..=6 if !up => water.div_ceil(2),
+                    other => other,
+                };
+                *pair = (*pair & !(15 << shift)) | (water << shift);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// [`renumber`] for a chunk of plain tags, which is of version `plain` if it does not say its own.
+pub(crate) fn renumber_plain(tree: &mut NamedTag, plain: i16, up: bool) {
+    let Some(level) = tree.tag.as_compound_mut().and_then(|r| r.get_mut("Level")).and_then(Tag::as_compound_mut) else { return };
+    let version = level.get("version").and_then(Tag::as_i64).map_or(plain, |v| v as i16);
+    if version >= 11 {
+        return;
+    }
+    let taken = |level: &Compound, key: &str| match level.get(key) {
+        Some(Tag::ByteArray(a)) => a.iter().map(|&b| b as u8).collect(),
+        _ => Vec::new(),
+    };
+    let (mut ids, mut data) = (taken(level, "Blocks"), taken(level, "Data"));
+    renumber(&mut ids, &mut data, version, up);
+    for (key, now) in [("Blocks", ids), ("Data", data)] {
+        if let Some(Tag::ByteArray(a)) = level.get_mut(key) {
+            *a = now.into_iter().map(|b| b as i8).collect();
+        }
+    }
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -182,12 +246,13 @@ pub fn encode(tree: &NamedTag, version: i16) -> Result<Vec<u8>, Error> {
     if version >= 9 {
         out.extend_from_slice(&int("InhabitedTime").unwrap_or(0).to_be_bytes());
     }
-    let blocks = array("Blocks", 65536)?;
+    let (mut blocks, mut data) = (array("Blocks", 65536)?, array("Data", 32768)?);
+    renumber(&mut blocks, &mut data, version, false);
     for half in blocks.chunks(32768) {
         store_blocks(half, &mut out);
     }
-    for (key, all15) in [("Data", false), ("SkyLight", true), ("BlockLight", true)] {
-        for half in array(key, 32768)?.chunks(16384) {
+    for (nibbles, all15) in [(data, false), (array("SkyLight", 32768)?, true), (array("BlockLight", 32768)?, true)] {
+        for half in nibbles.chunks(16384) {
             store_nibbles(half, all15, &mut out);
         }
     }
@@ -220,7 +285,8 @@ pub fn decode(bytes: &[u8]) -> Result<NamedTag, Error> {
         let size = usize::try_from(r.int()?).map_err(|_| bad("negative storage size"))?;
         ids.extend(blocks(r.take(size)?)?);
     }
-    let data = light(&mut r, None)?;
+    let mut data = light(&mut r, None)?;
+    renumber(&mut ids, &mut data, version, true);
     let sky = light(&mut r, Some(129))?;
     let block_light = light(&mut r, Some(129))?;
     let height = r.take(256)?.to_vec();
@@ -262,7 +328,8 @@ mod tests {
         level.insert("xPos".into(), Tag::Int(-15));
         level.insert("zPos".into(), Tag::Int(11));
         level.insert("LastUpdate".into(), Tag::Long(99));
-        level.insert("Blocks".into(), bytes(65536, &|i| (i * 7 % 251) as i8));
+        // (No cauldrons: the data here is no water of theirs.)
+        level.insert("Blocks".into(), bytes(65536, &|i| if i * 7 % 251 == 118 { 0 } else { (i * 7 % 251) as i8 }));
         level.insert("Data".into(), bytes(32768, &|i| (i % 13) as i8));
         level.insert("SkyLight".into(), bytes(32768, &|i| if i < 8000 { -1 } else { (i % 7) as i8 }));
         level.insert("BlockLight".into(), bytes(32768, &|_| 0));
@@ -284,6 +351,38 @@ mod tests {
         assert_eq!(back, t);
         back = decode(&encode(&back, 8).unwrap()).unwrap();
         assert_eq!(back, t);
+    }
+
+    /// What the game does to an older chunk is done to its tree, and undone in the chunk that is written: before version 10 three pairs of blocks have
+    /// each other's id, before version 11 a cauldron's water is counted by halves of today's.
+    #[test]
+    fn the_blocks_of_older_versions_are_todays_in_the_tree() {
+        let ids = [161u8, 162, 186, 187, 191, 192, 118, 118, 118, 118, 17, 18];
+        let water = [5u8, 9, 3, 4, 0, 0, 0, 1, 2, 3, 3, 2];
+        let packed = |d: &[u8]| d.chunks(2).map(|p| p[0] | p[1] << 4).collect::<Vec<u8>>();
+        let turned = |version: i16| {
+            let (mut now, mut data) = (ids.to_vec(), packed(&water));
+            renumber(&mut now, &mut data, version, true);
+            let (mut back, mut back_data) = (now.clone(), data.clone());
+            renumber(&mut back, &mut back_data, version, false);
+            assert_eq!((back, back_data), (ids.to_vec(), packed(&water)), "version {version}");
+            (now, data)
+        };
+        let doubled = packed(&[5, 9, 3, 4, 0, 0, 0, 2, 4, 6, 3, 2]);
+        let swapped = vec![162u8, 161, 187, 186, 192, 191, 118, 118, 118, 118, 17, 18];
+        assert_eq!(turned(8), (swapped.clone(), doubled.clone()));
+        assert_eq!(turned(9), (swapped, doubled.clone()));
+        assert_eq!(turned(10), (ids.to_vec(), doubled));
+        assert_eq!(turned(11), (ids.to_vec(), packed(&water)));
+        // In the chunk itself they are the older version's.
+        let mut t = tree();
+        let stored = encode(&t, 8).unwrap();
+        renumber_plain(&mut t, PLAIN, false);
+        let mut raw = decode(&stored).unwrap();
+        renumber_plain(&mut raw, PLAIN, false);
+        assert_eq!(raw, t);
+        let level = |t: &NamedTag| t.tag.get("Level").and_then(|l| l.get("Blocks")).cloned();
+        assert_ne!(level(&raw), level(&tree()));
     }
 
     /// Chunks of version 9 and 10 (a genuine Xbox 360 save of the later title updates) carry the

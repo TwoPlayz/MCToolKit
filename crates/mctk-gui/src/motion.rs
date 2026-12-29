@@ -5,7 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use eframe::egui::{self, Align2, Color32, Id, Painter, Rect, Response, Ui, Vec2, vec2};
+use eframe::egui::{self, Align2, Color32, Id, Painter, Rect, Response, Vec2, vec2};
 
 /// Hover, press, a highlight or a tab sliding over.
 const FAST: f32 = 0.12;
@@ -159,19 +159,26 @@ pub fn glide(ctx: &egui::Context, id: Id, target: f32) -> f32 {
 }
 
 /// egui's spinner, standing still with Reduce Motion and while the screens are off.
-pub fn spinner(ui: &Ui, rect: Rect, color: Color32) {
-    if !reduced() && !crate::pace::dark() {
-        egui::Spinner::new().size(rect.height()).color(color).paint_at(ui, rect);
+pub fn spinner(p: &Painter, rect: Rect, color: Color32) {
+    use std::f64::consts::TAU;
+    if !p.clip_rect().intersects(rect) {
         return;
     }
-    let (center, radius) = (rect.center(), rect.height() / 2.0 - 1.0);
+    let (from, turn, radius, width) = if reduced() || crate::pace::dark() {
+        (0.0, TAU * 0.75, rect.height() / 2.0 - 1.0, 2.0_f32)
+    } else {
+        // (It turns and stretches as egui's own does, which can only be drawn where a `Ui` is.)
+        p.ctx().request_repaint();
+        let time = p.ctx().input(|i| i.time);
+        (time * TAU, 240f64.to_radians() * time.sin(), rect.height() / 2.0 - 2.0, 3.0_f32)
+    };
     let points = (0..=24)
         .map(|i| {
-            let a = i as f32 / 24.0 * std::f32::consts::TAU * 0.75;
-            center + radius * vec2(a.cos(), a.sin())
+            let (sin, cos) = (from + turn * f64::from(i) / 24.0).sin_cos();
+            rect.center() + radius * vec2(cos as f32, sin as f32)
         })
         .collect();
-    ui.painter().add(egui::Shape::line(points, egui::Stroke::new(2.0_f32, color)));
+    p.add(egui::Shape::line(points, egui::Stroke::new(width, color)));
 }
 
 #[cfg(test)]

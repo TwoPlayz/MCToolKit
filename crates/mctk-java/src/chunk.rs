@@ -6,6 +6,8 @@ use crate::{BlockState, Error, PalettedContainer};
 const DV_MODERN: i32 = 2844;
 /// First data version whose packed indices no longer span longs (20w17a, 1.16).
 const DV_NO_SPANNING: i32 = 2527;
+/// First data version whose blocks have names instead of numbers (17w47a, 1.13).
+const DV_FLATTENED: i32 = 1451;
 
 pub(crate) const SECTION_BLOCKS: usize = 4096;
 pub(crate) const SECTION_BIOMES: usize = 64;
@@ -168,10 +170,11 @@ impl Chunk {
             .get(if modern { "sections" } else { "Sections" })
             .and_then(Tag::as_list);
 
-        let mut era = if modern {
-            ChunkEra::Modern
-        } else {
-            ChunkEra::Legacy
+        // (One without a block in it says nothing of how it would write one, but it has its version.)
+        let mut era = match data_version {
+            _ if modern => ChunkEra::Modern,
+            Some(v) if v >= DV_FLATTENED => ChunkEra::Flattened { spanning: v < DV_NO_SPANNING },
+            _ => ChunkEra::Legacy,
         };
         let mut palette_style = PaletteStyle::NameProperties;
         let mut sections = Vec::new();
@@ -221,6 +224,7 @@ impl Chunk {
                 )?));
             } else if let Some(Tag::ByteArray(blocks)) = c.get("Blocks") {
                 section.blocks = Some(decode_legacy(blocks, c.get("Add"), c.get("Data"))?);
+                era = ChunkEra::Legacy;
             }
             sections.push(section);
         }

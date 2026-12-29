@@ -11,9 +11,10 @@ use mctk_java::BlockState;
 use mctk_nbt::{Compound, Tag};
 use mctk_registry::builtin;
 
-use crate::{BedrockBlock, mappings};
+use crate::{BedrockBlock, mappings, old_bedrock};
 
-fn typed(v: &str) -> Tag {
+/// A state's value from its text in the tables (`b:1`, `i:3`, `s:top`).
+pub(crate) fn typed(v: &str) -> Tag {
     match v.split_once(':') {
         Some(("b", n)) => Tag::Byte(n.parse().unwrap_or(0)),
         Some(("i", n)) => Tag::Int(n.parse().unwrap_or(0)),
@@ -23,7 +24,7 @@ fn typed(v: &str) -> Tag {
 }
 
 /// What the Bedrock server made of a numeric block id and data value of a world from before block
-/// states (ids and data values are the same as Java's up to id 197).
+/// states, with what its rows do not tell (see [`crate::old_bedrock`]).
 pub fn legacy_bedrock_numeric(id: u16, data: u8) -> Option<BedrockBlock> {
     static T: OnceLock<HashMap<(u16, u8), BedrockBlock>> = OnceLock::new();
     let table = T.get_or_init(|| {
@@ -43,21 +44,42 @@ pub fn legacy_bedrock_numeric(id: u16, data: u8) -> Option<BedrockBlock> {
         }
         t
     });
-    table.get(&(id, data)).or_else(|| table.get(&(id, 0))).cloned()
+    old_bedrock::numbered(id, data, |id, data| table.get(&(id, data)).or_else(|| table.get(&(id, 0))).cloned())
 }
 
 /// The current Bedrock block for a block from before block states (Bedrock 1.2.13 - 1.16.0 stored
-/// `{name, val}` palette entries): the old name and its data value. A name Java also had goes
-/// through its numeric id; one only Bedrock had is taken as the current block of that name.
+/// `{name, val}` palette entries): the old name and its data value. One that had a number goes
+/// through that; what the parts of the others' data value are, their names tell.
 pub fn legacy_bedrock_block(name: &str, val: u16) -> Option<BedrockBlock> {
-    if let Some(id) = legacy().numeric_id(name).filter(|id| *id < 256) {
-        if let Some(b) = legacy_bedrock_numeric(id, (val & 15) as u8) {
-            return Some(b);
-        }
-    }
-    let states = Compound::new();
-    mappings().is_known_bedrock(name, &states).then(|| BedrockBlock { name: name.to_string(), states })
+    let numbered = old_bedrock::number_of(name).and_then(|id| legacy_bedrock_numeric(id, (val & 15) as u8));
+    numbered.or_else(|| old_bedrock::later(name, val))
 }
+
+/// The items Java got from 1.8 to 1.12 that are no blocks, from number 409 on, by the name they had until then. (Those with no name here
+/// are in the game's own table.)
+const LATER_ITEMS: [&str; 44] = [
+    "minecraft:prismarine_shard", "minecraft:prismarine_crystals", "minecraft:rabbit", "minecraft:cooked_rabbit", "minecraft:rabbit_stew",
+    "minecraft:rabbit_foot", "minecraft:rabbit_hide", "minecraft:armor_stand", "", "", "", "", "", "", "minecraft:mutton",
+    "minecraft:cooked_mutton", "minecraft:banner", "minecraft:end_crystal", "minecraft:spruce_door", "minecraft:birch_door",
+    "minecraft:jungle_door", "minecraft:acacia_door", "minecraft:dark_oak_door", "minecraft:chorus_fruit", "minecraft:chorus_fruit_popped",
+    "minecraft:beetroot", "minecraft:beetroot_seeds", "minecraft:beetroot_soup", "minecraft:dragon_breath", "minecraft:splash_potion",
+    "minecraft:spectral_arrow", "minecraft:tipped_arrow", "minecraft:lingering_potion", "minecraft:shield", "minecraft:elytra",
+    "minecraft:spruce_boat", "minecraft:birch_boat", "minecraft:jungle_boat", "minecraft:acacia_boat", "minecraft:dark_oak_boat",
+    "minecraft:totem_of_undying", "minecraft:shulker_shell", "", "minecraft:iron_nugget",
+];
+
+/// The blocks that an item has the name of too. The game's list of names gives the item's number for those.
+const LIKE_ITEMS: [(u16, &str); 11] = [
+    (26, "minecraft:bed"), (59, "minecraft:wheat"), (64, "minecraft:wooden_door"), (71, "minecraft:iron_door"), (83, "minecraft:reeds"),
+    (92, "minecraft:cake"), (115, "minecraft:nether_wart"), (117, "minecraft:brewing_stand"), (118, "minecraft:cauldron"),
+    (140, "minecraft:flower_pot"), (144, "minecraft:skull"),
+];
+
+/// The colours as a banner's damage counts them.
+const BANNERS: [&str; 16] = [
+    "black", "red", "green", "brown", "blue", "purple", "cyan", "light_gray", "gray", "pink", "lime", "yellow", "light_blue", "magenta",
+    "orange", "white",
+];
 
 pub struct Legacy {
     /// Indexed by `id << 4 | data`, ids 0..=255.
@@ -74,6 +96,8 @@ pub struct Legacy {
     state_ids: HashMap<BlockState, (u16, u8)>,
     by_name: HashMap<String, Vec<(BlockState, u16, u8)>>,
     item_ids: HashMap<&'static str, (u16, u16)>,
+    /// The same for what came from Java 1.8 to 1.12.
+    later_ids: HashMap<&'static str, (u16, u16)>,
     entity_names: HashMap<&'static str, &'static str>,
 }
 
@@ -92,25 +116,53 @@ fn parse_state(s: &str) -> BlockState {
 }
 
 /// How well a legacy entry's state `have` stands for the wanted one (higher is better), when none
-/// is exactly it. For most blocks that is the number of properties they agree on. The old mushroom
+/// is exactly it. For most blocks that is the number of properties they agree on, but which piece it is
+/// (the upper half) and what it is fixed to (the floor) weigh more than all others, and facing the opposite
+/// way is nearer than facing aside (a lever on the floor only ever lay one of two ways). The old mushroom
 /// blocks only have a few of the 64 face patterns, and there a cap face turned into pores is far
 /// more visible than a pore face turned into cap (mostly hidden inside the mushroom).
 pub fn state_score(want: &BlockState, have: &BlockState) -> i32 {
     let mushroom = want.name.ends_with("_mushroom_block") || want.name == "minecraft:mushroom_stem";
+    let door = want.name.ends_with("_door");
+    let upper = want.properties.get("half").is_some_and(|h| h == "upper");
     have.properties
         .iter()
-        .map(|(k, v)| match (want.properties.get(k), mushroom) {
-            (Some(w), false) => i32::from(w == v),
-            (Some(w), true) if w != v => {
-                if w == "true" {
-                    -10
-                } else {
-                    -1
-                }
+        .map(|(k, v)| {
+            let Some(w) = want.properties.get(k) else { return 0 };
+            match k.as_str() {
+                _ if mushroom => match w == v {
+                    true => 0,
+                    false if w == "true" => -10,
+                    false => -1,
+                },
+                // (A door's upper half holds its hinge and its power, the lower one where it faces and whether it is open.
+                // What the table says beside that is not in the number.)
+                "facing" | "open" if door && upper => 0,
+                "hinge" | "powered" if door && !upper => 0,
+                "half" | "face" | "part" | "type" => 100 * i32::from(w == v),
+                "facing" if w == v => 4,
+                "facing" => 2 * i32::from(matches!((w.as_str(), v.as_str()), ("north", "south") | ("south", "north") | ("west", "east") | ("east", "west"))),
+                _ => i32::from(w == v),
             }
-            _ => 0,
         })
         .sum()
+}
+
+/// The plants of two blocks. Their upper halves are one block: which plant it is, the lower half says.
+const DOUBLE_PLANTS: [&str; 6] =
+    ["minecraft:sunflower", "minecraft:lilac", "minecraft:tall_grass", "minecraft:large_fern", "minecraft:rose_bush", "minecraft:peony"];
+
+/// Whether an old game writes this data value itself. The tables also say what became of those that it never writes, and Java 1.8 to 1.12 reads such a
+/// pair as air. (A chest or a ladder faces one of four ways, and 2 is north. Water and lava that rest are 9 and 11.)
+pub fn is_written(id: u16, data: u8) -> bool {
+    match id {
+        8 | 10 => false,
+        // (0 looks like a dead bush, which is a block of its own.)
+        31 => matches!(data, 1 | 2),
+        50 | 75 | 76 | 90 => data != 0,
+        54 | 61 | 62 | 65 | 68 | 130 | 146 | 177 => data > 1,
+        _ => true,
+    }
 }
 
 /// The legacy tables, parsed on first use.
@@ -146,7 +198,7 @@ pub fn legacy() -> &'static Legacy {
                 continue;
             };
             let name = name.trim_matches('"');
-            if name != "-" && java_items.contains(name) {
+            if !matches!(name, "-" | "minecraft:air") && java_items.contains(name) {
                 items.insert((id, damage), name);
             }
         }
@@ -157,7 +209,7 @@ pub fn legacy() -> &'static Legacy {
             .into_iter()
             .filter_map(|(i, n)| Some((i.parse().ok()?, n.trim())))
             .collect();
-        let ids: HashMap<&'static str, u16> = two(builtin::legacy_ids_text())
+        let mut ids: HashMap<&'static str, u16> = two(builtin::legacy_ids_text())
             .into_iter()
             .filter_map(|(n, i)| Some((n, i.trim().parse().ok()?)))
             .collect();
@@ -169,11 +221,12 @@ pub fn legacy() -> &'static Legacy {
         for (i, n) in ordered {
             names.entry(i).or_insert(n);
         }
+        names.extend(LIKE_ITEMS);
         let mut state_ids = HashMap::new();
         let mut by_name: HashMap<String, Vec<(BlockState, u16, u8)>> = HashMap::new();
         for id in 0..256u16 {
             for data in 0..16u8 {
-                if known[id as usize] & (1 << data) == 0 {
+                if known[id as usize] & (1 << data) == 0 || !is_written(id, data) {
                     continue;
                 }
                 if let Some(state) = &blocks[(id as usize) << 4 | data as usize] {
@@ -189,6 +242,44 @@ pub fn legacy() -> &'static Legacy {
                 *best = (id, damage);
             }
         }
+        // The game that made the table of items takes numbers as worlds had them until Java 1.7. What came later was saved by name from
+        // the start, and is air there. The blocks among that are in the blocks' table.
+        let mut later_ids: HashMap<&'static str, (u16, u16)> = HashMap::new();
+        let mut later = |id: u16, damage: u16, name: &str| {
+            let Some(&name) = java_items.get(name) else { return };
+            if !items.contains_key(&(id, damage)) {
+                items.insert((id, damage), name);
+                // (A door's block, 193 to 197, is no item: that one has a number of its own.)
+                if !(193..=197).contains(&id) {
+                    later_ids.entry(name).or_insert((id, damage));
+                }
+            }
+        };
+        for line in data_lines(builtin::legacy_blocks_text()) {
+            let mut f = line.split('\t');
+            let (Some(Ok(id)), Some(Ok(data)), Some(state)) = (f.next().map(str::parse::<u16>), f.next().map(str::parse::<u16>), f.next()) else {
+                continue;
+            };
+            // (A standing banner and the double slabs are no items.)
+            if id >= 165 && ![176, 181, 204].contains(&id) {
+                later(id, data, state.split('[').next().unwrap_or(state));
+            }
+        }
+        for (id, &name) in (409..).zip(&LATER_ITEMS).filter(|(_, n)| !n.is_empty()) {
+            ids.entry(name).or_insert(id);
+            names.entry(id).or_insert(name);
+            match name {
+                "minecraft:banner" => (0..).zip(BANNERS).for_each(|(damage, dye)| later(id, damage, &format!("minecraft:{dye}_banner"))),
+                "minecraft:chorus_fruit_popped" => later(id, 0, "minecraft:popped_chorus_fruit"),
+                _ => later(id, 0, name),
+            }
+        }
+        // (Three eggs of 1.8. Until then an egg says which mob it is for in its damage.)
+        for (damage, mob) in [(67, "endermite"), (68, "guardian"), (101, "rabbit")] {
+            later(383, damage, &format!("minecraft:{mob}_spawn_egg"));
+        }
+        // (Until 1.12 the purple one is the plain one.)
+        later_ids.entry("minecraft:purple_shulker_box").or_insert((229, 0));
         let mut entity_names: HashMap<&'static str, &'static str> = HashMap::new();
         let mut old: Vec<_> = entities.iter().collect();
         old.sort();
@@ -206,6 +297,7 @@ pub fn legacy() -> &'static Legacy {
             state_ids,
             by_name,
             item_ids,
+            later_ids,
             entity_names,
         }
     })
@@ -245,10 +337,57 @@ impl Legacy {
         self.names.get(&id).copied()
     }
 
+    /// The number of a block by its name from before 1.13. ([`Self::numeric_id`] says the item's where one has the same name.)
+    pub fn block_number(&self, name: &str) -> Option<u16> {
+        let own = LIKE_ITEMS.iter().find(|(_, n)| *n == name).map(|(id, _)| *id);
+        own.or_else(|| self.numeric_id(name).filter(|id| *id < 256))
+    }
+
+    /// The blocks of today that a block from before 1.13 stood for, each once: stone was also granite. Where a state says today what was a block of
+    /// its own (a double slab, one that is lit), that state is with it.
+    pub fn kinds(&self, id: u16) -> Vec<BlockState> {
+        let rows = |written: bool| -> Vec<&BlockState> {
+            (0..16).filter(|d| self.has_exact_block(id, *d) && (!written || is_written(id, *d))).filter_map(|d| self.block(id, d)).collect()
+        };
+        let rows = Some(rows(true)).filter(|r| !r.is_empty()).unwrap_or_else(|| rows(false));
+        let mut kinds: Vec<BlockState> = Vec::new();
+        for row in &rows {
+            if kinds.iter().any(|k| k.name == row.name) {
+                continue;
+            }
+            let mut kind = BlockState::new(row.name.clone());
+            let plain = mappings().complete_java(&kind);
+            for key in ["type", "lit", "powered", "inverted"] {
+                let said = row.properties.get(key).filter(|v| plain.properties.get(key) != Some(*v));
+                if let Some(v) = said.filter(|v| rows.iter().all(|r| r.name != row.name || r.properties.get(key) == Some(*v))) {
+                    kind.properties.insert(key.into(), v.clone());
+                }
+            }
+            kinds.push(kind);
+        }
+        kinds
+    }
+
+    /// The numbers that a block of today had. There is more than one only for the stem of a mushroom, which was a kind of both.
+    pub fn numbers(&self, block: &BlockState) -> Vec<u16> {
+        let full = mappings().complete_java(block);
+        let mut ids: Vec<u16> = self.numeric_state(&full).map(|(id, _)| id).into_iter().collect();
+        for (_, id, _) in self.by_name.get(&full.name).into_iter().flatten().filter(|(state, ..)| *state == full) {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        ids
+    }
+
     /// The numeric id and data value that make a block state, or (when no entry is exactly it) the
     /// entry of the same block that agrees with it on most properties.
     pub fn numeric_state(&self, state: &BlockState) -> Option<(u16, u8)> {
-        if let Some(found) = self.state_ids.get(state) {
+        if DOUBLE_PLANTS.contains(&state.name.as_str()) && state.properties.get("half").is_some_and(|h| h == "upper") {
+            return Some((175, 8));
+        }
+        // (A door's number never says all of its state, see `state_score`.)
+        if let Some(found) = self.state_ids.get(state).filter(|_| !state.name.ends_with("_door")) {
             return Some(*found);
         }
         let candidates = self.by_name.get(&state.name)?;
@@ -261,6 +400,11 @@ impl Legacy {
     /// The numeric id and damage value of a current item name (the lowest damage that makes it).
     pub fn numeric_item(&self, name: &str) -> Option<(u16, u16)> {
         self.item_ids.get(name).copied()
+    }
+
+    /// The same with what came from Java 1.8 to 1.12 too. (The older console games lack most of that.)
+    pub fn item_number(&self, name: &str) -> Option<(u16, u16)> {
+        self.item_ids.get(name).or_else(|| self.later_ids.get(name)).copied()
     }
 
     /// The pre-1.11 name of a current entity id (`Pig` for `minecraft:pig`).
@@ -329,6 +473,35 @@ mod tests {
     }
 
     #[test]
+    fn the_nearest_number_keeps_the_piece_and_what_it_is_fixed_to() {
+        let number = |text: &str| legacy().numeric_state(&mappings().complete_java(&parse_state(&format!("minecraft:{text}")))).unwrap();
+        // Doors: the upper half says the hinge and the power, the lower one the rest.
+        assert_eq!(number("oak_door[half=lower,facing=west,open=false,hinge=left,powered=true]"), (64, 2));
+        assert_eq!(number("oak_door[half=lower,facing=north,open=true,hinge=right,powered=false]"), (64, 7));
+        assert_eq!(number("oak_door[half=upper,facing=west,open=false,hinge=right,powered=false]"), (64, 9));
+        assert_eq!(number("iron_door[half=upper,facing=north,open=true,hinge=left,powered=true]"), (71, 10));
+        assert_eq!(number("spruce_door[half=upper,facing=north,open=true,hinge=left,powered=false]"), (193, 8));
+        // The top of a double plant is one block for all of them.
+        assert_eq!(["lilac", "sunflower", "peony"].map(|p| number(&format!("{p}[half=upper]"))), [(175, 8); 3]);
+        assert_eq!((number("lilac[half=lower]"), number("tall_grass[half=lower]")), ((175, 1), (175, 2)));
+        // Levers and buttons stay on the floor and the ceiling, and lie the way they did.
+        assert_eq!(number("lever[face=floor,facing=south,powered=true]"), (69, 13));
+        assert_eq!(number("lever[face=floor,facing=east,powered=false]"), (69, 6));
+        assert_eq!(number("lever[face=ceiling,facing=south,powered=false]"), (69, 7));
+        assert_eq!(number("lever[face=ceiling,facing=east,powered=true]"), (69, 8));
+        assert_eq!(number("lever[face=wall,facing=south,powered=true]"), (69, 11));
+        assert_eq!(number("stone_button[face=floor,facing=south,powered=false]"), (77, 5));
+        assert_eq!(number("oak_button[face=ceiling,facing=west,powered=true]"), (143, 8));
+        assert_eq!(number("piston_head[facing=up,short=true,type=sticky]"), (34, 9));
+        // Only what a game of then writes itself: it reads a chest of data 0 as air.
+        for (name, id) in [("chest", 54), ("furnace", 61), ("ladder", 65), ("oak_wall_sign", 68), ("ender_chest", 130), ("trapped_chest", 146), ("white_wall_banner", 177)] {
+            assert_eq!(number(&format!("{name}[facing=north]")), (id, 2), "{name}");
+        }
+        assert_eq!([number("wall_torch[facing=east]"), number("redstone_wall_torch[facing=east,lit=false]"), number("redstone_wall_torch[facing=east,lit=true]")], [(50, 1), (75, 1), (76, 1)]);
+        assert_eq!([number("nether_portal[axis=x]"), number("short_grass"), number("dead_bush"), number("water[level=3]"), number("lava[level=0]")], [(90, 1), (31, 1), (32, 0), (9, 3), (11, 0)]);
+    }
+
+    #[test]
     fn old_bedrock_blocks_keep_their_variant() {
         let lime = legacy_bedrock_block("minecraft:stained_hardened_clay", 5).unwrap();
         assert_eq!(lime.name, "minecraft:lime_terracotta");
@@ -347,6 +520,19 @@ mod tests {
         c.insert("val".into(), Tag::Short(5));
         let b = BedrockBlock::from_nbt(&NamedTag { name: String::new(), tag: Tag::Compound(c) }).unwrap();
         assert_eq!(b.name, "minecraft:lime_terracotta");
+    }
+
+    #[test]
+    fn every_block_of_then_has_its_name_and_its_kinds() {
+        let l = legacy();
+        let unnamed: Vec<_> = (0..=252).chain([255]).filter(|id| l.block_name(*id).and_then(|n| l.block_number(n)) != Some(*id)).collect();
+        assert!(unnamed.is_empty(), "{unnamed:?}");
+        assert_eq!((l.block_number("minecraft:cake"), l.numeric_id("minecraft:cake"), l.block_number("minecraft:stick")), (Some(92), Some(354), None));
+        let kinds = |id: u16| l.kinds(id).iter().map(|k| k.to_string().replace("minecraft:", "")).collect::<Vec<_>>().join(" ");
+        assert_eq!(kinds(1), "stone granite polished_granite diorite polished_diorite andesite polished_andesite");
+        assert_eq!([kinds(31), kinds(50), kinds(61), kinds(62), kinds(75)], ["short_grass fern", "wall_torch torch", "furnace", "furnace[lit=true]", "redstone_wall_torch[lit=false] redstone_torch[lit=false]"]);
+        assert_eq!([kinds(204), kinds(205), kinds(9), kinds(8)], ["purpur_slab[type=double]", "purpur_slab", "water", "water"]);
+        assert_eq!((l.numbers(&BlockState::new("minecraft:mushroom_stem")), l.numbers(&BlockState::new("minecraft:furnace"))), (vec![99, 100], vec![61]));
     }
 
     #[test]
@@ -371,6 +557,21 @@ mod tests {
         assert_eq!(l.item(276, 0), Some("minecraft:diamond_sword"));
         assert_eq!(l.item(276, 57), Some("minecraft:diamond_sword"));
         assert_eq!(l.item(351, 1), Some("minecraft:red_dye"));
+        // What came from 1.8 to 1.12, by the name it had then.
+        let named = |name: &str, damage: u16| l.numeric_id(name).and_then(|n| l.item(n, damage));
+        for (old, damage, now) in [
+            ("spruce_fence", 0, "spruce_fence"), ("acacia_door", 0, "acacia_door"), ("concrete", 4, "yellow_concrete"), ("banner", 4, "blue_banner"),
+            ("silver_shulker_box", 0, "light_gray_shulker_box"), ("prismarine", 1, "prismarine_bricks"), ("slime", 0, "slime_block"),
+            ("chorus_fruit_popped", 0, "popped_chorus_fruit"), ("elytra", 57, "elytra"), ("rabbit", 0, "rabbit"), ("magma", 0, "magma_block"),
+        ] {
+            assert_eq!(named(&format!("minecraft:{old}"), damage), Some(format!("minecraft:{now}").as_str()), "{old} {damage}");
+        }
+        assert_eq!((l.item_number("minecraft:spruce_door"), l.item_number("minecraft:red_sandstone_slab")), (Some((427, 0)), Some((182, 0))));
+        assert_eq!((l.item_number("minecraft:white_banner"), l.item_number("minecraft:daylight_detector")), (Some((425, 15)), Some((151, 0))));
+        assert_eq!((l.block_name(427), l.block_name(193)), (Some("minecraft:spruce_door"), Some("minecraft:spruce_door")));
+        assert_eq!((l.item(383, 68), l.item_number("minecraft:rabbit_spawn_egg")), (Some("minecraft:guardian_spawn_egg"), Some((383, 101))));
+        // (The number alone tells the older console games' items: those stay as they were.)
+        assert_eq!(l.numeric_item("minecraft:spruce_door"), None);
         let items = crate::item_mappings();
         let bad: Vec<_> = l
             .items

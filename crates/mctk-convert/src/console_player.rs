@@ -32,22 +32,13 @@ pub(crate) struct Placement {
     pub game_mode: Option<i32>,
 }
 
-/// The single player of the Java world: inside `level.dat` before 26.x, since then the file `level.dat` names,
-/// and failing that the only player file there is.
-pub(crate) fn java_player(world: &Path) -> Result<Option<Compound>, Error> {
+/// The single player of the Java world, as the newest version has them.
+pub(crate) fn java_player(world: &Path, notes: &mut Notes) -> Result<Option<Compound>, Error> {
     let (_, level) = mctk_nbt::read_file(world.join("level.dat"), Flavor::Java)?;
-    if let Some(player) = crate::java_bedrock::host_player(world, &level)? {
-        return Ok(Some(player));
-    }
-    for folder in ["players/data", "playerdata"] {
-        let Ok(entries) = std::fs::read_dir(world.join(folder)) else { continue };
-        let files: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|x| x.to_str()) == Some("dat")).collect();
-        if let [only] = files.as_slice() {
-            let (_, root) = mctk_nbt::read_file(only, Flavor::Java)?;
-            return Ok(root.tag.as_compound().cloned());
-        }
-    }
-    Ok(None)
+    let mut said = crate::EditionReport::default();
+    let player = crate::java_bedrock::host_player(world, &level, &mut said);
+    said.notes.into_iter().for_each(|n| notes.add(n));
+    Ok(player)
 }
 
 /// What a save says about one of its players: the file it keeps them in, and what the game wrote in it that

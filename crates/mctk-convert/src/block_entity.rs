@@ -62,6 +62,9 @@ fn shift_compound(c: &mut Compound, offset: (i32, i32)) {
     }
 }
 
+/// What the report calls the words that a version whose signs have one side cannot hold.
+pub(crate) const BACK_OF_A_SIGN: &str = "text on the back of signs";
+
 /// Converts a Java block entity to its Bedrock form. `offset` is the chunk offset applied
 /// to the output and `block` the block the entity sits in. Returns `None` (after counting
 /// it in `report`) for unsupported kinds.
@@ -82,6 +85,9 @@ pub(crate) fn java_to_bedrock(
         return None;
     };
     report_item_notes(notes, report);
+    if block_entities::sign_of_then(&mut out) == Some(true) {
+        report.skip(BACK_OF_A_SIGN, 1);
+    }
     shift_compound(&mut out, offset);
     *report.converted_block_entities.entry(id.to_string()).or_insert(0) += 1;
     Some(out)

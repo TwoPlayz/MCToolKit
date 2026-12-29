@@ -69,7 +69,7 @@ pub(crate) struct BedrockActors {
 }
 
 impl BedrockActors {
-    /// Converts a Java entity and its riders; returns its place in the list.
+    /// Converts a Java entity and its riders (who stay when it is left out); returns its place in the list.
     pub fn add(
         &mut self,
         java: &Compound,
@@ -78,7 +78,13 @@ impl BedrockActors {
         ids: &mut ActorIds,
         report: &mut EditionReport,
     ) -> Option<usize> {
-        let actor = entity_to_actor(java, offset, ids, report)?;
+        let riders = crate::java_entities::riders_of(java);
+        let Some(actor) = entity_to_actor(java, offset, ids, report) else {
+            for rider in &riders {
+                self.add(rider, dimension, offset, ids, report);
+            }
+            return None;
+        };
         let at = self.list.len();
         if let Some(uuid) = uuid_of(java, "UUID") {
             self.by_uuid.insert(uuid, unique_id(&actor.nbt));
@@ -87,15 +93,14 @@ impl BedrockActors {
             self.leashes.push((at, holder));
         }
         self.list.push((dimension, actor));
-        let mut riders = Vec::new();
-        for rider in java.get("Passengers").and_then(Tag::as_list).into_iter().flat_map(|l| l.iter()) {
-            let Some(rider) = rider.as_compound() else { continue };
+        let mut seated = Vec::new();
+        for rider in &riders {
             if let Some(i) = self.add(rider, dimension, offset, ids, report) {
-                riders.push(link(unique_id(&self.list[i].1.nbt), riders.len()));
+                seated.push(link(unique_id(&self.list[i].1.nbt), seated.len()));
             }
         }
-        if !riders.is_empty() {
-            self.list[at].1.nbt.insert("LinksTag".into(), compound_list(riders));
+        if !seated.is_empty() {
+            self.list[at].1.nbt.insert("LinksTag".into(), compound_list(seated));
         }
         Some(at)
     }
@@ -265,11 +270,13 @@ pub(crate) fn tie_java(
         e.insert("leash".into(), leash);
     }
 
-    // Riders: take every rider out of its chunk, then seat them in their vehicles.
+    // Riders: take every rider out of its chunk, then seat them in their vehicles. (Those of one that is not there stay where they are.)
+    let there: HashSet<Uuid> = chunks.values().flatten().filter_map(|e| uuid_of(e, "UUID")).collect();
     let seats: HashMap<Uuid, Vec<Uuid>> = ties
         .iter()
         .filter(|t| !t.riders.is_empty())
         .map(|t| (key(&uuid_from(t.id)), t.riders.iter().map(|r| key(&uuid_from(*r))).collect()))
+        .filter(|(vehicle, _)| there.contains(vehicle))
         .collect();
     if seats.is_empty() {
         return;
@@ -393,5 +400,29 @@ mod tests {
         assert_eq!(player.get("UUID"), Some(&Tag::IntArray(account.to_vec())));
         let vehicle = player.get("RootVehicle").and_then(|v| v.get("Entity")).unwrap();
         assert_eq!(vehicle.get("id").and_then(Tag::as_str), Some("minecraft:pig"));
+    }
+
+    #[test]
+    fn riders_stay_when_their_vehicle_is_left_out() {
+        // There...
+        let mut cart = mob("somemod:cart", 1);
+        cart.insert("Passengers".into(), compound_list(vec![mob("minecraft:cow", 2), mob("minecraft:pig", 3)]));
+        let mut boat = mob("minecraft:oak_boat", 4);
+        boat.insert("Passengers".into(), compound_list(vec![mob("minecraft:sheep", 5)]));
+        let mut report = EditionReport::default();
+        let mut ids = ActorIds::default();
+        let mut actors = BedrockActors::default();
+        assert!(actors.add(&cart, 0, (0, 0), &mut ids, &mut report).is_none());
+        assert_eq!(actors.list.len(), 2);
+        assert!(actors.list.iter().all(|(_, a)| !a.nbt.contains_key("LinksTag")));
+        // ...and back: the boat does not come along, the sheep in it does.
+        let boat = actors.add(&boat, 0, (0, 0), &mut ids, &mut report).unwrap();
+        let ties = actors.list.iter().filter_map(|(_, a)| ties_of(&a.nbt)).collect();
+        actors.list.remove(boat);
+        let there = actors.list.iter().map(|(_, a)| crate::entity::actor_to_java(&a.nbt, (0, 0), &mut report).unwrap()).collect();
+        let mut chunks = BTreeMap::from([((0, 0, 0), there)]);
+        tie_java(&mut chunks, &mut None, PLAYER_ID, None, ties, &mut EditionReport::default());
+        let names: Vec<&str> = chunks[&(0, 0, 0)].iter().filter_map(|e| e.get("id")?.as_str()).collect();
+        assert_eq!(names, ["minecraft:cow", "minecraft:pig", "minecraft:sheep"]);
     }
 }

@@ -171,7 +171,8 @@ pub fn read(c: &Compound, holder: Holder) -> Vec<Effect> {
                 }
                 None => t!("effects.unknown").to_string(),
             };
-            let amplifier = get("amplifier", "Amplifier").and_then(Tag::as_i64).unwrap_or(0);
+            // (Up to 255, in a byte: from 128 on it reads as one below 0.)
+            let amplifier = get("amplifier", "Amplifier").map_or(0, |t| if let Tag::Byte(b) = t { i64::from(*b as u8) } else { t.as_i64().unwrap_or(0) });
             let duration = get("duration", "Duration").and_then(Tag::as_i64).unwrap_or(0);
             Effect { id, amplifier, duration }
         })
@@ -472,33 +473,16 @@ pub fn menu(ui: &mut eframe::egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, 
                 let old = ctx_menu::set_row_width(ui.ctx(), 240.0);
                 let mut out = None;
                 // Its level (I is 0 as stored) and its time in seconds, typed or dragged.
-                let lk = eframe::egui::Id::new(("effect-level", key, i));
-                let mut level: i64 = ui.ctx().data(|d| d.get_temp(lk)).unwrap_or(e.amplifier + 1);
-                let (changed, done) = ctx_menu::number_row(ui, Icon::Rename, t!("common.level"), &mut level, 1..=256, "");
-                if changed {
-                    ui.ctx().data_mut(|d| d.insert_temp(lk, level));
-                }
-                if done {
-                    ui.ctx().data_mut(|d| d.remove_temp::<i64>(lk));
-                    if level - 1 != e.amplifier {
-                        out = Some(EffectEdit::Amplifier(i, level - 1));
-                    }
+                let id = |what: &str| eframe::egui::Id::new((what, key, i));
+                let level = crate::number::let_go(ui, id("effect-level"), e.amplifier + 1, |ui, v| ctx_menu::number_row(ui, Icon::Rename, t!("common.level"), v, 1..=256, ""));
+                if let Some(level) = level {
+                    out = Some(EffectEdit::Amplifier(i, level - 1));
                 }
                 let forever = e.duration < 0;
                 if !forever {
-                    let sk = eframe::egui::Id::new(("effect-seconds", key, i));
-                    let now = e.duration as f64 / 20.0;
-                    let mut secs: f64 = ui.ctx().data(|d| d.get_temp(sk)).unwrap_or(now);
-                    let (changed, done) = ctx_menu::decimal_row(ui, Icon::Rename, t!("effects.seconds"), &mut secs, 0.0..=100_000_000.0);
-                    if changed {
-                        ui.ctx().data_mut(|d| d.insert_temp(sk, secs));
-                    }
-                    if done {
-                        ui.ctx().data_mut(|d| d.remove_temp::<f64>(sk));
-                        let ticks = (secs * 20.0).round() as i64;
-                        if ticks != e.duration {
-                            out = Some(EffectEdit::Duration(i, ticks));
-                        }
+                    let secs = crate::number::let_go(ui, id("effect-seconds"), e.duration as f64 / 20.0, |ui, v| ctx_menu::decimal_row(ui, Icon::Rename, t!("effects.seconds"), v, 0.0..=100_000_000.0));
+                    if let Some(ticks) = secs.map(|secs| (secs * 20.0).round() as i64).filter(|ticks| *ticks != e.duration) {
+                        out = Some(EffectEdit::Duration(i, ticks));
                     }
                 }
                 if ctx_menu::toggle(ui, t!("common.infinite"), forever) {
@@ -584,6 +568,24 @@ mod tests {
     }
     fn of(pairs: &[(&str, Tag)]) -> Compound {
         pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+
+    /// A level above 128 is in a byte that reads as a number below 0.
+    #[test]
+    fn the_highest_levels_are_read_right() {
+        let one = |amplifier: i8| of(&[("id", s("minecraft:speed")), ("amplifier", Tag::Byte(amplifier)), ("duration", Tag::Int(600))]);
+        for (byte, amplifier) in [(0, 0), (127, 127), (-128, 128), (-1, 255)] {
+            let list = List::from_tags(TagType::Compound, vec![Tag::Compound(one(byte))]).unwrap();
+            let mut mob = of(&[("id", s("minecraft:zombie")), ("active_effects", Tag::List(list))]);
+            assert_eq!(read(&mob, Holder::Mob)[0].amplifier, amplifier);
+            // Another one and back: the byte is as it was.
+            for to in [3, amplifier] {
+                EffectEdit::Amplifier(0, to).apply(&mut mob, Holder::Mob, Some(3465));
+            }
+            assert_eq!(read(&mob, Holder::Mob)[0].amplifier, amplifier);
+            let Some(Tag::List(list)) = mob.get("active_effects") else { panic!() };
+            assert_eq!(list.iter().next().and_then(|e| e.get("amplifier").cloned()), Some(Tag::Byte(byte)));
+        }
     }
 
     #[test]

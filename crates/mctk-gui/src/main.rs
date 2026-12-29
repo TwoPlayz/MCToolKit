@@ -24,6 +24,7 @@ mod pace {
     pub fn dark() -> bool {
         false
     }
+    pub fn loses(_: bool) {}
 }
 #[cfg(windows)]
 mod vulkan;
@@ -76,6 +77,8 @@ mod mapping_update;
 mod mcp;
 mod motion;
 mod nbt_view;
+mod number;
+mod outline;
 mod pruner;
 mod ps3_save;
 mod resource_pack;
@@ -129,6 +132,22 @@ enum Purpose {
     Converter,
 }
 
+/// How far closing the app has come (see [`App::go_on_leaving`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Leaving {
+    /// It is not being closed.
+    #[default]
+    No,
+    /// Whether to stop what the Converter does, or to lose what it made, is asked.
+    Converter,
+    /// Whether to save the worlds with changes is asked.
+    Worlds,
+    /// The worlds that ask how to save them are going through their save dialogs.
+    Saving,
+    /// It closes, and nothing is asked any more.
+    Ending,
+}
+
 struct App {
     page: Option<Page>,
     settings: Settings,
@@ -147,9 +166,11 @@ struct App {
     work: season::Work,
     /// The screen shown while the app starts (see `splash`).
     splash: Option<splash::Splash>,
-    /// Asking whether to save before closing; and the answer was to close (no asking again).
-    confirm_quit: bool,
-    quitting: bool,
+    leaving: Leaving,
+    /// The window was to be closed while something was typed in a box: that has been left, and closing goes on with this frame.
+    box_left: bool,
+    /// The scaling of the screen the window's smallest size was last set for.
+    scale: f32,
     /// Opening: the window's size as last seen and how many frames it has kept it (the window may
     /// be resized as it comes up, say to open maximized), and the frames so far. Until it has
     /// held still only the plain background is drawn, so that resize is not seen as a flash.
@@ -226,6 +247,7 @@ impl App {
         // the release; the development switches (MCTK_DEV_*) skip the screen.
         let pack = resource_pack::default_dir(&settings.working_dir());
         assets::set_root(pack.clone());
+        assets::this_thread_draws();
         let developing = std::env::vars().any(|(k, _)| k.starts_with("MCTK_DEV_"));
         let splash = (!developing).then(|| splash::Splash::new(&cc.egui_ctx, &settings, pack.clone()));
         // Downloaded mappings, before anything reads a table (the splash screen may fetch newer ones).
@@ -260,8 +282,9 @@ impl App {
             toasts: Default::default(),
             zoom: 0.0,
             opening: Some((Vec2::ZERO, 0, 0)),
-            confirm_quit: false,
-            quitting: false,
+            leaving: Leaving::No,
+            box_left: false,
+            scale: 0.0,
             ai: mcp::live::Live::new(settings::app_dir()),
             presence: presence::Presence::start(),
             presence_key: None,
@@ -297,7 +320,9 @@ impl App {
             app.editor.open_world(std::path::Path::new(&path), edition, &app.settings);
             app.editor.dev_show_explorer(std::env::var("MCTK_DEV_MAP").ok().as_deref());
             // MCTK_DEV_QUIT: the "Save changes before closing?" question up (as on closing).
-            app.confirm_quit = std::env::var("MCTK_DEV_QUIT").is_ok() && !app.unsaved_worlds().is_empty();
+            if std::env::var("MCTK_DEV_QUIT").is_ok() && !app.unsaved_worlds().is_empty() {
+                app.leaving = Leaving::Worlds;
+            }
         }
         // MCTK_DEV_THEME=dark|light: that theme (for this run; not saved unless settings change).
         match std::env::var("MCTK_DEV_THEME").as_deref() {
@@ -392,14 +417,17 @@ impl App {
             self.log.push(text.clone());
             self.toasts.push(ctx, text);
         }
-        // (Not before the start-up screen is done with the block tables.)
-        if self.splash.is_some() {
+        // (Not before the start-up screen is done with the block tables, nor once the window closes: what is changed then is lost.)
+        if self.splash.is_some() || self.leaving == Leaving::Ending {
             return;
         }
-        let converter = &self.converter;
+        let (converter, leaving) = (&self.converter, self.leaving != Leaving::No);
         let shown = self.ai.run(&mut self.editor, &mut self.settings, |editor, settings, path, edition| {
             if converter.input.iter().any(|(p, _)| editor::same_path(p, &path)) {
                 return Err("the app's Converter page has this world; close it there first".into());
+            }
+            if leaving {
+                return Err("the app is being closed; try again if the user keeps it open".into());
             }
             editor.open_world(&path, mcp::edition_named(edition)?, settings);
             Ok(())
@@ -547,6 +575,8 @@ impl App {
             ctx.set_cursor_icon(cursor);
             if ctx.input(|i| i.pointer.primary_pressed()) {
                 ctx.send_viewport_cmd(ViewportCommand::BeginResize(d));
+                // (Windows has the mouse from here on. The release it hands back after that is no click on what lies at the edge.)
+                ctx.input_mut(|i| i.pointer = Default::default());
             }
         }
     }
@@ -753,17 +783,73 @@ impl App {
         );
     }
 
+    /// The graphics card was lost, and the app is about to start again: says what that stops, and asks about what is not saved.
+    fn rescue(&mut self) {
+        // (Closed just then, it was asked already.)
+        if CLOSES.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let Some(what) = self.converter.cut_off() {
+            say_outside(format!("{}\n\n{what}", t!("editor.graphics_card_reset")), false);
+        }
+        self.editor.rescue(say_outside);
+    }
+
+    /// Whether something would be lost if the app ended now.
+    fn loses(&self) -> bool {
+        self.converter.busy().is_some() || self.editor.workspaces.iter().any(|w| w.dirty() || w.is_written_in())
+    }
+
     /// The names of the open worlds with changes not saved.
     fn unsaved_worlds(&self) -> Vec<String> {
         self.editor.workspaces.iter().filter(|w| w.dirty()).map(|w| w.name.clone()).collect()
     }
 
+    /// While the app is being closed: asks about what would be lost by it, one thing after the other, and closes it once there is
+    /// nothing (more) to ask.
+    fn go_on_leaving(&mut self, ctx: &egui::Context) {
+        if self.leaving == Leaving::Converter {
+            match self.converter.busy() {
+                Some(busy) => self.ask_to_stop(ctx, busy),
+                None => self.leaving = Leaving::Worlds,
+            }
+        }
+        if self.leaving == Leaving::Worlds {
+            if self.unsaved_worlds().is_empty() {
+                self.leave(ctx);
+            } else {
+                self.ask_to_save(ctx);
+            }
+        }
+        // (A world was saved through its dialog; or that was cancelled, or failed.)
+        match self.editor.quit_answer.take() {
+            Some(true) => self.leave_after_saving(),
+            Some(false) => self.stay(),
+            None => {}
+        }
+    }
+
+    /// What the Converter is doing is stopped when the app is closed, and a converted world not saved yet is gone.
+    fn ask_to_stop(&mut self, ctx: &egui::Context, busy: converter::Busy) {
+        // (A question of its own for each: when a conversion ends while it is asked about, the click for that is none for the
+        // world it made.)
+        let (id, title, text) = match busy {
+            converter::Busy::Converting => ("leave-converting", t!("converter.leave_converting"), t!("converter.leave_converting_text")),
+            converter::Busy::NotSaved => ("leave-not-saved", t!("converter.leave_not_saved"), t!("converter.leave_not_saved_text")),
+            converter::Busy::Sending => ("leave-sending", t!("converter.leave_sending"), t!("converter.leave_sending_text")),
+        };
+        let buttons = [(Some(Icon::Close), t!("editor.close_anyway")), (None, t!("common.cancel"))];
+        match editor::dialog(ctx, id, title, &[(text.into(), false)], &buttons, false) {
+            // (It goes on until the app really closes: that can still be called off.)
+            Some(Some(0)) => self.leaving = Leaving::Worlds,
+            Some(_) => self.stay(),
+            None => {}
+        }
+    }
+
     /// "Save changes before closing?": Save writes every world with changes and closes (unless
     /// one fails, which is said and the app stays open); Don't Save closes; Cancel stays.
-    fn quit_dialog(&mut self, ctx: &egui::Context) {
-        if !self.confirm_quit {
-            return;
-        }
+    fn ask_to_save(&mut self, ctx: &egui::Context) {
         let names = self.unsaved_worlds();
         let which = match names.as_slice() {
             [] => String::new(),
@@ -781,44 +867,53 @@ impl App {
         match answer {
             Some(Some(0)) => {
                 let mut failed = None;
-                // (Worlds saved through a dialog are asked about one by one, after the others.)
-                for ws in self.editor.workspaces.iter_mut().filter(|w| w.dirty() && !w.asks_how_to_save()) {
+                // (Worlds saved through a dialog, or that something else wrote to, are asked about one by one, after the others.)
+                for ws in self.editor.workspaces.iter_mut().filter(|w| w.dirty() && !w.asks_before_saving()) {
                     if let Err(e) = ws.save() {
                         failed = Some(t!("common.could_not_save", name = ws.name, e = e));
                         break;
                     }
                 }
-                self.confirm_quit = false;
                 match failed {
                     Some(e) => {
-                        self.updates.restart = false;
+                        self.stay();
                         self.log.push(e.clone());
                         self.toasts.push(ctx, e);
                     }
-                    None => self.quit_after_saving(ctx),
+                    None => self.leave_after_saving(),
                 }
             }
-            Some(Some(1)) => {
-                self.confirm_quit = false;
-                self.quitting = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
-            Some(_) => {
-                self.confirm_quit = false;
-                self.updates.restart = false;
-            }
+            Some(Some(1)) => self.leave(ctx),
+            Some(_) => self.stay(),
             None => {}
         }
     }
 
     /// Closes the app, once every world that asks how to save it has been through its save dialog.
-    fn quit_after_saving(&mut self, ctx: &egui::Context) {
+    fn leave_after_saving(&mut self) {
         if self.editor.save_before_quit() {
-            self.page = Some(Page::Editor);
+            (self.leaving, self.page) = (Leaving::Saving, Some(Page::Editor));
         } else {
-            self.quitting = true;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+            // (One of them may have changed again while another was in its dialog: the AI works on.)
+            self.leaving = Leaving::Worlds;
         }
+    }
+
+    fn leave(&mut self, ctx: &egui::Context) {
+        self.end();
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// The window closes now: there is nothing (more) to ask.
+    fn end(&mut self) {
+        self.leaving = Leaving::Ending;
+        // (Not for good when a new build of it is to start.)
+        CLOSES.store(!self.updates.restart, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The app is not closed after all (nor to start again as a new build).
+    fn stay(&mut self) {
+        (self.leaving, self.updates.restart) = (Leaving::No, false);
     }
 
     /// Collects page status messages into the debug log.
@@ -844,6 +939,10 @@ impl App {
 impl eframe::App for App {
     /// Before each frame. While the window is made smaller, one is drawn for the size it is about to take (see `pace`).
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // (Minimized, it has Windows' own size for that, 160 x 28. What is drawn then, for a box that is left, keeps the size it had.)
+        if input.viewport().minimized == Some(true) {
+            input.screen_rect = Some(ctx.screen_rect());
+        }
         if let Some([w, h]) = pace::coming() {
             // (The screen's scaling as it is now: `ctx` still has the last frame's, which the window may have been dragged from.)
             let scale = ctx.zoom_factor() * input.viewport().native_pixels_per_point.unwrap_or(1.0);
@@ -870,8 +969,22 @@ impl eframe::App for App {
         if ctx.cumulative_pass_nr() >= 2 {
             STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        // The graphics card was lost: from here on nothing would be drawn. The window ends as it does where wgpu is first to find out,
+        // and the app starts again (see `window`, and `Drop` for what is not saved).
+        #[cfg(debug_assertions)]
+        gpu_world::dev_lose(ctx, frame);
+        if gpu_world::lost() && frame.wgpu_render_state().is_some() {
+            std::panic::resume_unwind(Box::new("the graphics card was lost"));
+        }
         gpu_world::tidy(frame);
         self.editor.poll_open(ctx, &self.settings);
+        let converting = self.converter.converting();
+        self.converter.poll();
+        // (It failed while whether to stop it was being asked: the page has the reason, so that is shown.)
+        if converting && self.leaving == Leaving::Converter && self.converter.busy().is_none() {
+            self.stay();
+            self.page = Some(Page::Converter);
+        }
         theme::follow_language(ctx);
         #[cfg(debug_assertions)]
         let _timer = gpu_world::UpdateTimer::start();
@@ -899,7 +1012,9 @@ impl eframe::App for App {
             keys::stop_capture(ctx);
         }
         // The shortcut sheet: its key opens and closes it, Esc closes it.
-        if !ctx.wants_keyboard_input() && !keys::capturing(ctx) {
+        if self.splash.is_some() {
+            self.keys_sheet = false;
+        } else if !ctx.wants_keyboard_input() && !keys::capturing(ctx) {
             if keys::pressed(ctx, keys::Cmd::Help) {
                 self.keys_sheet = !self.keys_sheet;
             } else if self.keys_sheet && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -933,22 +1048,67 @@ impl eframe::App for App {
             self.zoom = 1.0;
             ctx.set_zoom_factor(self.zoom);
         }
-        // Closing with unsaved changes in a world: not yet, first ask (from the taskbar too, so
-        // before the minimized window's early return; it is brought back up to ask).
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && !self.unsaved_worlds().is_empty() {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            self.confirm_quit = true;
+        // Closing with something that would be lost by it (what the Converter does or made, changes in a world): not yet, first
+        // ask (from the taskbar too, so before the minimized window's early return; it is brought back up to ask).
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let asked = ctx.input(|i| i.viewport().close_requested());
+        let goes_on = std::mem::take(&mut self.box_left);
+        // What is typed in a box counts once that is left: this frame takes it in, and when it is to be closed the next sees what there
+        // is to ask. So too when it is minimized: a box that is no longer drawn loses the focus without a word. (Once only, as a box may
+        // take the focus back.)
+        let left = ctx.memory(|m| m.focused()).filter(|_| !goes_on && self.leaving != Leaving::Ending && (asked || minimized));
+        if let Some(id) = left {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        if (asked || goes_on) && self.leaving != Leaving::Ending {
+            if left.is_some() {
+                self.box_left = true;
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.request_repaint();
+            } else {
+                self.editor.take_in_text();
+                if self.converter.busy().is_some() || !self.unsaved_worlds().is_empty() {
+                    if asked {
+                        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    }
+                    if minimized {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    }
+                    // (While a world is being saved, its dialog is up. Were it gone without an answer, it starts over.)
+                    if self.leaving == Leaving::No || self.leaving == Leaving::Saving && !self.editor.asking() {
+                        self.leaving = Leaving::Converter;
+                    }
+                } else if goes_on {
+                    self.leave(ctx);
+                } else {
+                    self.end();
+                }
+            }
+        }
+        // A finished conversion, prune or save blinks the taskbar button when the window is
+        // in the background (or minimized); Windows stops it once the window is focused again.
+        if jobs::take_finished() && !ctx.input(|i| i.focused) {
+            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Critical,
+            ));
         }
         {
             lap!("serve_ai");
             self.serve_ai(ctx);
         }
-        // Minimized: nothing to draw (and the window's place and size then are Windows' own,
+        // Minimized: nothing to draw, but once more for a box that was just left (and the window's place and size then are Windows' own,
         // far off screen and of no size, not to be remembered).
-        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if minimized {
+        if minimized && left.is_none() {
+            pace::loses(self.loses());
             return;
+        }
+        // The window's smallest size is kept in pixels, so on a screen with another scaling it is another one.
+        let scale = ctx.pixels_per_point();
+        if self.scale != scale {
+            if self.scale != 0.0 {
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(MIN_WIDTH, MIN_HEIGHT)));
+            }
+            self.scale = scale;
         }
         // Opening: nothing but the background until the window has stopped changing size (it
         // may be placed, or maximized, after its first frame), or at most a moment.
@@ -970,7 +1130,7 @@ impl eframe::App for App {
                 return;
             }
         }
-        if self.settings.remember_position {
+        if self.settings.remember_position && !minimized {
             // Closed maximized, it opens maximized (over the size it goes back to).
             let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
             if self.settings.window_maximized != maximized {
@@ -1013,27 +1173,14 @@ impl eframe::App for App {
         if let Some(line) = self.updates.poll() {
             self.log.push(line);
         }
-        // A finished conversion, prune or save blinks the taskbar button when the window is
-        // in the background; Windows stops it once the window is focused again.
-        if jobs::take_finished() && !ctx.input(|i| i.focused) {
-            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Critical,
-            ));
-        }
         // (Leaves and snow fall behind the pages that show no world, and behind the start-up screen. The editor with a world
         // has them beside it, but not while that is drawn in 3D or is a lot of work.)
         let plain = self.splash.is_some() || self.page != Some(Page::Editor) || self.editor.shows_no_world();
         season::step(ctx, self.settings.seasonal, plain || !self.editor.shows_3d() && !self.work.a_lot());
         Self::resize_edges(ctx);
-        self.quit_dialog(ctx);
-        // (Cancelled or failed: the app stays open.)
-        match self.editor.quit_answer.take() {
-            Some(true) => self.quit_after_saving(ctx),
-            Some(false) => self.updates.restart = false,
-            None => {}
-        }
+        self.go_on_leaving(ctx);
         // The new build is downloaded: close as usual (so unsaved worlds are asked about first).
-        if self.splash.is_none() && !self.confirm_quit && self.updates.show(ctx, self.converter.converting()) {
+        if self.splash.is_none() && self.leaving == Leaving::No && self.updates.show(ctx, self.converter.converting()) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         {
@@ -1139,6 +1286,7 @@ impl eframe::App for App {
                 season::veil(ui.painter(), body, texts, arriving);
             });
         self.work.took(began.elapsed());
+        pace::loses(self.loses());
         if let Some((picker, purpose)) = &mut self.picker {
             match picker.show(ctx, &mut self.settings) {
                 Picked::Nothing => {}
@@ -1151,8 +1299,8 @@ impl eframe::App for App {
                     if let Some((name, tool)) = self.open_elsewhere(&path, purpose) {
                         // The converter gives way: a conversion is a series of steps that can be
                         // started again, and the NBT editor and the pruner are for working on a
-                        // world. (Not while it is being converted.)
-                        let converter_lets_go = tool == t!("main.converter") && purpose != Purpose::Converter && self.converter.reset();
+                        // world. (Not while it is being converted, nor before what came of it is saved.)
+                        let converter_lets_go = tool == t!("main.converter") && purpose != Purpose::Converter && self.converter.busy().is_none() && self.converter.reset();
                         let text = if converter_lets_go {
                             t!("main.was_closed_in_the_converter", name = name)
                         } else {
@@ -1178,6 +1326,16 @@ impl eframe::App for App {
         self.settings.save();
         if self.updates.restart {
             update::relaunch();
+        }
+    }
+}
+
+/// (When the graphics card is lost a panic ends the window, wgpu's or the one in `update`. The worlds in it are still whole.)
+impl Drop for App {
+    fn drop(&mut self) {
+        if gpu_world::lost() && std::thread::panicking() {
+            // (Another panic while this one is under way would end the program.)
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.rescue()));
         }
     }
 }
@@ -1327,6 +1485,32 @@ fn say_not_opened(error: &str) {
     let _ = error;
 }
 
+/// A message or a question in a window of the system's own, when the app's can show nothing any more: whether the answer was yes, and
+/// `None` when it could not be shown.
+fn say_outside(text: String, question: bool) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
+        let show = move || {
+            let [text, title] = [text.as_str(), "MCToolKit"].map(|s| s.encode_utf16().chain([0]).collect::<Vec<u16>>());
+            let style = MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST | if question { MB_YESNO } else { MB_OK };
+            // SAFETY: two texts with a zero at their end, there until it is answered.
+            unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), style) }
+        };
+        // (On a thread of its own: on this one it would get the messages of the app's window as well, which no longer takes them.)
+        std::thread::spawn(show).join().ok().filter(|answer| *answer != 0).map(|answer| answer == IDYES)
+    }
+    #[cfg(not(windows))]
+    {
+        let buttons = if question { rfd::MessageButtons::YesNo } else { rfd::MessageButtons::Ok };
+        match rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title("MCToolKit").set_description(text).set_buttons(buttons).show() {
+            // (What rfd says on a Linux without zenity, the program that shows it. A no is `No`.)
+            rfd::MessageDialogResult::Cancel => None,
+            answer => Some(answer == rfd::MessageDialogResult::Yes),
+        }
+    }
+}
+
 /// The renderer being started and how many there are, for `renderer_crashed` (the first plus one: 0 is none).
 #[cfg(windows)]
 static STARTING: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
@@ -1421,7 +1605,7 @@ fn window() -> Result<(), String> {
         eframe_ran |= !own_loop;
         #[cfg(windows)]
         STARTING[0].store(i + 1, std::sync::atomic::Ordering::SeqCst);
-        let viewport = viewport.clone();
+        let (viewport, began) = (viewport.clone(), std::time::Instant::now());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match attempt {
             renderer::Attempt::Wgpu(backends) => {
                 #[cfg(debug_assertions)]
@@ -1454,6 +1638,26 @@ fn window() -> Result<(), String> {
                 eframe::run_native("mctoolkit", options, Box::new(|cc| Ok(Box::new(App::new(cc))))).map_err(|e| e.to_string())
             }
         }));
+        // The graphics card was lost under the open window (its driver was replaced, say): the app starts again. When that was soon, with
+        // the next renderer: this one may be what the driver cannot take.
+        let started = STARTED.load(std::sync::atomic::Ordering::Relaxed);
+        let lost = match &result {
+            Ok(Ok(())) => false, // (Closed just then.)
+            Ok(Err(_)) => own_loop || gpu_world::lost(),
+            Err(_) => gpu_world::lost(),
+        };
+        if started && lost {
+            if CLOSES.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::remove_file(crash_files().1);
+                return Ok(());
+            }
+            crash_note("the graphics card was lost; the app starts again");
+            let next = i + usize::from(began.elapsed().as_secs() < 60);
+            if next < attempts.len() && renderer::start_again(next).is_ok() {
+                let _ = std::fs::remove_file(crash_files().1);
+                return Ok(());
+            }
+        }
         match result {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(e)) => {
@@ -1463,7 +1667,7 @@ fn window() -> Result<(), String> {
                 last_error = e;
             }
             // Up and running, then a crash: that is the app's own, not the renderer's.
-            Err(crash) if STARTED.load(std::sync::atomic::Ordering::Relaxed) => std::panic::resume_unwind(crash),
+            Err(crash) if started => std::panic::resume_unwind(crash),
             // A crash in the renderer's start (written down by the hook): on with the next, in a new process.
             Err(crash) => {
                 let _ = std::fs::remove_file(crash_files().1);
@@ -1480,6 +1684,8 @@ fn window() -> Result<(), String> {
 
 /// Whether the window has been drawn (a few frames): from then on the renderer works.
 static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether it was closed: a graphics card that is lost in that moment does not bring it back.
+static CLOSES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {

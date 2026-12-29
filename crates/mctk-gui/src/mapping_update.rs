@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-use mctk_registry::updates::{BUILT, BUILT_AT, FORMAT_PATH, current};
+use mctk_registry::updates::{BUILT, BUILT_AT, FORMAT, FORMAT_PATH, current};
 pub use mctk_registry::updates::installed;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
@@ -120,6 +120,10 @@ pub fn check(root: &Path) -> Result<String, String> {
         std::fs::create_dir_all(file.parent().ok_or(t!("mapping_update.bad_path"))?).map_err(|e| e.to_string())?;
         std::fs::write(file, bytes).map_err(|e| e.to_string())?;
     }
+    // (And which form they have, for an older app with the same working folder.)
+    let format = part.join(FORMAT_PATH);
+    std::fs::create_dir_all(format.parent().ok_or(t!("mapping_update.bad_path"))?).map_err(|e| e.to_string())?;
+    std::fs::write(format, FORMAT).map_err(|e| e.to_string())?;
     let folder = root.join(&commit);
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::rename(&part, &folder).map_err(|e| e.to_string())?;
@@ -158,6 +162,13 @@ mod tests {
         std::fs::create_dir_all(root.join("ab12")).unwrap();
         std::fs::write(root.join("current.txt"), format!("ab12 {}", BUILT_AT + 1)).unwrap();
         assert_eq!(installed(&root), Some(root.join("ab12")));
+        // In a form that another version of the app reads they are left alone.
+        let format = root.join("ab12").join(FORMAT_PATH);
+        std::fs::create_dir_all(format.parent().unwrap()).unwrap();
+        for (form, used) in [("0", false), (FORMAT, true)] {
+            std::fs::write(&format, form).unwrap();
+            assert_eq!(installed(&root).is_some(), used);
+        }
         std::fs::write(root.join("current.txt"), format!("ab12 {BUILT_AT}")).unwrap();
         assert_eq!(installed(&root), None);
         std::fs::remove_dir_all(&root).unwrap();

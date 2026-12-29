@@ -116,6 +116,39 @@ fn oversized_chunks_go_to_mcc_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Written again with one of them changed, the other's file is not touched. A region that may not be written keeps them both.
+#[test]
+fn only_the_mcc_files_that_change_are_written() {
+    let dir = temp_dir("mcc-kept");
+    let pos = RegionPos { x: -1, z: 0 };
+    let big = |x: i32, filler: usize| RawChunk::encode(&chunk_nbt(x, 4, filler), ChunkCompression::None, 7).unwrap();
+    let mut b = RegionBuilder::new();
+    b.set(3, 4, Some(big(-29, 1_200_000)));
+    b.set(5, 4, Some(big(-27, 1_200_000)));
+    b.set(6, 4, Some(big(-26, 100)));
+    let path = b.write(&dir, pos).unwrap();
+    let names: Vec<String> = b.external(pos).map(|(name, _)| name).collect();
+    assert_eq!(names, ["c.-29.4.mcc", "c.-27.4.mcc"]);
+    let kept = dir.join(&names[0]);
+    let may = std::fs::metadata(&kept).unwrap().permissions();
+    let mut may_not = may.clone();
+    may_not.set_readonly(true);
+    // (It would fail, were it written.)
+    std::fs::set_permissions(&kept, may_not.clone()).unwrap();
+    b.set(5, 4, Some(big(-27, 1_300_000)));
+    b.write_to(&path, pos).unwrap();
+    let was = std::fs::read(dir.join(&names[1])).unwrap();
+    assert_eq!(was, big(-27, 1_300_000).data);
+    b.set(5, 4, Some(big(-27, 1_400_000)));
+    std::fs::set_permissions(&path, may_not).unwrap();
+    assert!(b.write_to(&path, pos).is_err());
+    assert_eq!(std::fs::read(dir.join(&names[1])).unwrap(), was);
+    for file in [&kept, &path] {
+        std::fs::set_permissions(file, may.clone()).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn rebuilding_an_existing_region_preserves_it() {
     let pos = RegionPos { x: 0, z: 0 };

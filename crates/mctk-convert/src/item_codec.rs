@@ -174,6 +174,20 @@ fn nearest_dye(rgb: i32) -> i8 {
         .map_or(0, |(i, _)| i as i8)
 }
 
+/// Names of blocks as the other edition has them: `of` gives all it calls one. A name it does not know stays as it is.
+fn names_there(names: Vec<String>, of: impl Fn(&str) -> Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let there = of(&name);
+        for new in if there.is_empty() { vec![name] } else { there } {
+            if !out.contains(&new) {
+                out.push(new);
+            }
+        }
+    }
+    out
+}
+
 /// The block names a Java `can_place_on` / `can_break` allows, from any version's form (one
 /// predicate or a list of them, `blocks` one name or several, or the older `predicates`). Tags
 /// (`#minecraft:logs`) have no Bedrock form and are counted.
@@ -259,10 +273,16 @@ pub fn java_to_bedrock(item: &Compound, slot: Option<u8>, notes: &mut Notes) -> 
         notes.miss(format!("unknown item {}", ns(id)));
         return None;
     };
+    // (An older version may call it otherwise, with the block it places saying which of several it is.)
+    let then = mctk_mapping::old_bedrock::item_of_then(name).filter(|_| data == 0);
+    let (name, data, block) = then.unwrap_or_else(|| (name.to_string(), data, None));
     let mut out = Compound::new();
+    if let Some(Tag::Compound(block)) = block.map(|b| b.to_nbt().tag) {
+        out.insert("Block".into(), Tag::Compound(block));
+    }
     out.insert("Count".into(), Tag::Byte(count.min(127) as i8));
     out.insert("Damage".into(), Tag::Short(data));
-    out.insert("Name".into(), Tag::String(name.to_string()));
+    out.insert("Name".into(), Tag::String(name));
     out.insert("WasPickedUp".into(), Tag::Byte(0));
     if let Some(slot) = slot {
         out.insert("Slot".into(), Tag::Byte(slot as i8));
@@ -347,6 +367,7 @@ fn java_component(item: &str, key: &str, value: &Tag, out: &mut Compound, tag: &
                 tag.insert("RepairCost".into(), Tag::Int(c as i32));
             }
         }
+        "custom_name" if text_codec::own_words(value).is_some() => {}
         "custom_name" => {
             display(tag).insert("Name".into(), Tag::String(text_codec::to_legacy(value)));
         }
@@ -398,9 +419,10 @@ fn java_component(item: &str, key: &str, value: &Tag, out: &mut Compound, tag: &
             }
         }
         "can_place_on" | "can_break" => {
-            let names = java_block_names(value, notes);
+            // (Beside the name of the item, not in its tag.)
+            let names = names_there(java_block_names(value, notes), |name| mctk_mapping::mappings().bedrock_names(name));
             if !names.is_empty() {
-                tag.insert(if bare(key) == "can_break" { "CanDestroy" } else { "CanPlaceOn" }.into(), strings(names));
+                out.insert(if bare(key) == "can_break" { "CanDestroy" } else { "CanPlaceOn" }.into(), strings(names));
             }
         }
         "fireworks" => {
@@ -484,19 +506,16 @@ fn list_of_tags(value: &Tag) -> Vec<&Tag> {
 
 // ------------------------------------------------------------------------- Bedrock -> Java
 
-/// A Bedrock stack as a Java one.
+/// A Bedrock stack of any version as a Java one.
 pub fn bedrock_to_java(item: &Compound, slot: Option<u8>, notes: &mut Notes) -> Option<Compound> {
-    let name = item.get("Name").and_then(Tag::as_str)?;
+    let name = mctk_mapping::old_bedrock::item_name(item)?;
     let count = int(item, "Count").unwrap_or(0);
-    if count <= 0 || bare(name) == "air" {
+    if count <= 0 || bare(&name) == "air" {
         return None;
     }
     let data = int(item, "Damage").unwrap_or(0) as i16;
-    let java = mctk_mapping::item_mappings()
-        .bedrock_to_java(&ns(name), data)
-        .or_else(|| mctk_mapping::item_mappings().bedrock_to_java(&ns(name), 0));
-    let Some(java) = java else {
-        notes.miss(format!("unknown item {}", ns(name)));
+    let Some(java) = mctk_mapping::item_mappings().stack_to_java(item) else {
+        notes.miss(format!("unknown item {name}"));
         return None;
     };
     let mut out = Compound::new();
@@ -506,8 +525,15 @@ pub fn bedrock_to_java(item: &Compound, slot: Option<u8>, notes: &mut Notes) -> 
         out.insert("Slot".into(), Tag::Byte(slot as i8));
     }
     let mut components = Compound::new();
+    // (The first versions kept the wear where the kind of an item is.)
+    if data > 0 && crate::legacy_tables::LegacyTables::get().console_item(java).is_some_and(|(_, _, wear)| wear) {
+        components.insert("minecraft:damage".into(), Tag::Int(data.into()));
+    }
     if let Some(tag) = item.get("tag").and_then(Tag::as_compound) {
         bedrock_tag(java, data, tag, &mut components, notes);
+    }
+    for (key, component) in BLOCK_RULES {
+        block_rule(item, key, component, &mut components);
     }
     if bare(java).ends_with("potion") && components.get("minecraft:potion_contents").is_none() {
         if let Some(p) = POTIONS.get(data as usize).filter(|_| data > 0) {
@@ -516,6 +542,18 @@ pub fn bedrock_to_java(item: &Compound, slot: Option<u8>, notes: &mut Notes) -> 
     }
     out.insert("components".into(), Tag::Compound(components));
     Some(out)
+}
+
+/// The blocks an item may break and be placed on in adventure mode, in both editions.
+const BLOCK_RULES: [(&str, &str); 2] = [("CanDestroy", "minecraft:can_break"), ("CanPlaceOn", "minecraft:can_place_on")];
+
+/// Such a list of Bedrock's as Java's component, when there is one.
+fn block_rule(from: &Compound, key: &str, component: &str, components: &mut Compound) {
+    let names = list_of(from, key).into_iter().filter_map(Tag::as_str).map(ns).collect();
+    let names = names_there(names, |name| mctk_mapping::mappings().java_names(name));
+    if !names.is_empty() {
+        components.insert(component.into(), Tag::Compound(Compound::from([("blocks".to_string(), strings(names))])));
+    }
 }
 
 fn potion_value(p: &str) -> Tag {
@@ -641,13 +679,10 @@ fn bedrock_tag(java: &str, _data: i16, tag: &Compound, components: &mut Compound
                     }
                 }
             }
+            // (Where this app put them until 1.9.8. Bedrock has them beside the item's name.)
             "CanPlaceOn" | "CanDestroy" => {
-                let names: Vec<String> = list_of(tag, key).into_iter().filter_map(Tag::as_str).map(ns).collect();
-                if !names.is_empty() {
-                    let mut predicate = Compound::new();
-                    predicate.insert("blocks".into(), strings(names));
-                    components.insert(if key == "CanDestroy" { "minecraft:can_break" } else { "minecraft:can_place_on" }.into(), Tag::Compound(predicate));
-                }
+                let component = BLOCK_RULES.iter().find(|(k, _)| k == key).map_or("", |(_, c)| c);
+                block_rule(tag, key, component, components);
             }
             "Fireworks" => {
                 if let Some(f) = value.as_compound() {
@@ -838,7 +873,7 @@ mod tests {
         let b = java_to_bedrock(&boots, None, &mut notes).unwrap();
         let tag = b.get("tag").and_then(Tag::as_compound).unwrap();
         assert_eq!(tag.get("Trim").unwrap().get("Pattern"), Some(&s("sentry")));
-        assert_eq!(tag.get("CanPlaceOn").and_then(Tag::as_list).map(|l| l.len()), Some(2));
+        assert_eq!((tag.get("CanPlaceOn"), b.get("CanPlaceOn")), (None, Some(&strings(vec!["minecraft:stone".into(), "minecraft:dirt".into()]))));
         let back = bedrock_to_java(&b, None, &mut notes).unwrap();
         let c = back.get("components").and_then(Tag::as_compound).unwrap();
         assert_eq!(c.get("minecraft:trim").unwrap().get("material"), Some(&s("minecraft:iron")));
@@ -874,6 +909,65 @@ mod tests {
         let loaded = back.get("components").and_then(|c| c.get("minecraft:charged_projectiles")).and_then(Tag::as_list).and_then(|l| l.get(0)).unwrap().clone();
         assert_eq!(loaded.get("id"), Some(&s("minecraft:arrow")));
         assert!(notes.missing.is_empty(), "{:?}", notes.missing);
+    }
+
+    /// The rules of adventure mode lie where Bedrock looks for them, with its names of the blocks.
+    #[test]
+    fn blocks_an_item_may_break_have_the_names_of_the_edition() {
+        let mut notes = Notes::default();
+        let rule = |names: &[&str]| comp(vec![("blocks", strings(names.iter().map(|n| format!("minecraft:{n}")).collect()))]);
+        let blocks = ["spawner", "oak_door", "red_bed", "wall_torch", "stone", "not_a_block"];
+        let pick = comp(vec![("id", s("minecraft:iron_pickaxe")), ("count", Tag::Int(1)), ("components", comp(vec![("minecraft:can_break", rule(&blocks))]))]);
+        let b = java_to_bedrock(pick.as_compound().unwrap(), None, &mut notes).unwrap();
+        let there: Vec<&str> = list_of(&b, "CanDestroy").into_iter().filter_map(Tag::as_str).map(bare).collect();
+        assert_eq!(there, ["mob_spawner", "wooden_door", "bed", "torch", "stone", "not_a_block"]);
+        let back = |item: &Compound| {
+            let j = bedrock_to_java(item, None, &mut Notes::default()).unwrap();
+            let rule = j.get("components").and_then(|c| c.get("minecraft:can_break")).and_then(Tag::as_compound).unwrap().clone();
+            list_of(&rule, "blocks").into_iter().filter_map(Tag::as_str).map(|n| bare(n).to_string()).collect::<Vec<_>>()
+        };
+        let names = back(&b);
+        assert!(["spawner", "oak_door", "red_bed", "torch", "wall_torch", "stone", "not_a_block"].iter().all(|n| names.contains(&n.to_string())), "{names:?}");
+        // As the app itself wrote them until 1.9.8.
+        let mut old = b.clone();
+        let list = old.shift_remove("CanDestroy").unwrap();
+        old.insert("tag".into(), comp(vec![("CanDestroy", list)]));
+        assert_eq!(back(&old), names);
+    }
+
+    /// Stacks as Bedrock's versions had them: a name for several with the block it places, a name with a value, and a number.
+    #[test]
+    fn items_of_older_bedrock_versions_are_the_same_ones() {
+        let mut notes = Notes::default();
+        let mut java = |item: Tag| {
+            let j = bedrock_to_java(item.as_compound().unwrap(), None, &mut notes).unwrap();
+            let c = j.get("components").and_then(Tag::as_compound).unwrap();
+            let said = c.get("minecraft:damage").or_else(|| c.get("minecraft:potion_contents").and_then(|p| p.get("potion"))).map(|t| t.to_string());
+            (bare(j.get("id").and_then(Tag::as_str).unwrap()).to_string(), int(&j, "count").unwrap(), said.unwrap_or_default())
+        };
+        let named = |name: &str, data: i16| comp(vec![("Name", s(name)), ("Count", Tag::Byte(3)), ("Damage", Tag::Short(data))]);
+        let numbered = |id: i16, data: i16| comp(vec![("id", Tag::Short(id)), ("Count", Tag::Byte(3)), ("Damage", Tag::Short(data))]);
+        let placing = |name: &str, key: &str, value: &str| {
+            let block = comp(vec![("name", s(name)), ("states", comp(vec![(key, s(value))])), ("version", Tag::Int(17_959_425))]);
+            comp(vec![("Name", s(name)), ("Count", Tag::Byte(3)), ("Damage", Tag::Short(0)), ("Block", block)])
+        };
+        let is = |name: &str, said: &str| (name.to_string(), 3, said.to_string());
+        assert_eq!(java(placing("minecraft:red_flower", "flower_type", "cornflower")), is("cornflower", ""));
+        assert_eq!(java(placing("minecraft:planks", "wood_type", "birch")), is("birch_planks", ""));
+        assert_eq!(java(named("minecraft:planks", 2)), is("birch_planks", ""));
+        assert_eq!(java(named("minecraft:dye", 4)), is("lapis_lazuli", ""));
+        assert_eq!(java(named("minecraft:spawn_egg", 12)), is("pig_spawn_egg", ""));
+        assert_eq!(java(numbered(5, 2)), is("birch_planks", ""));
+        // The wear of a tool, and a potion's kind, lay where the kind of an item is.
+        assert_eq!(java(numbered(276, 40)), is("diamond_sword", &Tag::Int(40).to_string()));
+        assert_eq!(java(named("minecraft:potion", 5)), is("potion", &s("minecraft:night_vision").to_string()));
+        assert!(notes.missing.is_empty(), "{:?}", notes.missing);
+        // One that nothing knows is counted, whether it says its name or a number.
+        for item in [named("minecraft:nothing_like_it", 0), numbered(999, 0)] {
+            assert!(bedrock_to_java(item.as_compound().unwrap(), None, &mut notes).is_none());
+        }
+        assert_eq!(notes.missing.keys().collect::<Vec<_>>(), ["unknown item 999", "unknown item minecraft:nothing_like_it"]);
+        assert!(bedrock_to_java(&Compound::from([("Name".to_string(), s("")), ("Count".to_string(), Tag::Byte(0))]), None, &mut notes).is_none());
     }
 
     #[test]

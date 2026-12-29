@@ -24,6 +24,7 @@ use mctk_registry::{BlockDef, Edition, Registry, Renames};
 use mctk_replace::{Action, ReplacementMap};
 
 use crate::Error;
+use crate::depth::DepthMode;
 use crate::java_entities::{Form, block_entity_convert, entity_convert};
 use crate::java_items::Notes;
 use crate::java_level::LevelData;
@@ -140,7 +141,14 @@ const ENCHANTMENTS: &[(&str, i64)] = &[
     ("lure", 62),
     ("mending", 70),
     ("vanishing_curse", 71),
+    ("impaling", 80),
+    ("riptide", 81),
+    ("loyalty", 82),
+    ("channeling", 83),
 ];
+
+/// The first number of the trident's enchantments, which only the current games have.
+const TRIDENT: i64 = 80;
 
 /// The text of a JSON chat component, as plain text.
 fn plain_text(json: &str) -> String {
@@ -160,7 +168,7 @@ fn plain_text(json: &str) -> String {
 }
 
 /// The damage value of a 1.8 potion for a Java potion name, and whether it is thrown.
-fn potion_damage(name: &str, splash: bool) -> i64 {
+pub(crate) fn potion_damage(name: &str, splash: bool) -> i64 {
     let bare = name.trim_start_matches("minecraft:");
     let (kind, base) = match bare.split_once('_') {
         Some(("strong", rest)) => (32, rest),
@@ -261,9 +269,19 @@ fn console_names() -> &'static ConsoleNames {
     })
 }
 
+/// The five corals, by their number in the console games' blocks and items.
+const CORALS: [&str; 5] = ["tube", "brain", "bubble", "fire", "horn"];
+
+/// Which coral a dead one that stands is (`dead_tube_coral`, not its block or its fans). The console games have none: they let corals
+/// die only as blocks and fans.
+fn dead_coral(name: &str) -> Option<usize> {
+    let kind = name.trim_start_matches("minecraft:").strip_prefix("dead_")?.strip_suffix("_coral")?;
+    CORALS.iter().position(|c| *c == kind)
+}
+
 /// The name and damage the newer console games hold a block item under, where the block has an id above 255.
 /// Such a number is another item (306 is the iron helmet, not the acacia button), so these go by name. The
-/// names are the ones in the PS3 game's program.
+/// names are the ones the game's own program registers its items by.
 fn extended_item(name: &str) -> Option<(String, i16)> {
     extended_value(&BlockState::new(name))?;
     let bare = name.trim_start_matches("minecraft:");
@@ -271,44 +289,53 @@ fn extended_item(name: &str) -> Option<(String, i16)> {
         Some(r) => (true, r),
         None => (false, bare),
     };
-    let coral = ["tube", "brain", "bubble", "fire", "horn"]
-        .iter()
-        .enumerate()
-        .find_map(|(i, k)| Some((i as i16, rest.strip_prefix(k)?.strip_prefix("_coral")?)));
+    let coral = CORALS.iter().enumerate().find_map(|(i, k)| Some((i as i16, rest.strip_prefix(k)?.strip_prefix("_coral")?)));
     let (game, damage) = match coral {
-        Some((kind, "")) => ("coral", kind + if dead { 8 } else { 0 }),
-        Some((kind, "_block")) => ("coral_block", kind + if dead { 8 } else { 0 }),
-        Some((kind, "_fan")) => (if dead { "coral_fan_dead" } else { "coral_fan" }, kind),
+        Some((kind, "")) if !dead => ("coral".to_string(), kind),
+        Some((kind, "_block")) => ("coral_block".to_string(), kind + if dead { 8 } else { 0 }),
+        Some((kind, "" | "_fan")) => (if dead { "coral_fan_dead" } else { "coral_fan" }.to_string(), kind),
         Some(_) => return None,
         None => match bare {
-            "prismarine_brick_stairs" => ("prismarine_bricks_stairs", 0),
-            "prismarine_brick_slab" => ("prismarine_slab", 1),
-            other => (other, 0),
+            "seagrass" => ("sea_grass".to_string(), 0),
+            "prismarine_brick_stairs" => ("prismarine_bricks_stairs".to_string(), 0),
+            "prismarine_brick_slab" => ("prismarine_slab".to_string(), 1),
+            "dark_prismarine_slab" => ("prismarine_slab".to_string(), 2),
+            other => match (other.strip_prefix("stripped_").and_then(|n| n.strip_suffix("_log")), other.strip_suffix("_wood")) {
+                (Some(wood), _) => (format!("stripped_log_{wood}"), 0),
+                (_, Some(wood)) => (format!("bark_{wood}"), 0),
+                _ => (other.to_string(), 0),
+            },
         },
     };
     Some((format!("minecraft:{game}"), damage))
 }
 
-/// The entity numbers of the spawn eggs the item table has as 0 (a blank egg): the game's mobs keep their Java
-/// 1.12 numbers.
-const EGG_IDS: &[(&str, i16)] = &[
-    ("elder_guardian", 4),
-    ("wither_skeleton", 5),
-    ("stray", 6),
-    ("husk", 23),
-    ("zombie_villager", 27),
-    ("skeleton_horse", 28),
-    ("zombie_horse", 29),
-    ("donkey", 31),
-    ("mule", 32),
-    ("evoker", 34),
-    ("vex", 35),
-    ("vindicator", 36),
-    ("zombified_piglin", 57),
-    ("polar_bear", 102),
-    ("llama", 103),
-    ("parrot", 105),
-];
+/// The item of today that [`item_to_legacy`] writes for the current console games as this text id and damage.
+pub(crate) fn item_written_as(id: &str, damage: i16) -> Option<&'static str> {
+    static WRITTEN: std::sync::OnceLock<HashMap<String, Vec<(i16, &'static str)>>> = std::sync::OnceLock::new();
+    let written = WRITTEN.get_or_init(|| {
+        let mut all: HashMap<String, Vec<(i16, &'static str)>> = HashMap::new();
+        // (The games have no smooth red sandstone. It is written as the cut one, by the name and damage a game saves that one with.)
+        for name in mctk_mapping::newest_java().iter().flat_map(|r| &r.items).filter(|n| *n != "minecraft:smooth_red_sandstone") {
+            // (Nor a dead coral that stands: it goes as its fan. Until 2.0.0 it had a number here that is none in the games.)
+            if let Some(kind) = dead_coral(name) {
+                all.entry("minecraft:coral".into()).or_default().push((8 + kind as i16, name));
+                continue;
+            }
+            // (Bark went as a log's damage until then, as it does in the older games.)
+            if let Some((id, damage)) = console_names().items.get(name.trim_start_matches("minecraft:")).filter(|_| name.ends_with("_wood")) {
+                all.entry(id.clone()).or_default().push((*damage, name));
+            }
+            let stack = Compound::from([("id".to_string(), s(name)), ("Count".to_string(), Tag::Byte(1))]);
+            let Some(old) = in_dialect(true, || item_to_legacy(&stack, &mut Notes::default())) else { continue };
+            if let (Some(id), Some(damage)) = (old.get("id").and_then(Tag::as_str), num(&old, "Damage")) {
+                all.entry(id.to_string()).or_default().push((damage as i16, name));
+            }
+        }
+        all
+    });
+    written.get(id)?.iter().find(|(d, _)| *d == damage).map(|(_, name)| *name)
+}
 
 /// A 1.20.1 item stack as a legacy one (numeric `id`, `Damage`, `tag`), or None when the console
 /// game has no such item.
@@ -328,10 +355,14 @@ pub(crate) fn item_to_legacy(it: &Compound, notes: &mut Notes) -> Option<Compoun
     } else if name == "minecraft:shulker_box" {
         // The console has no undyed shulker box; purple is the colour it looks like.
         (229, 0, false)
-    } else if let Some((sid, dmg)) = extended_item(name) {
+    } else if let Some((sid, dmg)) = extended_item(name).filter(|_| current_dialect() || !name.ends_with("_wood")) {
+        // (The older games have the bark as a log's damage: that is in the table.)
         if !current_dialect() {
             notes.add(format!("{name} does not exist in the console game"));
             return None;
+        }
+        if dead_coral(name).is_some() {
+            notes.add(format!("{name} does not exist in the console game, a dead coral fan takes its place"));
         }
         named = Some(sid);
         (0, dmg, false)
@@ -354,13 +385,11 @@ pub(crate) fn item_to_legacy(it: &Compound, notes: &mut Notes) -> Option<Compoun
         found
     } else if let Some((sid, dmg)) = current_dialect().then(|| console_names().items.get(name.trim_start_matches("minecraft:"))).flatten() {
         named = Some(sid.clone());
-        let mob = name.trim_start_matches("minecraft:").strip_suffix("_spawn_egg");
-        let dmg = mob.and_then(|m| EGG_IDS.iter().find(|(n, _)| *n == m)).map_or(*dmg, |(_, id)| *id);
-        if mob.is_some() && dmg == 0 {
+        if name.ends_with("_spawn_egg") && *dmg == 0 {
             notes.add(format!("{name}: the console game's number for that mob's egg is not known, left out"));
             return None;
         }
-        (0, dmg, false)
+        (0, *dmg, false)
     } else if current_dialect() && CONSOLE_ONLY_NAMES.contains(&name) {
         // A console save's own item that newer Java calls something else: it goes back as it was.
         named = Some(name.to_string());
@@ -381,12 +410,13 @@ pub(crate) fn item_to_legacy(it: &Compound, notes: &mut Notes) -> Option<Compoun
                     damage = v.as_i64().unwrap_or(0) as i16;
                 }
             }
-            ("Potion" | "CustomPotionEffects" | "map" | "EntityTag", _) => {}
+            ("Potion" | "CustomPotionEffects" | "custom_potion_effects" | "map" | "EntityTag" | "BlockStateTag", _) => {}
+            ("LodestonePos" | "LodestoneDimension" | "LodestoneTracked", _) => {}
             ("Enchantments" | "StoredEnchantments", Tag::List(l)) => {
                 let mut converted = Vec::new();
                 for e in l.iter().filter_map(Tag::as_compound) {
                     let ench = e.get("id").and_then(Tag::as_str).map(|n| n.trim_start_matches("minecraft:"));
-                    match ench.and_then(|n| ENCHANTMENTS.iter().find(|(name, _)| *name == n)) {
+                    match ench.and_then(|n| ENCHANTMENTS.iter().find(|(name, id)| *name == n && (*id < TRIDENT || current_dialect()))) {
                         Some((_, id)) => converted.push(Tag::Compound(Compound::from([
                             ("id".to_string(), Tag::Short(*id as i16)),
                             ("lvl".to_string(), Tag::Short(num(e, "lvl").unwrap_or(1) as i16)),
@@ -399,21 +429,47 @@ pub(crate) fn item_to_legacy(it: &Compound, notes: &mut Notes) -> Option<Compoun
             }
             ("display", Tag::Compound(d)) => {
                 let mut d = d.clone();
-                if let Some(Tag::String(n)) = d.get("Name") {
-                    let n = plain_text(n);
-                    d.insert("Name".into(), s(&n));
+                crate::java_numeric::plain_display(&mut d);
+                if !d.is_empty() {
+                    legacy_tag.insert("display".into(), Tag::Compound(d));
                 }
-                if let Some(Tag::List(l)) = d.get("Lore") {
-                    let lines = l.iter().filter_map(Tag::as_str).map(|t| s(&plain_text(t))).collect();
-                    d.insert("Lore".into(), list(TagType::String, lines));
+            }
+            // (Strengths go by their names of then, and whose head it is as text.)
+            ("AttributeModifiers" | "SkullOwner", _) => {
+                let mut then = Compound::from([(k.clone(), v.clone())]);
+                crate::java_entities::before_1_16(&mut then);
+                legacy_tag.extend(then);
+            }
+            // (What is in a box, and the colors on a banner, which count from black here. And what else is said of the block, which commands do.)
+            ("BlockEntityTag", Tag::Compound(held)) => {
+                let mut held = held.clone();
+                if let Some(inside) = held.get("Items").cloned() {
+                    held.insert("Items".into(), items_to_legacy(Some(&inside), notes));
                 }
-                legacy_tag.insert("display".into(), Tag::Compound(d));
+                if let Some(Tag::Compound(record)) = held.shift_remove("RecordItem") {
+                    held.extend(item_to_legacy(&record, notes).map(|record| ("RecordItem".to_string(), Tag::Compound(record))));
+                }
+                crate::java_numeric::old_pattern_colours(&mut held);
+                crate::java_numeric::plain_name(&mut held);
+                crate::java_java::said_of_block(&mut held, 0, notes);
+                spawner_item(&mut held);
+                for line in ["Text1", "Text2", "Text3", "Text4"] {
+                    if let Some(text) = held.get(line).and_then(Tag::as_str).map(plain_text) {
+                        held.insert(line.into(), s(&text));
+                    }
+                }
+                // (Signs have no dye and no glow here.)
+                for key in ["Color", "GlowingText"] {
+                    held.shift_remove(key);
+                }
+                legacy_tag.insert(k.clone(), Tag::Compound(held));
             }
             _ => {
                 legacy_tag.insert(k.clone(), v.clone());
             }
         }
     }
+    crate::java_numeric::rules_then(&mut legacy_tag);
     if current_dialect() {
         // The current games hold an item's id as text: the number for a block, the name for any other item.
         let text = named.unwrap_or_else(|| match console_names().item_names.get(&id) {
@@ -553,6 +609,9 @@ fn alias_entity(e: &mut Compound, notes: &mut Notes) {
         "trader_llama" => "llama",
         "wandering_trader" => "villager",
         "bogged" | "parched" => "skeleton",
+        // (The older games have neither.)
+        "stray" if !current_dialect() => "skeleton",
+        "husk" if !current_dialect() => "zombie",
         _ => return,
     };
     if to != "potion" {
@@ -678,13 +737,7 @@ pub(crate) fn entity_to_legacy(e: &Compound, notes: &mut Notes) -> Option<Compou
             out.insert("ConversionTime".into(), Tag::Int(-1));
         }
         "Ozelot" => {
-            let variant = e.get("variant").and_then(Tag::as_str).map(|v| v.trim_start_matches("minecraft:"));
-            let t = num(e, "CatType").unwrap_or(match variant {
-                Some("red") => 2,
-                Some("siamese") => 3,
-                _ => 1,
-            });
-            out.insert("CatType".into(), Tag::Int(if id == "cat" { (t as i32).clamp(1, 3) } else { 0 }));
+            out.insert("CatType".into(), Tag::Int(if id == "cat" { crate::java_entities::cat_then(e) } else { 0 }));
         }
         "Villager" => {
             let profession = match e.get("VillagerData").and_then(|d| d.get("profession")).and_then(Tag::as_str).unwrap_or("") {
@@ -704,16 +757,9 @@ pub(crate) fn entity_to_legacy(e: &Compound, notes: &mut Notes) -> Option<Compou
             out.insert("Age".into(), Tag::Short(num(e, "Age").unwrap_or(0) as i16));
         }
         "FallingSand" => {
-            // The block it is made of, as the console game's id and data.
-            let bs = e.get("BlockState").or_else(|| e.get("block_state")).and_then(Tag::as_compound)?;
-            let mut state = BlockState::new(bs.get("Name").and_then(Tag::as_str).unwrap_or("minecraft:sand"));
-            if let Some(props) = bs.get("Properties").and_then(Tag::as_compound) {
-                for (k, v) in props {
-                    if let Some(v) = v.as_str() {
-                        state.properties.insert(k.clone(), v.to_string());
-                    }
-                }
-            }
+            // The block it is made of, as the console game's id and data. (What is a block's default is not said.)
+            let state = e.get("BlockState").or_else(|| e.get("block_state")).and_then(BlockState::from_palette_entry)?;
+            let state = mctk_mapping::mappings().complete_java(&state);
             let Some((tile, data)) = LegacyTables::get().console_block(&state) else {
                 notes.add(format!("falling block {} does not exist in the console game", state.name));
                 return None;
@@ -781,7 +827,11 @@ pub(crate) fn entity_to_legacy(e: &Compound, notes: &mut Notes) -> Option<Compou
                 }
             } else {
                 let motive = e.get("variant").and_then(Tag::as_str).unwrap_or("kebab").trim_start_matches("minecraft:").to_string();
-                let camel: String = motive.split('_').map(|w| w[..1].to_uppercase() + &w[1..]).collect();
+                let word = |w: &str| {
+                    let mut letters = w.chars();
+                    letters.next().map(|first| first.to_uppercase().chain(letters).collect::<String>())
+                };
+                let camel: String = motive.split('_').filter_map(word).collect();
                 out.insert("Motive".into(), s(&camel));
             }
         }
@@ -807,10 +857,7 @@ pub(crate) fn entity_to_legacy(e: &Compound, notes: &mut Notes) -> Option<Compou
             out.insert("Equipment".into(), list(TagType::Compound, worn));
         }
     }
-    let mut riders: Vec<Compound> = match e.get("Passengers") {
-        Some(Tag::List(l)) => l.iter().filter_map(Tag::as_compound).filter_map(|p| entity_to_legacy(p, notes)).collect(),
-        _ => Vec::new(),
-    };
+    let mut riders = crate::java_entities::with_riders(crate::java_entities::riders_of(e), |p| entity_to_legacy(&p, notes));
     if current {
         if !riders.is_empty() {
             out.insert("Passengers".into(), list(TagType::Compound, riders.into_iter().map(Tag::Compound).collect()));
@@ -1086,12 +1133,6 @@ pub(crate) fn block_entity_to_legacy(te: &Compound, notes: &mut Notes) -> Option
                     out.insert(k.into(), v.clone());
                 }
             }
-            // (The newest form of the way out is three numbers.)
-            if let Some(Tag::IntArray(p)) = te.get("exit_portal")
-                && let [x, y, z] = p[..]
-            {
-                out.insert("ExitPortal".into(), Tag::Compound(Compound::from([("X".to_string(), Tag::Int(x)), ("Y".to_string(), Tag::Int(y)), ("Z".to_string(), Tag::Int(z))])));
-            }
         }
         "Hopper" => {
             out.insert("TransferCooldown".into(), Tag::Int(num(te, "TransferCooldown").unwrap_or(0) as i32));
@@ -1145,26 +1186,7 @@ pub(crate) fn block_entity_to_legacy(te: &Compound, notes: &mut Notes) -> Option
             }
         }
         "MobSpawner" => {
-            let entity = te
-                .get("SpawnData")
-                .and_then(|d| d.get("entity"))
-                .and_then(|e| e.get("id"))
-                .and_then(Tag::as_str)
-                .map(|n| n.trim_start_matches("minecraft:"))
-                .and_then(|n| ENTITIES.iter().find(|(j, _)| *j == n))
-                .map_or("Pig", |(_, o)| *o);
-            if current_dialect() {
-                // The current games name the mob inside `SpawnData`, as 1.12 does.
-                let java = te.get("SpawnData").and_then(|d| d.get("entity")).and_then(|e| e.get("id")).and_then(Tag::as_str).unwrap_or("minecraft:pig");
-                let java = java.trim_start_matches("minecraft:");
-                let name = game_entity_name(java).unwrap_or_else(|| format!("minecraft:{java}"));
-                let mob = Tag::Compound(Compound::from([("id".to_string(), s(&name))]));
-                out.insert("SpawnData".into(), mob.clone());
-                let potential = Compound::from([("Entity".to_string(), mob), ("Weight".to_string(), Tag::Int(1))]);
-                out.insert("SpawnPotentials".into(), list(TagType::Compound, vec![Tag::Compound(potential)]));
-            } else {
-                out.insert("EntityId".into(), s(entity));
-            }
+            spawner_mob(te, &mut out);
             for k in ["Delay", "MinSpawnDelay", "MaxSpawnDelay", "SpawnCount", "MaxNearbyEntities", "RequiredPlayerRange", "SpawnRange"] {
                 if let Some(v) = te.get(k) {
                     out.insert(k.into(), v.clone());
@@ -1182,6 +1204,46 @@ pub(crate) fn block_entity_to_legacy(te: &Compound, notes: &mut Notes) -> Option
         _ => {}
     }
     Some(out)
+}
+
+/// What a spawner that is an item says of its mobs, in the way the console games do. (The mobs stand bare there already.) The current ones say all
+/// of it, as 1.12 does. The older ones know no more than one name.
+fn spawner_item(held: &mut Compound) {
+    if !held.contains_key("SpawnData") {
+        return;
+    }
+    if !current_dialect() {
+        let spawner = held.clone();
+        held.shift_remove("SpawnData");
+        held.shift_remove("SpawnPotentials");
+        return spawner_mob(&spawner, held);
+    }
+    let name = |mob: &mut Compound| {
+        let java = mob.get("id").and_then(Tag::as_str).map(|id| id.trim_start_matches("minecraft:"));
+        if let Some(game) = java.and_then(game_entity_name) {
+            mob.insert("id".into(), s(&game));
+        }
+    };
+    held.get_mut("SpawnData").and_then(Tag::as_compound_mut).into_iter().for_each(name);
+    if let Some(Tag::List(potentials)) = held.get_mut("SpawnPotentials") {
+        potentials.iter_mut().filter_map(|p| p.as_compound_mut()?.get_mut("Entity")?.as_compound_mut()).for_each(name);
+    }
+}
+
+/// The mob of a spawner the way the console games say it.
+fn spawner_mob(te: &Compound, out: &mut Compound) {
+    let java = te.get("SpawnData").map(|d| d.get("entity").unwrap_or(d)).and_then(|e| e.get("id")).and_then(Tag::as_str).unwrap_or("minecraft:pig");
+    let java = java.trim_start_matches("minecraft:");
+    if current_dialect() {
+        // The current games name the mob inside `SpawnData`, as 1.12 does.
+        let name = game_entity_name(java).unwrap_or_else(|| format!("minecraft:{java}"));
+        let mob = Tag::Compound(Compound::from([("id".to_string(), s(&name))]));
+        out.insert("SpawnData".into(), mob.clone());
+        let potential = Compound::from([("Entity".to_string(), mob), ("Weight".to_string(), Tag::Int(1))]);
+        out.insert("SpawnPotentials".into(), list(TagType::Compound, vec![Tag::Compound(potential)]));
+    } else {
+        out.insert("EntityId".into(), s(ENTITIES.iter().find(|(j, _)| *j == java).map_or("Pig", |(_, o)| *o)));
+    }
 }
 
 /// The cells as the light reads them (see [`crate::console_light`]): block id and data, the water a cell sits
@@ -1347,7 +1409,10 @@ impl ConsoleReport {
     }
 }
 
-fn state_to_console(state: &BlockState, ctx: &Ctx, report: &mut ConsoleReport, uses: u64) -> (u8, u8, Option<BlockState>) {
+/// What a block is in a console world: its id and data, the state its block entity tells of, and its whole value where the id is above 255.
+type Written = (u8, u8, Option<BlockState>, Option<u16>);
+
+fn state_to_console(state: &BlockState, ctx: &Ctx, report: &mut ConsoleReport, uses: u64) -> Written {
     let t = LegacyTables::get();
     let mut full = ctx
         .java
@@ -1355,16 +1420,22 @@ fn state_to_console(state: &BlockState, ctx: &Ctx, report: &mut ConsoleReport, u
         .map_or_else(|| state.clone(), |p| BlockState { name: state.name.clone(), properties: p });
     // Cave air and void air are plain air to the console, not something replaced.
     if matches!(full.name.as_str(), "minecraft:cave_air" | "minecraft:void_air") {
-        return (0, 0, None);
+        return (0, 0, None, None);
     }
     alias_block(&mut full);
+    // What only the newest games have is no block replaced, unless the user chose another for it. (The older ones have no ids above
+    // 255: there it is the nearest block they do have.)
+    let wide = |s: &BlockState| if ctx.newer { extended_value(s) } else { None };
+    if let Some(value) = wide(state).filter(|_| ctx.map.chosen(&full).is_none_or(|a| *a == Action::Keep)) {
+        return (0, 0, None, Some(value));
+    }
     // Beds are one block on the console; the colour goes in a Bed tile entity.
     if full.name.ends_with("_bed") && full.name != "minecraft:red_bed" {
         let mut red = full.clone();
         red.name = "minecraft:red_bed".into();
         if let Some((id, data)) = t.console_block_in(&red, ctx.newer) {
             let data = if ctx.newer { current_data(state, &full, id, data) } else { data };
-            return (id, data, Some(full));
+            return (id, data, Some(full), None);
         }
     }
     // Skulls and flower pots are the console's blocks with data of their own.
@@ -1380,21 +1451,21 @@ fn state_to_console(state: &BlockState, ctx: &Ctx, report: &mut ConsoleReport, u
         } else {
             1
         };
-        return (144, data, Some(full));
+        return (144, data, Some(full), None);
     }
     if let Some(data) = potted(&full.name) {
         if data == 0 && full.name != "minecraft:flower_pot" && pot_plant(&full.name).is_none() {
             report.notes.add(format!("{}: the console has no such potted plant, the pot is left empty", full.name));
         }
         // The current games keep the plant in a block entity, the older ones in the data value.
-        return if ctx.newer && pot_plant(&full.name).is_some() { (140, 0, Some(full)) } else { (140, data, None) };
+        return if ctx.newer && pot_plant(&full.name).is_some() { (140, 0, Some(full), None) } else { (140, data, None, None) };
     }
     // Banners are one block too; the colour goes in the block entity.
     if banner_dye(&full.name).is_some() {
         let mut white = full.clone();
         white.name = if full.name.ends_with("_wall_banner") { "minecraft:white_wall_banner".into() } else { "minecraft:white_banner".into() };
         if let Some((id, data)) = t.console_block_in(&white, ctx.newer) {
-            return (id, data, Some(full));
+            return (id, data, Some(full), None);
         }
     }
     // A state the console has as it is stays, unless the user chose something else for it.
@@ -1414,17 +1485,20 @@ fn state_to_console(state: &BlockState, ctx: &Ctx, report: &mut ConsoleReport, u
             .and_modify(|(_, n)| *n += uses)
             .or_insert((resolved.to_string(), uses));
     }
+    if let Some(value) = wide(&resolved) {
+        return (0, 0, None, Some(value));
+    }
     match t.console_block_in(&resolved, ctx.newer) {
         Some((id, data)) => {
             // The newer games keep still water and lava where the legacy table has the flowing ones.
             let id = if ctx.newer { still(id) } else { id };
             let data = if ctx.newer { current_data(state, &full, id, data) } else { data };
             let data = if id == 69 { lever_data(&resolved).unwrap_or(data) } else { data };
-            (id, data, None)
+            (id, mctk_console::console_data(id, data), None, None)
         }
         None => {
             report.notes.add(format!("{} has no console block; left as air", resolved.name));
-            (0, 0, None)
+            (0, 0, None, None)
         }
     }
 }
@@ -1451,10 +1525,12 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
         for &i in &p.indices {
             uses[i as usize] += 1;
         }
-        let converted: Vec<(u8, u8, Option<BlockState>)> =
+        let converted: Vec<Written> =
             p.palette.iter().zip(&uses).map(|(st, n)| state_to_console(st, ctx, report, *n)).collect();
-        let wet: Vec<bool> = p.palette.iter().map(|st| st.properties.get("waterlogged").is_some_and(|v| v == "true")).collect();
-        let wide: Vec<Option<u16>> = p.palette.iter().map(extended_value).collect();
+        let wet: Vec<bool> = p.palette.iter().map(|st| mctk_mapping::mappings().complete_java(st).properties.get("waterlogged").is_some_and(|v| v == "true")).collect();
+        for (st, n) in p.palette.iter().zip(&uses).filter(|(st, n)| ctx.newer && **n > 0 && dead_coral(&st.name).is_some()) {
+            report.replaced.entry(st.name.clone()).and_modify(|(_, m)| *m += n).or_insert((format!("{}_fan", st.name), *n));
+        }
         for y in 0..16usize {
             for z in 0..16usize {
                 for x in 0..16usize {
@@ -1463,16 +1539,16 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
                         continue;
                     }
                     let i = p.indices[mctk_java::block_index(x, y, z)] as usize;
-                    let (id, data, tile) = &converted[i];
+                    let (id, data, tile, wide) = &converted[i];
                     let at = console_block_index(x, wy as usize, z);
-                    if let Some(v) = wide[i] {
+                    if let Some(v) = *wide {
                         extended.push(at as i32);
                         extended.push(i32::from(v));
                         // Opaque blocks stand in as a one-byte block for the light and the heights.
                         match (v & 0x7fff) >> 4 {
                             257 => ids[at] = 86,
                             259 | 269 | 273 => ids[at] = 1,
-                            295..=300 => ids[at] = 17,
+                            295..=300 | 313..=318 => ids[at] = 17,
                             _ => {}
                         }
                         continue;
@@ -1480,6 +1556,9 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
                     if *id == 0 {
                         // A block the console lacks that sat in water leaves the water.
                         in_water[at] = u8::from(wet[i]);
+                        if wet[i] && !ctx.newer {
+                            ids[at] = 9;
+                        }
                         continue;
                     }
                     ids[at] = *id;
@@ -1521,14 +1600,15 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
     let mut tiles = Vec::new();
     let mut seen: std::collections::HashSet<(i32, i32, i32)> = std::collections::HashSet::new();
     if let Some(Tag::List(l)) = chunk.root_tag("block_entities") {
-        for te in l.iter().filter_map(Tag::as_compound) {
-            let mut te = te.clone();
+        let mut held: Vec<Compound> = l.iter().filter_map(Tag::as_compound).cloned().collect();
+        if raised != 0 {
+            held.iter_mut().for_each(|te| crate::depth::raise(te, raised));
+        }
+        crate::legacy::turn_chest_rows(|x, y, z| chunk.block(x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize), &mut held);
+        for mut te in held {
             // Skulls and beds get theirs from the block, which says what kind and colour they are.
             if matches!(te.get("id").and_then(Tag::as_str), Some("minecraft:skull" | "minecraft:bed")) {
                 continue;
-            }
-            if raised != 0 {
-                crate::depth::raise(&mut te, raised);
             }
             if !block_entity_convert(&mut te, Form::Classic, ctx.classic, &mut report.notes) {
                 continue;
@@ -1608,21 +1688,20 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
         report.block_entities += 1;
     }
 
-    let mut legacy_entities = Vec::new();
-    for e in entities.iter().filter_map(Tag::as_compound) {
-        let mut e = e.clone();
+    let mobs = entities.iter().filter_map(Tag::as_compound).cloned().collect();
+    let legacy_entities = crate::java_entities::with_riders(mobs, |mut e| {
         if raised != 0 {
             crate::depth::raise(&mut e, raised);
         }
         alias_entity(&mut e, &mut report.notes);
-        if entity_convert(&mut e, Form::Classic, ctx.classic, &mut report.notes) {
-            if let Some(mut legacy) = entity_to_legacy(&e, &mut report.notes) {
-                set_dimension(&mut legacy, dim);
-                report.entities += 1;
-                legacy_entities.push(Tag::Compound(legacy));
-            }
+        if !entity_convert(&mut e, Form::Classic, ctx.classic, &mut report.notes) {
+            return None;
         }
-    }
+        let mut legacy = entity_to_legacy(&e, &mut report.notes)?;
+        set_dimension(&mut legacy, dim);
+        report.entities += 1;
+        Some(Tag::Compound(legacy))
+    });
 
     let nibbles = |v: &[u8]| Tag::ByteArray(v.iter().map(|&b| b as i8).collect());
     let mut packed_data = vec![0u8; 32768];
@@ -1659,16 +1738,14 @@ fn chunk_to_console(chunk: &Chunk, entities: &[Tag], dim: i32, raised: i32, ctx:
 const IN_WATER_KEY: &str = mctk_console::V12_IN_WATER_KEY;
 const EXTENDED_KEY: &str = mctk_console::V12_EXTENDED_KEY;
 
-/// The data value for the newer console games where it differs from the table's
-/// (found by comparing converted saves of two Java worlds cell by cell; `state` is the state as the chunk holds it,
-/// `full` with its default properties filled in):
+/// The data value the newer console games save a block with, where it is not the table's. They save Java 1.12's (read in the
+/// game's own program, block by block); the table has one state for some values that Java tells apart, or several values for one state.
+/// (`state` is the state as the chunk holds it, `full` with its default properties filled in):
 /// * the upper half of a double plant is 10 whatever the plant;
 /// * chests, furnaces and ladders facing north are 2 (the table also has 0 for them), and a torch on a wall
 ///   facing east is 1;
 /// * a button on the floor is 5, on the ceiling 0, on a wall its facing (east 1, west 2, south 3, north 4), plus 8 when powered;
-/// * leaves that the chunk holds without properties carry the decay-check bit (8), a dispenser or a
-///   jack o' lantern held without properties is 0;
-/// * the water in a cauldron is its level doubled.
+/// * leaves that the chunk holds without properties carry the decay-check bit (8).
 fn current_data(state: &BlockState, full: &BlockState, id: u8, data: u8) -> u8 {
     let prop = |k: &str| full.properties.get(k).map(String::as_str);
     let side = |f: Option<&str>| match f {
@@ -1681,27 +1758,6 @@ fn current_data(state: &BlockState, full: &BlockState, id: u8, data: u8) -> u8 {
     match id {
         175 if prop("half") == Some("upper") => 10,
         54 | 61 | 62 | 65 | 68 | 130 | 146 if prop("facing") == Some("north") => 2,
-        // End rods: down 0, up 1, south 2, north 3, east 4, west 5.
-        198 => match prop("facing") {
-            Some("up") => 1,
-            Some("south") => 2,
-            Some("north") => 3,
-            Some("east") => 4,
-            Some("west") => 5,
-            _ => 0,
-        },
-        // Anvils: north 0, east 1, south 2, west 3 (the damage stays in the upper bits).
-        145 => {
-            let f = match prop("facing") {
-                Some("east") => 1,
-                Some("south") => 2,
-                Some("west") => 3,
-                _ => 0,
-            };
-            (data & !3) | f
-        }
-        // Fence gates: facing and open from the table, 8 when in a wall (not when powered).
-        107 | 183..=187 => (data & 7) | if prop("in_wall") == Some("true") { 8 } else { 0 },
         // The stems that grow a fruit sideways are data 7 whichever way they face.
         104 | 105 if full.name.contains("attached_") => 7,
         // Pistons' heads: facing (down 0, up 1, north 2, south 3, west 4, east 5), 8 when sticky.
@@ -1729,8 +1785,6 @@ fn current_data(state: &BlockState, full: &BlockState, id: u8, data: u8) -> u8 {
             base | if prop("powered") == Some("true") { 8 } else { 0 }
         }
         18 | 161 if state.properties.is_empty() || prop("distance") == Some("7") => data | 8,
-        23 | 91 if state.properties.is_empty() => 0,
-        118 if full.name.ends_with("water_cauldron") => prop("level").and_then(|l| l.parse::<u8>().ok()).map_or(data, |l| l * 2),
         _ => data,
     }
 }
@@ -1777,12 +1831,13 @@ fn still(id: u8) -> u8 {
 /// Value (id << 4 | data) of a plain pumpkin: the console's id 257, which is no one-byte block.
 const PUMPKIN: u16 = 0x1010;
 
-/// The blocks the console games hold under an id above 255
-/// (read off a converted save of a Java world, cell by cell): a plain pumpkin is id 257, and the water
-/// plants and the bubble column sit in water, so they carry bit 15 as well (seagrass 270, tall seagrass 270
-/// with data 1 for the upper half and 2 for the lower, bubble column 272).
+/// The blocks the console games hold under an id above 255, as their own program numbers and saves them: a plain
+/// pumpkin is id 257, and the water plants and the bubble column sit in water, so they carry bit 15 as well (seagrass 270, tall
+/// seagrass 270 with data 1 for the upper half and 2 for the lower, bubble column 272 with data 1 where it drags down).
 #[allow(clippy::precedence)] // id << 4 | data reads as the value's layout
 pub(crate) fn extended_value(state: &BlockState) -> Option<u16> {
+    // (Worlds of 26.x leave out what a block has by default: a sea pickle that says nothing else stands in water.)
+    let state = &mctk_mapping::mappings().complete_java(state);
     let prop = |k: &str| state.properties.get(k).map(String::as_str);
     let value = match state.name.as_str() {
         "minecraft:pumpkin" => PUMPKIN,
@@ -1794,14 +1849,18 @@ pub(crate) fn extended_value(state: &BlockState) -> Option<u16> {
                 0x90E2
             }
         }
-        "minecraft:bubble_column" => 0x9100,
+        "minecraft:bubble_column" => 0x9100 | u16::from(prop("drag") == Some("true")),
         // Kelp: the plant is id 258 data 0 and the head is id 258 with its age as data (to 15), in water.
         "minecraft:kelp_plant" => 0x9020,
         "minecraft:kelp" => 0x9020 | prop("age").and_then(|a| a.parse::<u16>().ok()).unwrap_or(0).min(15),
         "minecraft:dried_kelp_block" => 0x10D0,
         "minecraft:conduit" => 0x1000,
         "minecraft:blue_ice" => 0x1110,
-        "minecraft:sea_pickle" => 0x10F0 | prop("pickles").and_then(|n| n.parse::<u16>().ok()).unwrap_or(1).clamp(1, 4) - 1,
+        // Pickles - 1, and 8 out of the water, where they give no light.
+        "minecraft:sea_pickle" => {
+            let dry = if prop("waterlogged") == Some("true") { 0 } else { 8 };
+            0x10F0 | prop("pickles").and_then(|n| n.parse::<u16>().ok()).unwrap_or(1).clamp(1, 4) - 1 | dry
+        }
         // Eggs - 1 in the low two bits, the hatch stage (0 to 2) above them.
         "minecraft:turtle_egg" => {
             let n = |k: &str, d: u16| prop(k).and_then(|n| n.parse::<u16>().ok()).unwrap_or(d);
@@ -1841,9 +1900,8 @@ fn current_biome(name: &str) -> Option<u8> {
     Some(fixed)
 }
 
-/// The families of blocks with ids above 255 (read off a converted save of a
-/// probe world holding every block state): the wooden buttons, pressure plates and trapdoors of the woods the
-/// 1.8-era game lacks, the stripped logs, the corals, the prismarine stairs and slabs.
+/// The families of blocks with ids above 255: the wooden buttons, pressure plates and trapdoors of the woods the
+/// 1.8-era game lacks, the stripped logs, the bark, the corals, the prismarine stairs and slabs.
 #[allow(clippy::precedence)] // id << 4 | data reads as the value's layout
 fn extended_family(name: &str, state: &BlockState) -> Option<u16> {
     let prop = |k: &str| state.properties.get(k).map(String::as_str);
@@ -1873,13 +1931,17 @@ fn extended_family(name: &str, state: &BlockState) -> Option<u16> {
         let top = if prop("half") == Some("top") { 8 } else { 0 };
         return Some(wood(w, [274, 275, 276, 277, 278])? << 4 | facing | on("open") * 4 | top);
     }
+    let axis = match prop("axis") {
+        Some("x") => 4,
+        Some("z") => 8,
+        _ => 0,
+    };
     if let Some(w) = name.strip_prefix("stripped_").and_then(|n| n.strip_suffix("_log")) {
         let id = if w == "oak" { 300 } else { wood(w, [295, 296, 297, 298, 299])? };
-        let axis = match prop("axis") {
-            Some("x") => 4,
-            Some("z") => 8,
-            _ => 0,
-        };
+        return Some(id << 4 | axis);
+    }
+    if let Some(w) = name.strip_suffix("_wood") {
+        let id = if w == "oak" { 318 } else { wood(w, [313, 314, 315, 316, 317])? };
         return Some(id << 4 | axis);
     }
     // Prismarine: stairs 291 (plain), 292 (bricks), 293 (dark) with the usual stair data; slabs 311 (double) and
@@ -1902,22 +1964,18 @@ fn extended_family(name: &str, state: &BlockState) -> Option<u16> {
         };
         return Some(low);
     }
-    // Corals: kind (tube 0, brain 1, bubble 2, fire 3, horn 4) and dead (8 for the plants, in the low bits for the
-    // others). The dead tube coral block gets the data 8 the other dead blocks follow: data 1 would collide
-    // with the brain coral block.
+    // Corals: kind (tube 0, brain 1, bubble 2, fire 3, horn 4) and dead: 8 for the blocks, an id of their own for the fans that stand,
+    // 1 for those on a wall. There is no dead coral that stands: its fan is the nearest.
     let (dead, rest) = match name.strip_prefix("dead_") {
         Some(r) => (true, r),
         None => (false, name),
     };
-    let (kind_name, shape) = ["tube", "brain", "bubble", "fire", "horn"]
-        .iter()
-        .enumerate()
-        .find_map(|(i, k)| rest.strip_prefix(k)?.strip_prefix("_coral").map(|s| (i as u16, s)))?;
+    let (kind_name, shape) = CORALS.iter().enumerate().find_map(|(i, k)| rest.strip_prefix(k)?.strip_prefix("_coral").map(|s| (i as u16, s)))?;
     let d = u16::from(dead);
     let value = match shape {
-        "" => 263 << 4 | kind_name | d * 8,
+        "" if !dead => 263 << 4 | kind_name,
         "_block" => 259 << 4 | kind_name | d * 8,
-        "_fan" => (264 + d) << 4,
+        "" | "_fan" => (264 + d) << 4 | kind_name,
         "_wall_fan" => {
             let id = 266 + kind_name / 2;
             id << 4 | facing4(0, 4, 8, 12) | (kind_name % 2) * 2 | d
@@ -1930,6 +1988,20 @@ fn extended_family(name: &str, state: &BlockState) -> Option<u16> {
         _ => prop("waterlogged") != Some("false"),
     };
     Some(if wet { value | 0x8000 } else { value })
+}
+
+/// A value above 255 as [`extended_value`] writes it: without what the games keep there and no Java block says (which way a pumpkin was put
+/// down, the half turn of a coral fan), and with the water a plant of the sea and a bubble column are always in.
+pub(crate) fn plain_value(value: u16) -> u16 {
+    let wet = value & mctk_console::V12_IN_WATER;
+    match (value & !mctk_console::V12_IN_WATER) >> 4 {
+        257 => wet | PUMPKIN,
+        264 | 265 => value & !8,
+        // (Out of the water a pickle has 8, which was not written until 2.0.0.)
+        271 => (value & !8) | if wet == 0 { 8 } else { 0 },
+        258 | 270 | 272 => value | mctk_console::V12_IN_WATER,
+        _ => value,
+    }
 }
 
 /// The Java block a value the console games hold under an id above 255 stands for: the inverse of
@@ -1951,13 +2023,21 @@ pub(crate) fn state_from_extended(value: u16, reg: &Registry) -> Option<BlockSta
             if extended_value(&base).is_none() {
                 continue;
             }
-            // every combination of the block's properties (the few that matter come out the same value)
+            // (Until 2.0.0 a dead coral that stands was written as 8 and its kind, which is none of the games' values.)
+            if let Some(kind) = dead_coral(name) {
+                for (wet, bit) in [("true", mctk_console::V12_IN_WATER), ("false", 0)] {
+                    map.insert((0x1078 + kind as u16) | bit, base.clone().with("waterlogged", wet));
+                }
+                continue;
+            }
+            // every combination of the block's properties, its defaults before the others: what a value does not say is as the block has it
             let mut states = vec![base];
             for (k, values) in &def.properties {
+                let usual = def.defaults.get(k);
                 states = states
                     .iter()
                     .flat_map(|s| {
-                        values.iter().map(move |v| {
+                        values.iter().filter(move |v| Some(*v) == usual).chain(values.iter().filter(move |v| Some(*v) != usual)).map(move |v| {
                             let mut n = s.clone();
                             n.properties.insert(k.clone(), v.clone());
                             n
@@ -1976,6 +2056,7 @@ pub(crate) fn state_from_extended(value: u16, reg: &Registry) -> Option<BlockSta
         }
         map
     });
+    let value = plain_value(value);
     let wet = value & 0x8000 != 0;
     let mut state = table.get(&value).or_else(|| table.get(&(value & 0x7FFF)))?.clone();
     if wet && reg.blocks.get(&state.name).is_some_and(|d| d.properties.contains_key("waterlogged")) {
@@ -2230,7 +2311,7 @@ fn write_console(
 
     let mut files: Vec<ArchiveEntry> = Vec::new();
     // Blocks the overworld was raised by: the spawn point and the player go up with it.
-    let raised_by = std::sync::atomic::AtomicI32::new(0);
+    let mut raised = 0;
     let dimensions: Vec<(i32, &str)> = match &world {
         Some(w) => w.dimensions.iter().filter_map(|d| Some((dimension_number(&d.id)?, d.id.as_str()))).collect(),
         None => vec![(0, "minecraft:overworld"), (1, "minecraft:the_end"), (-1, "minecraft:the_nether")],
@@ -2241,6 +2322,23 @@ fn write_console(
         }
         progress.set_dimension(id);
         let dim = world.as_ref().and_then(|w| w.dimensions.iter().find(|d| d.id == id));
+        // Whether a chunk lies outside the world written, which leaves it out before it is even read.
+        let outside = |to: ChunkPos| {
+            !(-HALF_SIZE..HALF_SIZE).contains(&to.x)
+                || !(-HALF_SIZE..HALF_SIZE).contains(&to.z)
+                || classic.is_some_and(|(size, scale)| {
+                    let half = classic_half(number, size, scale);
+                    !(-half..half).contains(&to.x) || !(-half..half).contains(&to.z)
+                })
+        };
+        let depth = match (&source, dim) {
+            (Source::Bedrock(bedrock, _), _) if options.depth == DepthMode::Raise && !bedrock.goes_below(number, |to| !outside(to)) => DepthMode::Clip,
+            (_, Some(dim)) => crate::depth::of_dimension(dim, options, progress, |at| !outside(ChunkPos::new(at.x + offset.0, at.z + offset.1)))?,
+            _ => options.depth,
+        };
+        if number == 0 && depth == DepthMode::Raise {
+            raised = crate::depth::RAISE;
+        }
         // Entities live in their own region files; they are read by chunk.
         let mut entity_chunks: HashMap<(i32, i32), Vec<Tag>> = HashMap::new();
         if let Some(Ok(rd)) = dim.map(|d| std::fs::read_dir(d.entities_dir())) {
@@ -2265,15 +2363,6 @@ fn write_console(
         progress.regions_total.fetch_add(regions.len(), Ordering::Relaxed);
         let mut converted: BTreeMap<(i32, i32), Converted> = BTreeMap::new();
         for rpos in regions {
-            // Whether a chunk lies outside the world written, which leaves it out before it is even read.
-            let outside = |to: ChunkPos| {
-                !(-HALF_SIZE..HALF_SIZE).contains(&to.x)
-                    || !(-HALF_SIZE..HALF_SIZE).contains(&to.z)
-                    || classic.is_some_and(|(size, scale)| {
-                        let half = classic_half(number, size, scale);
-                        !(-half..half).contains(&to.x) || !(-half..half).contains(&to.z)
-                    })
-            };
             // What the chunks need: read here (the disk), converted on every core.
             let mut raws: Vec<Pending> = Vec::new();
             match &source {
@@ -2316,21 +2405,22 @@ fn write_console(
                     }
                     (Pending::Stored(raw), _) => {
                         let tree = raw.nbt()?;
-                        if options.skip_partial_chunks && !crate::options::is_complete(crate::java_bedrock::java_status(&tree).as_deref()) {
+                        if options.skip_partial_chunks && !crate::java_bedrock::is_finished(&tree) {
                             report.partial += 1;
                             return Ok(Chunked::Skip(report));
                         }
+                        // (A chunk that is not finished has its mobs inside it.)
+                        let inside: Vec<Tag> = tree.tag.get("entities").and_then(Tag::as_list).into_iter().flat_map(List::iter).cloned().collect();
                         let Ok(chunk) = Chunk::from_nbt(tree) else { return Ok(Chunked::Skip(report)) };
-                        let entities = entity_chunks.get(&(chunk.x, chunk.z)).cloned().filter(|_| options.entities).unwrap_or_default();
+                        let mut entities = entity_chunks.get(&(chunk.x, chunk.z)).cloned().unwrap_or_default();
+                        crate::java_entities::add_inside(&mut entities, inside, Tag::as_compound);
+                        entities.retain(|_| options.entities);
                         (chunk, entities)
                     }
                     (Pending::Column(_), Source::Java(_)) => return Ok(Chunked::Skip(report)),
                 };
                 let pos = ChunkPos::new(chunk.x + offset.0, chunk.z + offset.1);
-                let raised = if crate::depth::applies(&chunk) { crate::depth::fix(&mut chunk, options.depth) } else { 0 };
-                if number == 0 {
-                    raised_by.fetch_max(raised, Ordering::Relaxed);
-                }
+                let raised = crate::depth::fix(&mut chunk, depth);
                 let Some(mut tree) = chunk_to_console(&chunk, &entities, number, raised, &ctx, &mut report) else { return Ok(Chunked::Skip(report)) };
                 if !options.tile_entities {
                     if let Some(level) = tree.tag.as_compound_mut().and_then(|c| c.get_mut("Level")).and_then(Tag::as_compound_mut) {
@@ -2421,7 +2511,6 @@ fn write_console(
     }
     level.spawn[0] += offset.0 * 16;
     level.spawn[2] += offset.1 * 16;
-    let raised = raised_by.load(Ordering::Relaxed);
     level.spawn[1] += raised;
     let (level_bytes, archive_version) = if current {
         let (size, hell_scale) = world_size_class(&need);
@@ -2433,7 +2522,7 @@ fn write_console(
     files.push(ArchiveEntry::new("level.dat", level_bytes, 0));
 
     // The player, in the layout read off the game. Its file is named after the console account.
-    if let Some(player) = crate::console_player::java_player(level_dir)? {
+    if let Some(player) = crate::console_player::java_player(level_dir, &mut report.notes)? {
         let mut owners = crate::console_player::owners(dst, platform);
         if owners.is_empty()
             && let Some(folder) = &options.console_accounts
@@ -2486,27 +2575,17 @@ fn dimension_number(id: &str) -> Option<i32> {
     }
 }
 
+/// Moves a converted chunk by `offset` chunks: where it says it is, and all that is in it.
 fn shift_chunk(tree: &mut NamedTag, offset: (i32, i32)) {
     let Some(level) = tree.tag.as_compound_mut().and_then(|c| c.get_mut("Level")).and_then(Tag::as_compound_mut) else { return };
-    let (dx, dz) = (offset.0 * 16, offset.1 * 16);
+    for (key, by) in [("xPos", offset.0), ("zPos", offset.1)] {
+        if let Some(Tag::Int(v)) = level.get_mut(key) {
+            *v += by;
+        }
+    }
     for key in ["TileEntities", "Entities"] {
         if let Some(Tag::List(l)) = level.get_mut(key) {
-            for t in l.iter_mut() {
-                let Some(c) = t.as_compound_mut() else { continue };
-                for (k, by) in [("x", dx), ("z", dz), ("TileX", dx), ("TileZ", dz)] {
-                    if let Some(v) = num(c, k) {
-                        c.insert(k.into(), Tag::Int(v as i32 + by));
-                    }
-                }
-                if let Some(Tag::List(p)) = c.get("Pos").cloned() {
-                    let mut v: Vec<f64> = p.iter().filter_map(Tag::as_f64).collect();
-                    if v.len() == 3 {
-                        v[0] += dx as f64;
-                        v[2] += dz as f64;
-                        c.insert("Pos".into(), list(TagType::Double, v.into_iter().map(Tag::Double).collect()));
-                    }
-                }
-            }
+            l.iter_mut().filter_map(Tag::as_compound_mut).for_each(|c| crate::depth::shift(c, [offset.0 * 16, 0, offset.1 * 16]));
         }
     }
 }
@@ -2528,8 +2607,84 @@ mod tests {
         entries.iter().copied().collect()
     }
 
+    /// With another center a chunk is somewhere else, and says so. (It said where it had been, with its chests where it is.)
     #[test]
-    fn blocks_only_the_newer_games_have_get_the_ids_the_original_converter_writes() {
+    fn a_moved_chunk_says_where_it_is() {
+        let chunk = |x: i32, z: i32| {
+            let chest = Compound::from([("id".to_string(), s("minecraft:chest")), ("x".to_string(), Tag::Int(x * 16 + 1)), ("y".to_string(), Tag::Int(5)), ("z".to_string(), Tag::Int(z * 16 + 2))]);
+            let at = [f64::from(x * 16) + 0.5, 64.0, f64::from(z * 16) + 0.5].map(Tag::Double).to_vec();
+            let mob = Compound::from([("id".to_string(), s("minecraft:cow")), ("Pos".to_string(), list(TagType::Double, at))]);
+            let level = Compound::from([
+                ("xPos".to_string(), Tag::Int(x)),
+                ("zPos".to_string(), Tag::Int(z)),
+                ("TileEntities".to_string(), list(TagType::Compound, vec![Tag::Compound(chest)])),
+                ("Entities".to_string(), list(TagType::Compound, vec![Tag::Compound(mob)])),
+            ]);
+            NamedTag { name: String::new(), tag: Tag::Compound(Compound::from([("Level".to_string(), Tag::Compound(level))])) }
+        };
+        let mut moved = chunk(10, -3);
+        shift_chunk(&mut moved, (-10, 4));
+        assert_eq!(moved.tag, chunk(0, 1).tag);
+    }
+
+    /// What commands and other programs put on an item comes to a console in the words of 1.12, as its save says it has, and back in those of today.
+    #[test]
+    fn what_is_said_of_an_item_is_in_the_words_of_then() {
+        let of = |fields: Vec<(&str, Tag)>| Compound::from_iter(fields.into_iter().map(|(k, v)| (k.to_string(), v)));
+        let names = |l: &[&str]| list(TagType::String, l.iter().map(|n| s(n)).collect());
+        let there_and_back = |id: &str, tag: Vec<(&str, Tag)>| {
+            let it = of(vec![("id", s(id)), ("Count", Tag::Byte(1)), ("tag", Tag::Compound(of(tag)))]);
+            let mut notes = Notes::default();
+            let then = in_dialect(true, || item_to_legacy(&it, &mut notes)).unwrap();
+            let now = in_dialect(true, || crate::legacy_up::item(&then, &mut notes)).unwrap();
+            assert!(notes.0.is_empty(), "{notes:?}");
+            [then, now].map(|c| c.get("tag").and_then(Tag::as_compound).cloned().unwrap_or_default())
+        };
+        let rules = names(&["minecraft:grass_block", "minecraft:sugar_cane", "minecraft:redstone_torch", "mod:thing"]);
+        let [then, now] = there_and_back("minecraft:iron_pickaxe", vec![("CanDestroy", rules.clone())]);
+        assert_eq!(then.get("CanDestroy"), Some(&names(&["minecraft:grass", "minecraft:reeds", "minecraft:redstone_torch", "mod:thing"])));
+        assert_eq!(now.get("CanDestroy"), Some(&names(&["minecraft:grass_block", "minecraft:sugar_cane", "minecraft:redstone_wall_torch", "minecraft:redstone_torch", "mod:thing"])));
+        let bonus = |name: &str| of(vec![("AttributeName", s(name)), ("Amount", Tag::Double(8.0))]);
+        let mut modern = bonus("minecraft:generic.attack_damage");
+        modern.insert("UUID".into(), Tag::IntArray(vec![1, 2, 3, 4]));
+        let [then, now] = there_and_back("minecraft:iron_sword", vec![("AttributeModifiers", list(TagType::Compound, vec![Tag::Compound(modern)]))]);
+        let first = |tag: &Compound| tag.get("AttributeModifiers").and_then(Tag::as_list).and_then(|l| l.get(0)?.as_compound().cloned()).unwrap();
+        let mut old = bonus("generic.attackDamage");
+        old.extend(of(vec![("UUIDMost", Tag::Long((1 << 32) | 2)), ("UUIDLeast", Tag::Long((3 << 32) | 4))]));
+        assert_eq!((first(&then), first(&now).get("UUID")), (old, Some(&Tag::IntArray(vec![1, 2, 3, 4]))));
+        let owner = |id: Tag| vec![("SkullOwner", Tag::Compound(of(vec![("Id", id), ("Name", s("Ann"))])))];
+        let [then, now] = there_and_back("minecraft:player_head", owner(Tag::IntArray(vec![1, 2, 3, 4])));
+        assert_eq!([then, now], [of(owner(s("00000001-0000-0002-0000-000300000004"))), of(owner(Tag::IntArray(vec![1, 2, 3, 4])))]);
+        // The name of a chest, the record in a jukebox, the lines of a sign and the mob of a spawner.
+        let held = |id: &str, held: Vec<(&str, Tag)>| there_and_back(id, vec![("BlockEntityTag", Tag::Compound(of(held)))]).map(|tag| tag.get("BlockEntityTag").and_then(Tag::as_compound).cloned().unwrap());
+        let loot = s(r#"{"text":"Loot"}"#);
+        let [then, now] = held("minecraft:chest", vec![("CustomName", loot.clone())]);
+        assert_eq!([then.get("CustomName"), now.get("CustomName")], [Some(&s("Loot")), Some(&loot)]);
+        let disc = Tag::Compound(of(vec![("id", s("minecraft:music_disc_13")), ("Count", Tag::Byte(1))]));
+        let [then, now] = held("minecraft:jukebox", vec![("RecordItem", disc)]);
+        assert_eq!([&then, &now].map(|h| h.get("RecordItem").and_then(|r| r.get("id"))), [Some(&s("minecraft:record_13")), Some(&s("minecraft:music_disc_13"))]);
+        let lines = names(&[r#"{"text":"one"}"#, r#"{"text":""}"#, r#"{"text":""}"#, r#"{"text":""}"#]);
+        let [then, now] = held("minecraft:oak_sign", vec![("front_text", Tag::Compound(of(vec![("messages", lines.clone())])))]);
+        assert_eq!((then.get("Text1"), now.get("front_text").and_then(|t| t.get("messages"))), (Some(&s("one")), Some(&lines)));
+        let mob = |id: &str| Tag::Compound(of(vec![("id", s(id))]));
+        let boxed = Tag::Compound(of(vec![("entity", mob("minecraft:zombified_piglin"))]));
+        let [then, now] = held("minecraft:spawner", vec![("SpawnData", boxed.clone())]);
+        assert_eq!([then.get("SpawnData"), now.get("SpawnData")], [Some(&mob("minecraft:zombie_pigman")), Some(&boxed)]);
+        // (All of its mobs, and what is said of them.)
+        let small = Tag::Compound(of(vec![("id", s("minecraft:zombie")), ("IsBaby", Tag::Byte(1))]));
+        let one = |mob: Tag, weight: i32| Tag::Compound(of(vec![("Entity", mob), ("Weight", Tag::Int(weight))]));
+        let several = |pig: &str| list(TagType::Compound, vec![one(small.clone(), 3), one(mob(pig), 1)]);
+        let [then, _] = held("minecraft:spawner", vec![("SpawnData", small.clone()), ("SpawnPotentials", several("minecraft:zombified_piglin"))]);
+        assert_eq!([then.get("SpawnData"), then.get("SpawnPotentials")], [Some(&small), Some(&several("minecraft:zombie_pigman"))]);
+        // An explorer map has a name in the game's own words.
+        let display = |key: &str, name: &str| vec![("display", Tag::Compound(of(vec![(key, s(name))])))];
+        let own = display("Name", r#"{"translate":"filled_map.mansion"}"#);
+        assert_eq!(there_and_back("minecraft:filled_map", own.clone())[0], of(display("LocName", "filled_map.mansion")));
+        assert_eq!(there_and_back("minecraft:filled_map", own.clone())[1].get("display"), Some(&own[0].1));
+    }
+
+    #[test]
+    fn blocks_only_the_newer_games_have_get_their_own_ids() {
         let tall = |half: &str| {
             let mut s = BlockState::new("minecraft:tall_seagrass");
             s.properties.insert("half".into(), half.into());
@@ -2539,7 +2694,9 @@ mod tests {
         assert_eq!(extended_value(&BlockState::new("minecraft:seagrass")), Some(0x90E0));
         assert_eq!(extended_value(&tall("upper")), Some(0x90E1));
         assert_eq!(extended_value(&tall("lower")), Some(0x90E2));
-        assert_eq!(extended_value(&BlockState::new("minecraft:bubble_column")), Some(0x9100));
+        // (One that says nothing drags down.)
+        assert_eq!(extended_value(&BlockState::new("minecraft:bubble_column")), Some(0x9101));
+        assert_eq!(extended_value(&BlockState::new("minecraft:bubble_column").with("drag", "false")), Some(0x9100));
         assert_eq!(extended_value(&BlockState::new("minecraft:stone")), None);
         assert_eq!((still(8), still(10), still(9), still(1)), (9, 11, 9, 1));
         let t = LegacyTables::get();
@@ -2567,8 +2724,49 @@ mod tests {
         assert!(state_from_extended(0x0000, &reg).is_none());
     }
 
+    /// Values a game saved itself (a PS3 world): what no Java block says does not make a block another one or none.
     #[test]
-    fn kelp_and_the_spruce_trapdoor_get_the_ids_the_original_converter_writes() {
+    fn what_the_games_say_beside_the_block_is_no_other_block() {
+        let reg = mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0]).unwrap();
+        let is = |v: u16, name: &str, said: &[(&str, &str)]| {
+            let state = state_from_extended(v, &reg).unwrap_or_else(|| panic!("{v:#x} is nothing"));
+            assert_eq!(state.name, format!("minecraft:{name}"), "{v:#x}");
+            for (key, value) in said {
+                assert_eq!(state.properties.get(*key).map(String::as_str), Some(*value), "{v:#x} {key}");
+            }
+        };
+        // Which way a plain pumpkin was put down, and how a coral fan is turned on the ground.
+        is(0x1011, "pumpkin", &[]);
+        is(0x9089, "brain_coral_fan", &[("waterlogged", "true")]);
+        is(0x109C, "dead_horn_coral_fan", &[("waterlogged", "false")]);
+        // A bubble column that drags down, and one that does not; kelp a game did not mark as being in water.
+        is(0x9101, "bubble_column", &[("drag", "true")]);
+        is(0x9100, "bubble_column", &[("drag", "false")]);
+        is(0x1027, "kelp", &[("age", "7")]);
+        // A pickle out of the water has 8. Worlds from before 2.0.0 lack it.
+        is(0x10FA, "sea_pickle", &[("pickles", "3"), ("waterlogged", "false")]);
+        is(0x10F2, "sea_pickle", &[("pickles", "3"), ("waterlogged", "false")]);
+        is(0x90F2, "sea_pickle", &[("pickles", "3"), ("waterlogged", "true")]);
+        // What a value does not say is as a block has it by itself: no trapdoor is powered for being open.
+        is(0x1124, "spruce_trapdoor", &[("open", "true"), ("powered", "false")]);
+        // The bark of the six woods, and a dead coral as it was written until 2.0.0.
+        is(0x13E8, "oak_wood", &[("axis", "z")]);
+        is(0x1390, "spruce_wood", &[("axis", "y")]);
+        is(0x9079, "dead_brain_coral", &[("waterlogged", "true")]);
+        is(0x1079, "dead_brain_coral", &[("waterlogged", "false")]);
+    }
+
+    /// (A world of the older format has no ids above 255.)
+    #[test]
+    fn bark_is_a_logs_data_in_the_older_games() {
+        let bark = BlockState::new("minecraft:birch_wood").with("axis", "x");
+        assert_eq!(extended_value(&bark), Some(0x13A4));
+        let t = LegacyTables::get();
+        assert_eq!(t.console_block_in(&bark, false).map(|(id, d)| (id, d & 3)), Some((17, 2)));
+    }
+
+    #[test]
+    fn kelp_and_the_spruce_trapdoor_get_their_own_ids() {
         let st = |name: &str, props: &[(&str, &str)]| {
             let mut s = BlockState::new(name);
             for (k, v) in props {
@@ -2587,7 +2785,6 @@ mod tests {
         assert_eq!(extended_value(&wet), Some(0x9121));
     }
 
-    /// Values read off a converted save of a world holding every block state.
     #[test]
     fn the_blocks_above_255_have_the_known_values() {
         let st = |name: &str, props: &[(&str, &str)]| {
@@ -2607,12 +2804,14 @@ mod tests {
         assert_eq!(v("minecraft:stripped_oak_log", &[("axis", "z")]), Some(0x12c8));
         assert_eq!(v("minecraft:stripped_spruce_log", &[("axis", "x")]), Some(0x1274));
         assert_eq!(v("minecraft:stripped_oak_wood", &[]), None);
+        assert_eq!(v("minecraft:dark_oak_wood", &[("axis", "x")]), Some(0x13d4));
         assert_eq!(v("minecraft:prismarine_stairs", &[("facing", "south"), ("half", "top")]), Some(0x1236));
         assert_eq!(v("minecraft:dark_prismarine_slab", &[("type", "double")]), Some(0x1372));
         assert_eq!(v("minecraft:prismarine_brick_slab", &[("type", "top")]), Some(0x1389));
         assert_eq!(v("minecraft:prismarine_slab", &[("type", "bottom"), ("waterlogged", "true")]), Some(0x9380));
         assert_eq!(v("minecraft:tube_coral", &[("waterlogged", "true")]), Some(0x9070));
-        assert_eq!(v("minecraft:dead_horn_coral", &[("waterlogged", "false")]), Some(0x107c));
+        // (The games have no dead coral that stands: its fan.)
+        assert_eq!(v("minecraft:dead_horn_coral", &[("waterlogged", "false")]), Some(0x1094));
         assert_eq!(v("minecraft:fire_coral_block", &[]), Some(0x1033));
         assert_eq!(v("minecraft:dead_tube_coral_fan", &[("waterlogged", "false")]), Some(0x1090));
         assert_eq!(v("minecraft:brain_coral_wall_fan", &[("facing", "north"), ("waterlogged", "false")]), Some(0x10aa));
@@ -2621,12 +2820,15 @@ mod tests {
         assert_eq!(v("minecraft:turtle_egg", &[("eggs", "1"), ("hatch", "2")]), Some(0x1178));
         assert_eq!(v("minecraft:turtle_egg", &[("eggs", "4"), ("hatch", "0")]), Some(0x1173));
         assert_eq!(v("minecraft:sea_pickle", &[("pickles", "3"), ("waterlogged", "true")]), Some(0x90f2));
+        assert_eq!(v("minecraft:sea_pickle", &[("pickles", "3"), ("waterlogged", "false")]), Some(0x10fa));
+        // (Worlds of 26.x do not say what a block has by default: these stand in water.)
+        assert_eq!([v("minecraft:sea_pickle", &[]), v("minecraft:conduit", &[])], [Some(0x90f0), Some(0x9000)]);
         assert_eq!(v("minecraft:conduit", &[("waterlogged", "false")]), Some(0x1000));
         assert_eq!(v("minecraft:blue_ice", &[]), Some(0x1110));
     }
 
     #[test]
-    fn the_data_the_original_converter_writes_where_the_table_differs() {
+    fn the_data_the_games_save_where_the_table_differs() {
         let st = |name: &str, props: &[(&str, &str)]| {
             let mut s = BlockState::new(name);
             for (k, v) in props {
@@ -2641,13 +2843,25 @@ mod tests {
         assert_eq!(d(&st("minecraft:oak_button", &[("face", "floor"), ("facing", "west")]), 143, 2), 5);
         assert_eq!(d(&st("minecraft:oak_button", &[("face", "wall"), ("facing", "north"), ("powered", "true")]), 143, 0), 12);
         assert_eq!(d(&st("minecraft:tall_grass", &[("half", "upper")]), 175, 2), 10);
-        assert_eq!(d(&st("minecraft:water_cauldron", &[("level", "3")]), 118, 3), 6);
+        // Three thirds of water are six sixths there.
+        assert_eq!([0, 1, 2, 3].map(|water| mctk_console::console_data(118, d(&st("minecraft:water_cauldron", &[]), 118, water))), [0, 2, 4, 6]);
+        // As Java 1.12 saves them: an end rod's side, an anvil's, a gate that is open or powered (and nothing of a wall).
+        let t = LegacyTables::get();
+        let whole = |name: &str, props: &[(&str, &str)]| {
+            let s = st(name, props);
+            let (id, data) = t.console_block_in(&s, true).unwrap();
+            (id, current_data(&s, &s, id, data))
+        };
+        assert_eq!(["down", "up", "north", "south", "west", "east"].map(|f| whole("minecraft:end_rod", &[("facing", f)])), [0, 1, 2, 3, 4, 5].map(|n| (198, n)));
+        assert_eq!(["south", "west", "north", "east"].map(|f| whole("minecraft:anvil", &[("facing", f)])), [0, 1, 2, 3].map(|n| (145, n)));
+        let gate = |open: &str, powered: &str| whole("minecraft:oak_fence_gate", &[("facing", "south"), ("in_wall", "true"), ("open", open), ("powered", powered)]);
+        assert_eq!([gate("false", "false"), gate("true", "false"), gate("true", "true")], [(107, 0), (107, 4), (107, 12)]);
         // held without properties
         let bare = |name: &str| BlockState::new(name);
         assert_eq!(current_data(&bare("minecraft:oak_leaves"), &bare("minecraft:oak_leaves"), 18, 0), 8);
         assert_eq!(current_data(&bare("minecraft:spruce_leaves"), &bare("minecraft:spruce_leaves"), 18, 1), 9);
-        assert_eq!(current_data(&bare("minecraft:dispenser"), &bare("minecraft:dispenser"), 23, 2), 0);
-        assert_eq!(current_data(&bare("minecraft:jack_o_lantern"), &bare("minecraft:jack_o_lantern"), 91, 2), 0);
+        assert_eq!(current_data(&bare("minecraft:dispenser"), &bare("minecraft:dispenser"), 23, 2), 2);
+        assert_eq!(current_data(&bare("minecraft:jack_o_lantern"), &bare("minecraft:jack_o_lantern"), 91, 2), 2);
     }
 
     #[test]
@@ -2745,6 +2959,10 @@ mod tests {
         assert_eq!(out.get("id").and_then(Tag::as_str), Some("FallingSand"));
         assert_eq!(out.get("TileID").and_then(Tag::as_i64), Some(12), "sand is block 12");
         assert_eq!(out.get("Time").and_then(Tag::as_i64), Some(9));
+        // (One that faces north says nothing of it.)
+        sand.insert("BlockState".into(), s("minecraft:chipped_anvil"));
+        let out = entity_to_legacy(&sand, &mut notes).expect("a falling anvil");
+        assert_eq!((out.get("TileID").and_then(Tag::as_i64), out.get("Data").and_then(Tag::as_i64)), (Some(145), Some(6)));
         let mut stack = Compound::new();
         stack.insert("id".into(), Tag::String("minecraft:diamond".into()));
         stack.insert("count".into(), Tag::Int(2));
@@ -2871,6 +3089,25 @@ mod tests {
     }
 
     #[test]
+    fn a_block_the_newest_games_have_is_none_replaced() {
+        let java = mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0]).unwrap();
+        let renames = Renames::java_blocks();
+        let was = |newer: bool, map: &ReplacementMap| {
+            let registry = legacy_registry_in(&java, newer);
+            let ctx = Ctx { map, registry: &registry, renames: &renames, java: &java, classic: &java, platform: Platform::Ps3, newer };
+            let mut report = ConsoleReport::default();
+            let (id, data, _, wide) = state_to_console(&BlockState::new("minecraft:blue_ice"), &ctx, &mut report, 3);
+            (id, data, wide, report.replaced.get("minecraft:blue_ice").map(|(to, n)| (to.clone(), *n)))
+        };
+        let (mut chosen, none) = (ReplacementMap::default(), ReplacementMap::default());
+        chosen.set("minecraft:blue_ice", Action::Replace(BlockState::new("minecraft:glass")));
+        assert_eq!(was(true, &none), (0, 0, Some(0x1110), None));
+        // The older games have packed ice for it, and the user's own choice goes first in both.
+        assert_eq!(was(false, &none), (174, 0, None, Some(("minecraft:packed_ice".to_string(), 3))));
+        assert_eq!([was(true, &chosen), was(false, &chosen)], [(); 2].map(|()| (20, 0, None, Some(("minecraft:glass".to_string(), 3)))));
+    }
+
+    #[test]
     fn the_console_registry_holds_only_its_own_blocks() {
         let java = mctk_registry::builtin::java(mctk_registry::builtin::java_versions()[0]).unwrap();
         let reg = legacy_registry(&java);
@@ -2910,6 +3147,15 @@ mod tests {
         // By name: their block numbers are armour and tools when read as items.
         assert_eq!(item("minecraft:acacia_button", &mut notes), Some(("minecraft:acacia_button".into(), 0)));
         assert_eq!(item("minecraft:dead_brain_coral_fan", &mut notes), Some(("minecraft:coral_fan_dead".into(), 1)));
+        // The names the games' own program has: any other is an item that is gone once a game loads the world.
+        for (java, there, damage) in [
+            ("dead_brain_coral", "coral_fan_dead", 1), ("brain_coral", "coral", 1), ("dead_fire_coral_block", "coral_block", 11), ("stripped_dark_oak_log", "stripped_log_dark_oak", 0),
+            ("jungle_wood", "bark_jungle", 0), ("seagrass", "sea_grass", 0), ("dark_prismarine_slab", "prismarine_slab", 2), ("prismarine_brick_slab", "prismarine_slab", 1),
+            ("prismarine_brick_stairs", "prismarine_bricks_stairs", 0), ("cod_bucket", "fish_bucket", 0), ("salmon_bucket", "salmon_bucket", 0), ("pufferfish_bucket", "puffer_bucket", 0),
+            ("tropical_fish_bucket", "tropical_bucket", 0), ("spectral_arrow", "spectral_arrow", 0), ("turtle_spawn_egg", "spawn_egg", 110), ("zombie_villager_spawn_egg", "spawn_egg", 27),
+        ] {
+            assert_eq!(item(&format!("minecraft:{java}"), &mut notes), Some((format!("minecraft:{there}"), damage)), "{java}");
+        }
         assert_eq!(item("minecraft:stray_spawn_egg", &mut notes), Some(("minecraft:spawn_egg".into(), 6)));
 
         let pos = list(TagType::Double, vec![Tag::Double(1.0), Tag::Double(64.0), Tag::Double(1.0)]);
@@ -2922,6 +3168,28 @@ mod tests {
         assert_eq!(out.get("Type").and_then(Tag::as_str), Some("oak"));
         let rider = out.get("Passengers").and_then(Tag::as_list).and_then(|l| l.get(0)).cloned().unwrap();
         assert_eq!(rider.get("id").and_then(Tag::as_str), Some("minecraft:ocelot"));
+        // A cat that these games do not have is the black one, whatever number it has in 1.14 to 1.18.
+        let coat = |name: &str, number: i32| {
+            let mut cat = entity("minecraft:cat");
+            cat.extend([("variant".to_string(), s(name)), ("CatType".to_string(), Tag::Int(number))]);
+            entity_to_legacy(&cat, &mut Notes::default()).and_then(|c| c.get("CatType").and_then(Tag::as_i64))
+        };
+        assert_eq!([coat("minecraft:calico", 5), coat("minecraft:siamese", 3), coat("minecraft:red", 2), coat("minecraft:all_black", 10)], [Some(1), Some(3), Some(2), Some(1)]);
+        // The older games have no strays and husks.
+        let kind = |id: &str, current: bool| {
+            in_dialect(current, || {
+                let mut e = entity(id);
+                alias_entity(&mut e, &mut Notes::default());
+                entity_to_legacy(&e, &mut Notes::default()).and_then(|e| e.get("id").and_then(Tag::as_str).map(str::to_string)).unwrap_or_default()
+            })
+        };
+        assert_eq!([kind("minecraft:stray", false), kind("minecraft:husk", false), kind("minecraft:stray", true), kind("minecraft:husk", true)], ["Skeleton", "Zombie", "minecraft:stray", "minecraft:husk"]);
+        // (One whose mount the console game does not have sits on what is below that.)
+        let mut strider = entity("minecraft:strider");
+        strider.insert("Passengers".into(), list(TagType::Compound, vec![Tag::Compound(entity("minecraft:pig"))]));
+        boat.insert("Passengers".into(), list(TagType::Compound, vec![Tag::Compound(strider)]));
+        let out = entity_to_legacy(&boat, &mut notes).unwrap();
+        assert_eq!(out.get("Passengers").and_then(Tag::as_list).and_then(|l| l.get(0)?.get("id")?.as_str()), Some("minecraft:pig"));
 
         let lever = |face: &str, facing: &str| {
             let mut s = BlockState::new("minecraft:lever");

@@ -34,10 +34,16 @@ impl Editor<'_> {
 
     // --- Java ------------------------------------------------------------------------------
 
-    fn region_chunk(dir: &std::path::Path, cx: i32, cz: i32) -> Option<NamedTag> {
+    /// What a folder of region files has for a chunk, if anything.
+    fn region_chunk(dir: &std::path::Path, cx: i32, cz: i32) -> Result<Option<NamedTag>, mctk_anvil::Error> {
         let pos = ChunkPos::new(cx, cz);
         let (lx, lz) = pos.local();
-        Region::open(dir.join(pos.region().file_name())).ok()?.read_chunk(lx, lz).ok().flatten()
+        match Region::open(dir.join(pos.region().file_name())) {
+            // (A damaged file has nothing either: saving puts a new one in its place, and keeps that.)
+            Err(mctk_anvil::Error::TruncatedHeader) => Ok(None),
+            Err(mctk_anvil::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            region => region?.read_chunk(lx, lz),
+        }
     }
 
     /// A Java chunk as it is now (changed or as saved); `None` when there is none.
@@ -46,15 +52,15 @@ impl Editor<'_> {
             return j.root.is_some().then(|| j.clone());
         }
         let Base::Java { region_dir, .. } = &self.base else { return None };
-        Some(JavaChunk { root: Some(Self::region_chunk(region_dir, cx, cz)?), entities: None })
+        Some(JavaChunk { root: Some(Self::region_chunk(region_dir, cx, cz).ok()??), entities: None })
     }
 
-    /// A Java chunk's entities' record (1.17 and later), as it is now.
-    pub fn java_entities(&self, cx: i32, cz: i32, chunk: &JavaChunk) -> Option<NamedTag> {
+    /// A Java chunk's entities' record (1.17 and later), as it is now. An error is one that is there but cannot be read.
+    pub fn java_entities(&self, cx: i32, cz: i32, chunk: &JavaChunk) -> Result<Option<NamedTag>, mctk_anvil::Error> {
         if let Some(e) = &chunk.entities {
-            return e.clone();
+            return Ok(e.clone());
         }
-        let Base::Java { entities_dir, .. } = &self.base else { return None };
+        let Base::Java { entities_dir, .. } = &self.base else { return Ok(None) };
         Self::region_chunk(entities_dir, cx, cz)
     }
 
@@ -68,7 +74,7 @@ impl Editor<'_> {
         let Base::Console { save, dim } = &self.base else { return None };
         let (rx, rz) = (cx.div_euclid(32), cz.div_euclid(32));
         let entry = save.archive.regions().into_iter().find(|(d, x, z, _)| d == dim && *x == rx && *z == rz)?.3;
-        let r = mctk_console::ConsoleRegion::parse(entry.data.clone()).ok()?;
+        let r = mctk_console::ConsoleRegion::parse(entry.data.clone()).ok()?.of_save(save.archive.original_version);
         r.raw_chunk(cx.rem_euclid(32) as usize, cz.rem_euclid(32) as usize).ok()??.nbt().ok()
     }
 

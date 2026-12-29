@@ -8,8 +8,9 @@ use eframe::egui::{self, Color32, Sense, TextureHandle, Ui, vec2};
 
 use crate::theme;
 
-#[derive(Clone, Default)]
-struct State {
+/// What goes on in the map editor.
+#[derive(Default)]
+pub struct State {
     /// A picture being imported into a map, while its options are open.
     draft: Option<Draft>,
     /// Asked for by the buttons in the editor's bar, done on the next draw.
@@ -17,9 +18,29 @@ struct State {
     clear: bool,
 }
 
+impl State {
+    /// The picture being imported, in map colors, if there is one. Its options are closed.
+    pub fn take(&mut self) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.draft.take()?.result.map(|r| r.1)
+    }
+
+    /// Whether there is a picture for [`State::take`].
+    pub fn has_picture(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| d.result.is_some())
+    }
+
+    /// With a picture all in one color being imported.
+    #[cfg(test)]
+    pub fn importing(rgb: [u8; 3]) -> State {
+        let picture = image::RgbImage::from_pixel(4, 4, image::Rgb(rgb));
+        let draft = Draft { name: "a.png".into(), source: std::sync::Arc::new(picture.into()), adjust: Adjust { fit: Fit::Stretch, ..Adjust::default() }, grab: None, result: None };
+        State { draft: Some(draft), ..State::default() }
+    }
+}
+
 /// Which map is drawn.
 pub struct Panel<'a> {
-    /// Identifies the array (its path), so each keeps the picture being imported into it.
+    /// Identifies the array (its path), so each keeps its picture on the graphics card.
     pub key: &'a str,
     /// The tag's name.
     pub name: &'a str,
@@ -35,13 +56,10 @@ pub struct Outcome {
 }
 
 /// Draws the map, with nothing around it.
-pub fn show(ui: &mut Ui, p: &Panel, values: &mut [i8]) -> Outcome {
-    let id = egui::Id::new(("array-view", p.key));
-    let mut st: State = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+pub fn show(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut [i8]) -> Outcome {
     let mut out = Outcome::default();
     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-    map(ui, p, &mut st, values, &mut out);
-    ui.data_mut(|d| d.insert_temp(id, st));
+    map(ui, p, st, values, &mut out);
     out
 }
 
@@ -265,9 +283,7 @@ fn map(ui: &mut Ui, p: &Panel, st: &mut State, values: &mut [i8], out: &mut Outc
 
 /// The buttons for a map, drawn in the editor's bar: they ask the map view to import a picture or
 /// clear the map. `blank` is whether the map is already empty.
-pub fn map_bar(ui: &mut Ui, p: &Panel, blank: bool) {
-    let id = egui::Id::new(("array-view", p.key));
-    let mut st: State = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+pub fn map_bar(ui: &mut Ui, p: &Panel, st: &mut State, blank: bool) {
     if st.draft.is_none() {
         if crate::widgets::compact_button(ui, t!("array_view.import_image"), !p.read_only)
             .on_hover_text(t!("array_view.turn_a_png_or_jpeg_into_map_colors"))
@@ -282,7 +298,6 @@ pub fn map_bar(ui: &mut Ui, p: &Panel, blank: bool) {
             st.clear = true;
         }
     }
-    ui.data_mut(|d| d.insert_temp(id, st));
 }
 
 /// The options for a picture being imported.
@@ -572,7 +587,6 @@ impl Adjust {
 }
 
 /// A picture being imported: the source and the last result, kept until an option changes it.
-#[derive(Clone)]
 struct Draft {
     name: String,
     source: std::sync::Arc<image::DynamicImage>,

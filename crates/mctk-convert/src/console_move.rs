@@ -30,9 +30,9 @@ fn spare_ps3_file(taken: &std::collections::HashSet<String>) -> String {
     (1u32..).map(|n| format!("P_ffffffffffff_{n:08}_.dat")).find(|f| !taken.contains(f)).expect("a number is free")
 }
 
-/// A region with every chunk compressed for `platform`.
-fn region(data: &[u8], platform: Platform, progress: &Progress) -> Result<(Vec<u8>, usize), Error> {
-    let old = ConsoleRegion::parse(data.to_vec())?;
+/// A region (of a save that began with archive version `began`) with every chunk compressed for `platform`.
+fn region(data: &[u8], began: u16, platform: Platform, progress: &Progress) -> Result<(Vec<u8>, usize), Error> {
+    let old = ConsoleRegion::parse(data.to_vec())?.of_save(began);
     let coords: Vec<(usize, usize)> = old.chunks().collect();
     let codec = platform.chunk_codec();
     let old = &old;
@@ -209,7 +209,7 @@ pub fn console_to_console(save: &ConsoleSave, file: &Path, platform: Platform, a
             continue;
         }
         let data = if entry.name.ends_with(".mcr") && !entry.data.is_empty() {
-            let (data, count) = region(&entry.data, platform, progress)?;
+            let (data, count) = region(&entry.data, save.archive.original_version, platform, progress)?;
             moved.chunks += count;
             data
         } else if mctk_console::is_grf(&entry.data) {

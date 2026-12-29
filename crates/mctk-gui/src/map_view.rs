@@ -193,12 +193,14 @@ struct FixedView {
     lift: f32,
 }
 
+mod handles;
 mod land;
 mod rule_boxes;
 mod sheets;
 pub(crate) mod shrunk;
 mod whole;
-pub use rule_boxes::{Corners, Push, RuleBox, RuleView};
+pub use handles::Corners;
+pub use rule_boxes::{Push, RuleBox, RuleView};
 use land::High;
 use sheets::{Pixels, Sheets};
 use shrunk::{Show, Shrunk};
@@ -344,12 +346,10 @@ pub struct MapView {
     pub brush_at: Option<[i32; 3]>,
     /// The biome the camera is in (it decides the sky), kept up to date by the explorer.
     pub sky_biome: Option<String>,
-    /// The selection box's face being dragged: which axis, which end, where it was, where the
-    /// drag began, and how far on screen one block along the axis is.
-    box_drag: Option<(usize, bool, i32, Pos2, Vec2)>,
-    /// The selection box's faces' handles as last drawn: axis, end, place on screen and one
-    /// block's step along the axis on screen.
-    handles: Vec<(usize, bool, Pos2, Vec2)>,
+    /// The handle of the selection box being dragged.
+    box_drag: Option<handles::Drag>,
+    /// The selection box's handles as last drawn.
+    handles: Vec<handles::Handle>,
     /// The pointer stops at water and lava too (to select them), not only what is in them.
     pub pick_liquids: bool,
     /// Barrier blocks shown by their icon (and selectable), as the game shows them.
@@ -496,10 +496,20 @@ pub struct MapView {
     /// Looking around with the pointer held in place: where it was when the look began, to put it back
     /// there at the end (the movement itself is read raw, so the pointer cannot leave the view).
     look_from: Option<egui::Pos2>,
+    /// The pointer is held in place, or was put back only now: it is out of sight, and nothing is under it.
+    looking: bool,
+    /// The look is over and its button still down: the rest of that drag moves nothing.
+    looked: bool,
+    /// The left and the right button: held as the window lost the focus, and not pressed again since.
+    cut_off: [bool; 2],
+    /// The number of the last frame this was drawn in.
+    drawn_in: u64,
     moving_view: bool,
     /// The timing readout (F3 in the 3D view): on, the frame time as an average, and what the last world update took.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     perf_on: std::cell::Cell<bool>,
+    /// The lines round what is pointed at, selected, placed or moved.
+    outlines: std::cell::RefCell<crate::outline::Outlines>,
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     perf_dt: std::cell::Cell<f32>,
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
@@ -865,8 +875,13 @@ impl MapView {
             drag_vel: Vec2::ZERO,
             momentum: Vec2::ZERO,
             look_from: None,
+            looking: false,
+            looked: false,
+            cut_off: [false; 2],
+            drawn_in: 0,
             moving_view: false,
             perf_on: Default::default(),
+            outlines: Default::default(),
             perf_dt: Default::default(),
             perf_update_ms: 0.0,
             #[cfg(debug_assertions)]
@@ -2776,45 +2791,42 @@ impl MapView {
         // paints.)
         let alt_drag = alt && !(self.brush.is_some() && self.selectable);
         let street_now = self.in_3d();
-        let orbits = street_now && alt_drag && response.dragged_by(egui::PointerButton::Primary);
-        let looks = street_now && !orbits && response.dragged_by(egui::PointerButton::Secondary);
+        // (When the window loses the focus with a button held, that is let go of over another one and nobody says so here: a
+        // look would hold the pointer in this window for good. The button counts again from the frame after its next press. So
+        // too when frames went by without this: a minimized window draws nothing, and the word was in one of those.)
+        let (now, last) = (ctx.cumulative_pass_nr(), std::mem::replace(&mut self.drawn_in, ctx.cumulative_pass_nr()));
+        let mut drags = |button: egui::PointerButton| {
+            let cut = &mut self.cut_off[button as usize];
+            let was = *cut;
+            *cut = ctx.input(|i| {
+                let cut = i.events.iter().fold(was || now > last + 1, |cut, e| match e {
+                    egui::Event::WindowFocused(false) => true,
+                    egui::Event::PointerButton { button: b, pressed: true, .. } => cut && *b != button,
+                    _ => cut,
+                });
+                cut && i.pointer.button_down(button)
+            });
+            !was && !*cut && response.dragged_by(button)
+        };
+        let (left, right) = (drags(egui::PointerButton::Primary), drags(egui::PointerButton::Secondary));
+        // (Not with a handle in hand: it goes where the pointer is, which a look puts to the middle.)
+        let can_turn = street_now && self.box_drag.is_none() && !self.rules.held() && self.turn_drag.is_none();
+        let orbits = can_turn && alt_drag && left;
+        let looks = can_turn && !orbits && right;
         let turns = looks || orbits;
+        // (Alt let go before the button, or the view scrolled out of 3D: the pointer is put back then, and as the rest of the
+        // drag that was a jump of the map.)
+        self.looked = !turns && (self.looked || self.look_from.is_some()) && response.dragged();
         // On the flat map further out, right-drag turns the map (where it may turn; else it moves it).
-        let turns_flat = !street_now && self.camera.is_none() && self.can_rotate && response.dragged_by(egui::PointerButton::Secondary);
-        // A face of the selection box dragged by its handle (in Box Select): that side moves,
-        // a block at a time, instead of the map.
+        let turns_flat = !street_now && !self.looked && self.camera.is_none() && self.can_rotate && response.dragged_by(egui::PointerButton::Secondary);
+        // The selection box dragged by a handle (in Box Select): that side moves, or the whole box up and down, a block at
+        // a time, instead of the map.
         let mut grabbing = false;
         if self.rules_on && primary_pans && self.selectable && !orbits {
             grabbing = self.rule_drag_input(&response);
         }
-        if street_now && !self.rules_on && self.box_mode && self.selectable && primary_pans && self.box_anchor.is_none() && self.box_floor.is_none() && self.paste.is_none() && self.brush.is_none() {
-            if response.drag_started_by(egui::PointerButton::Primary) && !orbits {
-                if let (Some(p), Some((lo, hi))) = (response.interact_pointer_pos(), self.sel_box) {
-                    let near = self.handles.iter().filter(|h| h.2.distance(p) < 14.0).min_by(|a, b| a.2.distance(p).total_cmp(&b.2.distance(p)));
-                    if let Some(&(axis, max, _, step)) = near {
-                        self.box_drag = Some((axis, max, if max { hi[axis] } else { lo[axis] }, p, step));
-                    }
-                }
-            }
-            if let Some((axis, max, start, from, step)) = self.box_drag {
-                grabbing = true;
-                if let (Some(p), Some((mut lo, mut hi))) = (response.interact_pointer_pos(), self.sel_box) {
-                    // (A biome's box goes by whole cells of 4 blocks.)
-                    let cell = if self.biome_tool() { 4.0 } else { 1.0 };
-                    let blocks = ((p - from).dot(step) / step.length_sq().max(1e-3) / cell).round() * cell;
-                    let v = start + blocks as i32;
-                    if max {
-                        hi[axis] = v.max(lo[axis]);
-                    } else {
-                        lo[axis] = v.min(hi[axis]);
-                    }
-                    self.sel_box = Some(self.fitted((lo, hi)));
-                }
-                if !response.dragged() {
-                    self.box_drag = None;
-                    self.selected.clear();
-                }
-            }
+        if street_now && !self.rules_on && self.box_mode && self.selectable && primary_pans && self.box_anchor.is_none() && self.box_floor.is_none() && self.paste.is_none() && self.brush.is_none() && !orbits {
+            grabbing = self.box_drag_input(&response);
         }
         // Alt+drag with the brush paints instead of moving the map.
         let painting = street_now && self.brush.is_some() && self.selectable && alt;
@@ -2826,6 +2838,7 @@ impl MapView {
             self.end_turn(true);
         }
         let pans = !turns
+            && !self.looked
             && !turns_flat
             && !grabbing
             && !painting
@@ -2834,22 +2847,31 @@ impl MapView {
                 || response.dragged_by(egui::PointerButton::Middle)
                 || (!street_now && response.dragged_by(egui::PointerButton::Secondary)));
         let mut delta = response.drag_delta();
-        // Looking around: the pointer's raw movement turns the camera and the pointer is held at
-        // the middle of the view, so a long drag never runs it out of the view (or the window). It
-        // goes back where it was when the look ends. (Without raw movement, the drag as egui
-        // reports it.)
+        // Looking around: the hand's own movement turns the camera and the pointer is held, out of sight, at the middle of
+        // the view, so a long drag never runs it out of the view (or the window). It goes back to where the button went
+        // down when the look ends. (The way it is put to the middle is part of the pointer's movement: in a frame in which
+        // the hand lay still, that swung the view round.)
+        let hand = ctx.input(|i| i.pointer.motion()).unwrap_or_default() / ctx.pixels_per_point();
         if turns {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
-            let raw: Vec2 = ctx.input(|i| i.events.iter().filter_map(|e| if let egui::Event::MouseMoved(d) = e { Some(*d) } else { None }).fold(Vec2::ZERO, |a, b| a + b));
-            if self.look_from.is_none() {
-                self.look_from = ctx.input(|i| i.pointer.latest_pos()).or(Some(rect.center()));
+            // (Held from the first movement of the hand on. A pen, or a remote desktop, tells only where the pointer is:
+            // that is left alone, and the view goes by it.)
+            if self.look_from.is_none() && hand != Vec2::ZERO {
+                let pressed = ctx.input(|i| i.pointer.press_origin()).filter(|_| !self.moving_view);
+                self.look_from = pressed.or(ctx.input(|i| i.pointer.latest_pos())).or(Some(rect.center()));
             }
-            if raw != Vec2::ZERO {
-                delta = raw / ctx.pixels_per_point();
+            if self.look_from.is_some() {
+                delta = hand;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(rect.center()));
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(rect.center()));
-        } else if let Some(from) = self.look_from.take() {
+        }
+        // (Also in the frame it is let go: only after that one is it back.)
+        self.looking = self.look_from.is_some();
+        if let Some(from) = self.look_from.take_if(|_| !turns) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(from));
+            ctx.request_repaint();
+        }
+        if self.looking {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
         }
         // While the view is dragged to move it, nothing under the pointer is lit.
         self.moving_view = pans;
@@ -2911,6 +2933,7 @@ impl MapView {
         // What is under the pointer only changes when the pointer, the camera, the world or what
         // is asked changes: while all stay as they were, the last answer stands.
         let pointer = response.hover_pos().filter(|p| rect.contains(*p));
+        let turns = turns || self.looking;
         let pick_key = match (self.camera, self.gpu.as_ref()) {
             (Some(cam), Some(w)) => Some((cam, pointer.map(|p| (p.x.to_bits(), p.y.to_bits())), self.pick_liquids, w.rev, turns || self.moving_view, tool_active)),
             _ => None,
@@ -3231,7 +3254,7 @@ impl MapView {
         }
         if let Some(MoveWhat::Entity(e)) = self.moving.as_ref().map(|m| &m.what) {
             let moved = with_pos(e, [at[0] as f64 + 0.5, at[1] as f64, at[2] as f64 + 0.5]);
-            entity_outline(p, cam, &moved, bounds, cyan);
+            self.outlines.borrow_mut().draw(p, cam, &Arc::new(moved), bounds, cyan);
         }
     }
 
@@ -3247,6 +3270,9 @@ impl MapView {
             d(a).total_cmp(&d(b))
         });
         mobs.truncate(24);
+        if mobs.is_empty() {
+            return false;
+        }
         let frames = effect_frames(p.ctx());
         let focal = cam.focal();
         let tau = std::f32::consts::TAU;
@@ -3268,7 +3294,7 @@ impl MapView {
                 }
             }
         }
-        !mobs.is_empty()
+        true
     }
 
     /// Whether the turn handle may be shown and used (not while a tool has the clicks).
@@ -3330,7 +3356,7 @@ impl MapView {
         c.insert("id".into(), mctk_nbt::Tag::String(id));
         let mut tag = mctk_nbt::Tag::Compound(c);
         tag = with_pos(&tag, [at[0] as f64 + 0.5, at[1] as f64, at[2] as f64 + 0.5]);
-        entity_outline(p, cam, &tag, bounds, cyan);
+        self.outlines.borrow_mut().draw(p, cam, &Arc::new(tag), bounds, cyan);
     }
 
     /// Placing clouds: the block under the pointer is outlined and the cloud stands on top of it;
@@ -3444,6 +3470,11 @@ impl MapView {
         }
         let (lo, hi) = self.sel_box?;
         Some([if lo == hi { 2 } else { 3 }, lo[0] as i64, lo[1] as i64, lo[2] as i64])
+    }
+
+    /// Where the pointer is on the map, for what lights up under it: nowhere while the view is turned with it.
+    fn pointer_on(&self, frame: &MapFrame) -> Option<Pos2> {
+        frame.response.hover_pos().filter(|p| !self.looking && frame.rect.contains(*p))
     }
 
     /// Whether the pointer is on the turn handle (so a click there selects nothing).
@@ -3744,7 +3775,7 @@ impl MapView {
         // (No camera while the map is being drawn again: what is half made waits.)
         let Some(cam) = self.camera else { return };
         // (A click on one of the box's own handles is not the first corner of a new box.)
-        let on_handle = self.whole_box().is_some() && frame.response.interact_pointer_pos().is_some_and(|p| self.handles.iter().any(|h| h.2.distance(p) < 14.0));
+        let on_handle = self.whole_box().is_some() && frame.response.interact_pointer_pos().is_some_and(|p| handles::under_pointer(&self.handles, p).is_some());
         let clicked = frame.response.clicked() && !on_handle;
         let ray = frame.response.hover_pos().filter(|p| frame.rect.contains(*p)).map(|p| cam.ray(p));
         if let Some((lo, hi)) = self.box_floor {
@@ -4313,17 +4344,17 @@ impl MapView {
             if let Some(cam) = view3d {
                 let same =|a: &Option<std::sync::Arc<mctk_nbt::Tag>>, b: &Option<std::sync::Arc<mctk_nbt::Tag>>| matches!((a, b), (Some(a), Some(b)) if crate::gpu_world::same_one(a, b));
                 if let Some(e) = self.hover_entity.as_ref().filter(|_| !self.over_controls && !same(&self.hover_entity, &self.sel_entity)) {
-                    entity_outline(&inside, &cam, e, frame.rect, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
+                    self.outlines.borrow_mut().draw(&inside, &cam, e, frame.rect, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
                 }
                 if let Some(e) = &self.sel_entity {
                     // (As drawn: a mob just turned is outlined the way it still shows, so the two agree.)
                     let drawn = tag_pos(e).and_then(|p| self.gpu.as_ref()?.drawn_entity(p));
-                    entity_outline(&inside, &cam, drawn.as_ref().unwrap_or(e), frame.rect, Color32::from_rgb(255, 220, 60));
+                    self.outlines.borrow_mut().draw(&inside, &cam, drawn.as_ref().unwrap_or(e), frame.rect, Color32::from_rgb(255, 220, 60));
                 }
                 // Moving: where it would stand. Else the turn handle under what is selected.
                 self.draw_move_preview(&inside, &cam, frame.rect);
                 self.draw_place_preview(&inside, &cam, frame.rect);
-                self.draw_turn_handle(&inside, &cam, frame.response.hover_pos());
+                self.draw_turn_handle(&inside, &cam, self.pointer_on(frame));
                 // Lingering potion clouds, as the game shows them: particles over where they are
                 // (the world's own, and the one about to be placed).
                 #[cfg(debug_assertions)]
@@ -4352,42 +4383,9 @@ impl MapView {
             }
             {
                 crate::lap!("rule boxes");
-                self.draw_rule_boxes(&inside, frame, view3d, ui);
+                self.draw_rule_boxes(&inside, frame, view3d);
             }
-            // Handles on the selection box's faces, to drag them (in Box Select, once both
-            // corners are set).
-            self.handles.clear();
-            if let (true, Some((lo, hi)), None, Some(cam)) = (!self.rules_on && self.box_mode && self.paste.is_none() && self.brush.is_none() && self.box_floor.is_none(), self.sel_box, self.box_anchor, view3d) {
-                let (l, h) = ([lo[0] as f32, lo[1] as f32, lo[2] as f32], [hi[0] as f32 + 1.0, hi[1] as f32 + 1.0, hi[2] as f32 + 1.0]);
-                let mid = [(l[0] + h[0]) / 2.0, (l[1] + h[1]) / 2.0, (l[2] + h[2]) / 2.0];
-                for axis in 0..3 {
-                    // (A biome set on every height has no top or bottom to drag.)
-                    if axis == 1 && self.biome_tool() && self.biome.every_height() {
-                        continue;
-                    }
-                    for max in [false, true] {
-                        let mut c = mid;
-                        c[axis] = if max { h[axis] } else { l[axis] };
-                        let mut c1 = c;
-                        c1[axis] += 1.0;
-                        let at = cam.project(c).zip(cam.project(c1)).map(|((a, _), (b, _))| (a, b - a));
-                        if let Some((p, step)) = at.filter(|(p, _)| frame.rect.contains(*p)) {
-                            self.handles.push((axis, max, p, step));
-                        }
-                    }
-                }
-                let pointer = frame.response.hover_pos();
-                let held = self.box_drag.map(|d| (d.0, d.1));
-                for &(axis, max, p, _) in &self.handles {
-                    let hot = held == Some((axis, max)) || pointer.is_some_and(|q| q.distance(p) < 14.0);
-                    let r = Rect::from_center_size(p, vec2(if hot { 12.0 } else { 9.0 }, if hot { 12.0 } else { 9.0 }));
-                    inside.rect_filled(r, 2.0, if hot { Color32::from_rgb(80, 220, 255) } else { Color32::WHITE });
-                    inside.rect_stroke(r, 2.0, Stroke::new(1.0_f32, Color32::from_black_alpha(160)), StrokeKind::Inside);
-                }
-                if pointer.is_some_and(|q| self.handles.iter().any(|h| h.2.distance(q) < 14.0)) || self.box_drag.is_some() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                }
-            }
+            self.draw_box_handles(&inside, frame, view3d);
             if let (Some((lo, hi)), Some(cam)) = (self.sel_box.filter(|_| !self.rules_on), view3d) {
                 // (The Biome tool's box is in the color of the biome it sets.)
                 let color = if self.biome_tool() { biome_line(&self.biome.id) } else { Color32::WHITE };
@@ -4553,6 +4551,9 @@ impl MapView {
         // (Set after the handles' own, so dragging the view past one keeps the hand.)
         if self.moving_view {
             crate::cursor::grabbing(ui.ctx());
+        }
+        if self.looking {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         }
         if let Some(h) = frame.hover.filter(|_| !self.over_controls && !self.hide_hover) {
             // In the 3D views, the block the pointer is on (side or top), outlined as the game
@@ -5448,77 +5449,6 @@ impl Default for BrushMode {
     }
 }
 
-/// The outline of an entity's model on screen, in `color`: its quads filled into a small mask
-/// over where it is, then the cells just outside the mask's edge drawn (two cells thick), so
-/// it is the outline of the whole figure, not of each part. Falls back to its box for an
-/// entity with no model here.
-fn entity_outline(p: &egui::Painter, cam: &Camera, e: &mctk_nbt::Tag, bounds: Rect, color: Color32) {
-    let mut polys: Vec<[Pos2; 4]> = Vec::new();
-    if let Some((quads, _)) = crate::entities::entity(e, [0.0, 0.0, 0.0]) {
-        for q in &quads {
-            let pts: Option<Vec<Pos2>> = q.pos.iter().map(|c| cam.project(*c).map(|(s, _)| s)).collect();
-            if let Some(pts) = pts {
-                polys.push([pts[0], pts[1], pts[2], pts[3]]);
-            }
-        }
-    }
-    if polys.is_empty() {
-        // No model: the box the game gives it.
-        let Some(at) = e.get("Pos").and_then(mctk_nbt::Tag::as_list).map(|l| (0..3).map(|i| l.get(i).and_then(mctk_nbt::Tag::as_f64).unwrap_or(0.0) as f32).collect::<Vec<_>>()) else { return };
-        let (r, h) = crate::gpu_world::entity_size(e);
-        Street::selection(p, cam, [at[0] - r, at[1], at[2] - r], [at[0] + r, at[1] + h, at[2] + r], color);
-        return;
-    }
-    let mut bb = Rect::NOTHING;
-    for q in &polys {
-        for s in q {
-            bb.extend_with(*s);
-        }
-    }
-    let bb = bb.expand(6.0).intersect(bounds);
-    if !(bb.width() > 1.0 && bb.height() > 1.0) {
-        return;
-    }
-    // About a pixel and a half a cell, fewer cells for one that fills the screen.
-    let cell = (bb.width().max(bb.height()) / 320.0).max(1.5);
-    let (w, h) = ((bb.width() / cell).ceil() as usize + 1, (bb.height() / cell).ceil() as usize + 1);
-    let mut mask = vec![false; w * h];
-    for q in &polys {
-        let mut qb = Rect::NOTHING;
-        for s in q {
-            qb.extend_with(*s);
-        }
-        let (x0, x1) = (((qb.left() - bb.left()) / cell).floor().max(0.0) as usize, (((qb.right() - bb.left()) / cell).ceil() as usize).min(w - 1));
-        let (y0, y1) = (((qb.top() - bb.top()) / cell).floor().max(0.0) as usize, (((qb.bottom() - bb.top()) / cell).ceil() as usize).min(h - 1));
-        // Inside a convex quad (either winding): on the same side of every edge.
-        let side = |a: Pos2, b: Pos2, c: Pos2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let c = pos2(bb.left() + (x as f32 + 0.5) * cell, bb.top() + (y as f32 + 0.5) * cell);
-                let s: Vec<f32> = (0..4).map(|k| side(q[k], q[(k + 1) % 4], c)).collect();
-                if s.iter().all(|v| *v >= 0.0) || s.iter().all(|v| *v <= 0.0) {
-                    mask[y * w + x] = true;
-                }
-            }
-        }
-    }
-    let inside = |x: i64, y: i64| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && mask[y as usize * w + x as usize];
-    let mut mesh = egui::Mesh::default();
-    for y in 0..h as i64 {
-        for x in 0..w as i64 {
-            if inside(x, y) {
-                continue;
-            }
-            let near = (-2..=2).any(|dy: i64| (-2..=2).any(|dx: i64| (dx * dx + dy * dy) <= 5 && inside(x + dx, y + dy)));
-            if near {
-                let at = pos2(bb.left() + x as f32 * cell, bb.top() + y as f32 * cell);
-                mesh.add_colored_rect(Rect::from_min_size(at, Vec2::splat(cell)), color);
-            }
-        }
-    }
-    p.add(egui::Shape::mesh(mesh));
-}
-
 /// The height on the upright line through (x, z) = `at` nearest the ray from `eye` along `dir`
 /// (what height the pointer is at, above or beside a box's floor, over air too).
 fn height_on_line(eye: [f32; 3], dir: [f32; 3], at: [f32; 2]) -> f32 {
@@ -5533,40 +5463,6 @@ fn height_on_line(eye: [f32; 3], dir: [f32; 3], at: [f32; 2]) -> f32 {
         return eye[1];
     }
     (b * e - c * d) / denom
-}
-
-#[cfg(test)]
-mod outline_tests {
-    use super::*;
-
-    /// A zombie seen from the side is outlined as one figure: a ring of cells around it, the
-    /// middle of its body left clear.
-    #[test]
-    fn a_mob_is_outlined_as_one_figure() {
-        let mut zombie = mctk_nbt::Compound::new();
-        zombie.insert("id".into(), mctk_nbt::Tag::String("minecraft:zombie".into()));
-        let pos = mctk_nbt::List::from_tags(mctk_nbt::TagType::Double, vec![mctk_nbt::Tag::Double(0.5), mctk_nbt::Tag::Double(64.0), mctk_nbt::Tag::Double(0.5)]).unwrap();
-        zombie.insert("Pos".into(), mctk_nbt::Tag::List(pos));
-        let zombie = mctk_nbt::Tag::Compound(zombie);
-        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 600.0));
-        let cam = Camera { target: [0.5, 65.0, 0.5], yaw: 0.0, pitch: 0.0, dist: 6.0, rect, fov: crate::street_view::FOV_Y };
-        let ctx = egui::Context::default();
-        let mut cells = Vec::new();
-        let out = ctx.run(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ctx| {
-            let p = ctx.layer_painter(egui::LayerId::background());
-            entity_outline(&p, &cam, &zombie, rect, Color32::WHITE);
-        });
-        for s in out.shapes {
-            if let egui::epaint::Shape::Mesh(m) = s.shape {
-                cells.extend(m.vertices.chunks(4).map(|v| v[0].pos));
-            }
-        }
-        assert!(cells.len() > 100, "an outline drawn ({} cells)", cells.len());
-        let (top, bottom) = cells.iter().fold((f32::MAX, f32::MIN), |(t, b), p| (t.min(p.y), b.max(p.y)));
-        let mid = cam.project([0.5, 65.0, 0.5]).unwrap().0;
-        assert!(bottom - top > 150.0, "as tall as the zombie ({top}..{bottom})");
-        assert!(!cells.iter().any(|c| c.distance(mid) < 10.0), "the middle of the body is not drawn over");
-    }
 }
 
 #[cfg(test)]
@@ -5785,7 +5681,7 @@ struct CloudDraw {
 /// The pack's pictures of the potion effect's particle (`particle/effect_0` biggest to
 /// `effect_7` smallest), loaded once and kept while the pack stays the same (none: `None`s).
 fn effect_frames(ctx: &egui::Context) -> std::sync::Arc<Vec<Option<egui::TextureHandle>>> {
-    type Kept = (Option<std::path::PathBuf>, std::sync::Arc<Vec<Option<egui::TextureHandle>>>, Instant);
+    type Kept = (Vec<Option<std::path::PathBuf>>, std::sync::Arc<Vec<Option<egui::TextureHandle>>>, Instant);
     static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
     let mut kept = KEPT.lock().expect("effect particle pictures");
     // (Whether the resource pack changed is looked at twice a second, not every frame: finding a file
@@ -5795,15 +5691,15 @@ fn effect_frames(ctx: &egui::Context) -> std::sync::Arc<Vec<Option<egui::Texture
             return frames.clone();
         }
     }
-    let first = icons::pack_texture("particle/effect_0.png");
-    if let Some((path, frames, at)) = kept.as_mut() {
-        if *path == first {
+    let files: Vec<_> = (0..8).map(|i| icons::pack_texture(&format!("particle/effect_{i}.png"))).collect();
+    if let Some((of, frames, at)) = kept.as_mut() {
+        if *of == files {
             *at = Instant::now();
             return frames.clone();
         }
     }
-    let frames = std::sync::Arc::new((0..8).map(|i| icons::pack_texture(&format!("particle/effect_{i}.png")).and_then(|f| icons::file_texture(ctx, &f))).collect::<Vec<_>>());
-    *kept = Some((first, frames.clone(), Instant::now()));
+    let frames = std::sync::Arc::new(files.iter().map(|f| icons::file_texture(ctx, f.as_deref()?)).collect::<Vec<_>>());
+    *kept = Some((files, frames.clone(), Instant::now()));
     frames
 }
 
@@ -5852,7 +5748,7 @@ fn draw_cloud(p: &egui::Painter, cam: &Camera, bounds: Rect, time: f64, c: &Clou
         tag.insert("id".into(), mctk_nbt::Tag::String("minecraft:area_effect_cloud".into()));
         let tag = with_pos(&mctk_nbt::Tag::Compound(tag), [pos[0] as f64, pos[1] as f64, pos[2] as f64]);
         let color = if c.holo { Color32::from_rgb(80, 220, 255) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 220) };
-        entity_outline(p, cam, &tag, bounds, color);
+        crate::outline::boxed(p, cam, &tag, color);
         if let Some(color) = c.ring {
             let mut run: Vec<Pos2> = Vec::new();
             let mut runs: Vec<Vec<Pos2>> = Vec::new();
@@ -5906,6 +5802,14 @@ pub fn tag_pos(e: &mctk_nbt::Tag) -> Option<[f64; 3]> {
     let l = e.get("Pos")?.as_list()?;
     let n = |i: usize| l.get(i).and_then(mctk_nbt::Tag::as_f64);
     Some([n(0)?, n(1)?, n(2)?])
+}
+
+/// The same for what may be a player, as their file has it. (Only Bedrock's players have a `DimensionId`.)
+pub fn feet(c: &mctk_nbt::Compound) -> Option<[f64; 3]> {
+    let l = c.get("Pos")?.as_list()?;
+    let n = |i: usize| l.get(i).and_then(mctk_nbt::Tag::as_f64);
+    let eyes = if c.contains_key("DimensionId") { mctk_convert::BEDROCK_PLAYER_EYE_HEIGHT } else { 0.0 };
+    Some([n(0)?, n(1)? - eyes, n(2)?])
 }
 
 /// The saved data of a mob moved to stand at `to`.
@@ -6137,7 +6041,7 @@ impl MapView {
         let id = mctk_convert::view::java_block_entity_id(c).unwrap_or_default();
         let (size, cols) = container_shape(&id);
         let mut slots = list_slots(c.get("Items"), size, 0);
-        let mut title_from = c.clone();
+        let mut name = crate::naming::mob_name(c);
         let mut double = false;
         // A large chest: both halves, the right half's first (as the game puts them).
         if let Some(block) = w.block_at(h.x, h.y, h.z) {
@@ -6156,15 +6060,12 @@ impl MapView {
                     if let Some(oc) = other.as_compound() {
                         let theirs = list_slots(oc.get("Items"), 27, 0);
                         slots = if half == "right" { slots.into_iter().chain(theirs).collect() } else { theirs.into_iter().chain(slots).collect() };
-                        if crate::naming::mob_name(c).is_none() {
-                            title_from = oc.clone();
-                        }
+                        name = name.or_else(|| crate::naming::mob_name(oc));
                         double = true;
                     }
                 }
             }
         }
-        let name = crate::naming::mob_name(&title_from);
         let kind = if double { t!("common.large_chest").to_string() } else { pretty(&id) };
         // (And the key that locks it, when it is locked.)
         let key = crate::mob_edit::lock(c);
@@ -6237,7 +6138,7 @@ fn paint_contents(p: &egui::Painter, bounds: Rect, pointer: Pos2, card: &Card) {
         let mid = |y: f32| y + LINE / 2.0;
         // The game's own heart and armor pictures (a plain mark where the pack has none).
         let picture = |file: &str, at: Rect, fallback: Color32| {
-            if !icons::pack_texture(file).is_some_and(|f| icons::file_image(p, at, &f)) {
+            if icons::texture_ready(p, at, file) == Some(false) {
                 p.circle_filled(at.center(), at.width() * 0.4, fallback);
             }
         };
@@ -6253,7 +6154,7 @@ fn paint_contents(p: &egui::Painter, bounds: Rect, pointer: Pos2, card: &Card) {
         y += LINE;
         for (e, (name, time)) in s.effects.iter().zip(&effect_texts) {
             let icon = Rect::from_center_size(pos2(left + 8.0, mid(y)), vec2(16.0, 16.0));
-            if !crate::effects::icon_file(&e.id).is_some_and(|f| icons::file_image(p, icon, &f)) {
+            if icons::texture_ready(p, icon, &crate::effects::icon_texture(&e.id)) == Some(false) {
                 p.circle_filled(icon.center(), 5.0, theme::text_muted());
             }
             p.text(pos2(left + 20.0, mid(y)), Align2::LEFT_CENTER, name, small.clone(), theme::text());
@@ -6271,8 +6172,14 @@ fn paint_contents(p: &egui::Painter, bounds: Rect, pointer: Pos2, card: &Card) {
             let icon = cell.shrink(2.0);
             match &s.item {
                 Some((id, count)) => {
-                    if !icons::item_icon(p, icon, id, Color32::WHITE) {
-                        p.rect_stroke(icon, theme::radius(2), Stroke::new(1.0_f32, theme::text_muted()), egui::StrokeKind::Inside);
+                    // (Made by other threads: a player can carry dozens of things whose pictures are still to be got, and the
+                    // view stood still until all of them were there.)
+                    match icons::item_icon_ready(p, icon, id, Color32::WHITE) {
+                        None => widgets::waiting_on(p, icon, id),
+                        Some(true) => {}
+                        Some(false) => {
+                            p.rect_stroke(icon, theme::radius(2), Stroke::new(1.0_f32, theme::text_muted()), egui::StrokeKind::Inside);
+                        }
                     }
                     if *count > 1 {
                         let t = count.to_string();
@@ -6282,8 +6189,8 @@ fn paint_contents(p: &egui::Painter, bounds: Rect, pointer: Pos2, card: &Card) {
                     }
                 }
                 None => {
-                    if let Some(f) = s.empty.and_then(icons::pack_texture) {
-                        icons::file_image(p, icon, &f);
+                    if let Some(file) = s.empty {
+                        icons::texture_ready(p, icon, file);
                     }
                 }
             }
@@ -6322,6 +6229,112 @@ mod tool_tests {
 
     fn view() -> MapView {
         MapView::new(PathBuf::from("no-such-world"), Edition::Java)
+    }
+
+    /// Only the hand turns the camera. The pointer is held at the middle of the view meanwhile, and the way it was put there
+    /// turned it too in a frame in which the hand lay still: the view jumped at the click. It is back where the button went
+    /// down once that is let go, and out of sight till then.
+    #[test]
+    fn a_look_goes_by_the_hand_alone() {
+        use egui::{CursorIcon, Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        icons::install_textures(&ctx);
+        let mut m = view();
+        (m.tilt, m.error) = (1.0, Some("no world".into()));
+        // What the window is told: where to put the pointer, and how it is to look.
+        let time = std::cell::Cell::new(0.0);
+        let frame = |m: &mut MapView, modifiers: Modifiers, events: Vec<Event>| {
+            time.set(time.get() + 0.006);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time.get()), modifiers, events, ..Default::default() };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let f = m.show_map(ui, true);
+                    m.show_chrome(ui, &f);
+                });
+            });
+            let put = out.viewport_output[&egui::ViewportId::ROOT].commands.iter().filter_map(|c| if let egui::ViewportCommand::CursorPosition(p) = c { Some(*p) } else { None }).last();
+            (put, out.platform_output.cursor_icon)
+        };
+        let press = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+        let hand = |x: f32| Event::MouseMoved(vec2(x, 0.0));
+        let at = pos2(200.0, 150.0);
+        for (button, held) in [(PointerButton::Secondary, Modifiers::NONE), (PointerButton::Primary, Modifiers::ALT)] {
+            (m.yaw, m.center) = (1.0, vec2(5.0, 6.0));
+            frame(&mut m, held, vec![Event::PointerMoved(at)]);
+            frame(&mut m, held, vec![press(at, button, true)]);
+            let (put, icon) = frame(&mut m, held, vec![Event::PointerMoved(at + vec2(10.0, 0.0)), hand(10.0)]);
+            let middle = put.expect("the pointer is held");
+            assert!(icon == CursorIcon::None && middle.distance(at) > 200.0);
+            assert!((m.yaw - 1.06).abs() < 1e-4, "ten points of the hand: {}", m.yaw);
+            let turned = (m.yaw, m.pitch_hand);
+            frame(&mut m, held, vec![Event::PointerMoved(middle)]);
+            frame(&mut m, held, vec![]);
+            assert_eq!((m.yaw, m.pitch_hand), turned, "the hand lay still");
+            frame(&mut m, held, vec![Event::PointerMoved(middle + vec2(5.0, 0.0)), hand(5.0)]);
+            assert!((m.yaw - 1.09).abs() < 1e-4, "{}", m.yaw);
+            // Let go: back, unseen till it is there. (Alt first: the rest of the drag is not one of the map.)
+            if button == PointerButton::Primary {
+                assert_eq!(frame(&mut m, Modifiers::NONE, vec![Event::PointerMoved(middle)]), (Some(at), CursorIcon::None));
+                frame(&mut m, Modifiers::NONE, vec![Event::PointerMoved(at)]);
+                frame(&mut m, Modifiers::NONE, vec![Event::PointerMoved(at + vec2(30.0, 0.0)), hand(30.0)]);
+                frame(&mut m, Modifiers::NONE, vec![press(at, button, false)]);
+            } else {
+                assert_eq!(frame(&mut m, held, vec![press(middle, button, false)]), (Some(at), CursorIcon::None));
+                assert_eq!(frame(&mut m, held, vec![Event::PointerMoved(at)]).0, None);
+            }
+            assert_ne!(frame(&mut m, Modifiers::NONE, vec![]).1, CursorIcon::None);
+            assert!((m.yaw - 1.09).abs() < 1e-4 && m.center == vec2(5.0, 6.0) && !m.looking && !m.looked);
+        }
+        // The window loses the focus meanwhile: the pointer is free, also when the focus is back (that the button was let go
+        // of elsewhere is not known here), till the button goes down again.
+        (m.yaw, m.center) = (1.0, vec2(5.0, 6.0));
+        let look = [Event::PointerMoved(at + vec2(10.0, 0.0)), hand(10.0)];
+        frame(&mut m, Modifiers::NONE, vec![press(at, PointerButton::Secondary, true)]);
+        assert_ne!(frame(&mut m, Modifiers::NONE, look.to_vec()).0, None);
+        assert_eq!(frame(&mut m, Modifiers::NONE, vec![Event::WindowFocused(false)]).0, Some(at));
+        assert_eq!(frame(&mut m, Modifiers::NONE, vec![Event::PointerMoved(at + vec2(50.0, 0.0))]).0, None);
+        assert_eq!(frame(&mut m, Modifiers::NONE, vec![Event::WindowFocused(true), Event::PointerMoved(at + vec2(90.0, 0.0)), hand(40.0)]).0, None);
+        assert!((m.yaw - 1.06).abs() < 1e-4 && m.center == vec2(5.0, 6.0), "{} {:?}", m.yaw, m.center);
+        frame(&mut m, Modifiers::NONE, vec![Event::PointerMoved(at), press(at, PointerButton::Secondary, true)]);
+        assert_ne!(frame(&mut m, Modifiers::NONE, look.to_vec()).0, None);
+        assert_eq!(frame(&mut m, Modifiers::NONE, vec![press(at, PointerButton::Secondary, false)]).0, Some(at));
+        assert!((m.yaw - 1.12).abs() < 1e-4, "{}", m.yaw);
+        // The same, and then the left button: it moves the map as ever, and nothing turns.
+        frame(&mut m, Modifiers::NONE, vec![Event::PointerMoved(at), press(at, PointerButton::Secondary, true)]);
+        assert_ne!(frame(&mut m, Modifiers::NONE, look.to_vec()).0, None);
+        assert_eq!(frame(&mut m, Modifiers::NONE, vec![Event::WindowFocused(false)]).0, Some(at));
+        for _ in 0..2 {
+            frame(&mut m, Modifiers::NONE, vec![Event::WindowFocused(true), Event::PointerMoved(at), press(at, PointerButton::Primary, true)]);
+            assert_eq!(frame(&mut m, Modifiers::NONE, vec![Event::PointerMoved(at + vec2(30.0, 0.0)), hand(30.0)]).0, None);
+            frame(&mut m, Modifiers::NONE, vec![press(at + vec2(30.0, 0.0), PointerButton::Primary, false)]);
+        }
+        assert!((m.yaw - 1.18).abs() < 1e-4 && m.center != vec2(5.0, 6.0), "{} {:?}", m.yaw, m.center);
+        // Minimized meanwhile: nothing is drawn, so the map hears of it only by the frames it was not in.
+        m.yaw = 1.0;
+        frame(&mut m, Modifiers::NONE, vec![Event::PointerMoved(at), press(at, PointerButton::Secondary, true)]);
+        assert_ne!(frame(&mut m, Modifiers::NONE, look.to_vec()).0, None);
+        let _ = ctx.run(egui::RawInput { time: Some(time.get()), events: vec![Event::WindowFocused(false)], ..Default::default() }, |_| {});
+        assert_eq!(frame(&mut m, Modifiers::NONE, vec![Event::WindowFocused(true), Event::PointerMoved(at + vec2(90.0, 0.0)), hand(40.0)]).0, Some(at));
+        assert_eq!(frame(&mut m, Modifiers::NONE, vec![Event::PointerMoved(at), hand(-90.0)]).0, None);
+        assert!((m.yaw - 1.06).abs() < 1e-4, "{}", m.yaw);
+        frame(&mut m, Modifiers::NONE, vec![press(at, PointerButton::Secondary, false)]);
+        // The button down and the focus gone in one slow frame. (And the other way round it is a press like any other.)
+        let down = press(at, PointerButton::Secondary, true);
+        for (events, held) in [(vec![down.clone(), Event::WindowFocused(false)], false), (vec![Event::WindowFocused(false), Event::WindowFocused(true), down], true)] {
+            m.yaw = 1.0;
+            frame(&mut m, Modifiers::NONE, events);
+            assert_eq!(frame(&mut m, Modifiers::NONE, look.to_vec()).0.is_some(), held);
+            assert!((m.yaw - if held { 1.06 } else { 1.0 }).abs() < 1e-4, "{}", m.yaw);
+            frame(&mut m, Modifiers::NONE, vec![press(at, PointerButton::Secondary, false)]);
+        }
+        // A pen tells only where it is: the view goes by that, and the pointer is left with it.
+        m.yaw = 1.0;
+        frame(&mut m, Modifiers::NONE, vec![Event::PointerMoved(at)]);
+        frame(&mut m, Modifiers::NONE, vec![press(at, PointerButton::Secondary, true)]);
+        assert_eq!(frame(&mut m, Modifiers::NONE, vec![Event::PointerMoved(at + vec2(10.0, 0.0))]).0, None);
+        assert_eq!(frame(&mut m, Modifiers::NONE, vec![Event::PointerMoved(at + vec2(20.0, 0.0))]).0, None);
+        assert!((m.yaw - 1.12).abs() < 1e-4, "{}", m.yaw);
     }
 
     /// The palette is never empty, a plain choice makes it that one block, and adding mixes (the same

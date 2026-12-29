@@ -60,6 +60,9 @@ pub struct EditLayer {
     /// The chunks a biome was painted in (kept when that is undone): the ones whose biomes on the flat map are to be looked at
     /// again after a change to them.
     pub biomes: HashSet<ChunkId>,
+    /// Players turned in the World Explorer (by `MctkPlayer`): the way each faces now, which the map shows instead of what their
+    /// file said when it was read, and where they stand.
+    pub turns: HashMap<String, (f32, [f64; 3])>,
 }
 
 impl EditLayer {
@@ -264,6 +267,12 @@ impl EditLayer {
         }
     }
 
+    /// Some of what was changed is on the disk already: undone here it would still be there.
+    pub fn forget_steps(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
     /// Whether the layer has anything of a chunk, in a step to undo or redo too: those hold the whole chunk, and redone one
     /// would put the old chunk back over what was saved since.
     fn knows(&self, id: &ChunkId) -> bool {
@@ -277,7 +286,7 @@ impl EditLayer {
 
     /// After saving: nothing waits any more, and nothing can be undone.
     pub fn clear(&mut self) {
-        *self = EditLayer { generation: self.generation + 1, ..Default::default() };
+        *self = EditLayer { generation: self.generation + 1, turns: std::mem::take(&mut self.turns), ..Default::default() };
     }
 }
 

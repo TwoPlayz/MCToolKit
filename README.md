@@ -63,7 +63,8 @@ down the left of the view and the chosen tool's settings on the right, with what
 below them: the blocks (one, or a mix), the item or mob, the biome or the effects, each in a list to
 search. Every tool goes the same way: choose, see what will happen, then do it (its button, or
 Enter); Esc puts it down. Every change can be undone (Ctrl+Z, or right-click Undo for the list of
-steps) and is written back, with a backup, when you save.
+steps) and is written back, with a backup, when you save. If something else has changed the world since you
+opened it, such as the game, you are asked before it is written over.
 
 On the flat map and in Top-down a click picks a chunk instead (Shift+click: one more), for **Open
 Chunks** to open in the NBT Editor. A tool in hand, and what is selected with it, waits until you are
@@ -93,9 +94,10 @@ the camera never turns.
   Editor, right-click a player or mob, a dropped item or a block entity, or a player in the
   Files list, to **Locate in Explorer**: the free camera starts a few blocks away, looking at it.
 - **Box Select, Fill and Replace.** Click the corners and the height, then size the box by its
-  handles or its numbers, or move it with the arrow keys. **Fill** puts the blocks chosen in it once
-  you press its button; **Replace** lists the blocks in it with how many there are, to pick the ones
-  to change. A middle click (or E) takes the block under the pointer.
+  handles or its numbers, or move it with the arrow keys, and up and down by the arrows above it.
+  **Fill** puts the blocks chosen in it once you press its button; **Replace** lists the blocks in
+  it with how many there are, to pick the ones to change. A middle click (or E) takes the block
+  under the pointer.
 - **Brush, copy and paste.** Spheres and cubes of any size, on the block pointed at or the middle of
   its chunk, with a mixed palette of blocks; paint anywhere, only where there is something, or only
   on the terrain below; paste and move boxes with a hologram, turn and mirror them.
@@ -156,6 +158,15 @@ Between Java and Bedrock, mobs also keep what they wear and hold, saddles and ch
 sitting and collar color, their coat or other variant, a villager's job, biome, level and trades,
 status effects, riders and leashes (including to fence posts, and a vehicle the player sits in).
 
+Mobs keep the same between Java versions, where the older one has it: what they wear and hold, riders,
+owners, jobs and trades, and their speed, health and other attributes.
+
+Worlds of Java 1.12 and older and of the consoles hold only numbers for their blocks. What depends on the
+blocks beside them is worked out when they are converted: how fences, panes and walls join, where redstone
+dust runs, the halves of double chests and doors, the corners of stairs, and how far leaves are from a log.
+At the edge of a chunk that is left to Java, which does it when it loads the chunk. Bedrock does not: there
+a wall or a double chest that crosses the edge of a chunk stays apart.
+
 A Bedrock world does not know your Java account. Going to Java, give your account's UUID (in the
 converter's options, or `--java-uuid` on the command line) and the Bedrock player's inventory and
 pets become yours; without it pets are tied to an ID no account has.
@@ -176,6 +187,15 @@ How it was checked, on sample worlds only:
   all 80 containers and 388 item stacks in them match.
 - Pruner: each shape selection and its inverse keep exactly the expected chunks, byte for byte.
 - Older Bedrock worlds (`{name, val}` blocks and numeric ids) are covered by unit tests only.
+- Older Java versions: two worlds the game had saved (4,830 and 22,247 finished chunks) went to an older version and
+  back. Through 1.15.2, 1.16.5, 1.20.1 and 1.21.11 every fence, wall, pane, stair, door, chest, leaf and redstone wire
+  that version has came back as the game had it. 1.12.2 holds only numbers: of the 4,929 of them inside a chunk whose
+  neighbors it has too (without the leaves), all but 9 did, which the game's own structures had left unjoined. Leaves
+  stay with their tree, but not always at their exact distance from it. None of these worlds was opened in those
+  versions of the game.
+- Older Bedrock versions: a world of 144.7 million blocks, written for eight of them from 1.17.41 to 1.21.93 and converted
+  back to Java, returns every block that version can hold but for 12 joins and stair corners. None of the eight was opened
+  in its version of the game.
 
 A Bedrock world is saved as a world folder, a `.mcworld` file or both.
 
@@ -297,7 +317,8 @@ is and keep what was there before, named with the date and time (`..._MCTBackup_
 downloaded.
 Settings are stored under `%APPDATA%\MCToolKit` (`~/.config/MCToolKit`
 elsewhere). Working copies and unsaved conversion results are removed after a week, and stale
-`mctk-...` folders in the system temp folder a day after a run that did not finish.
+`mctk-...` folders in the system temp folder a day after a run that did not finish (a world copied from a Wii U
+stays if you saved it since).
 
 ## Using it with an AI (MCP)
 

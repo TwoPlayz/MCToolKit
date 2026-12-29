@@ -114,7 +114,7 @@ pub fn console_chunk_to_anvil(chunk: &ConsoleChunk) -> Result<NamedTag, Error> {
                         *h = (*h).max((sy * 16 + y + 1) as i32);
                     }
                     if let Some(d) = data {
-                        set_nibble(&mut s_data, dst, nibble(d, src));
+                        set_nibble(&mut s_data, dst, mctk_console::java_data(id as u8, nibble(d, src)));
                     }
                     if let Some(l) = sky {
                         set_nibble(&mut s_sky, dst, nibble(l, src));
@@ -397,7 +397,7 @@ pub fn console_to_java_with(
         if entry.data.is_empty() || !options.includes(dim) {
             continue;
         }
-        let region = ConsoleRegion::parse(entry.data.clone())?;
+        let region = ConsoleRegion::parse(entry.data.clone())?.of_save(save.archive.original_version);
         progress
             .chunks_total
             .fetch_add(region.chunks().count(), Ordering::Relaxed);
