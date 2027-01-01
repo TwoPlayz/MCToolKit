@@ -23,7 +23,7 @@ pub fn is_mob(c: &Compound) -> bool {
 
 /// Gives an item a name (Name) where the stack keeps names, for set_item_name to fill in.
 fn add_item_name(c: &mut Compound, data_version: Option<i64>) {
-    let numeric = matches!(c.get("id"), Some(Tag::Short(_) | Tag::Int(_)));
+    let numeric = crate::mob_edit::old_stack(c);
     let bedrock = is_bedrock(c);
     let components = c.get("components").is_some_and(|t| t.as_compound().is_some())
         || (!numeric && !bedrock && (c.contains_key("count") || data_version.is_some_and(|v| v >= 3837)));
@@ -116,7 +116,7 @@ pub fn set_item_name(c: &mut Compound, name: Option<&str>, data_version: Option<
     }
     let Some(name) = name else { return };
     add_item_name(c, data_version);
-    let numeric = matches!(c.get("id"), Some(Tag::Short(_) | Tag::Int(_)));
+    let numeric = crate::mob_edit::old_stack(c);
     let value = Tag::String(written(name, data_version, numeric || is_bedrock(c)));
     if let Some(slot) = c.get_mut("components").and_then(Tag::as_compound_mut).and_then(|t| t.get_mut("minecraft:custom_name")) {
         *slot = value;
@@ -148,7 +148,7 @@ pub fn set_mob_name(c: &mut Compound, name: Option<&str>, data_version: Option<i
 
 /// Whether an item stack keeps its data in components (Java 1.20.5 on) rather than in `tag`.
 fn uses_components(c: &Compound, data_version: Option<i64>) -> bool {
-    let numeric = matches!(c.get("id"), Some(Tag::Short(_) | Tag::Int(_)));
+    let numeric = crate::mob_edit::old_stack(c);
     c.get("components").is_some_and(|t| t.as_compound().is_some())
         || (!numeric && !is_bedrock(c) && (c.contains_key("count") || data_version.is_some_and(|v| v >= 3837)))
 }

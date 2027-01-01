@@ -34,8 +34,9 @@ pub fn fetch_rest() {
     // (Not in tests, which fetch only what they draw.)
     #[cfg(not(test))]
     {
-        // What the chests, heads and the like and the effects are drawn with in the lists to choose from: a few files,
-        // which are not to wait for the thousands below. (Each folder by itself, for the ones in it are not looked into.)
+        // What the chests, heads and the like and the effects are drawn with in the lists to choose from, the sky and the particles
+        // in 3D, and the empty slots, hearts and food: a few files, which are not to wait for the thousands below. (Each folder by itself, for the ones in it
+        // are not looked into.)
         std::thread::spawn(|| {
             crate::assets::prefetch(&[
                 "assets/minecraft/textures/mob_effect",
@@ -54,6 +55,13 @@ pub fn fetch_rest() {
                 "assets/minecraft/textures/entity/enderdragon",
                 "assets/minecraft/textures/entity/player/wide",
                 "assets/minecraft/textures/entity/shield",
+                "assets/minecraft/textures/environment",
+                "assets/minecraft/textures/environment/celestial",
+                "assets/minecraft/textures/environment/celestial/moon",
+                "assets/minecraft/textures/particle",
+                "assets/minecraft/textures/gui/sprites/container/slot",
+                "assets/minecraft/textures/gui/sprites/hud",
+                "assets/minecraft/textures/gui/sprites/hud/heart",
             ]);
         });
         // What the 3D view draws every block and item with.

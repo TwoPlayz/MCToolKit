@@ -239,6 +239,7 @@ pub fn replace_file(bytes: &[u8], name: &str, data: &[u8]) -> Result<Vec<u8>, Er
     }
 
     out[0x37B] &= !2; // the first copy of the top table
+    out[0x37E..0x381].fill(0); // the file list is in the first block now (the console moves it about in its own)
     out[0x381..0x395].copy_from_slice(&top);
     out[0x395..0x399].copy_from_slice(&(total as u32).to_be_bytes());
     out[0x399..0x39D].fill(0); // no free blocks
@@ -361,8 +362,12 @@ pub fn new_package(savegame: &[u8], details: &PackageDetails, picture: Option<&[
 /// (`..._MCTBackup_<date>_<time>`, at every save), or as a new one (with `picture`). Signed with `keys` when there
 /// are some; a console identifier the details do not give is then the keyvault's.
 pub fn write_package(path: &Path, savegame: &[u8], details: &PackageDetails, picture: Option<&[u8]>, keys: Option<&KeyVault>) -> Result<(), Error> {
-    let old = std::fs::read(path).ok().filter(|b| is_package(b));
-    let mut new = match &old {
+    // (One that is there but cannot be read is not written over.)
+    let there = match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        there => Some(there?),
+    };
+    let mut new = match there.as_ref().filter(|b| is_package(b)) {
         Some(old) => {
             let mut new = replace_file(old, "savegame.dat", savegame)?;
             apply(&mut new, details)?;
@@ -376,10 +381,11 @@ pub fn write_package(path: &Path, savegame: &[u8], details: &PackageDetails, pic
     if package_file(&new, "savegame.dat")? != savegame {
         return Err(bad("the new package did not read back; the old one is left alone"));
     }
-    if let Some(old) = &old {
-        std::fs::write(crate::fresh_backup_path(path, "_MCTBackup"), old)?;
+    // (Of any file that is there, whether it is a package or not.)
+    if let Some(there) = &there {
+        std::fs::write(crate::fresh_backup_path(path, "_MCTBackup"), there)?;
     }
-    std::fs::write(path, new)?;
+    mctk_nbt::write_whole(path, new)?;
     Ok(())
 }
 /// Where packages' saves are unpacked to: nothing is written beside a world that has only been opened.
@@ -390,21 +396,21 @@ fn unpack_root() -> PathBuf {
 /// In the folder a package's saves are unpacked to, the file naming the package.
 const UNPACKED_FROM: &str = "package.txt";
 
-/// The package a `savegame.dat` in the temporary folder was unpacked from (see [`extract_savegame`]).
+/// The package a `savegame.dat` in the temporary folder was unpacked from (see [`extract_savegame`]). It may be gone by now.
 pub fn unpacked_from(savegame: &Path) -> Option<PathBuf> {
     let of_package = savegame.parent()?.parent()?;
     if of_package.parent()? != unpack_root() {
         return None;
     }
     let named = std::fs::read_to_string(of_package.join(UNPACKED_FROM)).ok()?;
-    Some(PathBuf::from(named)).filter(|p| p.is_file())
+    Some(PathBuf::from(named))
 }
 
 /// The package a `savegame.dat` was taken out of: the one it was unpacked from, else the one its folder is
 /// named after, beside that folder.
 pub fn package_of(savegame: &Path) -> Option<PathBuf> {
     if let Some(package) = unpacked_from(savegame) {
-        return Some(package);
+        return Some(package).filter(|p| p.is_file());
     }
     let folder = savegame.parent()?;
     let name = folder.file_name()?.to_str()?;
@@ -498,8 +504,60 @@ mod tests {
         assert_eq!(package_of(&save), Some(std::path::absolute(&package).unwrap()));
         // Unchanged, the same copy is used again.
         assert_eq!(extract_savegame(&package).unwrap(), save);
+        // Gone, there is nothing to put it back into, but where it came from is known still.
+        std::fs::remove_file(&package).unwrap();
+        assert_eq!((package_of(&save), unpacked_from(&save)), (None, Some(std::path::absolute(&package).unwrap())));
         let _ = std::fs::remove_dir_all(save.parent().unwrap().parent().unwrap());
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// What is in the place of a new package is kept as a backup, also when it is none itself. One that cannot be read stays.
+    #[test]
+    fn a_file_in_the_place_of_a_package_is_kept() {
+        let folder = std::env::temp_dir().join(format!("mctk-package-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (package, details) = (folder.join("A World.bin"), PackageDetails { name: None, profile: None, device: None, console: None });
+        std::fs::write(&package, b"something else").unwrap();
+        write_package(&package, &[7; 100], &details, None, None).unwrap();
+        assert_eq!(package_file(&std::fs::read(&package).unwrap(), "savegame.dat").unwrap(), [7; 100]);
+        let kept: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()).filter(|p| *p != package).collect();
+        assert!(kept.len() == 1 && std::fs::read(&kept[0]).unwrap() == b"something else");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // (Written it could be, but not read.)
+            let there = std::fs::read(&package).unwrap();
+            let held = std::fs::OpenOptions::new().read(true).share_mode(2).open(&package).unwrap();
+            assert!(write_package(&package, &[8; 100], &details, None, None).is_err());
+            drop(held);
+            assert!(std::fs::read(&package).unwrap() == there);
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The console writes the list of a package's files into another block each time it saves.
+    #[test]
+    fn a_package_whose_list_is_not_in_its_first_block_is_written_back() {
+        let details = PackageDetails { name: None, profile: None, device: None, console: None };
+        let mut old = new_package(&[7; BLOCK + 5], &details, None).unwrap();
+        // Three blocks: the list, then the file. The first and the last change places.
+        let at = |n: usize| PACKAGE_HEADER.div_ceil(BLOCK) * BLOCK + (2 + n) * BLOCK;
+        let (first, last) = (old[at(0)..][..BLOCK].to_vec(), old[at(2)..][..BLOCK].to_vec());
+        old[at(0)..][..BLOCK].copy_from_slice(&last);
+        old[at(2)..][..BLOCK].copy_from_slice(&first);
+        old[at(2) + 0x28] = 12;
+        old[0x37E] = 2;
+        for copy in 0..2 {
+            let table = at(0) - (2 - copy) * BLOCK;
+            for (n, next) in [(0, END), (1, 0), (2, END)] {
+                old[table + n * ENTRY + 0x14..][..4].copy_from_slice(&(0x8000_0000 | next).to_be_bytes());
+            }
+        }
+        assert_eq!(package_file(&old, "savegame.dat").unwrap(), [7; BLOCK + 5]);
+        for data in [vec![9; 10], vec![9; BLOCK * 200]] {
+            assert_eq!(package_file(&replace_file(&old, "savegame.dat", &data).unwrap(), "savegame.dat").unwrap(), data);
+        }
     }
 
     #[test]

@@ -56,8 +56,16 @@ pub(crate) fn adapt(state: &BlockState, name: &str, target: &Registry) -> Option
     let mut out = BlockState::new(name);
     for (k, v) in &state.properties {
         if let Some(allowed) = def.properties.get(k) {
-            if allowed.iter().any(|a| a == v) {
-                out.properties.insert(k.clone(), v.clone());
+            // (A wall's side was there or not until 1.15. Since then it says how high it is.)
+            let then = match v.as_str() {
+                "low" | "tall" => "true",
+                "none" => "false",
+                "true" => "low",
+                "false" => "none",
+                other => other,
+            };
+            if let Some(v) = [v.as_str(), then].into_iter().find(|v| allowed.iter().any(|a| a == v)) {
+                out.properties.insert(k.clone(), v.to_string());
             }
         }
     }
@@ -181,6 +189,20 @@ const NEAREST: &[(&str, &[&str])] = &[
     ("sculk", &["black_wool", "obsidian"]),
     ("powder_snow", &["snow_block"]),
     ("tinted_glass", &["black_stained_glass", "glass"]),
+    ("blue_ice", &["packed_ice", "ice"]),
+    ("dried_kelp_block", &["green_terracotta", "green_wool"]),
+    ("tube_coral_block", &["blue_wool"]),
+    ("brain_coral_block", &["pink_wool"]),
+    ("bubble_coral_block", &["magenta_wool"]),
+    ("fire_coral_block", &["red_wool"]),
+    ("horn_coral_block", &["yellow_wool"]),
+    ("dead_tube_coral_block", &["stone"]),
+    ("dead_brain_coral_block", &["stone"]),
+    ("dead_bubble_coral_block", &["stone"]),
+    ("dead_fire_coral_block", &["stone"]),
+    ("dead_horn_coral_block", &["stone"]),
+    ("deprecated_purpur_block_1", &["purpur_block"]),
+    ("deprecated_purpur_block_2", &["purpur_block"]),
     ("crying_obsidian", &["obsidian"]),
     ("netherite_block", &["obsidian"]),
     ("ancient_debris", &["netherrack"]),
@@ -271,6 +293,16 @@ const NEAREST: &[(&str, &[&str])] = &[
     ("chiseled_tuff", &["andesite", "stone"]),
     ("chiseled_polished_blackstone", &["chiseled_stone_bricks", "stone_bricks"]),
     ("sculk_catalyst", &["black_wool", "obsidian"]),
+    ("water_cauldron", &["cauldron"]),
+    ("dirt_path", &["dirt"]),
+    ("stone_slab", &["smooth_stone_slab"]),
+    ("pumpkin", &["carved_pumpkin"]),
+    // (Plants that only grow in water.)
+    ("kelp", &["water"]),
+    ("kelp_plant", &["water"]),
+    ("seagrass", &["water"]),
+    ("tall_seagrass", &["water"]),
+    ("bubble_column", &["water"]),
 ];
 
 /// The stand-ins for families of newer blocks, told apart by their names and states (see [`nearest`]):
@@ -357,9 +389,15 @@ const MATERIALS: &[(&str, &str)] = &[
 /// The nearest older block for one a later version added (see [`NEAREST`] and [`MATERIALS`]).
 fn nearest(state: &BlockState, target: &Registry) -> Option<BlockState> {
     let bare = state.name.strip_prefix("minecraft:").unwrap_or(&state.name);
+    // (A stem that leans to its pumpkin was a full grown one like any other until 1.12.)
+    if let Some(stem) = bare.strip_prefix("attached_") {
+        return adapt(&BlockState::new(state.name.clone()).with("age", "7"), &format!("minecraft:{stem}"), target);
+    }
     if let Some((_, older)) = NEAREST.iter().find(|(n, _)| *n == bare) {
+        // (How full a composter is says nothing of the water in a cauldron.)
+        let empty = (bare == "composter").then(|| BlockState::new(state.name.clone()));
         for o in *older {
-            if let Some(s) = adapt(state, &format!("minecraft:{o}"), target) {
+            if let Some(s) = adapt(empty.as_ref().unwrap_or(state), &format!("minecraft:{o}"), target) {
                 return Some(s);
             }
         }
@@ -409,7 +447,8 @@ fn same_family(state: &BlockState, target: &Registry) -> Option<BlockState> {
         let first: &[&str] = if wooden { &["oak", "spruce", "birch"] } else { materials_for(&suffix) };
         let order: Vec<&str> = first.iter().chain(PREFERRED).copied().collect();
         let mut best: Option<((usize, usize), &String)> = None;
-        for name in target.blocks.keys() {
+        // (The head of a piston is no head like the others.)
+        for name in target.blocks.keys().filter(|n| bare != "piston_head" && *n != "minecraft:piston_head") {
             let nb = name.strip_prefix("minecraft:").unwrap_or(name);
             let rank = if nb == suffix {
                 0
@@ -483,6 +522,24 @@ mod tests {
     }
 
     #[test]
+    fn walls_and_stems_are_said_the_way_the_target_says_them() {
+        let mut t = target();
+        let becomes = |st: BlockState, t: &Registry| match suggest(&st, t, &Renames::default()).map(|g| g.action) {
+            Some(Action::Replace(s)) => s,
+            other => panic!("{other:?}"),
+        };
+        let wall = |north: &str, east: &str| s("minecraft:cobblestone_wall").with("north", north).with("east", east);
+        let (then, now): (&[&str], &[&str]) = (&["false", "true"], &["none", "low", "tall"]);
+        t.blocks.insert("minecraft:cobblestone_wall".into(), def(&[("north", then), ("east", then)]));
+        assert_eq!(becomes(wall("tall", "none"), &t), wall("true", "false"));
+        assert_eq!(becomes(wall("low", "low"), &t), wall("true", "true"));
+        t.blocks.insert("minecraft:cobblestone_wall".into(), def(&[("north", now), ("east", now)]));
+        assert_eq!(becomes(wall("true", "false"), &t), wall("low", "none"));
+        t.blocks.insert("minecraft:melon_stem".into(), def(&[("age", &["0", "7"])]));
+        assert_eq!(becomes(s("minecraft:attached_melon_stem").with("facing", "north"), &t), s("minecraft:melon_stem").with("age", "7"));
+    }
+
+    #[test]
     fn missing_colour_becomes_the_nearest_block_of_the_family_not_air() {
         let mut t = target();
         t.blocks.insert("minecraft:red_bed".into(), def(&[("facing", &["north", "south"]), ("part", &["head", "foot"])]));
@@ -492,6 +549,19 @@ mod tests {
         assert_eq!(g.action, Action::Replace(s("minecraft:red_bed").with("facing", "south").with("part", "head")));
         let g = suggest(&s("minecraft:waxed_oxidized_cut_copper_stairs").with("facing", "north"), &t, &Renames::default()).unwrap();
         assert_eq!(g.action, Action::Replace(s("minecraft:cut_copper_stairs").with("facing", "north")));
+    }
+
+    #[test]
+    fn a_piston_head_stands_in_for_no_other_head() {
+        let only = |head: &str| {
+            let mut t = target();
+            t.blocks.insert(head.into(), def(&[]));
+            t
+        };
+        let becomes = |head: &str, t: &Registry| suggest(&s(head), t, &Renames::default()).unwrap().action;
+        assert_eq!(becomes("minecraft:creeper_head", &only("minecraft:piston_head")), Action::Air);
+        assert_eq!(becomes("minecraft:piston_head", &only("minecraft:creeper_head")), Action::Air);
+        assert_eq!(becomes("minecraft:piglin_head", &only("minecraft:creeper_head")), Action::Replace(s("minecraft:creeper_head")));
     }
 
     #[test]
@@ -579,6 +649,22 @@ mod tests {
         assert_eq!(to(s("minecraft:tuff")), "minecraft:andesite");
         assert_eq!(to(s("minecraft:calcite")), "minecraft:diorite");
         assert_eq!(to(s("minecraft:moss_block")), "minecraft:green_wool");
+        // (By the end of its name this was a light, which nobody sees.)
+        let b = mctk_registry::builtin::bedrock("1.21.60").or_else(|| mctk_registry::builtin::bedrock(mctk_registry::builtin::bedrock_versions()[0])).expect("a Bedrock version");
+        let purpur = suggest(&s("minecraft:deprecated_purpur_block_1").with("pillar_axis", "s:y"), &b, &r).map(|g| g.action);
+        assert!(matches!(&purpur, Some(Action::Replace(p)) if p.name == "minecraft:purpur_block"), "{purpur:?}");
+        // A floor of blue ice or a reef leaves no hole in a world from before 1.13.
+        let t = mctk_registry::builtin::java("1.12.2").expect("1.12.2");
+        let was = |name: &str| suggest(&s(name), &t, &r).map(|g| g.action);
+        for (now, then) in [("blue_ice", "packed_ice"), ("dried_kelp_block", "green_terracotta"), ("brain_coral_block", "pink_wool"), ("dead_fire_coral_block", "stone")] {
+            assert_eq!(was(&format!("minecraft:{now}")), Some(Action::Replace(s(&format!("minecraft:{then}")))), "{now}");
+        }
+        // A full composter is an empty cauldron, not one with water in it.
+        let mut then = Registry::new(mctk_registry::Edition::Java, "then");
+        then.blocks.insert("minecraft:cauldron".into(), def(&[("level", &["0", "1", "2", "3"])]));
+        let gets = |name: &str| suggest(&s(name).with("level", "3"), &then, &r).map(|g| g.action);
+        assert_eq!(gets("minecraft:composter"), Some(Action::Replace(s("minecraft:cauldron"))));
+        assert_eq!(gets("minecraft:water_cauldron"), Some(Action::Replace(s("minecraft:cauldron").with("level", "3"))));
     }
 
     #[test]

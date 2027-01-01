@@ -105,26 +105,24 @@ fn row(ui: &mut Ui, n: usize, t: &Trade, total: usize, data_version: Option<i64>
             let text = stack.map_or_else(|| t!("trades.nothing", what = what), |(id, c)| format!("{what}: {} \u{d7}{c}", item_picker::display_name(id)));
             resp.clone().on_hover_text(text);
         }
-        slot_menu(ui, &resp, n, which, stack, t.stacks[which].as_ref(), t.max_count, data_version, edits);
+        slot_menu(ui, &resp, n, which, stack, t, data_version, edits);
     }
     // How often: made so far, and at most.
     let mut x = places[2].1.right() + 24.0;
     let mut number = |ui: &mut Ui, label: &str, value: i64, key: &str, make: &dyn Fn(i64) -> TradeEdit| {
         p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, label, crate::theme::regular(12.5), crate::theme::text_muted());
         x += p.layout_no_wrap(label.into(), crate::theme::regular(12.5), Color32::WHITE).size().x + 6.0;
-        let id = Id::new(("trade-number", key, n));
-        let mut v: i64 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(value);
-        let r = ui.put(Rect::from_min_size(pos2(x, rect.center().y - 11.0), vec2(52.0, 22.0)), egui::DragValue::new(&mut v).range(0..=9999));
-        if r.changed() {
-            ui.ctx().data_mut(|d| d.insert_temp(id, v));
-        }
-        if r.drag_stopped() || r.lost_focus() {
-            ui.ctx().data_mut(|d| d.remove_temp::<i64>(id));
-            if v != value {
-                edits.push(make(v));
-            }
-        }
-        x += 60.0;
+        let typed = crate::number::let_go(ui, Id::new(("trade-number", key, n)), value, |ui, v| {
+            // (As wide as the number: a trade that never runs out has the biggest one there is.)
+            let digits = p.layout_no_wrap(v.to_string(), ui.style().drag_value_text_style.resolve(ui.style()), Color32::WHITE).size().x;
+            let wide = (digits + 2.0 * ui.spacing().button_padding.x).max(52.0);
+            let r = ui.put(Rect::from_min_size(pos2(x, rect.center().y - 11.0), vec2(wide, 22.0)), |ui: &mut Ui| {
+                crate::number::show(ui, v, true, |b| b.range(0..=i64::from(i32::MAX)).clamp_existing_to_range(false))
+            });
+            x += wide + 8.0;
+            (r.changed(), r.drag_stopped() || r.lost_focus())
+        });
+        edits.extend(typed.map(make));
     };
     number(ui, t!("trades.uses"), t.uses, "uses", &|v| TradeEdit::Uses { n, uses: v });
     number(ui, t!("trades.of"), t.max_uses, "max", &|v| TradeEdit::MaxUses { n, max: v });
@@ -144,7 +142,7 @@ fn row(ui: &mut Ui, n: usize, t: &Trade, total: usize, data_version: Option<i64>
 /// A stack's right-click menu: change the item, how many (up to what the edition allows), its
 /// enchantments, name and the rest as in the tree, or (the second payment) take it away.
 #[allow(clippy::too_many_arguments)]
-fn slot_menu(ui: &Ui, resp: &egui::Response, n: usize, which: usize, stack: Option<&(String, i64)>, saved: Option<&mctk_nbt::Compound>, max_count: i64, data_version: Option<i64>, edits: &mut Vec<TradeEdit>) {
+fn slot_menu(ui: &Ui, resp: &egui::Response, n: usize, which: usize, stack: Option<&(String, i64)>, trade: &Trade, data_version: Option<i64>, edits: &mut Vec<TradeEdit>) {
     ctx_menu::context(ui, resp, |ui, cx| {
         ctx_menu::widen(ui, 232.0);
         let (label, current) = match stack {
@@ -155,7 +153,7 @@ fn slot_menu(ui: &Ui, resp: &egui::Response, n: usize, which: usize, stack: Opti
         // the edition saves.
         let now = stack.map_or(1, |(_, n)| *n);
         let picked = ctx_menu::submenu_wide(ui, cx, if stack.is_some() { Icon::Refresh } else { Icon::Plus }, label, item_picker::WIDTH, item_picker::HEIGHT + 30.0, |ui| {
-            item_picker::show_counted(ui, current, false, now, max_count)
+            item_picker::show_counted(ui, current, trade.form, now, trade.max_count)
         });
         if let Some((id, count)) = picked {
             if let Some(id) = id {
@@ -166,7 +164,7 @@ fn slot_menu(ui: &Ui, resp: &egui::Response, n: usize, which: usize, stack: Opti
             }
         }
         if stack.is_some() {
-            if let (Some((id, _)), Some(s)) = (stack, saved) {
+            if let (Some((id, _)), Some(s)) = (stack, trade.stacks[which].as_ref()) {
                 let key = format!("trade-stack-{n}-{which}");
                 if let Some(edit) = crate::item_edit::stack_menu(ui, cx, &key, id, s, data_version) {
                     edits.push(TradeEdit::Stack { n, which, edit });

@@ -149,6 +149,17 @@ pub struct ConverterPage {
     pub status: String,
 }
 
+/// What would be lost if the app were closed now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    /// A world is being converted.
+    Converting,
+    /// The converted world has not been saved.
+    NotSaved,
+    /// It is being sent to a Wii U.
+    Sending,
+}
+
 pub enum ConverterRequest {
     None,
     PickWorld(UiEdition),
@@ -282,7 +293,7 @@ impl ConverterPage {
             self.source_stamp = None;
             return;
         };
-        if self.job.is_some() || self.stamp_checked.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
+        if self.job.is_some() || self.wiiu_send.is_some() || self.stamp_checked.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
             return;
         }
         self.stamp_checked = Some(Instant::now());
@@ -309,9 +320,53 @@ impl ConverterPage {
         self.job.is_some()
     }
 
-    /// Lets go of the world: back to choosing one. Not while it is being converted.
+    /// What closing the app would stop or lose, if anything.
+    pub fn busy(&self) -> Option<Busy> {
+        if self.wiiu_send.is_some() {
+            Some(Busy::Sending)
+        } else if self.job.is_some() {
+            Some(Busy::Converting)
+        } else {
+            (matches!(self.result, Some(Ok(_))) && !self.saved).then_some(Busy::NotSaved)
+        }
+    }
+
+    /// What the app's sudden end does to that, as a text.
+    pub fn cut_off(&self) -> Option<String> {
+        Some(match self.busy()? {
+            Busy::Converting => t!("converter.leave_converting_text").into(),
+            Busy::Sending => t!("converter.leave_sending_text").into(),
+            Busy::NotSaved => t!("converter.leave_not_saved_folder", value = self.out_dir.as_deref()?.display()),
+        })
+    }
+
+    /// Takes in what is done of the work in the background. To be called every frame, also of those that do not show the page.
+    pub fn poll(&mut self) {
+        if let Some(r) = self.job.as_ref().and_then(Job::take) {
+            self.job = None;
+            self.elapsed = self.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
+            if r.is_ok() {
+                self.step = self.convert_idx() + 1;
+            }
+            self.result = Some(r);
+        }
+        if let Some(r) = self.wiiu_send.as_ref().and_then(Job::take) {
+            self.wiiu_send = None;
+            match r {
+                Ok(at) => {
+                    self.saved = matches!(self.result, Some(Ok(_)));
+                    self.status = t!("wiiu_save.sent", value = at);
+                }
+                Err(e) => self.status = e,
+            }
+            crate::jobs::finished();
+        }
+    }
+
+    /// Lets go of the world: back to choosing one. Not while it is being converted, or sent to a Wii U (which reads it from where
+    /// it was converted to).
     pub fn reset(&mut self) -> bool {
-        if self.job.is_some() {
+        if self.job.is_some() || self.wiiu_send.is_some() {
             return false;
         }
         self.step = 0;
@@ -330,6 +385,7 @@ impl ConverterPage {
     }
 
     pub fn set_input(&mut self, path: PathBuf, edition: UiEdition) {
+        crate::workspace::db_back(&path);
         self.input = Some((path, edition));
         self.output = None;
         self.step = 1;
@@ -433,6 +489,11 @@ impl ConverterPage {
             return;
         };
         let Some(out_ed) = self.output else { return };
+        // (The last one is still being sent, out of the folder that is removed below.)
+        if self.wiiu_send.is_some() {
+            self.status = t!("wiiu_save.sending").into();
+            return;
+        }
         let name = route::display_name(&src);
         // The last conversion (not saved, or it would have been looked at by now) is replaced.
         if let Some(old) = self.out_dir.take() {
@@ -487,14 +548,6 @@ impl ConverterPage {
 
     pub fn ui(&mut self, ui: &mut Ui, settings: &mut Settings) -> ConverterRequest {
         let mut request = ConverterRequest::None;
-        if let Some(r) = self.job.as_ref().and_then(Job::take) {
-            self.job = None;
-            self.elapsed = self.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
-            if r.is_ok() {
-                self.step = self.convert_idx() + 1;
-            }
-            self.result = Some(r);
-        }
         if let Some(r) = self.scan_job.as_ref().and_then(Job::take) {
             self.scan_job = None;
             match r {
@@ -828,7 +881,7 @@ impl ConverterPage {
                     (None, None) => {
                         ui.horizontal(|ui| {
                             let (mark, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                            crate::motion::spinner(ui, mark, theme::text_muted());
+                            crate::motion::spinner(ui.painter(), mark, theme::text_muted());
                             ui.label(
                                 RichText::new(t!("converter.scanning_the_world_for_blocks_cannot_hold", version = version))
                                     .color(theme::text_muted()),
@@ -1559,12 +1612,16 @@ impl ConverterPage {
                         }
                     } else if done {
                         ui.horizontal(|ui| {
+                            // (Being sent to a Wii U, the world is read from where it was converted to: that has to be there still.)
+                            if self.wiiu_send.is_some() {
+                                ui.disable();
+                            }
                             ui.add_space((card.x - 40.0 - 420.0) / 2.0);
-                            if widgets::big_button(ui, t!("converter.start_over"), vec2(200.0, 50.0)).clicked() {
+                            if widgets::big_button(ui, t!("converter.start_over"), vec2(200.0, 50.0)).on_disabled_hover_text(t!("wiiu_save.sending")).clicked() {
                                 self.reset();
                             }
                             ui.add_space(20.0);
-                            if widgets::primary(ui, t!("converter.save_world"), vec2(200.0, 50.0), true).clicked()
+                            if widgets::primary(ui, t!("converter.save_world"), vec2(200.0, 50.0), true).on_disabled_hover_text(t!("wiiu_save.sending")).clicked()
                             {
                                 // The name the world gives itself, else the folder it is in.
                                 let name = self.input.as_ref().map_or(t!("converter.my_converted_world").into(), |i| route::world_title(&i.0).unwrap_or_else(|| world_name(&i.0)));
@@ -1884,17 +1941,6 @@ impl ConverterPage {
     }
 
     fn wiiu_dialog_ui(&mut self, ctx: &egui::Context, settings: &mut Settings) {
-        if let Some(r) = self.wiiu_send.as_ref().and_then(Job::take) {
-            self.wiiu_send = None;
-            match r {
-                Ok(at) => {
-                    self.saved = true;
-                    self.status = t!("wiiu_save.sent", value = at);
-                }
-                Err(e) => self.status = e,
-            }
-            crate::jobs::finished();
-        }
         let Some(mut d) = self.wiiu_dialog.take() else { return };
         match d.show(ctx) {
             crate::wiiu_save::Answer::Open => self.wiiu_dialog = Some(d),
@@ -2335,6 +2381,37 @@ mod tests {
         frame_with(&ctx, &mut page, &mut settings, moved());
         let _ = std::fs::remove_dir_all(&world);
         assert!(page.result.is_none() && page.progress.is_none());
+    }
+
+    /// What closing the app would stop or lose. A world that is being sent to a Wii U is not let go of, nor converted over.
+    #[test]
+    fn what_closing_would_stop_or_lose() {
+        let ctx = egui::Context::default();
+        let settings = Settings::default();
+        let nap = || std::thread::sleep(std::time::Duration::from_millis(10));
+        let mut page = ConverterPage::new(&settings);
+        assert_eq!(page.busy(), None);
+        page.result = Some(Err("no".into()));
+        assert_eq!(page.busy(), None, "nothing came of it");
+        page.result = Some(Ok("1".into()));
+        assert_eq!(page.busy(), Some(Busy::NotSaved));
+        page.out_dir = Some("where it is".into());
+        assert!(page.cut_off().is_some_and(|t| t.contains("where it is")));
+        page.out_dir = None;
+        page.wiiu_send = Some(Job::spawn("test", &ctx, || Ok("there".into())));
+        assert_eq!(page.busy(), Some(Busy::Sending));
+        assert!(page.cut_off().is_some());
+        assert!(!page.reset() && page.result.is_some(), "it is read from there while it is sent");
+        (page.input, page.output) = (Some(("a world".into(), UiEdition::Java)), Some(UiEdition::WiiU));
+        page.start(&ctx, &mut Settings::default());
+        assert!(page.job.is_none() && page.result.is_some() && !page.status.is_empty());
+        while page.wiiu_send.is_some() {
+            nap();
+            page.poll();
+        }
+        assert!(page.busy().is_none() && page.saved, "sent is saved");
+        assert!(page.reset() && page.result.is_none());
+        // (Not removed while it was still written to: the file written last would have brought no folder back, but failed.)
     }
 
     /// Runs one frame of the page and returns the clipped shapes drawn.

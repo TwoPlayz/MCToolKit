@@ -197,12 +197,26 @@ pub fn pack_texture(name: &str) -> Option<PathBuf> {
 /// its item picture, else its block picture. Looked up once per name.
 pub fn item_texture(id: &str) -> Option<PathBuf> {
     static CACHE: LazyLock<Mutex<HashMap<String, Option<PathBuf>>>> = LazyLock::new(Default::default);
+    thread_local! {
+        /// What was there of those the server gave no answer for, and when that was. (It is wanted at every frame, and each time it
+        /// is looked for in many places on the disk.)
+        static FOR_NOW: std::cell::RefCell<HashMap<String, (Instant, Option<PathBuf>)>> = Default::default();
+    }
     let name = id.rsplit(':').next().unwrap_or(id).to_ascii_lowercase();
     if let Some(found) = CACHE.lock().expect("item textures").get(&name) {
         return found.clone();
     }
+    if let Some((_, found)) = FOR_NOW.with_borrow(|f| f.get(&name).filter(|(at, _)| at.elapsed() < Duration::from_secs(1)).cloned()) {
+        crate::assets::note_unreached();
+        return found;
+    }
+    let before = crate::assets::unreached();
     let found = find_item_texture(&name);
-    CACHE.lock().expect("item textures").insert(name, found.clone());
+    if crate::assets::gave_up(before) {
+        FOR_NOW.with_borrow_mut(|f| f.insert(name, (Instant::now(), found.clone())));
+    } else {
+        CACHE.lock().expect("item textures").insert(name, found.clone());
+    }
     found
 }
 
@@ -576,7 +590,8 @@ static ICONS: LazyLock<Mutex<HashMap<(String, bool), Option<TextureHandle>>>> = 
 static RENDERED: LazyLock<Mutex<HashMap<(String, bool), Option<egui::ColorImage>>>> = LazyLock::new(Default::default);
 
 /// Renders the picture of an item drawn solid (a block model, a thing drawn in code, or the block of a name that is
-/// no item), on any thread, for [`solid_texture`] to use; false when it is none of those.
+/// no item), on any thread, for [`solid_texture`] to use; false when it is none of those (or lacks a file that the window's
+/// thread did not wait for: then it is rendered another time).
 fn solid_image(bare: &str, gray: bool) -> bool {
     let key = (bare.to_string(), gray);
     if let Some(t) = lock(&ICONS).get(&key) {
@@ -585,8 +600,12 @@ fn solid_image(bare: &str, gray: bool) -> bool {
     if let Some(i) = lock(&RENDERED).get(&key) {
         return i.is_some();
     }
+    let before = crate::assets::unreached();
     let (quads, fit) = solid_quads(bare, crate::models::item_model(bare).as_deref());
     let mut made = if quads.is_empty() { None } else { render_icon(&quads, fit) };
+    if crate::assets::gave_up(before) {
+        return false;
+    }
     if gray {
         for px in made.iter_mut().flat_map(|img| &mut img.pixels) {
             let [r, g, b, a] = px.to_array();
@@ -609,7 +628,10 @@ fn solid_texture(ctx: &egui::Context, bare: &str, gray: bool) -> Option<TextureH
     if let Some(t) = lock(&ICONS).get(&key) {
         return t.clone();
     }
-    solid_image(bare, gray);
+    let before = crate::assets::unreached();
+    if !solid_image(bare, gray) && crate::assets::gave_up(before) {
+        return None;
+    }
     lock(&ICONS)
         .entry(key.clone())
         .or_insert_with(|| {
@@ -681,8 +703,11 @@ fn pixels(tex: &str) -> Option<Arc<image::RgbaImage>> {
     if let Some(p) = PIXELS.lock().ok()?.get(tex) {
         return p.clone();
     }
+    let before = crate::assets::unreached();
     let img = pack_texture(tex).and_then(|f| image::open(f).ok()).map(|i| Arc::new(i.to_rgba8()));
-    PIXELS.lock().ok()?.insert(tex.to_string(), img.clone());
+    if !crate::assets::gave_up(before) {
+        PIXELS.lock().ok()?.insert(tex.to_string(), img.clone());
+    }
     img
 }
 

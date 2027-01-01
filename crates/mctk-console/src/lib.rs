@@ -31,7 +31,7 @@ pub mod keyvault;
 pub use archive::{ArchiveEntry, SaveArchive, is_player_entry, player_id};
 pub use grf::{GrfCodec, GrfPacking, grf_for_platform, grf_for_world, grf_new, grf_read, grf_write, is_grf};
 pub use loc::{Language, Loc, pck_find, pck_replace};
-pub use chunk::{ConsoleChunk, console_block_index};
+pub use chunk::{ConsoleChunk, console_block_index, console_data, java_data};
 pub use lzx_enc::xmem_compress;
 pub use lzx_store::xmem_store;
 pub use lzxd::WindowSize;

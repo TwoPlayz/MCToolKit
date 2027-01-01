@@ -9,7 +9,8 @@
 //!   `gpu_world::frames`).
 //!
 //! It also keeps frames in step with the screen where they are shown as they come. That wait comes after a frame, so the next
-//! is drawn with where the mouse is then. And it hears when the screens go off (see `dark`).
+//! is drawn with where the mouse is then. And it hears when the screens go off (see `dark`), and when Windows is about to shut down
+//! (see `loses`).
 
 use std::cell::{Cell, RefCell};
 use std::mem::{ManuallyDrop, transmute};
@@ -30,9 +31,9 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEA
 use windows_sys::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
 use windows_sys::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DEVICE_NOTIFY_WINDOW_HANDLE, GWLP_WNDPROC, GetWindowLongPtrW, GetWindowRect, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    PBT_POWERSETTINGCHANGE, QS_INPUT, QS_SENDMESSAGE, SWP_NOSIZE, SetWindowLongPtrW, WINDOWPOS, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_PAINT, WM_POWERBROADCAST,
-    WM_SIZE, WM_WINDOWPOSCHANGING, WNDPROC,
+    CallWindowProcW, DEVICE_NOTIFY_WINDOW_HANDLE, ENDSESSION_CRITICAL, GWLP_WNDPROC, GetWindowLongPtrW, GetWindowRect, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+    PBT_POWERSETTINGCHANGE, PostMessageW, QS_INPUT, QS_SENDMESSAGE, SWP_NOSIZE, SetWindowLongPtrW, WINDOWPOS, WM_CLOSE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_PAINT,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SIZE, WM_WINDOWPOSCHANGING, WNDPROC,
 };
 
 /// Who took the window's messages before.
@@ -43,6 +44,8 @@ static WAITS: AtomicBool = AtomicBool::new(false);
 static AHEAD: AtomicBool = AtomicBool::new(false);
 /// Whether the window is being resized or moved.
 static MOVING: AtomicBool = AtomicBool::new(false);
+/// Whether something would be lost if the app ended now.
+static LOSES: AtomicBool = AtomicBool::new(false);
 /// How many rows of pixels Windows' outline covers at the window's edges.
 static OUTLINE: AtomicU32 = AtomicU32::new(0);
 
@@ -84,6 +87,11 @@ pub fn dark() -> bool {
     DARK.get()
 }
 
+/// Says whether something would be lost if the app ended now. Windows then waits with shutting down.
+pub fn loses(something: bool) {
+    LOSES.store(something, Relaxed);
+}
+
 /// Comes in front of what takes the window's messages now. `waits`: whether each frame is to wait here for the screen.
 /// `ahead`: whether a smaller size is drawn before the window takes it.
 pub fn start(window: &impl HasWindowHandle, waits: bool, ahead: bool) {
@@ -107,6 +115,13 @@ pub fn start(window: &impl HasWindowHandle, waits: bool, ahead: bool) {
 unsafe extern "system" fn messages(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: a message to the window, for the one who would have got it (0 is nobody: see `start`).
     let pass = |message, w, l| unsafe { CallWindowProcW(transmute::<isize, WNDPROC>(BEFORE.load(Relaxed)), window, message, w, l) };
+    // Windows is about to shut down, or the user to sign out: what is not saved is asked about first, as when the window is closed.
+    // (Meanwhile Windows says what it waits for, and can be told to go on all the same. A shutdown that cannot wait is let be.)
+    if message == WM_QUERYENDSESSION && LOSES.load(Relaxed) && l as u32 & ENDSESSION_CRITICAL == 0 {
+        // SAFETY: a message to the app's own window.
+        unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+        return 0;
+    }
     let result = pass(message, w, l);
     match message {
         WM_ENTERSIZEMOVE => {
@@ -247,7 +262,7 @@ mod tests {
     use super::*;
     use eframe::egui;
     use raw_window_handle::{HandleError, Win32WindowHandle, WindowHandle};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SendMessageW, WS_POPUP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WS_POPUP};
 
     struct Window(HWND);
 
@@ -278,6 +293,24 @@ mod tests {
             });
             let (on, off) = ((false, true), (true, false));
             assert_eq!(after, [on, off, off, on, off, on]);
+            DestroyWindow(window);
+        }
+    }
+
+    /// Windows asks before it shuts down. While something would be lost it is told to wait, and the window is asked to close.
+    #[test]
+    fn a_shutdown_waits_for_what_is_not_saved() {
+        // SAFETY: as above, and a look at that window's own messages.
+        unsafe {
+            let window = CreateWindowExW(0, windows_sys::w!("STATIC"), null(), WS_POPUP, 0, 0, 10, 10, null_mut(), null_mut(), null_mut(), null());
+            start(&Window(window), false, false);
+            let after = [(false, 0), (true, 0), (true, ENDSESSION_CRITICAL), (false, 0)].map(|(something, how)| {
+                loses(something);
+                let goes_on = SendMessageW(window, WM_QUERYENDSESSION, 0, how as isize) != 0;
+                let mut message: MSG = std::mem::zeroed();
+                (goes_on, PeekMessageW(&mut message, window, WM_CLOSE, WM_CLOSE, PM_REMOVE) != 0)
+            });
+            assert_eq!(after, [(true, false), (false, true), (true, false), (true, false)]);
             DestroyWindow(window);
         }
     }

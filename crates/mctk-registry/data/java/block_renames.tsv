@@ -2,5 +2,9 @@
 # Verified by diffing the generated registries (1.20.1 vs 26.3 vs 26.4-snapshot-6):
 # these are the only blocks of 1.20.1 that no longer exist in 26.3, and the new id has the
 # same properties. Add a row whenever a registry diff shows another rename.
+# (The last three got their new names before 1.20.1: signs in 1.14, paths in 1.17.)
 minecraft:grass	minecraft:short_grass
 minecraft:chain	minecraft:iron_chain
+minecraft:grass_path	minecraft:dirt_path
+minecraft:sign	minecraft:oak_sign
+minecraft:wall_sign	minecraft:oak_wall_sign

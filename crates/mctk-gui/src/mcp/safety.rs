@@ -75,18 +75,19 @@ pub fn game_has_open(path: &Path) -> Option<String> {
 /// A fingerprint of a world's files (their names, sizes and times): it changes when anything
 /// writes to the world.
 pub fn stamp(path: &Path) -> u64 {
+    /// Lock files, logs the game writes on opening, and our own backups are not the world they are in.
+    fn is_part(path: &Path) -> bool {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        !(name == "session.lock" || name == "LOCK" || name == "LOG" || name == "LOG.old" || name.contains("_MCTBackup"))
+    }
     fn walk(path: &Path, h: &mut std::collections::hash_map::DefaultHasher) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        // Lock files, logs the game writes on opening, and our own backups are not the world.
-        if name == "session.lock" || name == "LOCK" || name == "LOG" || name == "LOG.old" || name.contains("_MCTBackup") {
-            return;
-        }
         let Ok(m) = std::fs::metadata(path) else { return };
         if m.is_dir() {
             let mut entries: Vec<PathBuf> = std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path()).collect();
             entries.sort();
-            for e in entries {
-                walk(&e, h);
+            for e in entries.iter().filter(|e| is_part(e)) {
+                walk(e, h);
             }
         } else {
             name.hash(h);

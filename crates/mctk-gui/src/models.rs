@@ -10,14 +10,29 @@
 //! block hides it (when a whole block is there) and how the game shades it.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use serde_json::Value;
 
 /// What is worked out once for each key, by the first thread to ask for it: who asks for the same meanwhile waits for it,
 /// who asks for others does not. (Looked up, worked out and then put in the table, the dozen threads a world comes in with
-/// all worked out the same models at the same time.)
-pub struct Once<K, V>(Mutex<HashMap<K, Arc<OnceLock<V>>>>);
+/// all worked out the same models at the same time.) The window's thread waits for no other: that one may be waiting for the
+/// server.
+pub struct Once<K, V>(Mutex<HashMap<K, Arc<Slot<V>>>>);
+
+struct Slot<V> {
+    /// A thread is at it.
+    begun: AtomicBool,
+    /// What came of it, and whether that is to be kept (see `assets::gave_up`).
+    made: OnceLock<(V, bool)>,
+}
+
+impl<V> Default for Slot<V> {
+    fn default() -> Self {
+        Slot { begun: AtomicBool::new(false), made: OnceLock::new() }
+    }
+}
 
 impl<K, V> Default for Once<K, V> {
     fn default() -> Self {
@@ -26,19 +41,48 @@ impl<K, V> Default for Once<K, V> {
 }
 
 impl<K: Eq + std::hash::Hash, V: Clone> Once<K, V> {
+    fn table(&self) -> MutexGuard<'_, HashMap<K, Arc<Slot<V>>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn get<Q>(&self, key: &Q, make: impl FnOnce() -> V) -> V
     where
         K: std::borrow::Borrow<Q>,
         Q: Eq + std::hash::Hash + ToOwned<Owned = K> + ?Sized,
     {
-        let once = {
-            let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            match table.get(key) {
-                Some(once) => once.clone(),
-                None => table.entry(key.to_owned()).or_default().clone(),
+        let mut make = Some(make);
+        loop {
+            let slot = {
+                let mut table = self.table();
+                match table.get(key) {
+                    Some(slot) => slot.clone(),
+                    None => table.entry(key.to_owned()).or_default().clone(),
+                }
+            };
+            if slot.made.get().is_none()
+                && slot.begun.swap(true, Relaxed)
+                && crate::assets::draws()
+                && let Some(make) = make.take()
+            {
+                return make();
             }
-        };
-        once.get_or_init(make).clone()
+            let (v, keep) = slot.made.get_or_init(|| {
+                let before = crate::assets::unreached();
+                let v = make.take().expect("it is made once")();
+                (v, !crate::assets::gave_up(before))
+            });
+            if *keep {
+                return v.clone();
+            }
+            // (The window's thread made it without all it takes: that is for no one else, and not for later.)
+            let mut table = self.table();
+            if table.get(key).is_some_and(|now| Arc::ptr_eq(now, &slot)) {
+                table.remove(key);
+            }
+            if make.is_none() {
+                return v.clone();
+            }
+        }
     }
 
     /// What was worked out for a key, if it was.
@@ -47,7 +91,7 @@ impl<K: Eq + std::hash::Hash, V: Clone> Once<K, V> {
         K: std::borrow::Borrow<Q>,
         Q: Eq + std::hash::Hash + ?Sized,
     {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(key)?.get().cloned()
+        self.table().get(key)?.made.get().filter(|(_, keep)| *keep).map(|(v, _)| v.clone())
     }
 }
 
@@ -558,8 +602,11 @@ pub fn named_model(name: &str) -> Option<Arc<Model>> {
     if let Some(m) = NAMED.lock().ok()?.get(name) {
         return m.clone();
     }
+    let before = crate::assets::unreached();
     let m = bake_model(name, 0.0, 0.0, false).filter(|m| !m.quads.is_empty()).map(Arc::new);
-    NAMED.lock().ok()?.insert(name.to_string(), m.clone());
+    if !crate::assets::gave_up(before) {
+        NAMED.lock().ok()?.insert(name.to_string(), m.clone());
+    }
     m
 }
 
@@ -584,6 +631,7 @@ pub fn item_model(id: &str) -> Option<Arc<ItemModel>> {
     if let Some(m) = ITEMS.lock().ok()?.get(id) {
         return m.clone();
     }
+    let before = crate::assets::unreached();
     let made = (|| {
         let name = asset_json(&format!("items/{id}.json"))
             .and_then(|d| definition_model(&d["model"]))
@@ -600,7 +648,9 @@ pub fn item_model(id: &str) -> Option<Arc<ItemModel>> {
         crate::icons::pack_texture(&format!("item/{id}.png")).map(|_| ItemModel::Flat(vec![format!("item/{id}.png").into()]))
     })()
     .map(Arc::new);
-    ITEMS.lock().ok()?.insert(id.to_string(), made.clone());
+    if !crate::assets::gave_up(before) {
+        ITEMS.lock().ok()?.insert(id.to_string(), made.clone());
+    }
     made
 }
 
@@ -611,6 +661,7 @@ pub fn sprite_mask(tex: &str) -> Option<Arc<(usize, usize, Vec<bool>)>> {
     if let Some(m) = MASKS.lock().ok()?.get(tex) {
         return m.clone();
     }
+    let before = crate::assets::unreached();
     let m = crate::icons::pack_texture(tex).and_then(|p| image::open(p).ok()).map(|img| {
         let img = img.to_rgba8();
         let w = img.width() as usize;
@@ -618,7 +669,9 @@ pub fn sprite_mask(tex: &str) -> Option<Arc<(usize, usize, Vec<bool>)>> {
         let mask = (0..w * h).map(|i| img.get_pixel((i % w) as u32, (i / w) as u32)[3] > 16).collect();
         Arc::new((w, h, mask))
     });
-    MASKS.lock().ok()?.insert(tex.to_string(), m.clone());
+    if !crate::assets::gave_up(before) {
+        MASKS.lock().ok()?.insert(tex.to_string(), m.clone());
+    }
     m
 }
 
@@ -658,6 +711,48 @@ mod tests {
             }
         });
         assert_eq!(made.into_inner(), 40);
+    }
+
+    /// What the window's thread made without a file that it did not wait for is made again by the next to ask. And while another
+    /// thread is at a thing, it works that out for itself.
+    #[test]
+    fn the_window_waits_for_no_other_thread() {
+        let table = Once::<String, Option<u8>>::default();
+        let in_the_window = |key: &str, all_there: bool, made: Option<u8>| {
+            std::thread::scope(|s| {
+                let window = s.spawn(|| {
+                    crate::assets::this_thread_draws();
+                    let make = || {
+                        if !all_there {
+                            crate::assets::note_unreached();
+                        }
+                        made
+                    };
+                    table.get(key, make)
+                });
+                window.join().unwrap()
+            })
+        };
+        assert_eq!((in_the_window("a", false, None), table.known("a")), (None, None));
+        assert_eq!((table.get("a", || Some(1)), in_the_window("a", true, Some(2))), (Some(1), Some(1)));
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let (at_it, begun) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let table = &table;
+            s.spawn(move || {
+                table.get("b", || {
+                    at_it.send(()).unwrap();
+                    let _ = wait.recv_timeout(std::time::Duration::from_secs(20));
+                    Some(3)
+                })
+            });
+            begun.recv().unwrap();
+            let began = std::time::Instant::now();
+            assert_eq!(in_the_window("b", true, Some(4)), Some(4));
+            assert!(began.elapsed() < std::time::Duration::from_secs(5));
+            done.send(()).unwrap();
+        });
+        assert_eq!(table.known("b"), Some(Some(3)));
     }
 
     #[test]

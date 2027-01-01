@@ -576,11 +576,14 @@ struct Host {
 }
 
 /// Runs the app in a window drawn with Direct3D 11 until it is closed. An error means it could not
-/// start (or the graphics card was lost).
+/// start (or the graphics card was lost: then what is not saved has been asked about).
 pub fn run(viewport: egui::ViewportBuilder, software: bool) -> Result<(), String> {
     let events = EventLoop::<Event>::with_user_event().build().map_err(|e| e.to_string())?;
     let mut host = Host { viewport, software, proxy: events.create_proxy(), running: None, next: None, failed: None };
     events.run_app(&mut host).map_err(|e| e.to_string())?;
+    if let (Some(_), Some(running)) = (&host.failed, &mut host.running) {
+        running.app.rescue();
+    }
     host.failed.map_or(Ok(()), Err)
 }
 
@@ -612,7 +615,10 @@ impl Host {
     /// Draws a frame, ending the app when it asked to close (or the card was lost).
     fn draw(&mut self, events: &ActiveEventLoop) {
         let Some(running) = &mut self.running else { return };
-        match running.draw() {
+        let drawn = running.draw();
+        #[cfg(debug_assertions)]
+        let drawn = if crate::gpu_world::lost() { Err("MCTK_DEV_LOST".into()) } else { drawn };
+        match drawn {
             Ok(false) => {}
             Ok(true) => events.exit(),
             Err(e) => {

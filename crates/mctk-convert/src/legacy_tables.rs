@@ -184,7 +184,7 @@ impl LegacyTables {
         let mut by_name_newer: HashMap<String, Vec<(u8, u8)>> = HashMap::new();
         for (id, data) in keys {
             let older = console_blocks.contains(&id);
-            if !older && !NEWER_BLOCKS.contains(&id) {
+            if !older && !NEWER_BLOCKS.contains(&id) || !mctk_mapping::legacy::is_written(id.into(), data) {
                 continue;
             }
             let state = &blocks[&(id, data)];
@@ -293,6 +293,10 @@ mod tests {
         assert_eq!(t.item(276, 5).unwrap(), &ItemInfo { name: "minecraft:diamond_sword".into(), keeps_damage: true, entity: None, map: false });
         assert_eq!(t.item(351, 1).unwrap().name, "minecraft:red_dye");
         assert_eq!(t.item(383, 90).unwrap().entity.as_deref(), Some("minecraft:pig"));
+        // What is on the floor or the ceiling stays there, whichever way it lay.
+        let number = |face: &str, facing: &str| t.console_block(&BlockState::new("minecraft:lever").with("face", face).with("facing", facing).with("powered", "true"));
+        assert_eq!([("floor", "south"), ("floor", "east"), ("ceiling", "south"), ("ceiling", "east"), ("wall", "south")].map(|(face, facing)| number(face, facing)), [13, 14, 15, 8, 11].map(|d| Some((69, d))));
+        assert_eq!(t.console_block(&parse_state("minecraft:stone_button[face=floor,facing=south,powered=false]")), Some((77, 5)));
         assert_eq!(t.biome(1), "minecraft:plains");
         assert_eq!(t.biome(4), "minecraft:forest");
         assert_eq!(t.biome(43), "minecraft:deep_lukewarm_ocean");

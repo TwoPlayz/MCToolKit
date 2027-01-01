@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use indexmap::IndexMap;
-use mctk_nbt::{Compound, Flavor, NamedTag, Tag};
+use mctk_nbt::{Compound, Flavor, List, NamedTag, Tag, TagType};
 
 use crate::Error;
 
@@ -180,10 +180,20 @@ fn boss_events_text(events: &Compound, to_nbt: bool) -> Compound {
         .collect()
 }
 
+/// The first `DataVersion` whose overworld reaches down to y -64 (a snapshot of 1.18).
+const FIRST_DEEP: i64 = 2832;
+
 fn uuid_of(c: &Compound, key: &str) -> Option<[i32; 4]> {
     match c.get(key) {
         Some(Tag::IntArray(u)) => <[i32; 4]>::try_from(u.as_slice()).ok(),
-        _ => None,
+        // (Until 1.15 it is in two halves.)
+        _ => {
+            let half = |which: &str| c.get(&format!("{key}{which}")).and_then(Tag::as_i64);
+            match crate::legacy_up::uuid_tag(half("Most")?, half("Least")?) {
+                Tag::IntArray(u) => <[i32; 4]>::try_from(u.as_slice()).ok(),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -456,7 +466,29 @@ impl LevelData {
                 )
             });
         if old_shape {
-            out.dimensions = default_dimensions();
+            // (What the world was made as: by name until 1.15, in the settings of its overworld in 1.16 and 1.17.)
+            let made = out.dimensions.get("minecraft:overworld").and_then(|d| d.get("generator"));
+            let large = made.and_then(|g| g.get("biome_source")?.get("large_biomes")?.as_i64()).is_some_and(|l| l != 0);
+            let kind = match data.get("generatorName").and_then(Tag::as_str) {
+                Some(name) if !data.contains_key("WorldGenSettings") => name.to_string(),
+                _ if made.and_then(|g| g.get("settings")).and_then(Tag::as_str) == Some("minecraft:amplified") => "amplified".to_string(),
+                _ => if large { "largeBiomes" } else { "default" }.to_string(),
+            };
+            out.dimensions = match kind.as_str() {
+                "flat" | "largeBiomes" | "amplified" => crate::legacy_up::dimensions(&kind, data.get("generatorOptions"), &mut Default::default()),
+                _ => default_dimensions(),
+            };
+        } else if int(data, "DataVersion", 0) < FIRST_DEEP {
+            // The ground of a flat world of 1.16 and 1.17 starts at y 0. (See `legacy_up::dimensions`.)
+            let settings = out.dimensions.get_mut("minecraft:overworld").and_then(|d| d.as_compound_mut()?.get_mut("generator")?.as_compound_mut()?.get_mut("settings"));
+            if let Some(Tag::List(layers)) = settings.and_then(|s| s.as_compound_mut()?.get_mut("layers")) {
+                let air = Compound::from([("block".to_string(), Tag::String("minecraft:air".into())), ("height".to_string(), Tag::Int(64))]);
+                let all = std::iter::once(Tag::Compound(air)).chain(layers.iter().cloned()).collect();
+                // (What is no layer stays as it is.)
+                if let Ok(with_air) = List::from_tags(TagType::Compound, all) {
+                    *layers = with_air;
+                }
+            }
         }
         // The seed is written where each version wants it (see `to_classic`).
         for (_, dim) in out.dimensions.iter_mut() {
@@ -826,6 +858,38 @@ impl LevelData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_world_of_before_1_16_keeps_its_host_and_its_kind() {
+        let of = |fields: Vec<(&str, Tag)>| fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect::<Compound>();
+        let text = |v: &str| Tag::String(v.into());
+        let read = |fields: Vec<(&str, Tag)>| LevelData::read_classic(&NamedTag { name: String::new(), tag: Tag::Compound(of(vec![("Data", Tag::Compound(of(fields)))])) }).unwrap();
+        let player = of(vec![("UUIDMost", Tag::Long(0x0000_0001_0000_0002)), ("UUIDLeast", Tag::Long(0x0000_0003_0000_0004))]);
+        assert_eq!(read(vec![("Player", Tag::Compound(player))]).singleplayer_uuid, Some([1, 2, 3, 4]));
+        let settings = |l: &LevelData| l.dimensions.get("minecraft:overworld").and_then(|d| d.get("generator")).map(|g| (g.get("type").cloned(), g.get("settings").and_then(Tag::as_str).map(str::to_string)));
+        let noise = |name: &str| Some((Some(text("minecraft:noise")), Some(format!("minecraft:{name}"))));
+        assert_eq!(settings(&read(vec![("generatorName", text("flat")), ("generatorOptions", text("3;minecraft:bedrock;1;"))])).unwrap().0, Some(text("minecraft:flat")));
+        assert_eq!(settings(&read(vec![("generatorName", text("largeBiomes"))])), noise("large_biomes"));
+        assert_eq!(settings(&read(vec![("generatorName", text("default"))])), noise("overworld"));
+        // 1.16 and 1.17.
+        let made = |settings: &str, large: i8| {
+            let source = of(vec![("type", text("minecraft:vanilla_layered")), ("large_biomes", Tag::Byte(large)), ("seed", Tag::Long(5))]);
+            let generator = of(vec![("type", text("minecraft:noise")), ("settings", text(settings)), ("biome_source", Tag::Compound(source))]);
+            let overworld = of(vec![("type", text("minecraft:overworld")), ("generator", Tag::Compound(generator))]);
+            read(vec![("WorldGenSettings", Tag::Compound(of(vec![("seed", Tag::Long(5)), ("dimensions", Tag::Compound(of(vec![("minecraft:overworld", Tag::Compound(overworld))])))])))])
+        };
+        let bedrock = || Tag::Compound(of(vec![("block", text("minecraft:bedrock")), ("height", Tag::Int(1))]));
+        let flat = |version: i32, layer: Tag| {
+            let layers = of(vec![("layers", Tag::List(List::from_tags(layer.tag_type(), vec![layer]).unwrap()))]);
+            let overworld = of(vec![("generator", Tag::Compound(of(vec![("type", text("minecraft:flat")), ("settings", Tag::Compound(layers))])))]);
+            let made = of(vec![("dimensions", Tag::Compound(of(vec![("minecraft:overworld", Tag::Compound(overworld))])))]);
+            let level = read(vec![("DataVersion", Tag::Int(version)), ("WorldGenSettings", Tag::Compound(made))]);
+            let layers = level.dimensions.get("minecraft:overworld").and_then(|d| d.get("generator")?.get("settings")?.get("layers")?.as_list()).unwrap();
+            layers.iter().map(|l| l.get("height").and_then(Tag::as_i64)).collect::<Vec<_>>()
+        };
+        assert_eq!([flat(2586, bedrock()), flat(3465, bedrock()), flat(2586, Tag::Int(7))], [vec![Some(64), Some(1)], vec![Some(1)], vec![None]]);
+        assert_eq!([settings(&made("minecraft:amplified", 0)), settings(&made("minecraft:overworld", 1)), settings(&made("minecraft:overworld", 0))], [noise("amplified"), noise("large_biomes"), noise("overworld")]);
+    }
 
     #[test]
     fn modern_round_trips() {

@@ -11,7 +11,7 @@ use crate::edit::chunks::{Base, Editor};
 use crate::edit::tools;
 use crate::effects::{EffectEdit, Holder};
 use crate::item_edit::StackEdit;
-use crate::mob_edit::{self, MobEdit, Slot, TradeEdit};
+use crate::mob_edit::{self, MobEdit, Slot, StackForm, TradeEdit};
 use crate::workspace::{EntityChange, Workspace};
 use crate::world_picker::UiEdition;
 
@@ -69,9 +69,14 @@ pub(super) fn effect_list(v: &Value) -> Result<Vec<(String, i64, i64)>, String> 
         .collect()
 }
 
-fn wanted(v: &Value) -> Result<Wanted, String> {
+/// The stack asked for. A world that writes its stacks as `form` has to have the item.
+fn wanted(v: &Value, form: StackForm) -> Result<Wanted, String> {
     let name = v.as_str().or_else(|| v["item"].as_str()).ok_or("a stack is an item name, or {item, count, ...}")?;
-    let mut out = Wanted { id: item_id(name)?, count: v["count"].as_i64().unwrap_or(1).clamp(1, 127), edits: Vec::new(), enchantments: Vec::new(), effects: effect_list(&v["potion_effects"])? };
+    let id = item_id(name)?;
+    if !form.has(&id) {
+        return Err(format!("this world's version of the game has no item `{id}`"));
+    }
+    let mut out = Wanted { id, count: v["count"].as_i64().unwrap_or(1).clamp(1, 127), edits: Vec::new(), enchantments: Vec::new(), effects: effect_list(&v["potion_effects"])? };
     if let Some(n) = v["name"].as_str() {
         out.edits.push(StackEdit::Name(n.to_string()));
     }
@@ -81,8 +86,12 @@ fn wanted(v: &Value) -> Result<Wanted, String> {
     if let Some(e) = v["enchantments"].as_object() {
         for (id, level) in e {
             let id = id.trim_start_matches("minecraft:");
-            if !crate::enchant::ALL.iter().any(|a| a.0.trim_start_matches("minecraft:") == id) {
+            let Some(known) = crate::enchant::ALL.iter().find(|a| a.0.trim_start_matches("minecraft:") == id) else {
                 return Err(format!("there is no enchantment `{id}`"));
+            };
+            // (Those worlds keep them by number.)
+            if known.2 < 0 && matches!(form, StackForm::Numeric | StackForm::Named(_)) {
+                return Err(format!("this world's version of the game has no enchantment `{id}`"));
             }
             out.enchantments.push((format!("minecraft:{id}"), level.as_i64().unwrap_or(1).clamp(1, 255)));
         }
@@ -147,7 +156,7 @@ fn trade(c: &mut Compound, t: &Value, dv: Option<i64>) -> Result<(), String> {
                     }
                     continue;
                 }
-                let w = wanted(v)?;
+                let w = wanted(v, StackForm::of(c, dv))?;
                 edit(c, TradeEdit::Item { n, which, id: Some(w.id.clone()) });
                 edit(c, TradeEdit::Count { n, which, count: w.count });
                 for e in &w.edits {
@@ -296,7 +305,7 @@ fn change(c: &mut Compound, args: &Value, dv: Option<i64>, java: bool) -> Result
         match &args["frame_item"] {
             Value::Null => apply(c, EntityChange::FrameItem(None), &mut done),
             v => {
-                let w = wanted(v)?;
+                let w = wanted(v, StackForm::of(c, dv))?;
                 apply(c, EntityChange::FrameItem(Some(w.id.clone())), &mut done);
                 if let Some(stack) = c.get_mut("Item").and_then(Tag::as_compound_mut) {
                     finish(stack, &w, dv);
@@ -319,7 +328,7 @@ fn change(c: &mut Compound, args: &Value, dv: Option<i64>, java: bool) -> Result
             continue;
         }
         if v.get("item").is_some() || v.is_string() {
-            let w = wanted(v)?;
+            let w = wanted(v, StackForm::of(c, dv))?;
             apply(c, mob(MobEdit::Equip(slot, Some((w.id.clone(), w.count)))), &mut done);
             if let Some(stack) = mob_edit::slot_stack_mut(c, slot, dv) {
                 finish(stack, &w, dv);
@@ -541,7 +550,7 @@ pub fn edit_block(ws: &mut Workspace, args: &Value) -> Result<Value, String> {
     }
     let item = match &args["frame_item"] {
         Value::Null => None,
-        v => Some(wanted(v)?),
+        v => Some(wanted(v, StackForm::Bedrock)?),
     };
     let chunk = (p[0].div_euclid(16), p[2].div_euclid(16));
     let mut out: Result<(), String> = Err("that chunk has not been generated in this world".into());
@@ -597,4 +606,16 @@ fn bedrock_frame(ed: &mut Editor, p: [i32; 3], args: &Value, item: Option<&Wante
     c.replace_block_entity(be);
     c.store(ed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_item_that_a_world_does_not_have_is_refused() {
+        let forms = [StackForm::Components, StackForm::Counted, StackForm::Bedrock, StackForm::Named(Some(1343)), StackForm::Named(None), StackForm::Numeric];
+        assert_eq!(forms.map(|f| wanted(&json!("netherite_ingot"), f).is_ok()), [true, true, true, false, false, false]);
+        assert!(forms.iter().all(|f| wanted(&json!({"item": "diamond_sword", "count": 1}), *f).is_ok()));
+    }
 }

@@ -73,6 +73,8 @@ fn value_to_tag(v: &Value) -> Option<Tag> {
 /// literal text.
 pub fn json_to_nbt(json: &str) -> Tag {
     match serde_json::from_str::<Value>(json) {
+        // (A name or a line that is only a number is still text.)
+        Ok(Value::Number(_) | Value::Bool(_)) => Tag::String(json.trim().to_string()),
         Ok(v) => value_to_tag(&v).unwrap_or_else(|| Tag::String(String::new())),
         Err(_) => Tag::String(json.to_string()),
     }

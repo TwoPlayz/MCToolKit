@@ -182,7 +182,7 @@ fn edits_change_their_own_cells_and_no_others() {
     // (The game keeps other water than the plain one too, and none where bit 15 alone says that a block is in it.)
     let kinds = [
         (0, 0), (0, 0x80), (0x10, 0), (0x90, 0), (0x352, 0), (0x352, 0x80), (0x8000, 0), (0x8000, 0x80), (0x8352, 0), (0x8352, 0x80), (0x8352, 0x90),
-        (0x1010, 0), (0x1110, 0), (0x1110, 0x80), (0x9020, 0), (0x9020, 0x80), (0x9020, 0x90), (0x90e1, 0x83), (0x5003, 0), (0xd003, 0x80), (0x860, 0),
+        (0x1010, 0), (0x1110, 0), (0x1110, 0x80), (0x9020, 0), (0x9020, 0x80), (0x9020, 0x90), (0x90e1, 0x83), (0x5003, 0), (0xd003, 0x80), (0x560, 0),
     ];
     let mut seed = 7u64;
     let mut next = |top: usize| {
@@ -210,7 +210,7 @@ fn edits_change_their_own_cells_and_no_others() {
             let at = places[next(places.len())];
             let (x, y, z) = at;
             let value = if next(2) == 0 {
-                let value = [0, 0, 0x10, 0x80, 0x90, 0x352, 0x860][next(7)];
+                let value = [0, 0, 0x10, 0x80, 0x90, 0x352, 0x560][next(7)];
                 chunk.set_block(x, y, z, (value >> 4) as u8, (value & 15) as u8).unwrap();
                 assert_eq!((chunk.extended(x, y, z), chunk.block(x, y, z)), (None, Some(((value >> 4) as u8, (value & 15) as u8))));
                 value
@@ -270,7 +270,7 @@ fn a_chunk_of_plain_tags_has_no_blocks_of_a_list() {
     let (_, stored) = with_newest_blocks();
     let mut region = ConsoleRegionBuilder::default();
     region.set(3, 4, Some(RawConsoleChunk::encode(&stored.nbt().unwrap(), ChunkCodec::Zlib, 0).unwrap()));
-    let region = ConsoleRegion::parse(region.build().unwrap()).unwrap();
+    let region = ConsoleRegion::parse(region.build().unwrap()).unwrap().of_save(11);
     let mut chunk = ConsoleChunk::from_nbt(region.raw_chunk(3, 4).unwrap().unwrap().nbt().unwrap()).unwrap();
     assert!(!chunk.holds_extended() && chunk.extended(4, 100, 5).is_none());
     chunk.set_block(9, 120, 9, 1, 0).unwrap();

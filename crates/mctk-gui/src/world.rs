@@ -1775,7 +1775,7 @@ pub fn render_map_with(
                                 }
                                 let d = data.get(i / 2).map_or(0, |b| if i % 2 == 0 { *b as u8 & 15 } else { *b as u8 >> 4 });
                                 let block = *met.entry((id, d)).or_insert_with(|| {
-                                    let name = java_map_name(&legacy_java_state(id as u16, d), None);
+                                    let name = java_map_name(&legacy_java_state(id as u16, mctk_console::java_data(id, d)), None);
                                     (!hidden_block(&name)).then(|| resolve(&name))
                                 });
                                 if block.is_some_and(|r| !visit(r, y as i32)) {
@@ -1823,8 +1823,13 @@ pub(crate) fn bedrock_java_state(entry: &mctk_nbt::NamedTag) -> mctk_java::Block
 }
 
 /// The Bedrock palette entry for a Java block state; a Bedrock-only block (see
-/// [`bedrock_java_state`]) as it was. `None` where Bedrock has no such block.
+/// [`bedrock_java_state`]) as it was. `None` where Bedrock has no such block. (As the newest version has it, also
+/// while a conversion to an older one runs.)
 pub(crate) fn java_bedrock_state(state: &mctk_java::BlockState) -> Option<mctk_nbt::NamedTag> {
+    mctk_mapping::in_newest(|| bedrock_state_of(state))
+}
+
+fn bedrock_state_of(state: &mctk_java::BlockState) -> Option<mctk_nbt::NamedTag> {
     let m = mctk_mapping::mappings();
     if let Some(b) = m.java_to_bedrock(state) {
         return Some(b.to_nbt());

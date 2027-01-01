@@ -1987,6 +1987,7 @@ fn additive_texture(ctx: &egui::Context, file: &str) -> Option<egui::TextureHand
     if let Some(t) = MADE.lock().ok()?.get(file) {
         return t.clone();
     }
+    let before = crate::assets::unreached();
     let made = crate::icons::pack_texture(file).and_then(|path| image::open(path).ok()).map(|img| {
         let img = img.to_rgba8();
         let pixels = img.pixels().map(|p| {
@@ -1996,7 +1997,10 @@ fn additive_texture(ctx: &egui::Context, file: &str) -> Option<egui::TextureHand
         let color = egui::ColorImage { size: [img.width() as usize, img.height() as usize], pixels: pixels.collect() };
         ctx.load_texture(format!("sky:{file}"), color, egui::TextureOptions::NEAREST)
     });
-    MADE.lock().ok()?.insert(file.to_string(), made.clone());
+    // (Without it for want of an answer from the server, it is looked for again.)
+    if crate::assets::unreached() == before {
+        MADE.lock().ok()?.insert(file.to_string(), made.clone());
+    }
     made
 }
 
@@ -2027,7 +2031,15 @@ fn stars() -> &'static [(V3, f32, f32)] {
 /// of its pixels 12 blocks across, drifting east; fading out far off, gray at night.
 fn clouds(painter: &egui::Painter, cam: &Camera, day: f32, secs: f64) {
     static PICTURE: std::sync::OnceLock<Option<image::RgbaImage>> = std::sync::OnceLock::new();
-    let Some(img) = PICTURE.get_or_init(|| crate::icons::pack_texture("environment/clouds.png").and_then(|f| image::open(f).ok()).map(|i| i.to_rgba8())) else { return };
+    if PICTURE.get().is_none() {
+        let before = crate::assets::unreached();
+        let made = crate::icons::pack_texture("environment/clouds.png").and_then(|f| image::open(f).ok()).map(|i| i.to_rgba8());
+        // (As the sun's: see `additive_texture`.)
+        if crate::assets::unreached() == before {
+            let _ = PICTURE.set(made);
+        }
+    }
+    let Some(Some(img)) = PICTURE.get() else { return };
     let (w, h) = (img.width() as i64, img.height() as i64);
     if w == 0 || h == 0 {
         return;

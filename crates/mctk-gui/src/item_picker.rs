@@ -8,6 +8,7 @@ use std::sync::{Once, OnceLock};
 use eframe::egui::{self, Align2, Color32, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::icons;
+use crate::mob_edit::StackForm;
 use crate::theme;
 use crate::widgets;
 
@@ -108,21 +109,21 @@ pub fn items() -> &'static [Item] {
 }
 
 /// The search box and the list. Gives the id of the item picked, once, and closes the menu.
-/// `numeric` is for worlds that name items by number: only items that have one are listed, with
-/// that number, and the search finds by it.
-pub fn show(ui: &mut Ui, current: &str, numeric: bool) -> Option<String> {
-    show_list(ui, current, numeric, false, None).and_then(|(id, _)| id)
+/// Only items a world has that writes its stacks as `form` are listed: in one that names them by
+/// number with that, and the search finds by it.
+pub fn show(ui: &mut Ui, current: &str, form: StackForm) -> Option<String> {
+    show_list(ui, current, form, false, None).and_then(|(id, _)| id)
 }
 
 /// Like [`show`], with how many at the top beside the sort (`count` now, and the most it can
 /// be). Gives the item picked with the count, or (no item) a count changed on its own.
-pub fn show_counted(ui: &mut Ui, current: &str, numeric: bool, count: i64, most: i64) -> Option<(Option<String>, i64)> {
-    show_list(ui, current, numeric, false, Some((count, most)))
+pub fn show_counted(ui: &mut Ui, current: &str, form: StackForm, count: i64, most: i64) -> Option<(Option<String>, i64)> {
+    show_list(ui, current, form, false, Some((count, most)))
 }
 
 /// Like [`show`], listing only blocks (for the blocks an item can break or be placed on).
 pub fn show_blocks(ui: &mut Ui, current: &str) -> Option<String> {
-    show_list(ui, current, false, true, None).and_then(|(id, _)| id)
+    show_list(ui, current, StackForm::Components, true, None).and_then(|(id, _)| id)
 }
 
 /// Whether an id is a block of the newest Java version.
@@ -182,8 +183,9 @@ fn picture(ui: &Ui, row: Rect, id: &str) {
     }
 }
 
-fn show_list(ui: &mut Ui, current: &str, numeric: bool, blocks_only: bool, count: Option<(i64, i64)>) -> Option<(Option<String>, i64)> {
+fn show_list(ui: &mut Ui, current: &str, form: StackForm, blocks_only: bool, count: Option<(i64, i64)>) -> Option<(Option<String>, i64)> {
     let ctx = ui.ctx().clone();
+    let numeric = form == StackForm::Numeric;
     // A fresh opening starts with an empty search and the box ready to type in.
     let (text_id, frame_id) = (Id::new("mctk-item-search"), Id::new("mctk-item-search-frame"));
     let frame = ctx.cumulative_pass_nr();
@@ -222,7 +224,7 @@ fn show_list(ui: &mut Ui, current: &str, numeric: bool, blocks_only: bool, count
         if let Some((start, most)) = count {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut v: i64 = if fresh { start } else { ctx.data(|d| d.get_temp(count_id)).unwrap_or(start) };
-                let r = ui.add(egui::DragValue::new(&mut v).range(1..=most));
+                let r = crate::number::show(ui, &mut v, true, |b| b.range(1..=most).clamp_existing_to_range(false));
                 ui.label(egui::RichText::new(t!("common.count")).color(theme::text_muted()));
                 ctx.data_mut(|d| d.insert_temp(count_id, v));
                 chosen_count = v;
@@ -234,7 +236,7 @@ fn show_list(ui: &mut Ui, current: &str, numeric: bool, blocks_only: bool, count
     });
     let mut shown: Vec<&Item> = items()
         .iter()
-        .filter(|i| !numeric || i.number.is_some())
+        .filter(|i| if numeric { i.number.is_some() } else { form.has(&i.id) })
         .filter(|i| !blocks_only || is_block(&i.id))
         .filter(|i| {
             let hay = if numeric { &i.search_numbered } else { &i.search };
@@ -675,7 +677,7 @@ mod tests {
     fn the_list_draws_and_a_search_narrows_it() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        for numeric in [false, true] {
+        for form in [StackForm::Components, StackForm::Named(None), StackForm::Named(Some(1343)), StackForm::Numeric] {
             let frame = |ctx: &egui::Context| {
                 let input = egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
@@ -683,7 +685,7 @@ mod tests {
                 };
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        assert_eq!(show(ui, "minecraft:stone", numeric), None);
+                        assert_eq!(show(ui, "minecraft:stone", form), None);
                     });
                 });
             };

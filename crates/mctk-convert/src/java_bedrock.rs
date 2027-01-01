@@ -92,20 +92,6 @@ impl JavaReplacements {
         }
     }
 
-    fn state_of(b: &BedrockBlock) -> BlockState {
-        let mut s = BlockState::new(b.name.clone());
-        for (k, v) in &b.states {
-            let text = match v {
-                Tag::Byte(n) => format!("b:{n}"),
-                Tag::Int(n) => format!("i:{n}"),
-                Tag::String(t) => format!("s:{t}"),
-                other => format!("?:{other}"),
-            };
-            s.properties.insert(k.clone(), text);
-        }
-        s
-    }
-
     /// The Bedrock block for a replacement state, with every state spelled out.
     fn block_from(&self, r: &BlockState) -> Option<BedrockBlock> {
         let full = self.bedrock.complete_state(&r.name, r.properties.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
@@ -125,7 +111,7 @@ impl JavaReplacements {
     }
 
     fn apply(&self, b: &BedrockBlock) -> (BedrockBlock, Option<String>) {
-        match self.map.resolve(&Self::state_of(b), &self.view, &self.renames) {
+        match self.map.resolve(&b.to_state(), &self.view, &self.renames) {
             Some((Action::Replace(r), _)) => match self.block_from(&r) {
                 Some(nb) => (nb, Some(r.to_string())),
                 None => (b.clone(), None),
@@ -153,8 +139,9 @@ impl JavaReplacements {
             for (slot, entry) in first.palette.iter_mut().enumerate() {
                 let Some(b) = BedrockBlock::from_nbt(entry) else { continue };
                 if let (nb, Some(to)) = self.apply(&b) {
-                    *report.replaced.entry(format!("{} -> {to}", Self::state_of(&b))).or_insert(0) += uses[slot];
+                    *report.replaced.entry(format!("{} -> {to}", b.to_state())).or_insert(0) += uses[slot];
                     *entry = nb.to_nbt();
+                    crate::settle::leave_joints_open(entry);
                     changed = true;
                 }
             }
@@ -730,12 +717,26 @@ pub(crate) fn bedrock_target() -> Option<Target> {
     TARGET.lock().expect("target").clone()
 }
 
-/// Chooses the Bedrock version the next conversion writes for, from the registry of that version
+/// The Bedrock version a conversion writes for, as long as this is kept. After that, also when the conversion failed or
+/// was stopped, everything is written for the newest version again.
+#[must_use]
+pub struct BedrockTarget(());
+
+impl Drop for BedrockTarget {
+    fn drop(&mut self) {
+        mctk_mapping::set_downgrades(None);
+        mctk_mapping::set_block_version(mctk_mapping::BEDROCK_BLOCK_VERSION);
+        crate::bedrock_layout::set(crate::bedrock_layout::Layout::NEWEST);
+        *TARGET.lock().expect("target") = None;
+    }
+}
+
+/// Chooses the Bedrock version a conversion writes for, from the registry of that version
 /// (see `mctk-gen bedrock-finish` for the facts it carries). A registry without them (the newest
 /// version) leaves the defaults.
-pub fn set_bedrock_target(registry: &mctk_registry::Registry) {
+pub fn set_bedrock_target(registry: &mctk_registry::Registry) -> BedrockTarget {
     let meta = &registry.meta;
-    mctk_mapping::set_downgrades(&registry.downgrades);
+    mctk_mapping::set_downgrades(Some(mctk_mapping::Spellings::of(registry)));
     crate::bedrock_layout::set(crate::bedrock_layout::Layout::of(registry));
     if let Some(v) = meta.get("block_version").and_then(|v| v.parse().ok()) {
         mctk_mapping::set_block_version(v);
@@ -752,9 +753,11 @@ pub fn set_bedrock_target(registry: &mctk_registry::Registry) {
         )),
         _ => None,
     };
+    BedrockTarget(())
 }
 
-fn bedrock_level_dat(world: &JavaWorld, options: &ConvertOptions) -> LevelDat {
+/// (`raised` is how far up the overworld was moved.)
+fn bedrock_level_dat(world: &JavaWorld, options: &ConvertOptions, raised: i32) -> LevelDat {
     let data = world.level.root.tag.get("Data");
     let flag = |key: &str| {
         data.and_then(|d| d.get(key))
@@ -789,7 +792,7 @@ fn bedrock_level_dat(world: &JavaWorld, options: &ConvertOptions) -> LevelDat {
         Tag::Int(options.difficulty.unwrap_or_else(|| java_difficulty(data))),
     );
     put("SpawnX", Tag::Int(spawn.as_ref().map_or(0, |s| s.x) + dx));
-    put("SpawnY", Tag::Int(spawn.as_ref().map_or(32767, |s| s.y)));
+    put("SpawnY", Tag::Int(spawn.as_ref().map_or(32767, |s| s.y + raised)));
     put("SpawnZ", Tag::Int(spawn.as_ref().map_or(0, |s| s.z) + dz));
     let time = data
         .and_then(|d| d.get("Time"))
@@ -828,6 +831,13 @@ pub(crate) fn java_status(root: &NamedTag) -> Option<String> {
         .or_else(|| root.tag.get("Level")?.get("Status"))
         .and_then(Tag::as_str)
         .map(str::to_string)
+}
+
+/// Whether a chunk has all its blocks. (When a game of 1.18 or later opens an older world, its chunks start over as far as their status says, for what is
+/// below y 0. How far they had come stands beside it, and all that was built is still there.)
+pub(crate) fn is_finished(root: &NamedTag) -> bool {
+    let before = root.tag.get("below_zero_retrogen").and_then(|b| b.get("target_status")).and_then(Tag::as_str).map(str::to_string);
+    is_complete(before.or_else(|| java_status(root)).as_deref())
 }
 
 /// The compounds of an NBT list (anything else gives none).
@@ -899,6 +909,8 @@ struct JavaToBedrockStages<'a> {
     /// (index into `work`, local x, local z) of every chunk.
     jobs: &'a [(usize, usize, usize)],
     options: &'a ConvertOptions,
+    /// What is done with the part of the overworld below y 0, for a target that starts there.
+    depth: crate::depth::DepthMode,
     progress: &'a Progress,
     /// Blocks the target cannot hold are replaced as the user chose, before they are mapped.
     replace: Option<&'a BedrockReplacements>,
@@ -930,11 +942,11 @@ impl ChunkStages for JavaToBedrockStages<'_> {
 
     fn parse(&self, _: usize, slot: &mut JavaSlot) -> Result<Flow, Error> {
         let root = slot.root.take().expect("loaded");
-        if self.options.skip_partial_chunks && !is_complete(java_status(&root).as_deref()) {
+        if self.options.skip_partial_chunks && !is_finished(&root) {
             slot.out.report.skip("partially generated chunks", 1);
             return Ok(Flow::Skip);
         }
-        slot.block_entities = root
+        let mut tiles: Vec<Compound> = root
             .tag
             .get("block_entities")
             .or_else(|| root.tag.get("Level").and_then(|l| l.get("TileEntities")))
@@ -944,17 +956,16 @@ impl ChunkStages for JavaToBedrockStages<'_> {
             .flatten()
             .filter_map(|t| t.as_compound().cloned())
             .collect();
-        if !self.options.tile_entities {
-            slot.block_entities.clear();
-        }
         let biomes = crate::legacy::read_biomes(&root);
         // Older worlds keep entities inside the chunk.
-        let inline = compounds(
+        let inside = compounds(
             root.tag
                 .get("Entities")
-                .or_else(|| root.tag.get("Level").and_then(|l| l.get("Entities"))),
+                .or_else(|| root.tag.get("Level").and_then(|l| l.get("Entities")))
+                // (And newer ones those of a chunk that is not finished.)
+                .or_else(|| root.tag.get("entities")),
         );
-        slot.entities.extend(inline);
+        crate::java_entities::add_inside(&mut slot.entities, inside, |e| Some(e));
         let Ok(chunk) = Chunk::from_nbt(root) else {
             slot.out.report.skip("unreadable chunks", 1);
             return Ok(Flow::Invalid);
@@ -962,7 +973,14 @@ impl ChunkStages for JavaToBedrockStages<'_> {
         let mut chunk = chunk;
         // Worlds from before 26.x: numeric blocks, old names, old item and entity formats.
         let old = chunk.era == ChunkEra::Legacy;
-        crate::legacy::modernize_chunk(&mut chunk, biomes.as_ref(), &mut slot.out.report);
+        crate::legacy::modernize_chunk(&mut chunk, biomes.as_ref(), &tiles, &mut slot.out.report);
+        if old {
+            tiles.retain(|b| !crate::legacy::is_in_the_block(b));
+        }
+        slot.block_entities = if self.options.tile_entities { tiles } else { Vec::new() };
+        if chunk.data_version.is_some_and(|v| crate::legacy::BEDS_BY_DAMAGE.contains(&v.into())) {
+            slot.block_entities.iter_mut().chain(slot.entities.iter_mut()).for_each(crate::legacy::beds_of_1_12);
+        }
         if old || chunk.data_version.is_none_or(|v| v < crate::legacy::DV_COMPONENTS) {
             let report = &mut slot.out.report;
             slot.block_entities = slot
@@ -978,6 +996,7 @@ impl ChunkStages for JavaToBedrockStages<'_> {
         }
         if old {
             crate::legacy::colour_beds(&mut chunk, &slot.block_entities);
+            crate::legacy::chests_of_today(|x, y, z| chunk.block(x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize), &mut slot.block_entities);
         }
         if let Some(r) = self.replace {
             for section in &mut chunk.sections {
@@ -999,8 +1018,8 @@ impl ChunkStages for JavaToBedrockStages<'_> {
         let mut chunk = slot.chunk.take().expect("parsed");
         let dim = self.work[self.jobs[index].0].info;
         // A target whose overworld starts at y 0: deal with the part below it.
-        if crate::bedrock_layout::get().legacy_height && dim.number == 0 && crate::depth::applies(&chunk) {
-            let by = crate::depth::fix(&mut chunk, self.options.depth);
+        if crate::bedrock_layout::get().legacy_height && dim.number == 0 {
+            let by = crate::depth::fix(&mut chunk, self.depth);
             if by != 0 {
                 slot.block_entities.iter_mut().chain(slot.entities.iter_mut()).for_each(|c| crate::depth::raise(c, by));
             }
@@ -1036,29 +1055,35 @@ impl ChunkStages for JavaToBedrockStages<'_> {
     }
 }
 
-/// The name of a player's file in `players/data`.
-fn player_file(uuid: &[i32]) -> String {
-    let hex: String = uuid.iter().map(|part| format!("{:08x}", *part as u32)).collect();
-    format!("{}-{}-{}-{}-{}.dat", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
-}
-
-/// The single player of a Java world: inside `level.dat` before 26.x, and since then a file
-/// of their own that `level.dat` names.
-pub(crate) fn host_player(src: &Path, level: &NamedTag) -> Result<Option<Compound>, Error> {
-    let Some(data) = level.tag.get("Data") else { return Ok(None) };
-    if let Some(player) = data.get("Player").and_then(Tag::as_compound) {
-        return Ok(Some(player.clone()));
+/// The single player of a Java world, as the newest version has them: inside `level.dat` before 26.x, since then the file that `level.dat` names,
+/// and failing that the only player file there is.
+pub(crate) fn host_player(src: &Path, level: &NamedTag, report: &mut EditionReport) -> Option<Compound> {
+    let data = level.tag.get("Data")?;
+    let mut read = |path: &Path| {
+        let read = mctk_nbt::read_file(path, Flavor::Java).ok().and_then(|(_, root)| root.tag.as_compound().cloned());
+        if read.is_none() {
+            report.notes.push(format!("the player file {} could not be read and is left out", path.file_name().unwrap_or_default().to_string_lossy()));
+        }
+        read
+    };
+    let mut player = data.get("Player").and_then(Tag::as_compound).cloned();
+    // (That copy is of the level's version. A file that says none is from before 1.9.)
+    if let (Some(player), Some(version)) = (&mut player, data.get("DataVersion")) {
+        player.entry("DataVersion".into()).or_insert(version.clone());
     }
-    let Some(Tag::IntArray(uuid)) = data.get("singleplayer_uuid") else { return Ok(None) };
-    if uuid.len() != 4 {
-        return Ok(None);
+    if let (None, Some(Tag::IntArray(uuid))) = (&player, data.get("singleplayer_uuid"))
+        && let Ok(uuid) = <[i32; 4]>::try_from(uuid.as_slice())
+    {
+        let path = src.join("players/data").join(format!("{}.dat", crate::java_player::uuid_text(uuid)));
+        player = path.is_file().then(|| read(&path)).flatten();
     }
-    let path = src.join("players/data").join(player_file(uuid));
-    if !path.is_file() {
-        return Ok(None);
+    for folder in ["players/data", "playerdata"] {
+        let files: Vec<_> = std::fs::read_dir(src.join(folder)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "dat")).collect();
+        if let (None, [only]) = (&player, files.as_slice()) {
+            player = read(only);
+        }
     }
-    let (_, root) = mctk_nbt::read_file(path, Flavor::Java)?;
-    Ok(root.tag.as_compound().cloned())
+    Some(crate::java_player::of_today(player?, report))
 }
 
 /// [`java_to_bedrock`] with options and live progress.
@@ -1115,17 +1140,26 @@ pub fn java_to_bedrock_replacing(
         }
     }
     progress.regions_total.store(work.len(), Ordering::Relaxed);
+    let depth = match world.dimensions.iter().find(|d| d.id == "minecraft:overworld") {
+        Some(dim) if options.includes(0) && crate::bedrock_layout::get().legacy_height => crate::depth::of_dimension(dim, options, progress, |_| true)?,
+        _ => crate::depth::DepthMode::Clip,
+    };
+    let raised = depth == crate::depth::DepthMode::Raise;
     let stages = JavaToBedrockStages {
         work: &work,
         jobs: &jobs,
         options,
+        depth,
         progress,
         replace,
     };
     // Actors are stored apart from chunks: one record per actor plus, per chunk, the list
     // of the actors in it.
     let mut ids = crate::entity::ActorIds::default();
-    let host = host_player(src, &world.level.root)?;
+    let mut host = host_player(src, &world.level.root, &mut report);
+    if let Some(player) = host.as_mut().filter(|_| raised) {
+        crate::java_player::raise_player(player, &["minecraft:overworld"]);
+    }
     ids.player = match host.as_ref().and_then(|p| p.get("UUID")) {
         Some(Tag::IntArray(uuid)) => Some(uuid.clone()),
         _ => None,
@@ -1218,12 +1252,7 @@ pub fn java_to_bedrock_replacing(
             .notes
             .push("the world has no single-player data; Bedrock will create a new player".into());
     }
-    report.notes.push(
-        "mob AI state (targets, paths, memories) is not converted"
-            .into(),
-    );
-
-    let level = bedrock_level_dat(&world, options);
+    let level = bedrock_level_dat(&world, options, if raised { crate::depth::RAISE } else { 0 });
     entries.finish()?;
     std::fs::write(out.join("level.dat"), level.encode()?)?;
     std::fs::write(out.join("levelname.txt"), &world.level.name)?;
@@ -1253,6 +1282,22 @@ impl Column {
     fn has_terrain(&self) -> bool {
         !self.subchunks.is_empty() || self.legacy_terrain.is_some()
     }
+
+    /// Makes what is from before 1.2.13, a number for each block, subchunks as they are since.
+    fn bring_up_to_date(&mut self) -> Result<(), Error> {
+        let today = |blocks| SubChunk { version: 8, y: None, body: SubChunkBody::Palettized(vec![blocks]) }.encode();
+        for raw in self.subchunks.values_mut().filter(|raw| matches!(raw.first(), Some(0 | 2..=7))) {
+            *raw = today(crate::legacy::numbered_subchunk(&raw[1..]))?;
+        }
+        if let Some(terrain) = self.legacy_terrain.take() {
+            for (sy, blocks) in crate::legacy::numbered_terrain(&terrain) {
+                if let std::collections::btree_map::Entry::Vacant(free) = self.subchunks.entry(sy) {
+                    free.insert(today(blocks)?);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An item frame block found in a subchunk: local x, world y, local z, block name, states.
@@ -1265,22 +1310,24 @@ fn is_water(tag: &NamedTag) -> bool {
     )
 }
 
-/// One Bedrock subchunk as a Java section palette (26.x spelling: defaults omitted).
+/// One Bedrock subchunk as a Java section palette (26.x spelling: defaults omitted). `open` takes the blocks that do not say how they are joined, by
+/// the section's number.
 fn subchunk_to_java(
     storages: &[BedrockStorage],
     sy: i8,
     frames: &mut Vec<FrameBlock>,
+    open: (&mut crate::settle::Open, i32),
     report: &mut EditionReport,
 ) -> PalettedContainer<BlockState> {
     let m = mappings();
     let Some(blocks) = storages.first() else {
         return PalettedContainer::filled(BlockState::air(), 4096);
     };
-    let base: Vec<BlockState> = blocks
-        .palette
+    let read: Vec<Option<BedrockBlock>> = blocks.palette.iter().map(BedrockBlock::from_nbt).collect();
+    let base: Vec<BlockState> = read
         .iter()
-        .map(|p| {
-            let Some(b) = BedrockBlock::from_nbt(p) else {
+        .map(|b| {
+            let Some(b) = b else {
                 return BlockState::air();
             };
             // Item frames become entities (see `column_to_java`); a block caught mid-move has
@@ -1305,12 +1352,11 @@ fn subchunk_to_java(
             }
         })
         .collect();
-    let frame_slots: Vec<Option<(String, Compound)>> = blocks
-        .palette
-        .iter()
-        .map(|p| {
-            BedrockBlock::from_nbt(p)
-                .filter(|b| crate::frames::is_frame_block(&b.name))
+    open.0.section(open.1, blocks, &base);
+    let frame_slots: Vec<Option<(String, Compound)>> = read
+        .into_iter()
+        .map(|b| {
+            b.filter(|b| crate::frames::is_frame_block(&b.name))
                 .map(|b| (b.name, b.states))
         })
         .collect();
@@ -1388,6 +1434,27 @@ fn biomes_to_java(storage: Option<&BiomeStorage>, default: &str) -> PalettedCont
     out
 }
 
+/// The beds that have no block entity to say their color. All were red when they had none.
+fn beds_of_no_color(sections: &[Section], block_entities: &[Compound]) -> Vec<(i32, i32, i32, crate::block_entities::BlockEdit)> {
+    let bed = |s: &BlockState| s.name.ends_with("_bed") && crate::block_entities_more::DYES.iter().any(|dye| s.name.strip_prefix("minecraft:").is_some_and(|n| n.strip_prefix(dye) == Some("_bed")));
+    let at = |be: &Compound, key: &str| be.get(key).and_then(Tag::as_i64).unwrap_or(0) as i32;
+    let mut out = Vec::new();
+    for section in sections {
+        let Some(JavaStorage::Palette(p)) = &section.blocks else { continue };
+        if !p.palette.iter().any(bed) {
+            continue;
+        }
+        for i in (0..4096).filter(|i| bed(p.get(*i))) {
+            let (x, y, z) = ((i & 15) as i32, section.y as i32 * 16 + (i >> 8) as i32, (i >> 4 & 15) as i32);
+            let said = |be: &Compound| be.get("id").and_then(Tag::as_str) == Some("Bed") && (at(be, "x") & 15, at(be, "y"), at(be, "z") & 15) == (x, y, z);
+            if !block_entities.iter().any(said) {
+                out.push((x, y, z, crate::block_entities::BlockEdit { name: Some("minecraft:red_bed".into()), ..Default::default() }));
+            }
+        }
+    }
+    out
+}
+
 fn column_to_java(
     x: i32,
     z: i32,
@@ -1411,11 +1478,6 @@ fn column_to_java(
         }
     }
     let mut sections = Vec::new();
-    let mut legacy_terrain: BTreeMap<i8, PalettedContainer<BlockState>> = col
-        .legacy_terrain
-        .as_deref()
-        .map(|t| crate::legacy::bedrock_legacy_terrain(t, report).into_iter().collect())
-        .unwrap_or_default();
     // Chunks from before 1.18 keep one biome per column in `Data2D`.
     let column_biomes = match (&data3d, &col.data2d) {
         (None, Some(d)) => crate::legacy::Biomes::from_bedrock_data2d(d),
@@ -1423,17 +1485,12 @@ fn column_to_java(
     };
     let mut frame_blocks: Vec<FrameBlock> = Vec::new();
     let mut last_biomes: Option<&BiomeStorage> = None;
+    let mut open = crate::settle::Open::default();
     for sy in dim.java_sections.clone() {
-        let blocks = match col.subchunks.get(&sy) {
-            Some(raw) => match SubChunk::parse(raw)?.body {
-                SubChunkBody::Palettized(storages) => {
-                    subchunk_to_java(&storages, sy, &mut frame_blocks, report)
-                }
-                SubChunkBody::Legacy(body) => crate::legacy::bedrock_legacy_subchunk(&body, report),
-            },
-            None => legacy_terrain
-                .remove(&sy)
-                .unwrap_or_else(|| PalettedContainer::filled(BlockState::air(), 4096)),
+        let sub = col.subchunks.get(&sy).map(|raw| SubChunk::parse(raw)).transpose()?;
+        let blocks = match sub.map(|sub| sub.body) {
+            Some(SubChunkBody::Palettized(storages)) => subchunk_to_java(&storages, sy, &mut frame_blocks, (&mut open, i32::from(sy - dim.java_sections.start)), report),
+            _ => PalettedContainer::filled(BlockState::air(), 4096),
         };
         if let Some(b) = biome_by_section.get(&sy) {
             last_biomes = Some(b);
@@ -1490,6 +1547,7 @@ fn column_to_java(
             block_entities.extend(j.nbt);
         }
     }
+    block_edits.extend(beds_of_no_color(&sections, &col.block_entities));
     for (bx, by, bz, edit) in block_edits {
         let Some(section) = sections.iter_mut().find(|s| s.y as i32 == by.div_euclid(16)) else {
             continue;
@@ -1534,6 +1592,7 @@ fn column_to_java(
     structures.insert("References".into(), Tag::Compound(Compound::new()));
     structures.insert("starts".into(), Tag::Compound(Compound::new()));
     fields.insert("structures".into(), Tag::Compound(structures));
+    fields.extend(open.into_tag().map(|todo| ("UpgradeData".to_string(), todo)));
     // Item frames: a frame block with, usually, a block entity holding the item.
     let mut frames = Vec::new();
     if !frame_blocks.is_empty() {
@@ -1682,9 +1741,11 @@ fn java_level_files(
     data.insert("DataPacks".into(), Tag::Compound(packs));
     if let Some(p) = player {
         // 26.x keeps the player in a file of their own, which `level.dat` names.
-        if let Some(Tag::IntArray(uuid)) = p.get("UUID") {
+        if let Some(Tag::IntArray(uuid)) = p.get("UUID")
+            && let Ok(id) = <[i32; 4]>::try_from(uuid.as_slice())
+        {
             data.insert("singleplayer_uuid".into(), Tag::IntArray(uuid.clone()));
-            let path = out.join("players/data").join(player_file(uuid));
+            let path = out.join("players/data").join(format!("{}.dat", crate::java_player::uuid_text(id)));
             std::fs::create_dir_all(path.parent().expect("has a folder"))?;
             let mut file = p.clone();
             file.insert("DataVersion".into(), Tag::Int(JAVA_DATA_VERSION));
@@ -2054,6 +2115,7 @@ fn read_columns(src: &Path, options: &ConvertOptions, report: &mut EditionReport
         Vec::new,
         |found, job| {
             if let Some(col) = job.col.lock().expect("column").as_mut() {
+                col.bring_up_to_date()?;
                 for (sy, section) in around_sections(col) {
                     found.push(((DIMS[job.dim_index].number, job.x, sy, job.z), section));
                 }
@@ -2074,29 +2136,15 @@ fn read_columns(src: &Path, options: &ConvertOptions, report: &mut EditionReport
 fn around_sections(col: &Column) -> Vec<(i32, Box<[u8; 4096]>)> {
     use crate::settle::{Around, class};
     let m = mappings();
-    let mut report = EditionReport::default();
     let mut out = Vec::new();
     for (sy, raw) in &col.subchunks {
         let Ok(sub) = SubChunk::parse(raw) else { continue };
-        let section = match &sub.body {
-            SubChunkBody::Palettized(storages) => {
-                let Some(b) = storages.first() else { continue };
-                let classes: Vec<u8> = (b.palette.iter())
-                    .map(|p| BedrockBlock::from_nbt(p).and_then(|b| m.bedrock_to_java(&b.name, &b.states)).map_or(0, |j| class(&j.name)))
-                    .collect();
-                Around::section(&classes, |i| b.indices[mctk_bedrock::block_index(i & 15, i >> 8, (i >> 4) & 15)] as usize)
-            }
-            SubChunkBody::Legacy(body) => Around::java_section(&crate::legacy::bedrock_legacy_subchunk(body, &mut report)),
-        };
-        if let Some(s) = section {
+        let Some(b) = sub.blocks() else { continue };
+        let classes: Vec<u8> = (b.palette.iter())
+            .map(|p| BedrockBlock::from_nbt(p).and_then(|b| m.bedrock_to_java(&b.name, &b.states)).map_or(0, |j| class(&j.name)))
+            .collect();
+        if let Some(s) = Around::section(&classes, |i| b.indices[mctk_bedrock::block_index(i & 15, i >> 8, (i >> 4) & 15)] as usize) {
             out.push((*sy as i32, s));
-        }
-    }
-    if let Some(t) = &col.legacy_terrain {
-        for (sy, java) in crate::legacy::bedrock_legacy_terrain(t, &mut report) {
-            if let Some(s) = Around::java_section(&java).filter(|_| !col.subchunks.contains_key(&sy)) {
-                out.push((sy as i32, s));
-            }
         }
     }
     out
@@ -2177,6 +2225,12 @@ impl BedrockSource {
             .filter(|(_, j)| DIMS[j.dim_index].number == dimension)
             .map(|(i, j)| (i, ChunkPos::new(j.x + ox, j.z + oz)))
             .collect()
+    }
+
+    /// Whether a dimension has blocks below y 0 where its chunks go to a place that `inside` takes.
+    pub(crate) fn goes_below(&self, dimension: i32, inside: impl Fn(ChunkPos) -> bool) -> bool {
+        let deep = |j: &BedrockJob| j.col.lock().expect("column").as_ref().is_some_and(|c| c.subchunks.keys().any(|y| *y < 0));
+        self.columns(dimension).into_iter().any(|(index, to)| inside(to) && deep(&self.columns.jobs[index]))
     }
 
     /// Translates a column, once: its chunk and the entities in it.
@@ -2358,6 +2412,25 @@ pub fn bedrock_to_java_replacing(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_chunk_says_whether_it_is_finished() {
+        let root = |fields: Vec<(&str, Tag)>| NamedTag { name: String::new(), tag: Tag::Compound(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect()) };
+        let level = |status: &str| root(vec![("Level", Tag::Compound(Compound::from([("Status".to_string(), Tag::String(status.into()))])))]);
+        for status in ["full", "heightmaps", "spawn", "postprocessed", "finalized"] {
+            assert!(is_finished(&level(status)), "{status}");
+        }
+        for status in ["empty", "noise", "liquid_carvers", "features", "light", "decorated"] {
+            assert!(!is_finished(&level(status)), "{status}");
+        }
+        // (Until 1.12 a chunk has none.)
+        assert!(is_finished(&root(vec![("Level", Tag::Compound(Compound::new()))])));
+        let below = |status: &str| Tag::Compound(Compound::from([("target_status".to_string(), Tag::String(status.into()))]));
+        let empty = ("Status", Tag::String("minecraft:empty".into()));
+        assert!(is_finished(&root(vec![empty.clone(), ("below_zero_retrogen", below("minecraft:full"))])));
+        assert!(!is_finished(&root(vec![empty.clone(), ("below_zero_retrogen", below("minecraft:features"))])));
+        assert!(!is_finished(&root(vec![empty])));
+    }
+
     /// A Java chunk of stone with one air block at (3, 65, 4) for a frame to hang in.
     fn stone_chunk() -> Chunk {
         let mut blocks = PalettedContainer::filled(BlockState::new("minecraft:stone"), 4096);
@@ -2388,6 +2461,44 @@ mod tests {
         e.insert("ItemRotation".into(), Tag::Byte(2));
         e.insert("Item".into(), Tag::Compound(item));
         e
+    }
+
+    /// The single player is found wherever a version keeps them, and is read as one of today.
+    #[test]
+    fn the_host_is_found_and_brought_up_to_today() {
+        let of = |fields: Vec<(&str, Tag)>| fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect::<Compound>();
+        let s = |t: &str| Tag::String(t.into());
+        let dir = std::env::temp_dir().join(format!("mctk-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("playerdata")).unwrap();
+        let sword = of(vec![("Slot", Tag::Byte(0)), ("id", s("minecraft:diamond_sword")), ("Damage", Tag::Short(7)), ("Count", Tag::Byte(1)), ("tag", Tag::Compound(of(vec![("display", Tag::Compound(of(vec![("Name", s("Slayer"))])))])))]);
+        let wool = of(vec![("Slot", Tag::Byte(1)), ("id", s("minecraft:wool")), ("Damage", Tag::Short(14)), ("Count", Tag::Byte(5))]);
+        let bag = Tag::List(mctk_nbt::List::from_tags(TagType::Compound, vec![Tag::Compound(sword), Tag::Compound(wool)]).unwrap());
+        let player = of(vec![("Dimension", Tag::Int(-1)), ("Inventory", bag)]);
+        let level = |fields: Vec<(&str, Tag)>| NamedTag { name: String::new(), tag: Tag::Compound(of(vec![("Data", Tag::Compound(of(fields)))])) };
+        let right = |p: Option<Compound>, notes: usize, report: &EditionReport| {
+            let p = p.unwrap();
+            assert_eq!((p.get("Dimension"), report.notes.len()), (Some(&s("minecraft:the_nether")), notes));
+            let bag = p.get("Inventory").and_then(Tag::as_list).unwrap();
+            let (sword, wool) = (bag.get(0).unwrap(), bag.get(1).unwrap());
+            assert_eq!((wool.get("id"), wool.get("count")), (Some(&s("minecraft:red_wool")), Some(&Tag::Int(5))));
+            let more = sword.get("components").unwrap();
+            assert_eq!((more.get("minecraft:damage"), more.get("minecraft:custom_name").is_some()), (Some(&Tag::Int(7)), true));
+        };
+        // Inside level.dat, which says the version.
+        let mut report = EditionReport::default();
+        right(host_player(&dir, &level(vec![("DataVersion", Tag::Int(1343)), ("Player", Tag::Compound(player.clone()))]), &mut report), 0, &report);
+        // Nobody, then only a file (of before 1.9, which says no version), named by nothing.
+        assert!(host_player(&dir, &level(vec![]), &mut report).is_none());
+        let write = |name: &str, p: &Compound| std::fs::write(dir.join("playerdata").join(name), mctk_nbt::to_bytes(&NamedTag { name: String::new(), tag: Tag::Compound(p.clone()) }, Flavor::Java).unwrap()).unwrap();
+        write("88ffe39a-3a1d-4d25-a6a6-30235872d712.dat", &player);
+        right(host_player(&dir, &level(vec![("DataVersion", Tag::Int(3465))]), &mut report), 0, &report);
+        // One that cannot be read is said, and two could be anybody.
+        std::fs::write(dir.join("playerdata/88ffe39a-3a1d-4d25-a6a6-30235872d712.dat"), b"no player").unwrap();
+        assert!(host_player(&dir, &level(vec![]), &mut report).is_none() && report.notes.len() == 1);
+        write("00000000-0000-0000-0000-000000000001.dat", &player);
+        assert!(host_player(&dir, &level(vec![]), &mut report).is_none() && report.notes.len() == 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2513,8 +2624,23 @@ mod tests {
         let mut d2 = vec![0u8; 768];
         d2[512..].fill(4);
         col.data2d = Some(d2);
+        // The oldest have the whole column in one record. A section beside it is the newer one.
+        let mut terrain = vec![0u8; 32768 + 16384];
+        for (x, y, z, id) in [(1usize, 20usize, 2usize, 5u8), (3, 2, 4, 1), (7, 40, 7, 26)] {
+            terrain[x * 2048 + z * 128 + y] = id;
+        }
+        col.legacy_terrain = Some(terrain);
+        col.bring_up_to_date().unwrap();
+        assert!(col.legacy_terrain.is_none());
         let mut report = EditionReport::default();
         let (chunk, _) = column_to_java(0, 0, &col, &DIMS[0], (0, 0), &mut report).unwrap();
+        assert_eq!(chunk.block(1, 20, 2).unwrap().name, "minecraft:oak_planks");
+        // Beds had one color until a block entity said it.
+        assert_eq!(chunk.block(7, 40, 7).unwrap().name, "minecraft:red_bed");
+        let bed = [("id", Tag::String("Bed".into())), ("x", Tag::Int(7)), ("y", Tag::Int(40)), ("z", Tag::Int(7)), ("color", Tag::Byte(11))];
+        col.block_entities.push(bed.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+        let (blue, _) = column_to_java(0, 0, &col, &DIMS[0], (0, 0), &mut EditionReport::default()).unwrap();
+        assert_eq!(blue.block(7, 40, 7).unwrap().name, "minecraft:blue_bed");
         assert_eq!(chunk.block(3, 2, 4).unwrap().name, "minecraft:lime_wool");
         assert_eq!(chunk.block(0, 0, 0).unwrap().name, "minecraft:stone");
         assert!(report.unmapped.is_empty(), "{:?}", report.unmapped);

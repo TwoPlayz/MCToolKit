@@ -211,7 +211,8 @@ fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 fn number_box(ui: &mut Ui, rule: &mut Compound, key: &str, label: &str, range: std::ops::RangeInclusive<f64>, or: f64) {
     muted(ui, label);
     let mut v = number(rule, key, or);
-    if ui.add(egui::DragValue::new(&mut v).range(range).speed(0.25).max_decimals(2)).changed() {
+    // (A number of the file beyond that range stays as it is.)
+    if crate::number::show(ui, &mut v, false, |b| b.range(range).clamp_existing_to_range(false).speed(0.25).max_decimals(2)).changed() {
         set(rule, key, Some(written(v)));
     }
 }
@@ -220,7 +221,7 @@ fn number_box(ui: &mut Ui, rule: &mut Compound, key: &str, label: &str, range: s
 fn angle_box(ui: &mut Ui, rule: &mut Compound, key: &str, label: &str, color: Color32, range: std::ops::RangeInclusive<f64>) {
     ui.label(egui::RichText::new(label).color(color));
     let mut v = number(rule, key, 0.0);
-    if ui.add_sized(vec2(56.0, 20.0), egui::DragValue::new(&mut v).range(range).speed(0.25).max_decimals(2)).changed() {
+    if ui.add_sized(vec2(56.0, 20.0), |ui: &mut Ui| crate::number::show(ui, &mut v, false, |b| b.range(range).clamp_existing_to_range(false).speed(0.25).max_decimals(2))).changed() {
         set(rule, key, Some(written(v)));
     }
 }
@@ -499,7 +500,8 @@ fn meter(ui: &mut Ui, rule: &mut Compound, key: &str, label: &str, folder: &str,
     for i in 0..10 {
         let cell = Rect::from_min_size(pos2(r.left() + i as f32 * size, r.top()), Vec2::splat(size)).shrink(1.0);
         let filled = v - f64::from(i) * 2.0;
-        let draw = |name: &str| icons::pack_texture(&format!("{folder}{name}.png")).is_some_and(|f| icons::file_image(ui.painter(), cell, &f));
+        // (One still to come counts as drawn.)
+        let draw = |name: &str| icons::texture_ready(ui.painter(), cell, &format!("{folder}{name}.png")) != Some(false);
         let empty = draw(pictures[0]);
         if filled >= 2.0 {
             draw(pictures[2]);
@@ -1044,7 +1046,7 @@ fn insert_menus(ui: &mut Ui) -> Option<Insert> {
                 ui.memory_mut(|m| m.close_popup());
             }
             muted(ui, t!("grf_view.or_any_item"));
-            if let Some((id, data)) = crate::item_picker::show(ui, "", true).and_then(|m| mctk_mapping::legacy::legacy().numeric_item(&m)) {
+            if let Some((id, data)) = crate::item_picker::show(ui, "", crate::mob_edit::StackForm::Numeric).and_then(|m| mctk_mapping::legacy::legacy().numeric_item(&m)) {
                 let data = if data == 0 { String::new() } else { format!(":{data}") };
                 picked = Some(Insert::Picture(Some(format!("{{*ICON*}}{id}{data}{{*/ICON*}}"))));
                 ui.memory_mut(|m| m.close_popup());
@@ -1553,7 +1555,7 @@ fn item_picker(ui: &mut Ui, rule: &mut Compound, salt: impl std::hash::Hash) {
         let pick = widgets::button(ui, None, &label, 0.0, true);
         let mut chosen = None;
         ctx_menu::dropdown(ui, &pick, |ui, _| {
-            chosen = crate::item_picker::show(ui, modern.unwrap_or(""), true);
+            chosen = crate::item_picker::show(ui, modern.unwrap_or(""), crate::mob_edit::StackForm::Numeric);
         });
         if let Some((id, aux)) = chosen.and_then(|m| mctk_mapping::legacy::legacy().numeric_item(&m)) {
             set(rule, "itemId", Some(id.to_string()));

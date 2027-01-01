@@ -25,10 +25,14 @@ impl Edition {
     }
 }
 
+/// The names a Bedrock world's database can be left under. A save puts the old one aside and the new one in its place, and may be
+/// cut off in between: whoever opens the world then puts it back.
+pub const DB_ASIDE: [&str; 2] = ["db_mctk_old", "db_mctk_new"];
+
 /// Guesses the edition of a world folder or file.
 pub fn detect(path: &Path) -> Option<Edition> {
     if path.is_dir() {
-        if path.join("db").is_dir() {
+        if path.join("db").is_dir() || DB_ASIDE.iter().any(|d| path.join(d).is_dir()) {
             return Some(Edition::Bedrock);
         }
         if path.join("GAMEDATA").is_file() {

@@ -99,8 +99,8 @@ pub struct Registry {
     /// `storage_version`, `client_version`), written as `meta key<TAB>value` lines.
     pub meta: IndexMap<String, String>,
     /// Bedrock: how the newest version's block states are spelled in this older version, as
-    /// `(newest, this)` pairs of `name|key=b:1,key2=s:x` (`D` lines). A state not listed is
-    /// spelled the same in both.
+    /// `(newest, this)` pairs of `name|key=b:1,key2=s:x` (`D` lines). They come from changing one
+    /// state of a block at a time: one that is not listed can be spelled otherwise too.
     pub downgrades: Vec<(String, String)>,
 }
 

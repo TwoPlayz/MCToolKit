@@ -3,7 +3,7 @@
 //! their reports thrown away.
 
 use mctk_console::ConsoleChunk;
-use mctk_java::{BlockState, PalettedContainer};
+use mctk_java::BlockState;
 use mctk_nbt::{Compound, NamedTag, Tag};
 
 use crate::java_bedrock::EditionReport;
@@ -45,6 +45,12 @@ pub fn console_extended_value(state: &BlockState) -> Option<u16> {
     let value = (number(id, 0x7ff)? << 4) | number(state.properties.get("data")?, 15)?;
     let wet = state.properties.get("waterlogged").is_some_and(|w| w == "true");
     Some(if wet { value | mctk_console::V12_IN_WATER } else { value })
+}
+
+/// Whether only the newest console games have a block. (Bark all round is a block of its own there and a log's data in every other
+/// world, so that is in none of them out of place.)
+pub fn console_newest_only(state: &BlockState) -> bool {
+    console_extended_value(state).is_some() && mctk_mapping::legacy::legacy().numeric_state(state).is_none_or(|(id, _)| id > 255)
 }
 
 /// What a Bedrock block entity is in Java: its data (`None` for kinds Java keeps in the block,
@@ -131,8 +137,10 @@ pub fn java_block_entity_id(be: &Compound) -> Option<String> {
 /// data: Java's own `id`, old Java's and the console editions' (`Pig`, `EntityHorse`), or
 /// Bedrock's `identifier` (`minecraft:zombie_pigman`).
 pub fn java_entity_id(e: &Compound) -> Option<String> {
-    if let Some(b) = e.get("identifier").and_then(Tag::as_str) {
-        return crate::entity::java_entity_id_of(b).or_else(|| Some(b.to_string()));
+    // (Up to 1.8 Bedrock's mobs were numbers. The first console games have theirs as a short.)
+    let numbered = || mctk_mapping::old_bedrock::mob(e.get("id").filter(|id| matches!(id, Tag::Int(_)))?.as_i64()?);
+    if let Some(b) = e.get("identifier").and_then(Tag::as_str).map(str::to_string).or_else(numbered) {
+        return crate::entity::java_entity_id_of(&b).or(Some(b));
     }
     let id = e.get("id").and_then(Tag::as_str)?;
     if id.contains(':') {
@@ -160,37 +168,40 @@ fn snake(camel: &str) -> String {
     out
 }
 
-/// A Bedrock subchunk from before palettes (ids and data values) as Java block states.
-pub fn bedrock_legacy_subchunk(body: &[u8]) -> PalettedContainer<BlockState> {
-    crate::legacy::bedrock_legacy_subchunk(body, &mut EditionReport::default())
-}
-
-/// A Bedrock chunk from before subchunks (`LegacyTerrain`, 128 high) as Java sections.
-pub fn bedrock_legacy_terrain(body: &[u8]) -> Vec<(i8, PalettedContainer<BlockState>)> {
-    crate::legacy::bedrock_legacy_terrain(body, &mut EditionReport::default())
-}
+pub use crate::legacy::{numbered_subchunk, numbered_terrain};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Every value the games can hold, in water and out of it: read as a Java state, it is a block, and goes back as the same
-    /// value (a block that is moved is the one it was). All that goes is water around a block that Java's cannot stand in.
+    /// value (a block that is moved is the one it was). All that goes is water around a block that Java's cannot stand in, and what
+    /// `plain_value` says that Java has no word for.
     #[test]
     fn a_console_block_above_255_goes_back_as_it_was() {
-        let mut other = Vec::new();
+        const WET: u16 = mctk_console::V12_IN_WATER;
+        let (mut other, mut plainer) = (Vec::new(), std::collections::BTreeSet::new());
         for value in 0x1000..0x8000u16 {
-            for value in [value, value | mctk_console::V12_IN_WATER] {
+            for value in [value, value | WET] {
                 let state = console_extended_state(value);
                 assert!(!state.is_air(), "{value:#x}");
                 let back = console_extended_value(&state);
                 let never_wet = !mctk_mapping::mappings().complete_java(&state).properties.contains_key("waterlogged");
-                if back != Some(value) && !(never_wet && back == Some(value & !mctk_console::V12_IN_WATER)) {
+                let is = |v: u16| back == Some(v) || never_wet && back == Some(v & !WET);
+                // (The dead corals that stand, as they were written until 2.0.0, are the fans they should have been.)
+                let dead = matches!(value & !WET, 0x1078..=0x107C).then(|| value & WET | 0x1090 | (value & 7));
+                if is(value) {
+                    continue;
+                }
+                if is(crate::console_out::plain_value(value)) || dead.is_some_and(is) {
+                    plainer.insert((value & !WET) >> 4);
+                } else {
                     other.push(format!("{value:#x} {state:?} {back:x?}"));
                 }
             }
         }
         assert!(other.is_empty(), "{} of them: {:#?}", other.len(), &other[..other.len().min(40)]);
+        assert_eq!(plainer.into_iter().collect::<Vec<_>>(), [257, 258, 263, 264, 265, 270, 271, 272]);
         assert_eq!(console_extended_state(0x1110).name, "minecraft:blue_ice");
         assert_eq!(console_extended_value(&BlockState::new("minecraft:stone")), None);
     }

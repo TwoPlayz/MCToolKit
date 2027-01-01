@@ -11,7 +11,7 @@ use crate::nbt_view::NbtTree;
 use crate::settings::Settings;
 use crate::theme;
 use crate::widgets;
-use crate::workspace::{self, DocSource, Workspace};
+use crate::workspace::{self, DocSource, InTheWay, Workspace};
 use crate::world_picker::UiEdition;
 
 pub const LEFT_PANEL: f32 = 242.0;
@@ -28,7 +28,11 @@ pub struct EditorPage {
     confirm_close: bool,
     /// The "Save changes?" dialog is up.
     confirm_save: bool,
-    /// The same for an Xbox 360 world, which also asks what to save it as.
+    /// Something else wrote to what is about to be saved, or has it open: whether to save all the same is asked first.
+    in_the_way: Option<InTheWay>,
+    /// That was answered with yes.
+    sure: bool,
+    /// The dialogs of the worlds that are also asked what to save them as.
     xbox_save: Option<crate::xbox_save::XboxDialog>,
     ps3_save: Option<crate::ps3_save::Ps3Dialog>,
     bedrock_save: Option<crate::bedrock_save::BedrockDialog>,
@@ -108,6 +112,38 @@ pub(crate) fn dialog(
     }
 }
 
+/// "Save over newer changes?", for a world or file that something else wrote to since it was opened (or has open): whether to, once
+/// answered.
+fn save_over(ctx: &egui::Context, why: InTheWay, name: &str, backup: &str) -> Option<bool> {
+    let (title, text) = match why {
+        InTheWay::Newer => (t!("editor.save_over"), t!("editor.save_over_text", name = name)),
+        InTheWay::InGame => (t!("editor.open_in_game"), t!("editor.open_in_game_text").into()),
+    };
+    let lines = [(text, false), (backup.into(), true)];
+    let buttons = [(Some(Icon::Save), t!("editor.save_anyway")), (None, t!("common.cancel"))];
+    dialog(ctx, "save-over", title, &lines, &buttons, false).map(|answer| answer == Some(0))
+}
+
+/// Saves a world where it was opened from, as its save dialog does when nothing is changed in that.
+fn save_where_it_was(ws: &mut Workspace) -> Result<(), String> {
+    // (One set of backups, of what was there before all of this.)
+    let _stamp = mctk_console::pin_backup_stamp();
+    if let Some(package) = ws.from_package.clone() {
+        let details = crate::xbox_save::XboxDialog::new(ws.name.clone(), ws.package().as_deref(), "").details()?;
+        let keyvault = crate::xbox_save::keyvault().map_err(|e| t!("common.keyvault", e = e))?;
+        ws.save()?;
+        return ws.pack_into(&package, &details, keyvault.as_deref());
+    }
+    ws.save()?;
+    if let Some(file) = ws.console_file().filter(|_| ws.is_ps3()) {
+        let dialog = crate::ps3_save::Ps3Dialog::for_save(ws.name.clone(), &file);
+        if dialog.keeps_folder() {
+            dialog.update_folder()?;
+        }
+    }
+    Ok(())
+}
+
 /// The dialog shown after a save: success, nothing to do, or the error.
 fn saved_notice(result: Result<String, String>, name: &str) -> (Icon, String, String) {
     match result {
@@ -116,7 +152,14 @@ fn saved_notice(result: Result<String, String>, name: &str) -> (Icon, String, St
             t!("common.nothing_to_save").into(),
             t!("editor.there_were_no_changes_to_write").into(),
         ),
-        Ok(s) => (Icon::Check, t!("editor.save_successful").into(), t!("editor.in", s = s, name = name)),
+        Ok(s) => {
+            let mut said = t!("editor.in", s = s, name = name);
+            // (Put into a file of that name, it is named already: only the end of the sentence is still to come.)
+            if s.contains(name) {
+                said = s.trim_end_matches(',').chars().chain(said.chars().last()).collect();
+            }
+            (Icon::Check, t!("editor.save_successful").into(), said)
+        }
         Err(e) => (Icon::Close, t!("editor.save_failed").into(), e),
     }
 }
@@ -327,8 +370,11 @@ impl EditorPage {
             return;
         }
         if let Some(i) = self.workspaces.iter().position(|w| !w.is_single_file() && same_path(&w.original, path)) {
-            let name = self.workspaces[i].edition.subject(&self.workspaces[i].name);
-            self.already_open(i, &name);
+            // (The one something is being asked about stays in front.)
+            if !self.asking() {
+                let name = self.workspaces[i].edition.subject(&self.workspaces[i].name);
+                self.already_open(i, &name);
+            }
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -345,6 +391,11 @@ impl EditorPage {
     /// Takes in the world being opened once it is ready (and says it is being opened while it is not).
     pub fn poll_open(&mut self, ctx: &egui::Context, settings: &Settings) {
         let Some((_, rx)) = &self.opening else { return };
+        // (It does not come in front of a world that something is being asked about.)
+        if self.asking() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
         match rx.try_recv() {
             Ok(Ok(ws)) => {
                 heads::prefetch(&settings.working_dir().join("heads"), ws.players().into_iter().map(|(label, _)| label));
@@ -495,7 +546,7 @@ impl EditorPage {
         self.show_notice(ui.ctx());
         self.show_toast(ui.ctx());
         // A world being opened: only that is shown (not the chooser it was picked from).
-        if let Some((name, _)) = &self.opening {
+        if let Some((name, _)) = self.opening.as_ref().filter(|_| !self.asking()) {
             let area = ui.max_rect();
             let label = t!("main.opening", path = name);
             ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_center_size(area.center(), egui::vec2(320.0, 40.0))), |ui| {
@@ -629,6 +680,7 @@ impl EditorPage {
         let shown = self.workspaces.get(self.current).map(|ws| (self.current, ws.show_explorer));
         let arriving = crate::motion::changed(ui.ctx(), egui::Id::new("editor-enter"), shown);
         self.left_panel(ui, settings);
+        self.keep_up(ui.ctx(), settings);
         let full = ui.max_rect();
         // (Never inside out, in a window narrower than the panel.)
         let area = Rect::from_min_max(pos2((full.left() + LEFT_PANEL).min(full.right()), full.top()), full.max);
@@ -659,12 +711,46 @@ impl EditorPage {
         request
     }
 
-    /// Before closing: the save dialog of the next Xbox 360, PS3 or Bedrock world with changes, which asks what to save it as.
-    /// Whether there was one.
+    /// Whether something is being asked about the world in front, which then stays that.
+    pub fn asking(&self) -> bool {
+        self.confirm_save || self.confirm_close || self.workspaces.get(self.current).is_some_and(|w| w.pending_close.is_some())
+    }
+
+    /// Save was asked for: the question comes up, if there is anything to save.
+    fn ask_to_save(&mut self) {
+        let Some(ws) = self.workspaces.get_mut(self.current) else { return };
+        ws.take_in_text();
+        if ws.dirty() {
+            (self.confirm_save, self.in_the_way, self.sure) = (true, ws.in_the_way(), false);
+        } else {
+            self.status = t!("common.nothing_to_save").into();
+        }
+    }
+
+    /// Before the app is closed: what is being written in the tabs of its worlds counts as written.
+    pub fn take_in_text(&mut self) {
+        self.workspaces.iter_mut().for_each(Workspace::take_in_text);
+    }
+
+    /// Saves the world in front, and says how that went.
+    fn save_now(&mut self) {
+        let Some(ws) = self.workspaces.get_mut(self.current) else {
+            self.save_dialog_done(false);
+            return;
+        };
+        let (name, result) = (ws.name.clone(), ws.save());
+        self.save_dialog_saved(result, &name);
+    }
+
+    /// Before closing: the question about the next world with changes that has one, on how to save it (Xbox 360, PS3, Bedrock) or
+    /// whether to save over what something else wrote. Whether there was one.
     pub fn save_before_quit(&mut self) -> bool {
-        let Some(i) = self.workspaces.iter().position(|w| w.dirty() && w.asks_how_to_save()) else {
+        (self.confirm_save, self.confirm_close, self.in_the_way, self.sure) = (false, false, None, false);
+        self.workspaces.iter_mut().for_each(|w| w.pending_close = None);
+        let Some(i) = self.workspaces.iter().position(|w| w.dirty() && w.asks_before_saving()) else {
             return false;
         };
+        self.in_the_way = self.workspaces[i].in_the_way();
         self.current = i;
         self.choosing = false;
         self.notice = None;
@@ -676,9 +762,40 @@ impl EditorPage {
         true
     }
 
+    /// The window can show nothing any more, as the graphics card was lost, and is about to start again. What is not saved is asked
+    /// about with `ask` (a text, and whether it is a question; the answer is whether it was yes, or `None` when it could not be shown),
+    /// and saved where it was opened from.
+    pub fn rescue(&mut self, mut ask: impl FnMut(String, bool) -> Option<bool>) {
+        self.take_in_text();
+        let names: Vec<&str> = self.workspaces.iter().filter(|w| w.dirty()).map(|w| w.name.as_str()).collect();
+        let which = match names.as_slice() {
+            [] => return,
+            [one] => one.to_string(),
+            many => t!("main.worlds", many = many.len(), value = many.join(", ")),
+        };
+        let (why, what) = (t!("editor.graphics_card_reset"), t!("main.has_changes_that_are_not_saved", which = which));
+        // (Where nobody could be asked it is saved: every save keeps what was there before.)
+        if ask(format!("{why}\n\n{what}\n{}", t!("main.save_changes_before_closing")), true) == Some(false) {
+            return;
+        }
+        for ws in self.workspaces.iter_mut().filter(|w| w.dirty()) {
+            let why = ws.in_the_way().map(|why| match why {
+                InTheWay::Newer => t!("editor.save_over_text", name = ws.name),
+                InTheWay::InGame => format!("{}: {}\n\n{}", ws.name, t!("editor.open_in_game"), t!("editor.open_in_game_text")),
+            });
+            if why.is_some_and(|why| ask(format!("{why}\n\n{}", t!("editor.save_all_the_same")), true) != Some(true)) {
+                continue;
+            }
+            if let Err(e) = save_where_it_was(ws) {
+                ask(t!("common.could_not_save", name = ws.name, e = e), false);
+            }
+        }
+    }
+
     /// The save dialog is done with: `saved`, or given up on.
     fn save_dialog_done(&mut self, saved: bool) {
         self.confirm_save = false;
+        (self.xbox_save, self.ps3_save, self.bedrock_save) = (None, None, None);
         if std::mem::take(&mut self.saving_to_quit) {
             self.quit_answer = Some(saved);
         }
@@ -687,6 +804,10 @@ impl EditorPage {
     /// The outcome of a save from a dialog, said and counted.
     fn save_dialog_saved(&mut self, result: Result<String, String>, name: &str) {
         crate::jobs::finished();
+        if let Some(ws) = self.workspaces.get_mut(self.current) {
+            // (The save itself may have gone through, and what came after it not: then the world is still to be saved.)
+            ws.world_changed |= result.is_err();
+        }
         let saved = result.is_ok();
         self.notice = Some(saved_notice(result, name));
         self.save_dialog_done(saved);
@@ -702,14 +823,25 @@ impl EditorPage {
             Some(file) => crate::ps3_save::Ps3Dialog::for_save(ws.name.clone(), &file),
             None => crate::ps3_save::Ps3Dialog::new(ws.name.clone()),
         });
-        match dialog.show(ctx, settings) {
+        let answer = dialog.show(ctx, settings);
+        // (The game may have written it while this was up.)
+        if !self.sure && matches!(answer, crate::ps3_save::Answer::Save) {
+            self.in_the_way = ws.in_the_way();
+        }
+        match answer {
             crate::ps3_save::Answer::Open => self.ps3_save = Some(dialog),
             crate::ps3_save::Answer::Cancel => self.save_dialog_done(false),
+            crate::ps3_save::Answer::Save if self.in_the_way.is_some() => self.ps3_save = Some(dialog),
             crate::ps3_save::Answer::Save => {
+                // (One set of backups, of what was there before all of this.)
+                let _stamp = mctk_console::pin_backup_stamp();
                 let name = ws.name.clone();
                 let result = ws.save().and_then(|saved| {
                     if dialog.keeps_folder() {
-                        dialog.update_folder()?;
+                        let updated = dialog.update_folder();
+                        // (That was written from here too. What the game writes while a window for the new one is up is not.)
+                        ws.note_on_disk();
+                        updated?;
                         return Ok(t!("editor.and_signed_the_save_folder_again", saved = saved));
                     }
                     // (A loose GAMEDATA saved as such is already saved.)
@@ -733,9 +865,14 @@ impl EditorPage {
             return;
         };
         let mut dialog = self.bedrock_save.take().unwrap_or_else(|| crate::bedrock_save::BedrockDialog::edited(ws.name.clone(), &ws.original));
-        match dialog.show(ctx, Some(note)) {
+        let answer = dialog.show(ctx, Some(note));
+        if !self.sure && matches!(answer, crate::bedrock_save::Answer::Save) {
+            self.in_the_way = ws.in_the_way();
+        }
+        match answer {
             crate::bedrock_save::Answer::Open => self.bedrock_save = Some(dialog),
             crate::bedrock_save::Answer::Cancel => self.save_dialog_done(false),
+            crate::bedrock_save::Answer::Save if self.in_the_way.is_some() => self.bedrock_save = Some(dialog),
             crate::bedrock_save::Answer::Save => {
                 let rename = dialog.name() != ws.name;
                 let renamed = if rename { ws.rename_bedrock(dialog.name()) } else { Ok(()) };
@@ -763,11 +900,19 @@ impl EditorPage {
         };
         let dialog = self.xbox_save.get_or_insert_with(|| crate::xbox_save::XboxDialog::new(ws.name.clone(), ws.package().as_deref(), &settings.xbox_worlds));
         let mut saved = false;
+        // (The emulator may have written the world while this was up, or a window to pick a file in.)
+        let sure = self.sure;
+        let in_the_way = |ws: &Workspace| ws.in_the_way().filter(|_| !sure);
         match dialog.show(ctx, settings, Some(note)) {
             crate::xbox_save::Answer::Open => return,
             crate::xbox_save::Answer::Cancel => {}
             crate::xbox_save::Answer::Save => {
+                self.in_the_way = in_the_way(ws);
+                if self.in_the_way.is_some() {
+                    return;
+                }
                 let name = ws.name.clone();
+                let newer = ws.changed_on_disk();
                 let result = if dialog.xenia {
                     let dialog: &crate::xbox_save::XboxDialog = dialog;
                     ws.save().and_then(|_| ws.save_to_xenia(dialog)).inspect(|_| {
@@ -781,6 +926,10 @@ impl EditorPage {
                     });
                     // (Not picked: the dialog stays.)
                     let Some(package) = package else { return };
+                    self.in_the_way = in_the_way(ws);
+                    if self.in_the_way.is_some() {
+                        return;
+                    }
                     dialog.details().and_then(|details| {
                         let keyvault = crate::xbox_save::keyvault().map_err(|e| t!("common.keyvault", e = e))?;
                         let saved = ws.save()?;
@@ -789,27 +938,39 @@ impl EditorPage {
                         let how = if keyvault.is_some() { t!("common.signed") } else { t!("common.unsigned") };
                         Ok(if saved == t!("common.nothing_to_save") { t!("editor.put_the_world_into", into = into, how = how) } else { t!("editor.and_put_the_world_into", saved = saved, into = into, how = how) })
                     })
-                } else if let Some(package) = mctk_console::unpacked_from(&ws.original) {
-                    // Opened from a .bin, so the user has no savegame.dat yet: where it goes is asked.
+                } else if let Some(package) = ws.from_package.clone() {
+                    // Opened from a .bin (there still or not), so the user has no savegame.dat yet: where it goes is asked.
                     let mut pick = settings.dialog(t!("editor.save_savegame_dat_as")).set_file_name("savegame.dat");
-                    if let Some(folder) = package.parent() {
+                    if let Some(folder) = package.parent().filter(|f| f.is_dir()) {
                         pick = pick.set_directory(folder);
                     }
                     // (Not picked: the dialog stays.)
                     let Some(dest) = pick.save_file() else { return };
+                    self.in_the_way = in_the_way(ws);
+                    if self.in_the_way.is_some() {
+                        return;
+                    }
                     ws.save().and_then(|_| ws.copy_save_to(&dest)).map(|()| t!("editor.saved_the_world_to", dest = dest.display()))
                 } else {
                     ws.save()
                 };
                 crate::jobs::finished();
+                // (When it failed, what something else wrote is asked about again.)
+                if result.is_ok() || !newer {
+                    ws.note_on_disk();
+                }
+                // (Into the package it did not go, say: then the world is still to be saved.)
+                if result.is_err() {
+                    ws.still_unsaved();
+                }
                 saved = result.is_ok();
                 self.notice = Some(saved_notice(result, &name));
             }
         }
-        self.xbox_save = None;
         self.save_dialog_done(saved);
     }
 
+    /// The left side: which world, its buttons, and the list of its files.
     fn left_panel(&mut self, ui: &mut Ui, settings: &mut Settings) {
         let full = ui.max_rect();
         let panel = Rect::from_min_size(full.min, vec2(LEFT_PANEL, full.height()));
@@ -949,10 +1110,15 @@ impl EditorPage {
         });
         ui.add_space(4.0);
         let half = (LEFT_PANEL - 20.0) / 2.0;
-        let dirty = self.workspaces.get(self.current).is_some_and(|w| w.dirty());
+        // (A text that is still being written is saved with the rest.)
+        let dirty = self.workspaces.get(self.current).is_some_and(|w| w.dirty() || w.is_written_in());
         ui.horizontal(|ui| {
             if widgets::button(ui, Some(Icon::Close), t!("editor.close"), half, true).clicked() {
-                if dirty {
+                let unsaved = self.workspaces.get_mut(self.current).is_some_and(|w| {
+                    w.take_in_text();
+                    w.dirty()
+                });
+                if unsaved {
                     self.confirm_close = true;
                 } else {
                     self.close_current();
@@ -960,7 +1126,7 @@ impl EditorPage {
             }
             // Grayed out until there is something to write.
             if widgets::button(ui, Some(Icon::Save), t!("common.save"), half, dirty).clicked() {
-                self.confirm_save = true;
+                self.ask_to_save();
             }
         });
         // Undo and Redo, under Close and Save: the open tab's tag edits and the file changes on
@@ -1026,90 +1192,6 @@ impl EditorPage {
                 }
             }
         }
-        // Ctrl+Z and Ctrl+Y (Ctrl+Shift+Z) for the open tab, as the buttons above.
-        // In the World Explorer, for its tools (unless a box is being typed in).
-        let in_explorer = self.workspaces.get(self.current).is_some_and(|w| w.show_explorer);
-        let typing = if in_explorer {
-            ui.ctx().wants_keyboard_input()
-        } else {
-            self.workspaces
-                .get(self.current)
-                .and_then(|w| w.active.and_then(|i| w.docs.get(i)))
-                .is_none_or(|d| d.tree.is_typing())
-        };
-        let (mut undo, mut redo) = (false, false);
-        let idle = !typing && !self.confirm_save && !self.confirm_close && self.notice.is_none();
-        if idle {
-            use crate::keys::{Cmd, consume};
-            ui.input_mut(|i| {
-                redo |= consume(i, Cmd::RedoToo) || consume(i, Cmd::Redo);
-                undo |= consume(i, Cmd::Undo);
-            });
-        }
-        if undo || redo {
-            if let Some(ws) = self.workspaces.get_mut(self.current) {
-                let result = if redo && !undo { ws.redo_any() } else { ws.undo_any() };
-                match result {
-                    Ok(note) if !note.is_empty() => self.status = note,
-                    Err(e) => self.status = e,
-                    _ => {}
-                }
-            }
-        }
-        if self.confirm_save {
-            let (name, copied) = self
-                .workspaces
-                .get(self.current)
-                .map(|w| (w.name.clone(), w.copied))
-                .unwrap_or_default();
-            let backup = if copied {
-                t!("editor.the_original_is_backed_up_to_a_mctbackup")
-            } else {
-                t!("editor.each_file_is_backed_up_the_first_time_it")
-            };
-            let ws = self.workspaces.get(self.current);
-            let (xbox, ps3, bedrock) = (ws.is_some_and(|w| w.is_xbox360()), ws.is_some_and(|w| w.is_ps3()), ws.is_some_and(|w| w.bedrock.is_some()));
-            if xbox {
-                self.xbox_save_ui(ui.ctx(), settings, backup);
-            } else if ps3 {
-                self.ps3_save_ui(ui.ctx(), settings);
-            } else if bedrock {
-                self.bedrock_save_ui(ui.ctx(), settings, backup);
-            } else {
-                let lines = [(t!("editor.your_edits_to_will_be_written_to_disk", name = name), false), (backup.into(), true)];
-                let answer = dialog(ui.ctx(), "confirm-save", t!("editor.save_changes"), &lines, &[(Some(Icon::Save), t!("common.save")), (None, t!("common.cancel"))], true);
-                match answer {
-                    Some(Some(0)) => {
-                        self.confirm_save = false;
-                        if let Some(ws) = self.workspaces.get_mut(self.current) {
-                            let name = ws.name.clone();
-                            let result = ws.save();
-                            crate::jobs::finished();
-                            self.notice = Some(saved_notice(result, &name));
-                        }
-                    }
-                    Some(_) => self.confirm_save = false,
-                    None => {}
-                }
-            }
-        }
-        if self.confirm_close {
-            let answer = dialog(
-                ui.ctx(),
-                "confirm-close",
-                t!("editor.close_this_world"),
-                &[(t!("editor.it_has_unsaved_changes").into(), false)],
-                &[(Some(Icon::Close), t!("editor.close_anyway")), (None, t!("common.cancel"))],
-                false,
-            );
-            if let Some(a) = answer {
-                self.confirm_close = false;
-                if a == Some(0) {
-                    self.close_current();
-                }
-            }
-        }
-        self.close_tab_dialog(ui.ctx());
         let Some(ws) = self.workspaces.get_mut(self.current) else {
             return;
         };
@@ -1286,7 +1368,110 @@ impl EditorPage {
         self.list_end = rows_top.get().y + scrolled.content_size.y;
         file_select(ui, ws, scrolled.inner_rect, rows_top.get());
         sidebar_shortcuts(ui, ws);
-        file_rename_dialog(ui, ws);
+    }
+
+    /// The keys for undoing, the questions before saving and closing, and what was asked for in the lists of files (another name,
+    /// deleting).
+    fn keep_up(&mut self, ctx: &egui::Context, settings: &mut Settings) {
+        // Ctrl+Z and Ctrl+Y (Ctrl+Shift+Z) for the open tab, as the buttons on the left.
+        // In the World Explorer, for its tools (unless a box is being typed in).
+        let in_explorer = self.workspaces.get(self.current).is_some_and(|w| w.show_explorer);
+        let typing = if in_explorer {
+            ctx.wants_keyboard_input()
+        } else {
+            // (Also in a window over the tags, or in a menu's box.)
+            crate::keys::are_taken(ctx)
+                || self
+                    .workspaces
+                    .get(self.current)
+                    .and_then(|w| w.active.and_then(|i| w.docs.get(i)))
+                    .is_some_and(|d| d.tree.is_typing())
+        };
+        let (mut undo, mut redo) = (false, false);
+        // (Nor behind a question or dialog, whichever it is.)
+        let idle = !typing && self.notice.is_none() && !ctx.memory(|m| m.top_modal_layer().is_some());
+        if idle {
+            use crate::keys::{Cmd, consume};
+            ctx.input_mut(|i| {
+                redo |= consume(i, Cmd::RedoToo) || consume(i, Cmd::Redo);
+                undo |= consume(i, Cmd::Undo);
+            });
+        }
+        if undo || redo {
+            if let Some(ws) = self.workspaces.get_mut(self.current) {
+                let result = if redo && !undo { ws.redo_any() } else { ws.undo_any() };
+                match result {
+                    Ok(note) if !note.is_empty() => self.status = note,
+                    Err(e) => self.status = e,
+                    _ => {}
+                }
+            }
+        }
+        if self.confirm_save {
+            let (name, copied) = self
+                .workspaces
+                .get(self.current)
+                .map(|w| (w.name.clone(), w.copied))
+                .unwrap_or_default();
+            let backup = if copied {
+                t!("editor.the_original_is_backed_up_to_a_mctbackup")
+            } else {
+                t!("editor.each_file_is_backed_up_the_first_time_it")
+            };
+            let ws = self.workspaces.get(self.current);
+            let (xbox, ps3, bedrock) = (ws.is_some_and(|w| w.is_xbox360()), ws.is_some_and(|w| w.is_ps3()), ws.is_some_and(|w| w.bedrock.is_some()));
+            if let Some(why) = self.in_the_way {
+                let answer = save_over(ctx, why, &name, backup);
+                (self.in_the_way, self.sure) = (answer.is_none().then_some(why), answer == Some(true));
+                match answer {
+                    // (Those that are asked how to save them are asked that next.)
+                    Some(true) if !(xbox || ps3 || bedrock) => self.save_now(),
+                    Some(false) => self.save_dialog_done(false),
+                    _ => {}
+                }
+            } else if xbox {
+                self.xbox_save_ui(ctx, settings, backup);
+            } else if ps3 {
+                self.ps3_save_ui(ctx, settings);
+            } else if bedrock {
+                self.bedrock_save_ui(ctx, settings, backup);
+            } else {
+                let lines = [(t!("editor.your_edits_to_will_be_written_to_disk", name = name), false), (backup.into(), true)];
+                let answer = dialog(ctx, "confirm-save", t!("editor.save_changes"), &lines, &[(Some(Icon::Save), t!("common.save")), (None, t!("common.cancel"))], true);
+                // (Something else may have written to it while this was up.)
+                if answer == Some(Some(0)) {
+                    self.in_the_way = self.workspaces.get(self.current).and_then(Workspace::in_the_way);
+                }
+                match answer {
+                    Some(Some(0)) if self.in_the_way.is_some() => {}
+                    Some(Some(0)) => self.save_now(),
+                    Some(_) => self.save_dialog_done(false),
+                    None => {}
+                }
+            }
+        }
+        if self.confirm_close {
+            let answer = dialog(
+                ctx,
+                "confirm-close",
+                t!("editor.close_this_world"),
+                &[(t!("editor.it_has_unsaved_changes").into(), false)],
+                &[(Some(Icon::Close), t!("editor.close_anyway")), (None, t!("common.cancel"))],
+                false,
+            );
+            if let Some(a) = answer {
+                self.confirm_close = false;
+                if a == Some(0) {
+                    self.close_current();
+                }
+            }
+        }
+        self.close_tab_dialog(ctx);
+        // (A single file has no list to rename or delete anything in.)
+        let Some(ws) = self.workspaces.get_mut(self.current).filter(|w| !w.is_single_file()) else {
+            return;
+        };
+        file_rename_dialog(ctx, ws);
         // Deleting is reversible until the save (Undo on the row), so it asks for nothing.
         let doomed = std::mem::take(&mut ws.pending_delete);
         if !doomed.is_empty() {
@@ -1324,18 +1509,29 @@ impl EditorPage {
         } else {
             t!("editor.the_file_is_backed_up_the_first_time_it")
         };
-        let answer = dialog(
-            ctx,
-            "confirm-close-tab",
-            &t!("editor.save_changes_to", title = title),
-            &[
-                (t!("editor.your_edits_will_be_lost_if_you_dont_save").into(), false),
-                (note.into(), true),
-            ],
-            &[(Some(Icon::Save), t!("common.save")), (None, t!("common.dont_save")), (None, t!("common.cancel"))],
-            true,
-        );
+        let answer = if let Some(why) = self.in_the_way {
+            save_over(ctx, why, &title, note).map(|yes| Some(if yes { 0 } else { 2 }))
+        } else {
+            dialog(
+                ctx,
+                "confirm-close-tab",
+                &t!("editor.save_changes_to", title = title),
+                &[
+                    (t!("editor.your_edits_will_be_lost_if_you_dont_save").into(), false),
+                    (note.into(), true),
+                ],
+                &[(Some(Icon::Save), t!("common.save")), (None, t!("common.dont_save")), (None, t!("common.cancel"))],
+                true,
+            )
+        };
+        let sure = self.in_the_way.is_some();
         match answer {
+            Some(Some(0)) if !sure => self.in_the_way = ws.in_the_way(),
+            Some(_) => self.in_the_way = None,
+            None => {}
+        }
+        match answer {
+            Some(Some(0)) if self.in_the_way.is_some() => {}
             Some(Some(0)) => {
                 ws.pending_close = None;
                 let result = ws.save_doc(i);
@@ -1667,9 +1863,9 @@ fn row_marker(ui: &Ui, rect: Rect, gone: bool, fresh: bool, edited: bool) {
 }
 
 /// The right-click menu of a deleted row: it can only be brought back.
-fn restore_menu(ws: &mut Workspace, resp: &egui::Response, source: &DocSource) {
+fn restore_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, source: &DocSource) {
     let root = ws.gone_root(source);
-    resp.context_menu(|ui| {
+    crate::ctx_menu::context(ui, resp, |ui, _| {
         if root.is_some() && crate::nbt_view::white_item(ui, Icon::Undo, t!("common.undo")) {
             if let Some(root) = &root {
                 ws.restore_deleted(root);
@@ -1754,7 +1950,7 @@ fn file_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, path: &Path,
     let fresh = !gone && ws.is_fresh(path);
     row_marker(ui, resp.rect, gone, fresh, !gone && !fresh && ws.is_edited(path));
     if gone {
-        restore_menu(ws, resp, &source);
+        restore_menu(ui, ws, resp, &source);
         return;
     }
     let targets: Vec<PathBuf> = if ws.selected_files.iter().any(|p| p == path) {
@@ -1837,10 +2033,7 @@ fn player_locate_menu(ui: &mut Ui, ws: &mut Workspace, source: &DocSource) {
     // (A world's `level.dat` keeps its player under Data.)
     let p = if root.contains_key("Pos") { Some(&root) } else { root.get("Data").and_then(|d| d.get("Player")).and_then(mctk_nbt::Tag::as_compound) };
     let Some(p) = p else { return };
-    let pos: Vec<f64> = p.get("Pos").and_then(mctk_nbt::Tag::as_list).map(|l| l.iter().filter_map(mctk_nbt::Tag::as_f64).collect()).unwrap_or_default();
-    if pos.len() != 3 {
-        return;
-    }
+    let Some(at) = crate::map_view::feet(p) else { return };
     let dim = match (p.get("Dimension"), p.get("DimensionId")) {
         (Some(mctk_nbt::Tag::String(s)), _) => Some(s.trim_start_matches("minecraft:").to_string()),
         (Some(t), _) => t.as_i64().map(|n| if n == -1 { "the_nether" } else if n == 1 { "the_end" } else { "overworld" }.to_string()),
@@ -1848,7 +2041,7 @@ fn player_locate_menu(ui: &mut Ui, ws: &mut Workspace, source: &DocSource) {
         _ => None,
     };
     if ctx_menu::item(ui, Icon::ChunkGrid, t!("nbt_view.locate_in_explorer"), "", true) {
-        ws.map.locate(dim.as_deref(), [pos[0], pos[1], pos[2]]);
+        ws.map.locate(dim.as_deref(), at);
         ws.show_explorer = true;
     }
 }
@@ -1939,17 +2132,16 @@ fn file_select(ui: &Ui, ws: &mut Workspace, area: Rect, top: egui::Pos2) {
 }
 
 /// The "Rename" window for a file or folder: the old name starts out selected.
-fn file_rename_dialog(ui: &Ui, ws: &mut Workspace) {
+fn file_rename_dialog(ctx: &egui::Context, ws: &mut Workspace) {
     let Some((path, mut name)) = ws.renaming_file.take() else {
         return;
     };
-    let ctx = ui.ctx().clone();
     let (mut keep, mut done) = (true, false);
     egui::Window::new(t!("common.rename"))
         .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, crate::motion::window_offset(&ctx, "file-rename"))
-        .show(&ctx, |ui| {
+        .anchor(Align2::CENTER_CENTER, crate::motion::window_offset(ctx, "file-rename"))
+        .show(ctx, |ui| {
             let field = egui::Id::new("file-rename-field");
             let mut edit = egui::TextEdit::singleline(&mut name).id(field).show(ui);
             edit.response.request_focus();
@@ -2042,7 +2234,7 @@ fn entry_ctx(ui: &mut Ui, ws: &mut Workspace, resp: &egui::Response, source: &Do
     let gone = ws.is_gone(source);
     row_marker(ui, resp.rect, gone, false, false);
     if gone {
-        restore_menu(ws, resp, source);
+        restore_menu(ui, ws, resp, source);
         return;
     }
     let is_map = match source {
@@ -2613,7 +2805,8 @@ fn tabs(
         }
     }
     if let Some(i) = close {
-        // Unsaved edits: ask first (the dialog is in the left panel code, next to the others).
+        // Unsaved edits, or something being written there: ask first (the dialog is in `keep_up`, next to the others).
+        ws.docs[i].tree.take_in_text();
         if ws.docs[i].tree.dirty && !ws.docs[i].tree.read_only {
             ws.pending_close = Some(ws.docs[i].uid);
         } else {
@@ -2767,13 +2960,10 @@ mod tests {
         }
     }
 
-    /// Settings and game rules clicked in the side panel is the row picked, and level.dat no longer is: neither highlighted
-    /// nor what Delete deletes. Then level.dat clicked is, and shows its tags. So too for a row picked by a drag, and for a
-    /// folder of a console save.
-    #[test]
-    fn the_settings_row_is_picked_like_any_other() {
+    /// A folder of its own with a level.dat in it: both of them.
+    fn small_world(name: &str) -> (PathBuf, PathBuf) {
         use mctk_nbt::{Compound, NamedTag, Tag};
-        let dir = std::env::temp_dir().join(format!("mctk-settings-row-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mctk-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let level = dir.join("level.dat");
         let mut rules = Compound::new();
@@ -2785,6 +2975,417 @@ mod tests {
         let mut root = Compound::new();
         root.insert("Data".into(), Tag::Compound(data));
         std::fs::write(&level, mctk_nbt::to_bytes(&NamedTag { name: String::new(), tag: Tag::Compound(root) }, mctk_nbt::Flavor::Java).unwrap()).unwrap();
+        (dir, level)
+    }
+
+    /// A window with nothing but the page in it, gone through frame by frame.
+    struct Window {
+        ctx: egui::Context,
+        settings: Settings,
+        time: f64,
+        size: Vec2,
+    }
+
+    impl Window {
+        fn new(width: f32, height: f32) -> Window {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            crate::icons::install_textures(&ctx);
+            Window { ctx, settings: Settings::default(), time: 0.0, size: vec2(width, height) }
+        }
+
+        /// One frame: what it drew.
+        fn frame(&mut self, page: &mut EditorPage, events: Vec<egui::Event>) -> Vec<egui::Shape> {
+            self.time += 0.1;
+            let modifiers = events.iter().find_map(|e| if let egui::Event::Key { modifiers, .. } = e { Some(*modifiers) } else { None }).unwrap_or_default();
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)), time: Some(self.time), events, modifiers, ..Default::default() };
+            let out = self.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    drop(page.ui(ui, &mut self.settings));
+                });
+            });
+            out.shapes.into_iter().map(|s| s.shape).collect()
+        }
+
+        /// Where `text` is once what is there has come to rest: in the dialog, where that and the page both have it.
+        fn find(&mut self, page: &mut EditorPage, text: &str) -> Option<egui::Pos2> {
+            (0..5).for_each(|_| drop(self.frame(page, vec![])));
+            self.frame(page, vec![]).iter().rev().find_map(|s| match s {
+                egui::Shape::Text(w) if w.galley.text() == text => Some(w.pos + w.galley.size() / 2.0),
+                _ => None,
+            })
+        }
+
+        fn click(&mut self, page: &mut EditorPage, text: &str) {
+            let pos = self.find(page, text).unwrap_or_else(|| panic!("no {text}"));
+            self.click_at(page, pos);
+        }
+
+        fn click_at(&mut self, page: &mut EditorPage, pos: egui::Pos2) {
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
+                self.frame(page, events);
+            }
+        }
+
+        /// Save is clicked: whether that asks to save.
+        fn save(&mut self, page: &mut EditorPage) -> bool {
+            // (A message or question that is gone still counts in the frame after.)
+            (0..2).for_each(|_| drop(self.frame(page, vec![])));
+            let before = page.confirm_save;
+            self.click(page, t!("common.save"));
+            !before && page.confirm_save
+        }
+    }
+
+    /// Save clicked while a tag's value is typed in takes that in, and the tab is saved then. One only looked into is no change.
+    #[test]
+    fn a_value_being_typed_is_saved() {
+        use mctk_nbt::{Compound, NamedTag, Tag};
+        let (dir, _) = small_world("value");
+        let file = dir.join("values.dat");
+        let root = Compound::from([("A".to_string(), Tag::Int(5)), ("B".to_string(), Tag::Int(7))]);
+        std::fs::write(&file, mctk_nbt::to_bytes(&NamedTag { name: String::new(), tag: Tag::Compound(root) }, mctk_nbt::Flavor::Java).unwrap()).unwrap();
+        let mut ws = Workspace::for_file(&file, "values");
+        ws.open_doc(DocSource::File(file)).unwrap();
+        let mut page = EditorPage { workspaces: vec![ws], ..Default::default() };
+        let mut w = Window::new(1200.0, 800.0);
+        let a = |page: &EditorPage| page.workspaces[0].docs[0].tree.root.tag.get("A").and_then(Tag::as_i64);
+
+        w.click(&mut page, "5");
+        w.frame(&mut page, vec![]);
+        assert!(w.ctx.wants_keyboard_input() && !page.workspaces[0].dirty(), "only looked into");
+        w.frame(&mut page, vec![egui::Event::Text("6".into())]);
+        assert!(page.workspaces[0].dirty() && a(&page) == Some(6));
+        assert!(w.save(&mut page));
+        w.click(&mut page, t!("common.save"));
+        assert!(page.notice.take().is_some() && !page.workspaces[0].dirty());
+        (0..5).for_each(|_| drop(w.frame(&mut page, vec![])));
+        assert!(!page.workspaces[0].dirty() && a(&page) == Some(6));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ctrl+Z while a name is typed in the window over the tags is for that name: the last change of the file stays. With no file
+    /// open it takes back what was done in the list of files.
+    #[test]
+    fn undoing_while_typing_leaves_the_file_alone() {
+        use mctk_nbt::{Compound, NamedTag, Tag};
+        let (dir, _) = small_world("undo-typing");
+        let file = dir.join("values.dat");
+        let root = Compound::from([("Count".to_string(), Tag::Int(5)), ("Other".to_string(), Tag::Double(1.5))]);
+        std::fs::write(&file, mctk_nbt::to_bytes(&NamedTag { name: String::new(), tag: Tag::Compound(root) }, mctk_nbt::Flavor::Java).unwrap()).unwrap();
+        let mut ws = Workspace::for_file(&file, "values");
+        ws.open_doc(DocSource::File(file.clone())).unwrap();
+        let mut page = EditorPage { workspaces: vec![ws], ..Default::default() };
+        let mut w = Window::new(1200.0, 800.0);
+        let undo = || vec![egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() } }];
+        let value = |page: &EditorPage, name: &str| page.workspaces[0].docs[0].tree.root.tag.get(name).cloned();
+
+        w.click(&mut page, "5");
+        w.frame(&mut page, vec![egui::Event::Text("6".into())]);
+        // (Decimals with a comma, as many write them.)
+        w.click(&mut page, "1.5");
+        for c in ["0", ",", "2", "5"] {
+            w.frame(&mut page, vec![egui::Event::Text(c.into())]);
+        }
+        assert_eq!(value(&page, "Other"), Some(Tag::Double(0.25)));
+        let pos = w.find(&mut page, "Count").expect("the tag");
+        [true, false, true, false].into_iter().for_each(|pressed| {
+            let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            w.frame(&mut page, vec![egui::Event::PointerMoved(pos), button]);
+        });
+        assert!(w.find(&mut page, t!("nbt_view.rename_tag")).is_some());
+        w.frame(&mut page, vec![egui::Event::Text("x".into())]);
+        w.frame(&mut page, undo());
+        assert_eq!((value(&page, "Count"), value(&page, "Other")), (Some(Tag::Int(6)), Some(Tag::Double(0.25))));
+        w.click(&mut page, t!("common.cancel"));
+        (0..2).for_each(|_| drop(w.frame(&mut page, vec![])));
+        w.frame(&mut page, undo());
+        assert_eq!((value(&page, "Count"), value(&page, "Other")), (Some(Tag::Int(6)), Some(Tag::Double(1.5))));
+
+        page.workspaces[0].close_doc(0);
+        page.workspaces[0].rename_file(&file, "renamed.dat").unwrap();
+        w.frame(&mut page, vec![]);
+        w.frame(&mut page, undo());
+        assert!(file.is_file() && !dir.join("renamed.dat").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The dialog on how to save a world goes with its question. Left there it would be the next world's, with this one's name.
+    #[test]
+    fn a_save_dialog_is_not_left_for_the_next_world() {
+        use mctk_nbt::{Compound, NamedTag, Tag};
+        let dir = std::env::temp_dir().join(format!("mctk-left-dialog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        mctk_leveldb::write_db(dir.join("db"), &[(b"player_1".to_vec(), b"x".to_vec())].into(), mctk_leveldb::WriteOptions::default()).unwrap();
+        let (level, name) = (dir.join("level.dat"), Compound::from([("LevelName".to_string(), Tag::String("One".into()))]));
+        std::fs::write(&level, mctk_bedrock::LevelDat { storage_version: 10, root: NamedTag { name: String::new(), tag: Tag::Compound(name) } }.encode().unwrap()).unwrap();
+        let mut ws = Workspace::open(&dir, UiEdition::Bedrock, &Settings::default(), false, false).unwrap();
+        ws.open_doc(DocSource::File(level.clone())).unwrap();
+        ws.docs[0].tree.mark_unsaved();
+        let mut page = EditorPage { workspaces: vec![ws], ..Default::default() };
+        let mut w = Window::new(1200.0, 800.0);
+        assert!(w.save(&mut page));
+        w.frame(&mut page, vec![]);
+        assert!(page.bedrock_save.is_some());
+        // Something else writes the world while that is up.
+        std::fs::write(&level, b"theirs").unwrap();
+        w.click(&mut page, t!("common.save"));
+        assert!(page.in_the_way.is_some() && std::fs::read(&level).unwrap() == b"theirs");
+        w.click(&mut page, t!("common.cancel"));
+        assert!(!page.asking() && page.bedrock_save.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The message after a save names the world once.
+    #[test]
+    fn a_save_message_names_the_world_once() {
+        let into = t!("editor.and_put_the_world_into", saved = "Saved", into = "Box.bin", how = "signed");
+        assert_eq!(saved_notice(Ok(into.clone()), "Box.bin").2, into.trim_end_matches(',').to_string() + ".");
+        assert_eq!(saved_notice(Ok(into.clone()), "World").2, into + " in World.");
+    }
+
+    /// Another name for a tag that is being typed counts as given when that is saved, and when its tab or its world is closed:
+    /// those are asked about then.
+    #[test]
+    fn what_is_being_written_is_not_lost() {
+        let (dir, level) = small_world("written");
+        let mut ws = Workspace::for_file(&level, "written");
+        ws.open_doc(DocSource::File(level)).unwrap();
+        let mut page = EditorPage { workspaces: vec![ws], ..Default::default() };
+        let mut w = Window::new(1200.0, 800.0);
+        let rename = |w: &mut Window, page: &mut EditorPage, from: &str, to: &str| {
+            let pos = w.find(page, from).unwrap_or_else(|| panic!("no {from}"));
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            w.frame(page, vec![egui::Event::PointerMoved(pos)]);
+            [true, false, true, false].into_iter().for_each(|pressed| drop(w.frame(page, vec![button(pressed)])));
+            assert!(w.find(page, t!("nbt_view.rename_tag")).is_some());
+            w.frame(page, vec![egui::Event::Text(to.into())]);
+        };
+        let has = |page: &EditorPage, name: &str| page.workspaces[0].docs[0].tree.root.tag.get(name).is_some();
+
+        rename(&mut w, &mut page, "Data", "One");
+        assert!(w.save(&mut page) && has(&page, "One") && !has(&page, "Data"));
+        w.click(&mut page, t!("common.save"));
+        assert!(page.notice.take().is_some() && !page.workspaces[0].dirty());
+
+        rename(&mut w, &mut page, "One", "Two");
+        // (The X is left of the name in the tab.)
+        let title = tab_title(&page.workspaces[0].docs[0]);
+        let x = w.frame(&mut page, vec![]).iter().find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == title => Some(t.pos + vec2(-43.0, t.galley.size().y / 2.0)),
+            _ => None,
+        });
+        w.click_at(&mut page, x.expect("the tab"));
+        assert!(page.workspaces[0].pending_close.is_some() && has(&page, "Two"));
+        w.click(&mut page, t!("common.cancel"));
+        page.workspaces[0].docs[0].tree.mark_saved();
+
+        rename(&mut w, &mut page, "Two", "Three");
+        page.take_in_text();
+        assert!(page.workspaces[0].dirty() && has(&page, "Three"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A world the game has open is not saved before that was asked: from Save, from closing a tab, and from closing the app.
+    #[cfg(windows)]
+    #[test]
+    fn saving_a_world_the_game_has_open_is_asked_about() {
+        let (dir, level) = small_world("in-game");
+        let lock = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(dir.join("session.lock")).unwrap();
+        std::io::Write::write_all(&mut &lock, "\u{2603}".as_bytes()).unwrap();
+        lock.lock().unwrap();
+        let mut ws = Workspace::open(&dir, UiEdition::Java, &Settings::default(), false, false).unwrap();
+        ws.open_doc(DocSource::File(level)).unwrap();
+        ws.docs[0].tree.mark_unsaved();
+        let mut page = EditorPage { workspaces: vec![ws], ..Default::default() };
+        let mut w = Window::new(1200.0, 800.0);
+        let question = t!("editor.open_in_game");
+
+        assert!(w.save(&mut page) && w.find(&mut page, question).is_some());
+        w.click(&mut page, t!("common.cancel"));
+        assert!(!page.asking() && page.workspaces[0].dirty());
+        page.workspaces[0].pending_close = Some(page.workspaces[0].docs[0].uid);
+        w.click(&mut page, t!("common.save"));
+        assert!(w.find(&mut page, question).is_some());
+        w.click(&mut page, t!("common.cancel"));
+        assert!(page.workspaces[0].dirty() && page.save_before_quit() && w.find(&mut page, question).is_some());
+        w.click(&mut page, t!("editor.save_anyway"));
+        assert!(page.quit_answer.take() == Some(true) && !page.workspaces[0].dirty() && page.notice.take().is_some());
+        // Closed there, it is saved as usual.
+        drop(lock);
+        page.workspaces[0].docs[0].tree.mark_unsaved();
+        assert!(!page.save_before_quit(), "nothing to ask about");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What something else wrote to a file since it was opened here is not saved over before that was asked: from Save, from
+    /// closing its tab, and from closing the app.
+    #[test]
+    fn saving_over_what_something_else_wrote_is_asked_about() {
+        let (dir, level) = small_world("newer");
+        let file = DocSource::File(level.clone());
+        let mut ws = Workspace::for_file(&level, "newer");
+        ws.open_doc(file.clone()).unwrap();
+        let mut page = EditorPage { workspaces: vec![ws], ..Default::default() };
+        let mut w = Window::new(1200.0, 800.0);
+        let theirs = || std::fs::write(&level, b"theirs").unwrap();
+        let kept = || std::fs::read(&level).unwrap() == b"theirs";
+        let question = t!("editor.save_over");
+
+        page.workspaces[0].docs[0].tree.mark_unsaved();
+        theirs();
+        assert!(w.save(&mut page) && w.find(&mut page, question).is_some());
+        w.click(&mut page, t!("common.cancel"));
+        assert!(kept() && !page.asking() && w.find(&mut page, question).is_none());
+        assert!(w.save(&mut page));
+        w.click(&mut page, t!("editor.save_anyway"));
+        assert!(!kept() && !page.asking() && !page.workspaces[0].dirty() && page.notice.take().is_some());
+        // Now what is there is known, and the question is the usual one.
+        page.workspaces[0].docs[0].tree.mark_unsaved();
+        assert!(w.save(&mut page) && w.find(&mut page, question).is_none() && w.find(&mut page, t!("editor.save_changes")).is_some());
+        w.click(&mut page, t!("common.cancel"));
+        // It writes while the usual question is up.
+        assert!(w.save(&mut page));
+        theirs();
+        w.click(&mut page, t!("common.save"));
+        assert!(kept() && w.find(&mut page, question).is_some());
+        w.click(&mut page, t!("common.cancel"));
+        assert!(kept() && !page.asking());
+
+        // Its tab closed: after the question whether to save.
+        let close = |page: &mut EditorPage| page.workspaces[0].pending_close = Some(page.workspaces[0].docs[0].uid);
+        theirs();
+        close(&mut page);
+        w.click(&mut page, t!("common.save"));
+        assert!(kept() && w.find(&mut page, question).is_some());
+        w.click(&mut page, t!("common.cancel"));
+        assert!(kept() && !page.asking() && page.workspaces[0].docs.len() == 1);
+        close(&mut page);
+        w.click(&mut page, t!("common.save"));
+        w.click(&mut page, t!("editor.save_anyway"));
+        assert!(!kept() && page.workspaces[0].docs.is_empty() && page.notice.take().is_some());
+
+        // The app closed.
+        page.workspaces[0].open_doc(file).unwrap();
+        page.workspaces[0].docs[0].tree.mark_unsaved();
+        assert!(!page.save_before_quit(), "nothing to ask about");
+        theirs();
+        assert!(page.save_before_quit() && w.find(&mut page, question).is_some());
+        w.click(&mut page, t!("common.cancel"));
+        assert!(kept() && page.quit_answer.take() == Some(false));
+        assert!(page.save_before_quit());
+        w.click(&mut page, t!("editor.save_anyway"));
+        assert!(!kept() && page.quit_answer.take() == Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A world that is ready while something is asked about the one in front waits until that is answered: the question would
+    /// be about the new one.
+    #[test]
+    fn a_world_that_opens_does_not_take_over_a_question() {
+        let (dir, level) = small_world("asked");
+        let mut ws = Workspace::for_file(&level, "asked");
+        ws.open_doc(DocSource::File(level)).unwrap();
+        ws.docs[0].tree.mark_unsaved();
+        let mut page = EditorPage { workspaces: vec![ws], ..Default::default() };
+        let mut w = Window::new(1200.0, 800.0);
+        assert!(w.save(&mut page));
+        let (tx, rx) = std::sync::mpsc::channel();
+        page.opening = Some(("next".into(), rx));
+        tx.send(Workspace::open(&dir, UiEdition::Java, &Settings::default(), false, false)).unwrap();
+        page.poll_open(&w.ctx, &w.settings);
+        assert!(page.workspaces.len() == 1 && page.current == 0 && page.opening.is_some());
+        assert!(w.find(&mut page, t!("editor.save_changes")).is_some(), "the question is still there to be answered");
+        w.click(&mut page, t!("common.cancel"));
+        // (Nor does closing let go of it: that may be called off.)
+        page.save_before_quit();
+        assert!(page.opening.is_some());
+        page.poll_open(&w.ctx, &w.settings);
+        assert!(page.workspaces.len() == 2 && page.current == 1 && page.opening.is_none());
+        // One picked while something is asked about opens after that; one that is open does not come in front of it.
+        page.workspaces[1].docs.clear();
+        (page.current, page.confirm_close) = (0, true);
+        page.open_world_in_background(&dir, UiEdition::Java, &w.settings, &w.ctx);
+        assert!(page.current == 0 && page.opening.is_none());
+        page.open_world_in_background(&dir.join("another"), UiEdition::Java, &w.settings, &w.ctx);
+        assert!(page.opening.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The graphics card is lost: every world with changes is saved where it was opened from, but for one that something else wrote
+    /// to, when the answer to that is no.
+    #[test]
+    fn a_lost_graphics_card_takes_nothing_along() {
+        use mctk_console::Platform::{Ps3, Xbox360};
+        let (dir, _) = small_world("rescued");
+        let settings = Settings::default();
+        let mut c = mctk_nbt::Compound::new();
+        c.insert("Level".into(), mctk_nbt::Tag::Int(1));
+        let data = mctk_nbt::to_bytes(&mctk_nbt::NamedTag { name: String::new(), tag: mctk_nbt::Tag::Compound(c) }, mctk_nbt::Flavor::Java).unwrap();
+        let console = |platform| {
+            let entries = ["level.dat", "notes.dat"].map(|n| mctk_console::ArchiveEntry::new(n, data.clone(), 0)).into();
+            let archive = mctk_console::SaveArchive::new(9, entries, false);
+            mctk_console::ConsoleSave { platform, archive, source: dir.clone(), gamedata_compressed: false }.encode().unwrap()
+        };
+        let (java, newer, ps3, xbox) = (dir.join("java"), dir.join("newer"), dir.join("GAMEDATA"), dir.join("World.bin"));
+        for world in [&java, &newer] {
+            std::fs::create_dir_all(world).unwrap();
+            std::fs::write(world.join("notes.dat"), &data).unwrap();
+            std::fs::copy(dir.join("level.dat"), world.join("level.dat")).unwrap();
+        }
+        std::fs::write(&ps3, console(Ps3)).unwrap();
+        let details = mctk_console::PackageDetails { name: None, profile: None, device: None, console: None };
+        mctk_console::write_package(&xbox, &console(Xbox360), &details, None, None).unwrap();
+        let open = || {
+            let worlds = [(&java, UiEdition::Java), (&newer, UiEdition::Java), (&ps3, UiEdition::Ps3), (&xbox, UiEdition::Xbox360)];
+            let worlds = worlds.map(|(path, edition)| {
+                let mut ws = Workspace::open(path, edition, &settings, false, false).unwrap();
+                let notes = if path.is_dir() { DocSource::File(path.join("notes.dat")) } else { DocSource::ConsoleEntry("notes.dat".into()) };
+                ws.open_doc(notes).unwrap();
+                ws
+            });
+            EditorPage { workspaces: worlds.into(), ..Default::default() }
+        };
+        let levels = |page: &EditorPage| page.workspaces.iter().map(|w| w.docs[0].tree.root.tag.get("Level").and_then(mctk_nbt::Tag::as_i64).unwrap()).collect::<Vec<_>>();
+        let changed = |to: i32| {
+            let mut page = open();
+            for ws in &mut page.workspaces {
+                ws.docs[0].tree.replace_tag(mctk_nbt::Tag::Compound([("Level".to_string(), mctk_nbt::Tag::Int(to))].into()), false);
+            }
+            page
+        };
+        let mut asked = 0;
+        // (Nothing to save, nothing asked; and not saved when that is the answer.)
+        open().rescue(|_, _| panic!("nothing is lost"));
+        changed(7).rescue(|_, _| {
+            asked += 1;
+            Some(false)
+        });
+        assert_eq!((asked, levels(&open())), (1, vec![1; 4]));
+        let mut page = changed(7);
+        std::fs::write(newer.join("more.dat"), &data).unwrap();
+        let mut said = Vec::new();
+        page.rescue(|text, question| {
+            said.push(question);
+            Some(!text.contains(t!("editor.save_all_the_same")))
+        });
+        assert_eq!((said, levels(&open())), (vec![true, true], vec![7, 1, 7, 7]));
+        assert_eq!(page.workspaces.iter().map(Workspace::dirty).collect::<Vec<_>>(), [false, true, false, false]);
+        // (Nothing can be shown.)
+        let mut page = changed(8);
+        std::fs::write(newer.join("even more.dat"), &data).unwrap();
+        page.rescue(|_, _| None);
+        assert_eq!(levels(&open()), [8, 1, 8, 8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Settings and game rules clicked in the side panel is the row picked, and level.dat no longer is: neither highlighted
+    /// nor what Delete deletes. Then level.dat clicked is, and shows its tags. So too for a row picked by a drag, and for a
+    /// folder of a console save.
+    #[test]
+    fn the_settings_row_is_picked_like_any_other() {
+        let (dir, level) = small_world("settings-row");
         let mut ws = Workspace::for_file(&level, "settings row");
         ws.expanded = ["level".to_string()].into();
         let mut page = EditorPage { workspaces: vec![ws], ..Default::default() };
@@ -2796,7 +3397,10 @@ mod tests {
                 let modifiers = events.iter().find_map(|e| if let egui::Event::PointerButton { modifiers, .. } = e { Some(*modifiers) } else { None }).unwrap_or_default();
                 let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0))), time: Some(time), events, modifiers, ..Default::default() };
                 let _ = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| page.left_panel(ui, &mut settings));
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                        page.left_panel(ui, &mut settings);
+                        page.keep_up(ctx, &mut settings);
+                    });
                 });
             }
         };

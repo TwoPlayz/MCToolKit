@@ -192,6 +192,13 @@ pub fn pressed_label(key: Key, m: Modifiers) -> String {
     Binding { key: Some(key), command: m.command, shift: m.shift, alt: m.alt }.label()
 }
 
+/// Whether keys belong to something else than what is chosen on the page: to a text box, or to a dialog. (egui's own
+/// `wants_keyboard_input` is also true after a plain click on a row.)
+pub fn are_taken(ctx: &egui::Context) -> bool {
+    let typed_in = ctx.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+    typed_in || ctx.memory(|m| m.top_modal_layer().is_some())
+}
+
 pub fn in_input(i: &InputState, cmd: Cmd) -> bool {
     let b = get(cmd);
     i.events.iter().any(|e| is_press(e, b))

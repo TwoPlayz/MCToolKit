@@ -1,8 +1,12 @@
 //! One entity or block entity, written in Java's current form, in another edition's form: what
-//! the editing tools need to put something new in a world of any kind.
+//! the editing tools need to put something new in a world of any kind. (Bedrock's as the newest version has it, also
+//! while a conversion to an older one runs.)
+
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use mctk_java::BlockState;
-use mctk_nbt::Compound;
+use mctk_nbt::{Compound, Tag};
 
 use crate::java_entities::{Form, block_entity_convert, entity_convert};
 use crate::java_items::Notes;
@@ -29,6 +33,7 @@ pub fn block_entity_classic(java: &Compound) -> Result<Compound, String> {
     if !block_entity_convert(&mut be, Form::Classic, &classic()?, &mut notes) {
         return Err(why("such block entity", notes.0.into_keys()));
     }
+    crate::java_items::as_read_by(&mut be, 3465, &mut notes);
     Ok(be)
 }
 
@@ -39,13 +44,14 @@ pub fn entity_classic(java: &Compound) -> Result<Compound, String> {
     if !entity_convert(&mut e, Form::Classic, &classic()?, &mut notes) {
         return Err(why("such entity", notes.0.into_keys()));
     }
+    crate::java_items::as_read_by(&mut e, 3465, &mut notes);
     Ok(e)
 }
 
 /// A block entity in Bedrock's form; `block` is the block it sits in.
 pub fn block_entity_for_bedrock(java: &Compound, block: &BlockState) -> Result<Compound, String> {
     let mut report = crate::EditionReport::default();
-    crate::block_entity::java_to_bedrock(java, (0, 0), Some(block), &mut report)
+    mctk_mapping::in_newest(|| crate::block_entity::java_to_bedrock(java, (0, 0), Some(block), &mut report))
         .ok_or_else(|| why("such block entity", report.skipped.keys().cloned()))
 }
 
@@ -53,7 +59,7 @@ pub fn block_entity_for_bedrock(java: &Compound, block: &BlockState) -> Result<C
 pub fn entity_for_bedrock(java: &Compound, number: u32) -> Result<Compound, String> {
     let mut report = crate::EditionReport::default();
     let mut ids = crate::entity::ActorIds::from_number(number);
-    crate::entity::entity_to_actor(java, (0, 0), &mut ids, &mut report)
+    mctk_mapping::in_newest(|| crate::entity::entity_to_actor(java, (0, 0), &mut ids, &mut report))
         .map(|a| a.nbt)
         .ok_or_else(|| why("such entity", report.skipped.keys().cloned()))
 }
@@ -69,6 +75,39 @@ pub fn item_frame_for_bedrock(java: &Compound) -> Result<(&'static str, Compound
         return Err("Bedrock has no such item".into());
     }
     Ok((name, states, be))
+}
+
+/// What today's Java calls the item of a stack that has a damage beside its text id, as Java 1.8 to 1.12 and the newer console games
+/// save it. `None` for one that is no item.
+pub fn item_of_old_stack(stack: &Compound) -> Option<String> {
+    let id = stack.get("id")?.as_str()?;
+    let damage = stack.get("Damage").and_then(Tag::as_i64).unwrap_or(0);
+    let tag = |key: &str| stack.get("tag").and_then(|t| t.get(key));
+    // (An egg can say beside it which mob it is for, and a potion is what its damage says where nothing else does.)
+    let mob = tag("EntityTag").and_then(Tag::as_compound).and_then(crate::legacy::mob_of_then);
+    match id {
+        "minecraft:spawn_egg" if mob.is_some() => mob.map(|m| format!("{m}_spawn_egg")),
+        "minecraft:potion" | "373" if damage > 0 && tag("Potion").is_none() => Some(crate::legacy_up::potion(damage).0.to_string()),
+        _ => crate::legacy_up::item_of_text(id, damage as i16).map(|(name, _)| name),
+    }
+}
+
+/// One of an item as Java 1.9 to 1.12 (`version`: the world's `DataVersion`) or, without one, the newer console games save it: a text id
+/// with a `Damage` beside it, and a `tag` where that says which one it is (an egg's mob). `None` for an item they do not have.
+pub fn old_stack_of(java: &str, version: Option<i64>) -> Option<Compound> {
+    let mut stack = Compound::from([("id".to_string(), Tag::String(java.into())), ("Count".to_string(), Tag::Byte(1))]);
+    let mut notes = Notes::default();
+    match version {
+        Some(v) => crate::java_numeric::item(&mut stack, crate::java_numeric::era(v as i32).max(9), &mut notes).then_some(stack),
+        None => crate::console_out::in_dialect(true, || crate::console_out::item_to_legacy(&stack, &mut notes)),
+    }
+}
+
+/// The items [`old_stack_of`] has. (Kept: a list to choose from asks for it in every frame.)
+pub fn old_items(version: Option<i64>) -> &'static HashSet<&'static str> {
+    static ITEMS: [OnceLock<HashSet<&'static str>>; 5] = [const { OnceLock::new() }; 5];
+    let at = version.map_or(0, |v| usize::from(crate::java_numeric::era(v as i32).max(9)) - 8);
+    ITEMS[at].get_or_init(|| mctk_mapping::newest_java().iter().flat_map(|r| &r.items).map(String::as_str).filter(|i| old_stack_of(i, version).is_some()).collect())
 }
 
 /// The numbered armor stand poses Bedrock and the current console games have, in order.

@@ -10,6 +10,7 @@ mod parse;
 mod read;
 mod snbt;
 mod walk;
+mod whole;
 mod write;
 
 use indexmap::IndexMap;
@@ -18,6 +19,7 @@ pub use compression::{Compression, decompress, read_file};
 pub use parse::parse_snbt;
 pub use read::{from_bytes, read_root, value_from_bytes};
 pub use walk::Walker;
+pub use whole::write_whole;
 pub use write::{to_bytes, write_root};
 
 /// Byte order and string encoding of a serialized NBT stream.

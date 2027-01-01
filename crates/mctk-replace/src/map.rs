@@ -68,6 +68,11 @@ impl ReplacementMap {
         self.entries.is_empty()
     }
 
+    /// What the user chose for `state`: for just this one, or else for its block.
+    pub fn chosen(&self, state: &BlockState) -> Option<&Action> {
+        self.get(&state.to_string()).or_else(|| self.get(&state.name))
+    }
+
     /// The action for `state` in `target`: the user's choice if there is one, else the smart
     /// default, else `None` (the state is already exact and stays as it is).
     pub fn resolve(
@@ -76,9 +81,7 @@ impl ReplacementMap {
         target: &Registry,
         renames: &Renames,
     ) -> Option<(Action, Source)> {
-        let by_state = self.entries.get(&state.to_string());
-        let by_name = self.entries.get(&state.name);
-        match by_state.or(by_name) {
+        match self.chosen(state) {
             // "Use this block": keep the rotation and other properties the new block shares. A
             // block the target lacks falls back to the smart default.
             Some(Action::Block(name)) => {

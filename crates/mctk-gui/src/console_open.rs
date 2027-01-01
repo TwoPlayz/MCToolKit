@@ -63,7 +63,7 @@ pub fn open(path: &Path) -> Result<Arc<Opened>, String> {
         if let Some(e) = save.archive.entries.iter_mut().find(|e| e.name == name)
             && let Ok(region) = ConsoleRegion::parse(std::mem::take(&mut e.data))
         {
-            regions.insert((d, x, z), region);
+            regions.insert((d, x, z), region.of_save(save.archive.original_version));
         }
     }
     let save = Arc::new(Opened { regions, time, players });

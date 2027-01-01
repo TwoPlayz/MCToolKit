@@ -8,7 +8,7 @@
 //! pistons): [`from_block`] makes those from the block.
 
 use mctk_java::BlockState;
-use mctk_mapping::mappings;
+use mctk_mapping::{BedrockBlock, mappings};
 use mctk_nbt::{Compound, List, Tag, TagType};
 
 use crate::block_entities::{BlockEdit, ToJava};
@@ -273,9 +273,8 @@ fn plant_block(potted: &str) -> Option<Tag> {
 
 /// The Java `potted_*` block that holds a Bedrock plant block.
 fn potted_block(plant: &Compound) -> Option<String> {
-    let name = text(plant, "name")?;
-    let states = plant.get("states").and_then(Tag::as_compound).cloned().unwrap_or_default();
-    let java = mappings().bedrock_to_java(name, &states)?;
+    let plant = BedrockBlock::from_compound(plant)?;
+    let java = mappings().bedrock_to_java(&plant.name, &plant.states)?;
     let bare_name = bare(&java.name);
     let bare_name = match bare_name {
         "azalea" => "azalea_bush",
@@ -332,11 +331,11 @@ fn banner_from_block(block: &BlockState, java: Option<&Compound>) -> Option<Comp
     Some(out)
 }
 
-fn effect_number(effect: &str) -> i32 {
+pub(crate) fn effect_number(effect: &str) -> i32 {
     EFFECTS.iter().position(|e| *e == bare(effect)).map_or(0, |i| i as i32 + 1)
 }
 
-fn effect_name(number: i64) -> Option<String> {
+pub(crate) fn effect_name(number: i64) -> Option<String> {
     usize::try_from(number - 1).ok().and_then(|i| EFFECTS.get(i)).map(|e| format!("minecraft:{e}"))
 }
 
@@ -519,9 +518,8 @@ pub fn java_to_bedrock(java: &Compound, block: Option<&BlockState>, notes: &mut 
         }
         "minecraft:decorated_pot" => {
             out.insert("id".into(), Tag::String("DecoratedPot".into()));
-            let sherds: Vec<String> = list_of(java, "sherds").into_iter().filter_map(Tag::as_str).map(str::to_string).collect();
-            if !sherds.is_empty() {
-                out.insert("sherds".into(), strings(sherds));
+            if let Some(sides) = java.get("sherds").and_then(crate::java_items::pot_sides) {
+                out.insert("sherds".into(), strings(sides.to_vec()));
             }
             out.insert("animation".into(), Tag::Byte(0));
             let held = java.get("item").and_then(Tag::as_compound).and_then(|i| item_codec::java_to_bedrock(i, None, notes));
@@ -648,7 +646,12 @@ pub fn bedrock_to_java(bedrock: &Compound, block: Option<&BlockState>, notes: &m
         }
         "FlowerPot" => {
             if block_name == "flower_pot" || block_name.starts_with("potted_") {
-                if let Some(potted) = bedrock.get("PlantBlock").and_then(Tag::as_compound).and_then(potted_block) {
+                // (Before 1.2.13 the plant was a block's number and its data value.)
+                let numbered = || {
+                    let plant = mctk_mapping::legacy::legacy_bedrock_numeric(int(bedrock, "item")? as u16, int(bedrock, "mData").unwrap_or(0) as u8)?;
+                    plant.to_nbt().tag.as_compound().cloned()
+                };
+                if let Some(potted) = bedrock.get("PlantBlock").and_then(Tag::as_compound).cloned().or_else(numbered).as_ref().and_then(potted_block) {
                     edit.name = Some(potted);
                 } else {
                     edit.name = Some("minecraft:flower_pot".into());
@@ -715,8 +718,10 @@ pub fn bedrock_to_java(bedrock: &Compound, block: Option<&BlockState>, notes: &m
                 let (floor, wall_name) = SKULLS[ty as usize];
                 edit.name = Some((if wall { wall_name } else { floor }).to_string());
                 if !wall {
-                    let rotation = bedrock.get("Rotation").and_then(Tag::as_f64).unwrap_or(0.0);
-                    edit.props.push(("rotation", Some(((rotation / 22.5).round() as i64).rem_euclid(16).to_string())));
+                    // (In degrees; before that in sixteenths of a turn.)
+                    let degrees = bedrock.get("Rotation").and_then(Tag::as_f64).map(|r| (r / 22.5).round() as i64);
+                    let turn = degrees.or_else(|| int(bedrock, "Rot")).unwrap_or(0);
+                    edit.props.push(("rotation", Some(turn.rem_euclid(16).to_string())));
                 }
             }
             // Heads of other players carry no profile on Bedrock.
@@ -777,9 +782,8 @@ pub fn bedrock_to_java(bedrock: &Compound, block: Option<&BlockState>, notes: &m
         }
         "DecoratedPot" => {
             out.insert("id".into(), Tag::String("minecraft:decorated_pot".into()));
-            let sherds: Vec<String> = list_of(bedrock, "sherds").into_iter().filter_map(Tag::as_str).map(str::to_string).collect();
-            if sherds.len() == 4 {
-                out.insert("sherds".into(), strings(sherds));
+            if let Some(sides) = bedrock.get("sherds").and_then(crate::java_items::pot_sides) {
+                out.insert("sherds".into(), crate::java_items::pot_sides_as(&sides, mctk_mapping::JAVA_DATA_VERSION));
             }
             if let Some(i) = bedrock.get("item").and_then(Tag::as_compound).and_then(|i| item_codec::bedrock_to_java(i, None, notes)) {
                 out.insert("item".into(), Tag::Compound(i));
@@ -914,6 +918,10 @@ mod tests {
         assert_eq!(b.get("PlantBlock").and_then(|p| p.get("name")), Some(&s("minecraft:cactus")));
         let j = bedrock_to_java(&b, Some(&BlockState::new("minecraft:flower_pot")), &mut Notes::default()).unwrap();
         assert_eq!(j.edit.name.as_deref(), Some("minecraft:potted_cactus"));
+        // One of an older world.
+        let fern = Compound::from([("tall_grass_type".to_string(), s("fern"))]);
+        let plant = Compound::from([("name".to_string(), s("minecraft:tallgrass")), ("states".to_string(), Tag::Compound(fern))]);
+        assert_eq!(potted_block(&plant).as_deref(), Some("minecraft:potted_fern"));
     }
 
     #[test]

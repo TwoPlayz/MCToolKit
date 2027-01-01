@@ -39,16 +39,16 @@ pub const ALL: &[(&str, i64, i16)] = &[
     ("impaling", 5, 66),
     ("riptide", 3, 67),
     ("channeling", 1, 68),
-    ("multishot", 1, 69),
-    ("piercing", 4, 70),
-    ("quick_charge", 3, 71),
+    ("multishot", 1, -1),
+    ("piercing", 4, -1),
+    ("quick_charge", 3, -1),
     ("soul_speed", 3, -1),
     ("swift_sneak", 3, -1),
     ("density", 5, -1),
     ("breach", 4, -1),
     ("wind_burst", 3, -1),
-    ("mending", 1, 72),
-    ("vanishing_curse", 1, 73),
+    ("mending", 1, 70),
+    ("vanishing_curse", 1, 71),
 ];
 
 fn short(id: &str) -> &str {
@@ -151,7 +151,7 @@ pub fn set(c: &mut Compound, id: &str, level: Option<i64>, data_version: Option<
     let id = if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") };
     let book = is_book(c);
     let bedrock = is_bedrock(c);
-    let numeric = matches!(c.get("id"), Some(Tag::Short(_) | Tag::Int(_))) || bedrock;
+    let numeric = crate::mob_edit::old_stack(c) || bedrock;
     let has_components = c.get("components").is_some_and(|t| t.as_compound().is_some());
     let has_tag_list = c.get("tag").and_then(Tag::as_compound).is_some_and(|t| t.contains_key("Enchantments") || t.contains_key("ench") || t.contains_key("StoredEnchantments"));
     let components = has_components || (!numeric && !has_tag_list && (c.contains_key("count") || data_version.is_some_and(|v| v >= 3837)));
@@ -264,7 +264,7 @@ impl EnchantEdit {
 /// a list.
 fn keeps_levels(c: &Compound, data_version: Option<i64>) -> bool {
     let bedrock = is_bedrock(c);
-    let numeric = matches!(c.get("id"), Some(Tag::Short(_) | Tag::Int(_))) || bedrock;
+    let numeric = crate::mob_edit::old_stack(c) || bedrock;
     let has_components = c.get("components").is_some_and(|t| t.as_compound().is_some());
     let has_tag_list = c.get("tag").and_then(Tag::as_compound).is_some_and(|t| t.contains_key("Enchantments") || t.contains_key("ench") || t.contains_key("StoredEnchantments"));
     has_components || (!numeric && !has_tag_list && (c.contains_key("count") || data_version.is_some_and(|v| v >= 3837)))
@@ -306,7 +306,7 @@ pub fn apply(c: &mut Compound, edit: &EnchantEdit, data_version: Option<i64>) {
     // A list, written as it is (two of the same kept).
     let book = is_book(c);
     let bedrock = is_bedrock(c);
-    let numeric = matches!(c.get("id"), Some(Tag::Short(_) | Tag::Int(_))) || bedrock;
+    let numeric = crate::mob_edit::old_stack(c) || bedrock;
     let key = if book {
         "StoredEnchantments"
     } else if numeric {
@@ -363,8 +363,9 @@ pub fn paint_icon_gray(p: &egui::Painter, r: egui::Rect, ink: egui::Color32) {
 
 /// The "Enchantments" rows of a right-click menu: each enchantment the item has with its level
 /// to change and a button to remove it, and "Add Enchantment" at the bottom, a list with a search
-/// box. Gives the enchantment to change (its new level, or `None` to take it off).
-pub fn menu(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, current: &[(String, i64)]) -> Option<EnchantEdit> {
+/// box. Gives the enchantment to change (its new level, or `None` to take it off). A stack that keeps them by number (`numbered`) is
+/// offered only those that have one.
+pub fn menu(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, current: &[(String, i64)], numbered: bool) -> Option<EnchantEdit> {
     use crate::icons::Icon;
     const ROW: f32 = 26.0;
     // As wide as the longest name needs, and no wider.
@@ -384,28 +385,22 @@ pub fn menu(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, current: &[(String,
             ui.label(egui::RichText::new(t!("enchant.no_enchantments")).color(crate::theme::text_dim()));
         }
         for (i, (id, level)) in current.iter().enumerate() {
-            // A level being dragged is kept until it is let go (each by its place: two of the
-            // same are apart).
-            let key = egui::Id::new(("enchant-level", i, id.as_str()));
-            let mut shown: i64 = ctx.data(|d| d.get_temp(key)).unwrap_or(*level);
-            let (changed, done, remove) = crate::ctx_menu::value_row(ui, paint_icon, &name(id), &mut shown, 1..=255);
-            if changed {
-                ctx.data_mut(|d| d.insert_temp(key, shown));
-            }
-            if done {
-                let v: Option<i64> = ctx.data_mut(|d| d.remove_temp(key));
-                if let Some(v) = v.filter(|v| v != level) {
-                    out = Some(EnchantEdit::Level(i, v));
-                }
-            }
+            // (Each by its place: two of the same are apart.)
+            let mut remove = false;
+            let new = crate::number::let_go(ui, egui::Id::new(("enchant-level", i, id.as_str())), *level, |ui, v| {
+                let (changed, done, gone) = crate::ctx_menu::value_row(ui, paint_icon, &name(id), v, 1..=255);
+                remove = gone;
+                (changed, done)
+            });
             if remove {
-                ctx.data_mut(|d| d.remove_temp::<i64>(key));
                 out = Some(EnchantEdit::Remove(i));
+            } else if let Some(level) = new {
+                out = Some(EnchantEdit::Level(i, level));
             }
         }
         crate::ctx_menu::separator(ui);
         let mut inner = crate::ctx_menu::Cx::default();
-        let free: Vec<&(&str, i64, i16)> = ALL.iter().collect();
+        let free: Vec<&(&str, i64, i16)> = ALL.iter().filter(|e| !numbered || e.2 >= 0).collect();
         let list_height = 40.0 + free.len().min(9) as f32 * ROW;
         let added = crate::ctx_menu::submenu_wide(ui, &mut inner, Icon::Plus, t!("enchant.add_enchantment"), w_add, list_height + 8.0, |ui| {
             let old = crate::ctx_menu::set_row_width(ui.ctx(), w_add);
@@ -509,6 +504,21 @@ mod tests {
         let first = tag.get("ench").and_then(Tag::as_list).and_then(|l| l.get(0)).and_then(Tag::as_compound).expect("entry");
         assert_eq!(first.get("id"), Some(&Tag::Short(16)));
         assert_eq!(read(&c), vec![("minecraft:sharpness".into(), 2)]);
+    }
+
+    /// The numbers the converter reads and writes them by are the game's. (Trident and crossbow came after the numbers.)
+    #[test]
+    fn old_worlds_get_the_games_own_numbers() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(ALL.iter().filter(|e| e.2 >= 0).all(|e| seen.insert(e.2)), "two have the same number");
+        for (id, n) in [("mending", 70), ("vanishing_curse", 71), ("sharpness", 16), ("lure", 62)] {
+            let mut c = sword(None);
+            c.insert("Damage".into(), Tag::Short(0));
+            apply(&mut c, &EnchantEdit::Add(format!("minecraft:{id}")), Some(1343));
+            let list = c.get("tag").and_then(|t| t.get("ench")).and_then(Tag::as_list).unwrap();
+            assert_eq!(list.get(0).and_then(|e| e.get("id")).and_then(Tag::as_i64), Some(n), "{id}");
+            assert_eq!(read(&c), vec![(format!("minecraft:{id}"), 1)]);
+        }
     }
 
     #[test]

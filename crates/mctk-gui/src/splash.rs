@@ -158,7 +158,7 @@ impl Splash {
             if *step == Step::Done {
                 icons::paint(ui.painter(), mark, Icon::Check, theme::accent());
             } else {
-                crate::motion::spinner(ui, mark, theme::accent());
+                crate::motion::spinner(ui.painter(), mark, theme::accent());
             }
             ui.painter().galley(pos2(left + 26.0, y - galley.size().y / 2.0), galley, theme::text());
         }

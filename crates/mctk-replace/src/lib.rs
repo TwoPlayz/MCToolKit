@@ -122,7 +122,8 @@ impl Scan {
     }
 
     /// Scans every subchunk of a Bedrock world (folder or `.mcworld`). Block states keep Bedrock's
-    /// names, and their values are typed text as in the Bedrock registry: `b:1`, `i:3`, `s:top`.
+    /// names (those of today, also in an older world), and their values are typed text as in the
+    /// Bedrock registry: `b:1`, `i:3`, `s:top`.
     pub fn bedrock_world(path: impl AsRef<std::path::Path>) -> Result<Scan, Error> {
         use mctk_bedrock::{ChunkTag, Key};
         let world = mctk_bedrock::BedrockWorld::open(path).map_err(|e| Error::Bedrock(e.to_string()))?;
@@ -166,20 +167,8 @@ impl Scan {
             if n == 0 {
                 continue;
             }
-            let Some(name) = entry.tag.get("name").and_then(mctk_nbt::Tag::as_str) else { continue };
-            let mut state = BlockState::new(name);
-            if let Some(mctk_nbt::Tag::Compound(states)) = entry.tag.get("states") {
-                for (k, v) in states {
-                    let text = match v {
-                        mctk_nbt::Tag::Byte(b) => format!("b:{b}"),
-                        mctk_nbt::Tag::Int(i) => format!("i:{i}"),
-                        mctk_nbt::Tag::String(s) => format!("s:{s}"),
-                        other => format!("?:{other}"),
-                    };
-                    state.properties.insert(k.clone(), text);
-                }
-            }
-            *self.blocks.entry(state).or_insert(0) += n;
+            let Some(block) = mctk_mapping::BedrockBlock::from_nbt(entry) else { continue };
+            *self.blocks.entry(block.to_state()).or_insert(0) += n;
         }
     }
 

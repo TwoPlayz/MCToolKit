@@ -3,15 +3,10 @@
 //! What they stand for and how they are written back is in [`crate::grf_boxes`], which fills
 //! [`RuleView`] before the map is drawn and reads what was done to them off it.
 
-use eframe::egui::{self, Align2, Color32, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
+use super::handles::{self, Corners, Drag, Handle};
 use super::{Camera, MapFrame, MapView, Street};
-
-/// A box as its lowest and its highest block, both inside it.
-pub type Corners = ([i32; 3], [i32; 3]);
-
-/// How near (in points) the pointer has to be to a handle to take hold of it.
-const REACH: f32 = 14.0;
 
 /// How far ahead a new box floats while the pointer is on nothing but sky.
 const AHEAD: f32 = 24.0;
@@ -52,59 +47,6 @@ impl RuleBox {
         let (l, h) = self.ends();
         [(l[0] + h[0]) / 2.0, y, (l[2] + h[2]) / 2.0]
     }
-}
-
-/// What a handle of the picked box moves.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Grip {
-    /// One side: its axis, and whether it is the one with the higher number.
-    Side(usize, bool),
-    /// The whole box over the ground, at its height.
-    Level,
-    /// The whole box up and down.
-    Height,
-}
-
-impl Grip {
-    /// The box with this handle moved by so many blocks along x, y and z: a side moves alone and
-    /// stops at the one across from it (a box is never less than a block thick).
-    fn moved(self, (mut lo, mut hi): Corners, by: [i32; 3]) -> Corners {
-        match self {
-            Grip::Side(axis, true) => hi[axis] = (hi[axis] + by[axis]).max(lo[axis]),
-            Grip::Side(axis, false) => lo[axis] = (lo[axis] + by[axis]).min(hi[axis]),
-            Grip::Level | Grip::Height => {
-                for k in 0..3 {
-                    lo[k] += by[k];
-                    hi[k] += by[k];
-                }
-            }
-        }
-        (lo, hi)
-    }
-}
-
-/// A handle of the picked box as it was last drawn.
-#[derive(Clone, Copy, Debug)]
-struct Handle {
-    grip: Grip,
-    /// Where on screen, and the place in the world it stands for.
-    at: Pos2,
-    world: [f32; 3],
-    /// How far on screen a block along its axis goes; for the whole box, along x and along z.
-    /// (The flat map's drags go by these.)
-    step: Vec2,
-    step_z: Vec2,
-}
-
-/// A handle being dragged.
-#[derive(Clone, Copy, Debug)]
-struct Drag {
-    handle: Handle,
-    /// Where the pointer took hold of it: on screen, and in the world (with the blocks shown).
-    from: Pos2,
-    from_world: Option<[f32; 3]>,
-    /// The box as it was.
-    was: Corners,
 }
 
 /// The game rule boxes on the map while one of their tools is in hand (`MapView::rules_on`).
@@ -148,6 +90,12 @@ impl RuleView {
         self.drag.is_some()
     }
 
+    /// Lets go of a handle still held as its tool is put down: the map sees the end of a drag only with the tool in hand, and
+    /// the camera is not turned while one is held.
+    pub fn let_go(&mut self) {
+        self.drag = None;
+    }
+
     /// Where a box's name was last drawn (`None`: the picked one's).
     #[cfg(test)]
     pub fn label(&self, index: Option<usize>) -> Option<Rect> {
@@ -157,53 +105,13 @@ impl RuleView {
     /// Where the handle of a side was last drawn.
     #[cfg(test)]
     pub fn handle(&self, axis: usize, max: bool) -> Option<Pos2> {
-        self.handles.iter().find(|h| h.grip == Grip::Side(axis, max)).map(|h| h.at)
+        self.handles.iter().find(|h| h.grip == handles::Grip::Side(axis, max)).map(|h| h.at)
     }
 
     /// The handle the pointer is on.
     fn handle_at(&self, p: Pos2) -> Option<Handle> {
-        self.handles.iter().filter(|h| h.at.distance(p) < REACH).min_by(|a, b| a.at.distance(p).total_cmp(&b.at.distance(p))).copied()
+        handles::under_pointer(&self.handles, p)
     }
-}
-
-/// How far along `axis` the upright, or level, line through `at` comes nearest the ray from `eye`
-/// along `dir`: where the pointer is on the line a side is dragged along. `None` where that is
-/// behind the eye, or the ray runs along the line.
-fn along_axis(eye: [f32; 3], dir: [f32; 3], at: [f32; 3], axis: usize) -> Option<f32> {
-    // The line: `at` with `s` on the axis; the ray: eye + t dir.
-    let w: [f32; 3] = std::array::from_fn(|k| if k == axis { -eye[k] } else { at[k] - eye[k] });
-    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let (b, c, d, e) = (dir[axis], dot(dir, dir), w[axis], dot(dir, w));
-    let denom = c - b * b;
-    if denom < 1e-5 || e - b * d <= 0.0 {
-        return None;
-    }
-    Some((b * e - c * d) / denom)
-}
-
-/// Where the pointer (the ray from `eye` along `dir`) is on what a handle at `at` moves along: its
-/// axis, or the level it is on. Seen from the side a level is no more than a line: the box then
-/// moves sideways only, in the upright plane that faces the eye.
-fn under(eye: [f32; 3], dir: [f32; 3], grip: Grip, at: [f32; 3]) -> Option<[f32; 3]> {
-    let mut spot = at;
-    match grip {
-        Grip::Side(axis, _) => spot[axis] = along_axis(eye, dir, at, axis)?,
-        Grip::Height => spot[1] = along_axis(eye, dir, at, 1)?,
-        Grip::Level => {
-            let to = [at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]];
-            let level = (to[0] * to[0] + to[2] * to[2]).sqrt();
-            let t = if to[1].abs() > 0.12 * level {
-                to[1] / dir[1]
-            } else {
-                (to[0] * to[0] + to[2] * to[2]) / (to[0] * dir[0] + to[2] * dir[2])
-            };
-            if !t.is_finite() || t <= 0.0 || t > 4000.0 {
-                return None;
-            }
-            (spot[0], spot[2]) = (eye[0] + dir[0] * t, eye[2] + dir[2] * t);
-        }
-    }
-    Some(spot)
 }
 
 /// How far along the ray from `eye` along `dir` the box from `lo` to `hi` begins: `None` where the
@@ -264,33 +172,13 @@ impl MapView {
     /// Drags the picked box by the handle taken hold of: a side by itself, or the whole box. True
     /// while it has the drag (which else moves the map).
     pub(super) fn rule_drag_input(&mut self, response: &egui::Response) -> bool {
-        let pointer = response.interact_pointer_pos();
         if response.drag_started_by(egui::PointerButton::Primary) && self.rules.new.is_none() {
-            // (Where the button went down: by the time it counts as a drag the pointer is further.)
-            let from = response.ctx.input(|i| i.pointer.press_origin()).or(pointer);
-            if let (Some(from), Some(pick)) = (from, &self.rules.pick) {
-                if let Some(handle) = self.rules.handle_at(from) {
-                    let from_world = self.camera.and_then(|cam| {
-                        let (eye, dir) = cam.ray(from);
-                        under(eye, dir, handle.grip, handle.world)
-                    });
-                    self.rules.drag = Some(Drag { handle, from, from_world, was: (pick.lo, pick.hi) });
-                }
-            }
+            self.rules.drag = self.rules.pick.as_ref().and_then(|b| Drag::start(&self.rules.handles, (b.lo, b.hi), response, self.camera));
         }
         let Some(drag) = self.rules.drag else { return false };
-        if let (Some(p), Some(pick)) = (pointer, &mut self.rules.pick) {
-            // With the blocks shown the handle stays under the pointer's ray, however far off it
-            // is; the flat map has one scale all over.
-            let by = match (self.camera, drag.from_world) {
-                (Some(cam), Some(start)) => {
-                    let (eye, dir) = cam.ray(p);
-                    under(eye, dir, drag.handle.grip, drag.handle.world).map(|now| std::array::from_fn(|k| (now[k] - start[k]).clamp(-4096.0, 4096.0).round() as i32))
-                }
-                _ => drag.flat(p),
-            };
+        if let (Some(p), Some(pick)) = (response.interact_pointer_pos(), &mut self.rules.pick) {
             // (Past the horizon there is no place under the pointer: it stays where it was.)
-            if let Some(by) = by {
+            if let Some(by) = drag.by(p, self.camera, 1) {
                 (pick.lo, pick.hi) = drag.handle.grip.moved(drag.was, by);
             }
         }
@@ -355,7 +243,7 @@ impl MapView {
             self.focus(frame.rect);
         }
         if self.rules.new.is_some() {
-            let spot = self.rule_spot(frame).filter(|_| !self.moving_view);
+            let spot = self.rule_spot(frame).filter(|_| !self.moving_view && !self.looking);
             let nudge = self.rules.nudge;
             if let (Some(spot), Some(new)) = (spot, &mut self.rules.new) {
                 let size: [i32; 3] = std::array::from_fn(|k| new.hi[k] - new.lo[k]);
@@ -373,7 +261,7 @@ impl MapView {
             }
             return;
         }
-        if let Some(p) = frame.response.hover_pos().filter(|p| frame.rect.contains(*p) && !self.moving_view && self.rules.drag.is_none()) {
+        if let Some(p) = self.pointer_on(frame).filter(|_| !self.moving_view && self.rules.drag.is_none()) {
             if self.rules.handle_at(p).is_none() {
                 self.rules.over = self.rule_at(frame, p).flatten();
                 if self.rules.over.is_some() {
@@ -395,7 +283,7 @@ impl MapView {
     }
 
     /// The game rules' boxes with their names and arrows, and the handles of the picked one.
-    pub(super) fn draw_rule_boxes(&mut self, p: &egui::Painter, frame: &MapFrame, view3d: Option<Camera>, ui: &Ui) {
+    pub(super) fn draw_rule_boxes(&mut self, p: &egui::Painter, frame: &MapFrame, view3d: Option<Camera>) {
         self.rules.labels.clear();
         self.rules.handles.clear();
         if !self.rules_on || (view3d.is_none() && frame.street) {
@@ -441,7 +329,7 @@ impl MapView {
         }
         // (A new box is no box to pick yet.)
         let handles = match (&self.rules.pick, new) {
-            (Some(b), None) => handles_of(b, view3d.as_ref(), &project),
+            (Some(b), None) => handles::of((b.lo, b.hi), view3d.as_ref(), &project),
             _ => Vec::new(),
         };
         // The names, the picked box's first: one that would lie over another's or under a handle
@@ -474,120 +362,8 @@ impl MapView {
         }
         self.rules.labels = if new.is_some() { Vec::new() } else { names };
         self.rules.handles = handles;
-        self.draw_rule_handles(p, frame, ui);
+        handles::draw(p, frame.rect, &self.rules.handles, self.rules.drag.map(|d| d.handle.grip), self.pointer_on(frame));
     }
-
-    /// The picked box's handles: a square on each side, a circle for the whole box over the ground
-    /// and arrows above it for up and down.
-    fn draw_rule_handles(&self, p: &egui::Painter, frame: &MapFrame, ui: &Ui) {
-        let held = self.rules.drag.map(|d| d.handle.grip);
-        let near = frame.response.hover_pos().and_then(|q| self.rules.handle_at(q)).map(|h| h.grip);
-        for h in self.rules.handles.iter().filter(|h| frame.rect.contains(h.at)) {
-            let hot = held.or(near) == Some(h.grip);
-            let fill = if hot { Color32::from_rgb(80, 220, 255) } else { Color32::WHITE };
-            let side = if hot { 12.0 } else { 9.0 };
-            let edge = Stroke::new(1.0_f32, Color32::from_black_alpha(160));
-            let cursor = match h.grip {
-                Grip::Side(..) => {
-                    let r = Rect::from_center_size(h.at, vec2(side, side));
-                    p.rect_filled(r, 2.0, fill);
-                    p.rect_stroke(r, 2.0, edge, StrokeKind::Inside);
-                    slant(h.step)
-                }
-                Grip::Level => {
-                    p.circle(h.at, side * 0.7, fill, edge);
-                    egui::CursorIcon::Move
-                }
-                Grip::Height => {
-                    // Two arrow heads, one up and one down.
-                    for d in [-1.0, 1.0] {
-                        let y = |v: f32| h.at.y + d * v * side / 9.0;
-                        let half = side * 0.62;
-                        p.add(egui::Shape::convex_polygon(vec![pos2(h.at.x, y(9.0)), pos2(h.at.x - half, y(2.0)), pos2(h.at.x + half, y(2.0))], fill, edge));
-                    }
-                    egui::CursorIcon::ResizeVertical
-                }
-            };
-            if hot {
-                ui.ctx().set_cursor_icon(cursor);
-            }
-        }
-    }
-}
-
-impl Drag {
-    /// How many blocks the pointer at `p` has moved the handle on the flat map.
-    fn flat(&self, p: Pos2) -> Option<[i32; 3]> {
-        let (moved, a, b) = (p - self.from, self.handle.step, self.handle.step_z);
-        let mut by = [0; 3];
-        match self.handle.grip {
-            Grip::Side(axis, _) => by[axis] = (moved.dot(a) / a.length_sq().max(1e-3)).round() as i32,
-            Grip::Level => {
-                // The pointer's movement as so many blocks of x and of z on screen.
-                let det = a.x * b.y - b.x * a.y;
-                if det.abs() < 1e-3 {
-                    return None;
-                }
-                by[0] = ((moved.x * b.y - b.x * moved.y) / det).round() as i32;
-                by[2] = ((a.x * moved.y - moved.x * a.y) / det).round() as i32;
-            }
-            // (There is no up and down on it.)
-            Grip::Height => return None,
-        }
-        Some(by)
-    }
-}
-
-/// The pointer for a side that moves along `step` on screen.
-fn slant(step: Vec2) -> egui::CursorIcon {
-    // (Whole eighths of a turn: a line looks the same from both ends.)
-    let turn = (step.angle() / std::f32::consts::FRAC_PI_4).round().rem_euclid(4.0) as i32;
-    match turn {
-        0 => egui::CursorIcon::ResizeHorizontal,
-        1 => egui::CursorIcon::ResizeNwSe,
-        2 => egui::CursorIcon::ResizeVertical,
-        _ => egui::CursorIcon::ResizeNeSw,
-    }
-}
-
-/// The handles of a box: one on each side (on the flat map the four that show), one for the whole
-/// box over the ground and, in 3D, one above it for up and down. One whose way of moving points at
-/// the eye is left out: no movement of the pointer would mean it.
-fn handles_of(b: &RuleBox, cam: Option<&Camera>, project: &impl Fn([f32; 3]) -> Option<Pos2>) -> Vec<Handle> {
-    let (l, h) = b.ends();
-    let middle = b.middle((l[1] + h[1]) / 2.0);
-    let step = |c: [f32; 3], axis: usize| {
-        let mut next = c;
-        next[axis] += 1.0;
-        project(c).zip(project(next)).map(|(a, b)| (a, b - a))
-    };
-    let across = |c: [f32; 3], axis: usize| match cam {
-        Some(cam) => {
-            let eye = cam.eye();
-            let to = [c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]];
-            let len = to.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-3);
-            (to[axis] / len).abs() < 0.97
-        }
-        None => axis != 1,
-    };
-    let mut out = Vec::new();
-    for axis in 0..3 {
-        for max in [false, true] {
-            let mut c = middle;
-            c[axis] = if max { h[axis] } else { l[axis] };
-            if let Some((at, step)) = step(c, axis).filter(|_| across(c, axis)) {
-                out.push(Handle { grip: Grip::Side(axis, max), at, world: c, step, step_z: Vec2::ZERO });
-            }
-        }
-    }
-    if let (Some((at, x)), Some((_, z))) = (step(middle, 0), step(middle, 2)) {
-        out.push(Handle { grip: Grip::Level, at, world: middle, step: x, step_z: z });
-    }
-    let top = b.middle(h[1]);
-    if let Some((at, y)) = step(top, 1).filter(|_| cam.is_some() && across(top, 1)) {
-        out.push(Handle { grip: Grip::Height, at: at - vec2(0.0, 28.0), world: top, step: y, step_z: Vec2::ZERO });
-    }
-    out
 }
 
 /// The arrow of a boost or an updraft, and the height an updraft's lift stops at.
@@ -661,72 +437,11 @@ fn draw_push(p: &egui::Painter, b: &RuleBox, push: Push, color: Color32, cam: Op
 
 #[cfg(test)]
 mod tests {
+    use super::super::handles::tests::camera;
     use super::*;
-
-    /// A camera south of the middle of the world and above it, looking north at it.
-    fn camera(pitch: f32) -> Camera {
-        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
-        Camera { target: [0.0, 70.0, 0.0], yaw: 0.0, pitch, dist: 40.0, rect, fov: crate::street_view::FOV_Y }
-    }
 
     fn rule_box(lo: [i32; 3], hi: [i32; 3]) -> RuleBox {
         RuleBox { lo, hi, color: Color32::WHITE, label: String::new(), push: None }
-    }
-
-    /// A side moves alone and stops a block short of turning the box inside out; the whole box
-    /// moves as it is.
-    #[test]
-    fn a_handle_moves_its_side_or_the_whole_box() {
-        let was = ([0, 60, 0], [9, 69, 9]);
-        assert_eq!(Grip::Side(0, true).moved(was, [3, 0, 0]), ([0, 60, 0], [12, 69, 9]));
-        assert_eq!(Grip::Side(1, false).moved(was, [0, -4, 0]), ([0, 56, 0], [9, 69, 9]));
-        assert_eq!(Grip::Side(2, true).moved(was, [0, 0, -50]), ([0, 60, 0], [9, 69, 0]), "one block is left");
-        assert_eq!(Grip::Level.moved(was, [5, 0, -5]), ([5, 60, -5], [14, 69, 4]));
-        assert_eq!(Grip::Height.moved(was, [0, 7, 0]), ([0, 67, 0], [9, 76, 9]));
-    }
-
-    /// Every handle that shows moves by the blocks the pointer was moved over: to where the place
-    /// five blocks along is drawn, five blocks, near or far.
-    #[test]
-    fn a_handle_follows_the_pointer_in_3d() {
-        for pitch in [0.05f32, 0.4, 0.9, 1.4] {
-            let cam = camera(pitch);
-            let b = rule_box([-4, 66, -6], [3, 73, 5]);
-            let handles = handles_of(&b, Some(&cam), &|c| cam.project(c).map(|(s, _)| s));
-            assert!(handles.len() >= 5, "{} handles at {pitch}", handles.len());
-            for h in handles {
-                let axes: &[usize] = match h.grip {
-                    Grip::Side(axis, _) => &[[0, 1, 2][axis]],
-                    Grip::Height => &[1],
-                    // (Nearly level with it, the box only goes sideways.)
-                    Grip::Level if pitch < 0.1 => &[0],
-                    Grip::Level => &[0, 2],
-                };
-                let mut there = h.world;
-                axes.iter().for_each(|&k| there[k] += 5.0);
-                let from = cam.project(h.world).unwrap().0;
-                let to = cam.project(there).unwrap().0;
-                let at = |p| {
-                    let (eye, dir) = cam.ray(p);
-                    under(eye, dir, h.grip, h.world).expect("a place under the pointer")
-                };
-                let (a, z) = (at(from), at(to));
-                for k in 0..3 {
-                    let want = if axes.contains(&k) { 5.0 } else { 0.0 };
-                    assert!((z[k] - a[k] - want).abs() < 0.2, "{:?} at {pitch}: {} along {k}", h.grip, z[k] - a[k]);
-                }
-            }
-        }
-    }
-
-    /// Straight down, a box has no handles for up and down (they would lie on the middle one).
-    #[test]
-    fn from_above_there_is_no_up_and_down() {
-        let cam = camera(std::f32::consts::FRAC_PI_2);
-        let b = rule_box([-4, 66, -6], [3, 73, 5]);
-        let handles = handles_of(&b, Some(&cam), &|c| cam.project(c).map(|(s, _)| s));
-        assert!(handles.iter().all(|h| !matches!(h.grip, Grip::Side(1, _) | Grip::Height)), "{handles:?}");
-        assert_eq!(handles.len(), 5);
     }
 
     /// The ray finds the box in front, not one beside it, behind it or round the eye.
@@ -752,22 +467,12 @@ mod tests {
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let response = ui.allocate_rect(cam.rect, egui::Sense::hover());
-                let frame = |street| MapFrame { rect: cam.rect, center: Vec2::ZERO, zoom: 13.0, response: response.clone(), hover: None, street, yaw: 0.0 };
+                let frame = |street| MapFrame { rect: cam.rect, center: egui::Vec2::ZERO, zoom: 13.0, response: response.clone(), hover: None, street, yaw: 0.0 };
                 let at = cam.rect.center() + vec2(6.0, 6.0);
                 assert_eq!(map.rule_at(&frame(false), at), Some(Some(0)));
                 assert_eq!(map.rule_at(&frame(true), at), None);
             });
         });
-    }
-    /// The flat map's drags go by its scale.
-    #[test]
-    fn a_handle_follows_the_pointer_on_the_flat_map() {
-        let handle = |grip, step, step_z| Handle { grip, at: pos2(100.0, 100.0), world: [0.0; 3], step, step_z };
-        let drag = |handle| Drag { handle, from: pos2(100.0, 100.0), from_world: None, was: ([0; 3], [0; 3]) };
-        let side = drag(handle(Grip::Side(2, true), vec2(0.0, 4.0), Vec2::ZERO));
-        assert_eq!(side.flat(pos2(130.0, 121.0)), Some([0, 0, 5]));
-        let whole = drag(handle(Grip::Level, vec2(4.0, 0.0), vec2(0.0, 4.0)));
-        assert_eq!(whole.flat(pos2(112.0, 92.0)), Some([3, 0, -2]));
     }
 
     /// An arrow ends in a point where it leads, and has one at each end when it goes both ways.

@@ -121,6 +121,31 @@ pub fn wgpu_options(backends: wgpu::Backends) -> egui_wgpu::WgpuConfiguration {
     options
 }
 
+/// Whether the graphics card was taken from under the window: its driver was reset or replaced, or it is gone.
+static LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the graphics card was lost: nothing is drawn any more, and wgpu panics where it finds that out.
+pub fn lost() -> bool {
+    LOST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Developer builds: MCTK_DEV_LOST=5 is as if the graphics card were lost that many seconds after the start (once: not in the app it
+/// starts again).
+#[cfg(debug_assertions)]
+pub fn dev_lose(ctx: &egui::Context, frame: &eframe::Frame) {
+    static WHEN: std::sync::LazyLock<Option<std::time::Instant>> = std::sync::LazyLock::new(|| {
+        let after = std::env::var("MCTK_DEV_LOST").ok()?.parse().ok()?;
+        (!std::env::args().any(|a| a.starts_with("--renderer-from"))).then(|| std::time::Instant::now() + std::time::Duration::from_secs_f32(after))
+    });
+    let Some(when) = *WHEN else { return };
+    ctx.request_repaint_after(when.saturating_duration_since(std::time::Instant::now()));
+    if when <= std::time::Instant::now() && !LOST.swap(true, std::sync::atomic::Ordering::Relaxed)
+        && let Some(rs) = frame.wgpu_render_state()
+    {
+        rs.device.destroy();
+    }
+}
+
 /// Marks in egui's memory that the GPU world can be drawn, so the map view uses it.
 #[derive(Clone)]
 pub struct GpuReady;
@@ -137,6 +162,12 @@ pub fn install(cc: &eframe::CreationContext) {
         eprintln!("GPU error (frame skipped): {e}");
         crate::crash_note(&t!("gpu_world.gpu_error_frame_skipped", e = e));
     }));
+    // (Said once, when that is found out: see `App::update`.)
+    rs.device.set_device_lost_callback(|why, _| {
+        if why == wgpu::DeviceLostReason::Unknown {
+            LOST.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
     let indirect = rs.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
     // (Developer builds: MCTK_DEV_DIRECT draws as on an OpenGL driver that has no indirect drawing.)
     let indirect = indirect && !(cfg!(debug_assertions) && std::env::var_os("MCTK_DEV_DIRECT").is_some());
@@ -522,14 +553,11 @@ fn player_entity(root: &mctk_nbt::Tag, from: &str, dimension: &str, bedrock: boo
     if !here {
         return None;
     }
-    let pos: Vec<f64> = root.get("Pos")?.as_list()?.iter().filter_map(Tag::as_f64).collect();
-    if pos.len() < 3 {
-        return None;
-    }
+    let pos = crate::map_view::feet(root.as_compound()?)?;
     let rot: Vec<f32> = root.get("Rotation").and_then(Tag::as_list).map(|l| l.iter().filter_map(|v| v.as_f64().map(|f| f as f32)).collect()).unwrap_or_default();
     let mut c: Compound = root.as_compound().cloned().unwrap_or_else(Compound::new);
     c.insert("id".into(), Tag::String("minecraft:player".into()));
-    c.insert("Pos".into(), Tag::List(List::from_tags(TagType::Double, pos[..3].iter().map(|v| Tag::Double(*v)).collect()).ok()?));
+    c.insert("Pos".into(), Tag::List(List::from_tags(TagType::Double, pos.map(Tag::Double).to_vec()).ok()?));
     c.insert("Rotation".into(), Tag::List(List::from_tags(TagType::Float, vec![Tag::Float(rot.first().copied().unwrap_or(0.0)), Tag::Float(rot.get(1).copied().unwrap_or(0.0))]).ok()?));
     c.insert("MctkPlayer".into(), Tag::String(from.into()));
     // The card names the player (for display only: the player's file is not changed by this).
@@ -1092,10 +1120,33 @@ struct BedrockSection {
 }
 
 impl BedrockSection {
-    /// From Java states already in Java order (old Bedrock chunks, which the converter reads).
-    fn from_java(c: mctk_java::PalettedContainer<mctk_java::BlockState>) -> Self {
-        let frames = vec![None; c.palette.len()];
-        BedrockSection { states: c.palette, idx: c.indices, wet: Vec::new(), frames }
+    /// From a section's layers: its blocks, and the water they stand in.
+    fn of(storages: &[mctk_bedrock::BlockStorage]) -> Option<BedrockSection> {
+        use mctk_nbt::Tag;
+        let st = storages.first()?;
+        let mut idx = vec![0u16; 4096];
+        for (i, slot) in idx.iter_mut().enumerate() {
+            *slot = st.indices.get(mctk_bedrock::block_index(i % 16, i / 256, (i / 16) % 16)).copied().unwrap_or(0);
+        }
+        // A second layer holds the water a block stands in (Java's `waterlogged`).
+        let wet = storages.get(1).map_or_else(Vec::new, |w| {
+            let water: Vec<bool> = w.palette.iter().map(|p| matches!(p.tag.get("name").and_then(Tag::as_str), Some("minecraft:water" | "minecraft:flowing_water"))).collect();
+            if !water.iter().any(|f| *f) {
+                return Vec::new();
+            }
+            (0..4096)
+                .map(|i| w.indices.get(mctk_bedrock::block_index(i % 16, i / 256, (i / 16) % 16)).is_some_and(|k| water.get(*k as usize).copied().unwrap_or(false)))
+                .collect()
+        });
+        let frames = st
+            .palette
+            .iter()
+            .map(|p| mctk_mapping::BedrockBlock::from_nbt(p).filter(|b| mctk_convert::view::is_frame_block(&b.name)).map(|b| (b.name, b.states)))
+            .collect();
+        // Bedrock's names and states differ from Java's (`deadbush`, `tallgrass`,
+        // `pillar_axis`...): each palette entry goes through the converter's table.
+        let states = st.palette.iter().map(world::bedrock_java_state).collect();
+        Some(BedrockSection { states, idx, wet, frames })
     }
 }
 
@@ -1135,43 +1186,19 @@ fn bedrock_blocks<'a>(get: &dyn Fn(&[u8]) -> Option<&'a [u8]>, dim: mctk_bedrock
         let Some(raw) = get(&key(ChunkTag::SubChunkPrefix, Some(sy as i8))) else { continue };
         any = true;
         let Ok(sub) = mctk_bedrock::SubChunk::parse(raw) else { continue };
+        // (Chunks from before 1.2.13 have a number for each block.)
         let sec = match sub.body {
-            SubChunkBody::Palettized(storages) => {
-                let Some(st) = storages.first() else { continue };
-                let mut idx = vec![0u16; 4096];
-                for (i, slot) in idx.iter_mut().enumerate() {
-                    *slot = st.indices.get(mctk_bedrock::block_index(i % 16, i / 256, (i / 16) % 16)).copied().unwrap_or(0);
-                }
-                // A second layer holds the water a block stands in (Java's `waterlogged`).
-                let wet = storages.get(1).map_or_else(Vec::new, |w| {
-                    let water: Vec<bool> = w.palette.iter().map(|p| matches!(p.tag.get("name").and_then(Tag::as_str), Some("minecraft:water" | "minecraft:flowing_water"))).collect();
-                    if !water.iter().any(|f| *f) {
-                        return Vec::new();
-                    }
-                    (0..4096)
-                        .map(|i| w.indices.get(mctk_bedrock::block_index(i % 16, i / 256, (i / 16) % 16)).is_some_and(|k| water.get(*k as usize).copied().unwrap_or(false)))
-                        .collect()
-                });
-                let frames = st
-                    .palette
-                    .iter()
-                    .map(|p| mctk_mapping::BedrockBlock::from_nbt(p).filter(|b| mctk_convert::view::is_frame_block(&b.name)).map(|b| (b.name, b.states)))
-                    .collect();
-                // Bedrock's names and states differ from Java's (`deadbush`, `tallgrass`,
-                // `pillar_axis`...): each palette entry goes through the converter's table.
-                let states = st.palette.iter().map(world::bedrock_java_state).collect();
-                BedrockSection { states, idx, wet, frames }
-            }
-            SubChunkBody::Legacy(body) => BedrockSection::from_java(mctk_convert::view::bedrock_legacy_subchunk(&body)),
+            SubChunkBody::Palettized(storages) => BedrockSection::of(&storages),
+            SubChunkBody::Legacy(body) => BedrockSection::of(&[mctk_convert::view::numbered_subchunk(&body)]),
         };
-        secs[(sy - lo) as usize] = Some(sec);
+        secs[(sy - lo) as usize] = sec;
     }
     // Chunks from before subchunks keep all their blocks in one record.
     if !any {
         if let Some(raw) = get(&key(ChunkTag::LegacyTerrain, None)) {
-            for (sy, c) in mctk_convert::view::bedrock_legacy_terrain(raw) {
+            for (sy, blocks) in mctk_convert::view::numbered_terrain(raw) {
                 if let Some(slot) = secs.get_mut((sy as i32 - lo) as usize) {
-                    *slot = Some(BedrockSection::from_java(c));
+                    *slot = BedrockSection::of(&[blocks]);
                     any = true;
                 }
             }
@@ -1653,21 +1680,10 @@ pub(crate) fn is_barrier(id: u16) -> bool {
     })
 }
 
-/// Players turned in the World Explorer and not saved yet (by `MctkPlayer`): the way each
-/// faces now, which the map shows instead of what their file says.
-static PLAYER_TURNS: Mutex<Option<HashMap<String, f32>>> = Mutex::new(None);
-
-/// Records that the player from `from` now faces `yaw` (degrees).
-pub fn set_player_turn(from: &str, yaw: f32) {
-    if let Ok(mut m) = PLAYER_TURNS.lock() {
-        m.get_or_insert_with(HashMap::new).insert(from.to_string(), yaw);
-    }
-}
-
-/// The player, turned as the Explorer last turned them.
-fn turned(p: &Arc<mctk_nbt::Tag>) -> Arc<mctk_nbt::Tag> {
+/// The player, turned as the Explorer last turned them (`turns`: see [`crate::edit::EditLayer`]).
+fn turned(p: &Arc<mctk_nbt::Tag>, turns: &HashMap<String, (f32, [f64; 3])>) -> Arc<mctk_nbt::Tag> {
     use mctk_nbt::{List, Tag, TagType};
-    let Some(yaw) = p.get("MctkPlayer").and_then(Tag::as_str).and_then(|f| PLAYER_TURNS.lock().ok()?.as_ref()?.get(f).copied()) else { return p.clone() };
+    let Some(yaw) = p.get("MctkPlayer").and_then(Tag::as_str).and_then(|f| turns.get(f)).map(|t| t.0) else { return p.clone() };
     let Some(mut c) = p.as_compound().cloned() else { return p.clone() };
     let pitch = c.get("Rotation").and_then(Tag::as_list).and_then(|l| l.get(1)).and_then(Tag::as_f64).unwrap_or(0.0) as f32;
     if let Ok(l) = List::from_tags(TagType::Float, vec![Tag::Float(yaw), Tag::Float(pitch)]) {
@@ -1684,7 +1700,7 @@ fn load_raw(source: &Source, cx: i32, cz: i32, slicer: Option<(i32, i32)>, edits
         if let Some(at) = entity_pos(p) {
             let keep = slicer.is_none_or(|(lo, hi)| (at[1].floor() as i32) >= lo && (at[1].floor() as i32) <= hi);
             if keep && (at[0] / 16.0).floor() as i32 == cx && (at[2] / 16.0).floor() as i32 == cz {
-                b.entities.push(turned(p));
+                b.entities.push(turned(p, &edits.turns));
             }
         }
     }
@@ -4597,6 +4613,7 @@ impl Shared {
         let mut own = crate::edit::EditLayer::default();
         {
             let edits = self.edits.read().unwrap_or_else(|e| e.into_inner());
+            own.turns = edits.turns.clone();
             let id = (self.dimension.clone(), key.0, key.1);
             match source {
                 Source::Java { .. } => {
@@ -7851,6 +7868,20 @@ mod tests {
     /// The mesh of one chunk with nothing beside it.
     fn alone(b: &Blocks) -> MeshData {
         mesh(0, 0, b, &[None, None, None, None], &Mutex::new(Atlas::new()), &mut Known::default())
+    }
+
+    /// Bedrock saves where a player's eyes are, the others where they stand.
+    #[test]
+    fn players_stand_on_the_ground_in_every_edition() {
+        use mctk_nbt::{List, Tag, TagType};
+        let pos = |kind, list| ("Pos".to_string(), Tag::List(List::from_tags(kind, list).unwrap()));
+        let java = [("Dimension".to_string(), Tag::String("minecraft:overworld".into())), pos(TagType::Double, [1.5, 64.0, 1.5].map(Tag::Double).to_vec())];
+        let bedrock = [("DimensionId".to_string(), Tag::Int(0)), pos(TagType::Float, [1.5, 65.62, 1.5].map(Tag::Float).to_vec())];
+        for (tags, is_bedrock) in [(java, false), (bedrock, true)] {
+            let there = players_in(vec![("a player".into(), Tag::Compound(tags.into()))], "minecraft:overworld", is_bedrock);
+            let at = crate::map_view::tag_pos(&there[0]).unwrap();
+            assert!((at[1] - 64.0).abs() < 0.001, "{at:?}");
+        }
     }
 
     /// Being turned, a mob is redrawn in its chunk's mesh just as a new mesh of the chunk would have it, and put back when

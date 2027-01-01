@@ -167,17 +167,36 @@ pub fn id_time(id: &str) -> i64 {
     (era * 146_097 + doe - 719_468) * 86_400 + h * 3600 + mi * 60 + s
 }
 
-/// Copies a save from the console into `into` (as `<id>` and `<id>.ext`). The path of the `.ext`, which is what
-/// the app opens a Wii U save by.
+/// Copies a save from the console into `into` (as `<id>` and `<id>.ext`), or into a folder beside it (see [`keep_copy`]). The
+/// path of the `.ext`, which is what the app opens a Wii U save by.
 pub fn download(ip: &str, save: &RemoteSave, into: &Path) -> Result<PathBuf, String> {
     let mut ftp = connect(ip)?;
-    std::fs::create_dir_all(into).map_err(|e| e.to_string())?;
-    for file in [save.id.clone(), format!("{}.ext", save.id)] {
-        let bytes = ftp.retr_as_buffer(&format!("{}/{}", save.dir, file)).map_err(|e| t!("wiiu_ftp.download_failed", value = file, e = e))?.into_inner();
-        std::fs::write(into.join(&file), bytes).map_err(|e| e.to_string())?;
-    }
+    let mut read = |file: String| {
+        let got = ftp.retr_as_buffer(&format!("{}/{file}", save.dir)).map_err(|e| t!("wiiu_ftp.download_failed", value = file, e = e));
+        got.map(Cursor::into_inner)
+    };
+    let (data, ext) = (read(save.id.clone())?, read(format!("{}.ext", save.id))?);
     let _ = ftp.quit();
-    Ok(into.join(format!("{}.ext", save.id)))
+    keep_copy(into, &save.id, &data, &ext).map_err(|e| e.to_string())
+}
+
+/// Puts a save copied from the console into `into`. The world is worked on there and saved there, so one that was changed since
+/// is not written over: the console's then goes into `<id> (2)` and so on. One that is the same is left alone.
+fn keep_copy(into: &Path, id: &str, data: &[u8], ext: &[u8]) -> std::io::Result<PathBuf> {
+    let mut folder = into.to_path_buf();
+    for n in 2.. {
+        if std::fs::read(folder.join(id)).map_or(true, |there| there == data) {
+            break;
+        }
+        folder = into.with_file_name(format!("{id} ({n})"));
+    }
+    let companion = folder.join(format!("{id}.ext"));
+    if !folder.join(id).is_file() || !companion.is_file() {
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join(id), data)?;
+        std::fs::write(&companion, ext)?;
+    }
+    Ok(companion)
 }
 
 /// Stores `from` as `path`. The data connection is closed on our side as soon as the last byte is out (some
@@ -247,6 +266,23 @@ mod tests {
         let t = std::time::UNIX_EPOCH + Duration::from_secs(1_797_350_400);
         assert_eq!(stamp(t), "261215160000");
         assert_eq!(stamp(std::time::UNIX_EPOCH), "700101000000");
+    }
+
+    #[test]
+    fn a_world_worked_on_is_not_written_over_by_the_consoles() {
+        let dir = std::env::temp_dir().join(format!("mctk-keep-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (into, id) = (dir.join("261215160000"), "261215160000");
+        let get = || keep_copy(&into, id, b"console's", b"ext").unwrap();
+        let first = get();
+        assert_eq!(first, into.join("261215160000.ext"));
+        assert_eq!(get(), first, "the same world");
+        std::fs::write(into.join(id), b"mine").unwrap();
+        let second = get();
+        assert_eq!(second, dir.join("261215160000 (2)").join("261215160000.ext"));
+        assert!(std::fs::read(into.join(id)).unwrap() == b"mine" && std::fs::read(second.with_extension("")).unwrap() == b"console's");
+        assert_eq!(get(), second);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

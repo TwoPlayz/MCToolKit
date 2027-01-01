@@ -351,9 +351,11 @@ fn context_row(ui: &mut Ui, ws: &mut Workspace, roomy: bool, status: &mut String
             map.clear_selection();
         }
     } else if let Some(e) = map.sel_entity.clone() {
-        let c = e.as_compound().cloned().unwrap_or_default();
-        let id = mctk_convert::view::java_entity_id(&c).unwrap_or_default();
-        let name = crate::naming::mob_name(&c);
+        // (Only looked at: a player's data can be thousands of tags, and this is done in every frame.)
+        let none = mctk_nbt::Compound::new();
+        let c = e.as_compound().unwrap_or(&none);
+        let id = mctk_convert::view::java_entity_id(c).unwrap_or_default();
+        let name = crate::naming::mob_name(c);
         let kind = crate::item_picker::display_name(&id);
         let pos: Vec<f64> = c.get("Pos").and_then(mctk_nbt::Tag::as_list).map(|l| l.iter().filter_map(mctk_nbt::Tag::as_f64).collect()).unwrap_or_default();
         ui.label(egui::RichText::new(match &name { Some(n) => format!("{n} ({kind})"), None => kind }).color(theme::text()));
@@ -777,11 +779,11 @@ fn turn_player(ws: &mut crate::workspace::Workspace, e: &mctk_nbt::Tag, yaw: f32
     let had = ws.player_turn.as_ref().filter(|_| ws.turned_player() == Some(i)).map_or(0, |t| t.steps);
     let steps = if stroke { had.max(1) } else { had + 1 };
     ws.docs[i].tree.replace_tag(root, stroke);
-    if let Some(from) = e.get("MctkPlayer").and_then(Tag::as_str) {
-        crate::gpu_world::set_player_turn(from, yaw);
-    }
     if let Some(at) = e.get("Pos").and_then(Tag::as_list).map(|l| l.iter().filter_map(Tag::as_f64).collect::<Vec<_>>()).filter(|v| v.len() == 3) {
         let at = [at[0], at[1], at[2]];
+        if let (Some(from), Ok(mut l)) = (e.get("MctkPlayer").and_then(Tag::as_str), ws.map.edits.write()) {
+            l.turns.insert(from.to_string(), (yaw, at));
+        }
         ws.map.player_turned(at);
         // (A step of their own tab: the next Undo here is for it, not for what was done before.)
         if let Some(who) = e.get("MctkPlayer").and_then(Tag::as_str).filter(|_| before != yaw) {
@@ -870,12 +872,13 @@ fn view_menu(ui: &Ui, ws: &mut Workspace, resp: &egui::Response, status: &mut St
                 }
             }
             MenuTarget::Entity(e, pos) => {
-                let c = e.as_compound().cloned().unwrap_or_default();
-                let id = mctk_convert::view::java_entity_id(&c).unwrap_or_default();
+                let none = mctk_nbt::Compound::new();
+                let c = e.as_compound().unwrap_or(&none);
+                let id = mctk_convert::view::java_entity_id(c).unwrap_or_default();
                 let kind = crate::item_picker::display_name(&id);
-                title(ui, crate::naming::mob_name(&c).map_or(kind.clone(), |n| format!("{n} ({kind})")));
+                title(ui, crate::naming::mob_name(c).map_or(kind.clone(), |n| format!("{n} ({kind})")));
                 // All that can be set about it is in the NBT editor, which opens at it.
-                if ctx_menu::painted(ui, edit_label(e), "", true, ctx_menu::item_icon(&crate::nbt_view::entity_icon(&c))) {
+                if ctx_menu::painted(ui, edit_label(e), "", true, ctx_menu::item_icon(&crate::nbt_view::entity_icon(c))) {
                     edit = Some(e.clone());
                 }
                 // (Bedrock's item frame is a block, and one Java has no equal of: it is deleted as one. Nothing rides it.)
@@ -1866,6 +1869,19 @@ mod tests {
         assert_eq!((yaw(&ws), steps(&ws)), (Some(10.0), 1), "the player only");
         ws.undo_any().unwrap();
         assert_eq!(steps(&ws), 0, "then the fill");
+        // Turned again, and that taken back in their own tab, or that tab closed without saving it: so it is in the view too.
+        let faces = |ws: &mut Workspace| {
+            ws.sync_clock();
+            ws.map.edits.read().unwrap().turns.get(&*file.to_string_lossy()).map(|t| t.0)
+        };
+        turn_player(&mut ws, &shown, 70.0, false).unwrap();
+        assert_eq!(faces(&mut ws), Some(70.0));
+        ws.docs[0].tree.undo();
+        assert_eq!(faces(&mut ws), Some(10.0));
+        ws.docs[0].tree.redo();
+        assert_eq!(faces(&mut ws), Some(70.0));
+        ws.close_doc(0);
+        assert_eq!(faces(&mut ws), Some(10.0));
         done(&ws);
     }
 

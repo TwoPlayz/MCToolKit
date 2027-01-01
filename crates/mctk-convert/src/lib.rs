@@ -18,6 +18,7 @@ mod console_to_java;
 /// The conversion routes the app and the command line share.
 pub mod route;
 mod entity;
+pub use entity::BEDROCK_PLAYER_EYE_HEIGHT;
 mod entity_detail;
 mod entity_links;
 mod item_codec;
@@ -50,7 +51,7 @@ pub use console_to_java::{
     ConvertReport, console_chunk_to_anvil, console_to_java, console_to_java_with,
 };
 pub use java_bedrock::{
-    BedrockReplacements, EditionReport, JavaReplacements, bedrock_to_java, bedrock_to_java_replacing,
+    BedrockReplacements, BedrockTarget, EditionReport, JavaReplacements, bedrock_to_java, bedrock_to_java_replacing,
     bedrock_to_java_with, java_to_bedrock, java_to_bedrock_replacing, java_to_bedrock_with,
     set_bedrock_target,
 };
@@ -77,7 +78,7 @@ pub fn console_biome_id(name: &str) -> Option<u8> {
     t.console_biome(name).or_else(|| t.console_biome(&java_old::old_biome_name(name)))
 }
 pub use console_out::{ConsoleReport, classic_keeps, console_supports, current_item_text, java_to_console, bedrock_to_console, legacy_registry, legacy_registry_in};
-pub use legacy_up::{LegacyReport, console_to_modern};
+pub use legacy_up::{LegacyReport, console_to_modern, item_of_text};
 pub use java_java::{JavaReport, JavaTarget, ReplacedBlock, java_to_java};
 pub use java_level::{LevelData, RuleValue};
 pub use options::{ConsoleFormat, ConvertOptions, Progress, parse_uuid};

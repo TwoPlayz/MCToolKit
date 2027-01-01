@@ -265,9 +265,11 @@ B minecraft:oak_log	axis=x|y|z	axis=y
 B minecraft:oak_planks		
 B minecraft:oak_pressure_plate	powered=true|false	powered=false
 B minecraft:oak_sapling	stage=0|1	stage=0
+B minecraft:oak_sign	rotation=0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15,waterlogged=true|false	rotation=0,waterlogged=false
 B minecraft:oak_slab	type=top|bottom|double,waterlogged=true|false	type=bottom,waterlogged=false
 B minecraft:oak_stairs	facing=north|south|west|east,half=top|bottom,shape=straight|inner_left|inner_right|outer_left|outer_right,waterlogged=true|false	facing=north,half=bottom,shape=straight,waterlogged=false
 B minecraft:oak_trapdoor	facing=north|south|west|east,half=top|bottom,open=true|false,powered=true|false,waterlogged=true|false	facing=north,half=bottom,open=false,powered=false,waterlogged=false
+B minecraft:oak_wall_sign	facing=north|south|west|east,waterlogged=true|false	facing=north,waterlogged=false
 B minecraft:oak_wood	axis=x|y|z	axis=y
 B minecraft:obsidian		
 B minecraft:orange_banner	rotation=0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15	rotation=0
@@ -380,6 +382,7 @@ B minecraft:smooth_quartz
 B minecraft:smooth_red_sandstone		
 B minecraft:smooth_sandstone		
 B minecraft:smooth_stone		
+B minecraft:smooth_stone_slab	type=top|bottom|double,waterlogged=true|false	type=bottom,waterlogged=false
 B minecraft:snow	layers=1|2|3|4|5|6|7|8	layers=1
 B minecraft:snow_block		
 B minecraft:soul_sand		

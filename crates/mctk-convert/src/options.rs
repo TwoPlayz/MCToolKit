@@ -141,7 +141,8 @@ pub(crate) fn is_complete(status: Option<&str>) -> bool {
         None => true,
         Some(s) => matches!(
             s.trim_start_matches("minecraft:"),
-            "full" | "postprocessed" | "fullchunk"
+            // (Those before the last two of each have all their blocks and mobs too.)
+            "full" | "heightmaps" | "spawn" | "postprocessed" | "fullchunk" | "finalized" | "mobs_spawned"
         ),
     }
 }

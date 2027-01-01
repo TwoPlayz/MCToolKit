@@ -4,7 +4,11 @@
 //! games themselves; see `data/NOTICE.md` for provenance.
 
 pub mod legacy;
+pub mod old_bedrock;
+mod older;
 mod tags;
+
+pub use older::Spellings;
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -23,59 +27,47 @@ pub const BEDROCK_BLOCK_VERSION: i32 = 18_168_865;
 
 static TARGET_BLOCK_VERSION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(BEDROCK_BLOCK_VERSION);
 
+thread_local! {
+    /// Set while a thread writes for the newest version, whatever another one converts to.
+    static IN_NEWEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` writing blocks as the newest version has them, also while a conversion to an older one runs on other
+/// threads: a world that is edited meanwhile is no part of it.
+pub fn in_newest<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts back what was set before, also when `f` panics: the thread may go on after that.
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            IN_NEWEST.set(self.0);
+        }
+    }
+    let _before = Before(IN_NEWEST.replace(true));
+    f()
+}
+
 /// The block-state `version` written into palettes: the newest version's unless a conversion to
 /// an older Bedrock version has set another.
 pub fn block_version() -> i32 {
-    TARGET_BLOCK_VERSION.load(std::sync::atomic::Ordering::Relaxed)
+    if IN_NEWEST.get() { BEDROCK_BLOCK_VERSION } else { TARGET_BLOCK_VERSION.load(std::sync::atomic::Ordering::Relaxed) }
 }
 
 pub fn set_block_version(version: i32) {
     TARGET_BLOCK_VERSION.store(version, std::sync::atomic::Ordering::Relaxed);
 }
 
-static DOWNGRADES: std::sync::RwLock<Option<HashMap<String, &'static BedrockBlock>>> = std::sync::RwLock::new(None);
+static DOWNGRADES: std::sync::RwLock<Option<&'static Spellings>> = std::sync::RwLock::new(None);
 
-/// A block as `name|key=b:1,key2=s:x` (the registry's `D` line spelling).
-fn parse_spec(spec: &str) -> Option<BedrockBlock> {
-    let (name, states) = spec.split_once('|')?;
-    let mut c = Compound::new();
-    for part in states.split(',').filter(|p| !p.is_empty()) {
-        let (k, v) = part.split_once('=')?;
-        let (kind, text) = v.split_once(':')?;
-        c.insert(
-            k.to_string(),
-            match kind {
-                "b" => Tag::Byte(text.parse().ok()?),
-                "i" => Tag::Int(text.parse().ok()?),
-                _ => Tag::String(text.to_string()),
-            },
-        );
-    }
-    Some(BedrockBlock { name: name.to_string(), states: c })
-}
-
-/// Sets how the newest Bedrock version's blocks are spelled in the version being written (rows
-/// of `(newest, older)` specs). Every block [`Mappings::java_to_bedrock`] returns afterwards is
-/// run through it; an empty list turns it off.
-pub fn set_downgrades(rows: &[(String, String)]) {
-    let mut map: HashMap<String, &'static BedrockBlock> = HashMap::new();
-    for (newest, older) in rows {
-        if let (Some(a), Some(b)) = (parse_spec(newest), parse_spec(older)) {
-            // An older spelling of a block cannot be a different block that exists today: such a row is a
-            // mistake in the data (some versions' rows turn air into snow layers or leaves).
-            if a.name != b.name && mappings().is_bedrock_state(&b) {
-                continue;
-            }
-            map.insert(bedrock_key(&a.name, &a.states), Box::leak(Box::new(b)));
-        }
-    }
-    *DOWNGRADES.write().unwrap() = if map.is_empty() { None } else { Some(map) };
+/// Sets how the version being written spells the newest one's blocks. Every block [`Mappings::java_to_bedrock`]
+/// returns afterwards is run through it; `None` turns it off.
+pub fn set_downgrades(older: Option<&'static Spellings>) {
+    *DOWNGRADES.write().unwrap() = older;
 }
 
 /// How the version being written spells a block of the newest one, when that differs.
 pub fn downgraded(b: &BedrockBlock) -> Option<&'static BedrockBlock> {
-    let guard = DOWNGRADES.read().unwrap();
-    guard.as_ref()?.get(&bedrock_key(&b.name, &b.states)).copied()
+    let older: Option<&'static Spellings> = if IN_NEWEST.get() { None } else { *DOWNGRADES.read().unwrap() };
+    older?.get(b)
 }
 
 /// A Bedrock block state: `name` plus typed `states`.
@@ -98,13 +90,40 @@ impl BedrockBlock {
         }
     }
 
-    /// Reads a palette compound.
+    /// The block with the values of its states as text, as the registries have them: `b:1`, `i:3`, `s:top`.
+    pub fn to_state(&self) -> BlockState {
+        let mut s = BlockState::new(self.name.clone());
+        for (k, v) in &self.states {
+            let text = match v {
+                Tag::Byte(n) => format!("b:{n}"),
+                Tag::Int(n) => format!("i:{n}"),
+                Tag::String(t) => format!("s:{t}"),
+                other => format!("?:{other}"),
+            };
+            s.properties.insert(k.clone(), text);
+        }
+        s
+    }
+
+    /// Reads a palette compound. A block that is spelled as an older version did is read as the one it is today.
     pub fn from_nbt(tag: &NamedTag) -> Option<Self> {
-        let name = tag.tag.get("name")?.as_str()?.to_string();
-        let states = tag.tag.get("states").and_then(Tag::as_compound);
+        Self::from_compound(tag.tag.as_compound()?)
+    }
+
+    /// [`Self::from_nbt`] for a block inside other data: one that falls, or stands in a pot.
+    pub fn from_compound(c: &Compound) -> Option<Self> {
+        let saved = Self::as_saved(c)?;
+        let version = c.get("version").and_then(Tag::as_i64).unwrap_or(0);
+        Some(older::todays(&saved, version).unwrap_or(saved))
+    }
+
+    /// The block as the world spells it, which may be as an older version did.
+    pub fn as_saved(c: &Compound) -> Option<Self> {
+        let name = c.get("name")?.as_str()?.to_string();
+        let states = c.get("states").and_then(Tag::as_compound);
         // Bedrock 1.2.13 - 1.16.0 stored a data value (`val`) instead of block states.
         if states.is_none() {
-            if let Some(val) = tag.tag.get("val").and_then(Tag::as_i64) {
+            if let Some(val) = c.get("val").and_then(Tag::as_i64) {
                 if let Some(block) = legacy::legacy_bedrock_block(&name, val as u16) {
                     return Some(block);
                 }
@@ -174,27 +193,105 @@ fn corrected(java: &BlockState) -> Option<BedrockBlock> {
     Some(BedrockBlock { name: format!("minecraft:{name}"), states })
 }
 
-/// Bedrock states the corrected table has no exact entry for, made ones it has: a cauldron
-/// filled an odd number of sixths (Java counts thirds) is rounded up.
-fn normalised(name: &str, states: &Compound) -> Option<Compound> {
-    if name != "minecraft:cauldron" {
-        return None;
+/// The states of a Java block's Bedrock one where the built-in table gives a single value for all that Java tells apart. And pistons and end rods: their
+/// number for a side is that of the opposite one, unless they point up or down (in the game's own test structures the arm of a piston with 3 lies to its
+/// north, and a rod put on the north side of a block gets 3).
+fn completed(java: &BlockState) -> Vec<(&'static str, Tag)> {
+    const SIDES: [&str; 6] = ["down", "up", "north", "south", "west", "east"];
+    let prop = |k: &str| java.properties.get(k).map_or("", String::as_str);
+    let number = |k: &str, from: i32| Tag::Int(prop(k).parse().map_or(0, |n: i32| n - from));
+    let bit = |on: bool| Tag::Byte(on as i8);
+    let on = |k: &str| bit(prop(k) == "true");
+    let text = |v: &str| Tag::String(v.to_string());
+    let place = |of: &[&str], v: &str| of.iter().position(|o| *o == v).unwrap_or(0) as i32;
+    match java.name.trim_start_matches("minecraft:") {
+        "snow" => vec![("height", number("layers", 1))],
+        "farmland" => vec![("moisturized_amount", number("moisture", 0))],
+        "cactus" | "sugar_cane" | "chorus_flower" | "cocoa" | "nether_wart" => vec![("age", number("age", 0))],
+        "mangrove_propagule" => vec![("propagule_stage", number("age", 0))],
+        "attached_melon_stem" | "attached_pumpkin_stem" => vec![("growth", Tag::Int(7))],
+        "bamboo" => {
+            let leaves = if prop("leaves") == "none" { "no".into() } else { prop("leaves").to_string() };
+            vec![("age_bit", bit(prop("stage") == "1")), ("bamboo_leaf_size", Tag::String(leaves + "_leaves")), ("bamboo_stalk_thickness", text(if prop("age") == "1" { "thick" } else { "thin" }))]
+        }
+        "bamboo_sapling" => vec![("age_bit", bit(false))],
+        "sea_pickle" => vec![("cluster_count", number("pickles", 1)), ("dead_bit", bit(prop("waterlogged") != "true"))],
+        "turtle_egg" | "sniffer_egg" => {
+            let cracks = ["no_cracks", "cracked", "max_cracked"][place(&["0", "1", "2"], prop("hatch")) as usize];
+            let eggs = ["one_egg", "two_egg", "three_egg", "four_egg"][place(&["1", "2", "3", "4"], prop("eggs")) as usize];
+            vec![("cracked_state", text(cracks)), ("turtle_egg_count", text(eggs))]
+        }
+        "dried_ghast" => vec![("rehydration_level", number("hydration", 0))],
+        "suspicious_sand" | "suspicious_gravel" => vec![("brushed_progress", number("dusted", 0))],
+        "composter" => vec![("composter_fill_level", number("level", 0))],
+        "respawn_anchor" => vec![("respawn_anchor_charge", number("charges", 0))],
+        "bee_nest" | "beehive" => vec![("honey_level", number("honey_level", 0))],
+        "scaffolding" => vec![("stability", number("distance", 0))],
+        "chiseled_bookshelf" => vec![("books_stored", Tag::Int((0..6).filter(|n| prop(&format!("slot_{n}_occupied")) == "true").map(|n| 1 << n).sum()))],
+        "brewing_stand" => vec![("brewing_stand_slot_a_bit", on("has_bottle_0")), ("brewing_stand_slot_b_bit", on("has_bottle_1")), ("brewing_stand_slot_c_bit", on("has_bottle_2"))],
+        "hopper" => vec![("toggle_bit", bit(prop("enabled") == "false"))],
+        "bubble_column" => vec![("drag_down", on("drag"))],
+        "sculk_catalyst" => vec![("bloom", on("bloom"))],
+        "vault" => vec![("vault_state", text(prop("vault_state")))],
+        "structure_block" => vec![("structure_block_type", text(prop("mode")))],
+        "nether_portal" => vec![("portal_axis", text(prop("axis")))],
+        "observer" => vec![("minecraft:facing_direction", text(prop("facing")))],
+        "crafter" => vec![("orientation", text(prop("orientation")))],
+        "jigsaw" => vec![("facing_direction", Tag::Int(place(&SIDES, prop("orientation").split('_').next().unwrap_or(""))))],
+        "powered_rail" => vec![("rail_direction", Tag::Int(place(&["north_south", "east_west", "ascending_east", "ascending_west", "ascending_north", "ascending_south"], prop("shape"))))],
+        "lever" => {
+            let along = if matches!(prop("facing"), "north" | "south") { "north_south" } else { "east_west" };
+            let direction = match prop("face") {
+                "floor" => format!("up_{along}"),
+                "ceiling" => format!("down_{along}"),
+                _ => prop("facing").to_string(),
+            };
+            vec![("lever_direction", Tag::String(direction))]
+        }
+        "piston" | "sticky_piston" | "piston_head" | "end_rod" => vec![("facing_direction", Tag::Int(place(&["down", "up", "south", "north", "east", "west"], prop("facing"))))],
+        _ => Vec::new(),
     }
-    let fill = states.get("fill_level").and_then(Tag::as_i64)?;
-    (fill % 2 == 1).then(|| {
-        let mut s = states.clone();
-        s.insert("fill_level".into(), Tag::Int(fill as i32 + 1));
-        s
-    })
+}
+
+/// Bedrock states the corrected table has no exact entry for, made ones it has: a cauldron
+/// filled an odd number of sixths (Java counts thirds) is rounded up, and a portal that does not say which way it stands does so along x.
+fn normalised(name: &str, states: &Compound) -> Option<Compound> {
+    let (key, value) = match name {
+        "minecraft:cauldron" => {
+            let fill = states.get("fill_level").and_then(Tag::as_i64).filter(|fill| fill % 2 == 1)?;
+            ("fill_level", Tag::Int(fill as i32 + 1))
+        }
+        "minecraft:portal" => ("portal_axis", Tag::String("x".into())),
+        _ => return None,
+    };
+    let mut states = states.clone();
+    states.insert(key.into(), value);
+    Some(states)
+}
+
+/// How far the numbers of two blocks' states are from each other, half a step less to the lower one: Bedrock's beetroots grow in eight steps, Java's
+/// in four.
+fn apart(states: &Compound, candidate: &Compound) -> i64 {
+    let both = states.iter().filter_map(|(k, v)| match (v, candidate.get(k)) {
+        (Tag::Int(a), Some(Tag::Int(b))) => Some(i64::from(*a) - i64::from(*b)),
+        _ => None,
+    });
+    both.map(|n| if n < 0 { 1 - 2 * n } else { 2 * n }).sum()
 }
 
 /// Canonical text key for a Bedrock state: name plus sorted, typed states.
 fn bedrock_key(name: &str, states: &Compound) -> String {
     let mut parts: Vec<(&String, &Tag)> = states.iter().collect();
     parts.sort_unstable_by_key(|(k, _)| *k);
-    let mut key = format!("{name}|");
+    let mut key = String::with_capacity(name.len() + 32 * parts.len() + 1);
+    key.extend([name, "|"]);
     for (k, v) in parts {
-        let _ = write!(key, "{k}={v:?},");
+        key.extend([k, "="]);
+        let _ = match v {
+            Tag::String(s) => write!(key, "s{s},"),
+            Tag::Byte(n) => write!(key, "b{n},"),
+            v => write!(key, "{v:?},"),
+        };
     }
     key
 }
@@ -317,20 +414,45 @@ pub fn item_mappings() -> &'static ItemMappings {
     })
 }
 
+/// Java's items that got another name since 1.13: (then, today).
+const RENAMED_ITEMS: [(&str, &str); 9] = [
+    ("minecraft:sign", "minecraft:oak_sign"),
+    ("minecraft:rose_red", "minecraft:red_dye"),
+    ("minecraft:cactus_green", "minecraft:green_dye"),
+    ("minecraft:dandelion_yellow", "minecraft:yellow_dye"),
+    ("minecraft:zombie_pigman_spawn_egg", "minecraft:zombified_piglin_spawn_egg"),
+    ("minecraft:grass_path", "minecraft:dirt_path"),
+    ("minecraft:grass", "minecraft:short_grass"),
+    ("minecraft:scute", "minecraft:turtle_scute"),
+    ("minecraft:chain", "minecraft:iron_chain"),
+];
+
+/// The other name of a Java item that had two since 1.13.
+pub fn other_item_name(name: &str) -> Option<&'static str> {
+    RENAMED_ITEMS.iter().find_map(|(then, today)| if *then == name { Some(*today) } else { (*today == name).then_some(*then) })
+}
+
 impl ItemMappings {
     /// Bedrock identifier and data value for a Java item.
     pub fn java_to_bedrock(&self, java: &str) -> Option<(&'static str, i16)> {
-        self.to_bedrock.get(java).copied()
+        self.to_bedrock.get(java).or_else(|| self.to_bedrock.get(other_item_name(java)?)).copied()
     }
 
-    /// Java item for a Bedrock identifier and data value; a data value with no entry falls
+    /// Java item for a Bedrock identifier and data value, of any version; a data value that says nothing falls
     /// back to the identifier alone (Bedrock keeps damage in the data value).
     pub fn bedrock_to_java(&self, bedrock: &str, data: i16) -> Option<&'static str> {
-        self.to_java
-            .get(&(bedrock, data))
-            .or_else(|| self.to_java.get(&(bedrock, 0)))
-            .or_else(|| self.bedrock_names.get(bedrock))
-            .copied()
+        let exact = |data| self.to_java.get(&(bedrock, data)).copied();
+        let named = |name: &str| self.to_java.get(&(name, 0)).or_else(|| self.bedrock_names.get(name)).copied();
+        exact(data).or_else(|| named(&old_bedrock::todays_item(bedrock, data)?)).or_else(|| named(bedrock))
+    }
+
+    /// Java item for a Bedrock stack of any version: by its name and data value, by its number, or by the block it places where its name stood for
+    /// several.
+    pub fn stack_to_java(&self, stack: &Compound) -> Option<&'static str> {
+        let name = old_bedrock::item_name(stack)?;
+        let data = stack.get("Damage").and_then(Tag::as_i64).unwrap_or(0) as i16;
+        let placed = old_bedrock::block_of(stack, &name).and_then(|b| self.bedrock_to_java(&b.name, 0));
+        placed.or_else(|| self.bedrock_to_java(&name, data))
     }
 
     pub fn len(&self) -> usize {
@@ -372,6 +494,12 @@ pub fn bedrock_entity_definitions(identifier: &str, baby: bool) -> Option<Vec<St
 pub fn newest_java() -> Option<&'static mctk_registry::Registry> {
     static NEWEST: OnceLock<Option<mctk_registry::Registry>> = OnceLock::new();
     NEWEST.get_or_init(|| mctk_registry::builtin::java(mctk_registry::builtin::java_versions().first()?)).as_ref()
+}
+
+/// The registry of the newest Bedrock version, read once and kept as [`newest_java`]'s is.
+pub fn newest_bedrock() -> Option<&'static mctk_registry::Registry> {
+    static NEWEST: OnceLock<Option<mctk_registry::Registry>> = OnceLock::new();
+    NEWEST.get_or_init(|| mctk_registry::builtin::bedrock(mctk_registry::builtin::bedrock_versions().first()?)).as_ref()
 }
 
 /// The built-in tables, decoded on first use.
@@ -459,13 +587,24 @@ impl Mappings {
         // rank, unless the table names the one the game itself would hold (`w`).
         let back = (back.unwrap_or(rank), id);
         let bytes = (bedrock.or(java)?, states);
-        let place = match (corrected(&state), shared.by_bytes.get(&bytes).copied()) {
+        let read = || Some(BedrockBlock { name: tags::text(bytes.0)?, states: bedrock_states(states)? });
+        let (mut own, more) = (corrected(&state), completed(&state));
+        if !more.is_empty() {
+            let mut b = read()?;
+            for (key, value) in more {
+                if let Some(state) = b.states.get_mut(key) {
+                    *state = value;
+                }
+            }
+            own = Some(b);
+        }
+        let place = match (own, shared.by_bytes.get(&bytes).copied()) {
             (None, Some(place)) => place,
-            (corrected, _) => {
-                let as_read = corrected.is_none();
-                let b = match corrected {
+            (own, _) => {
+                let as_read = own.is_none();
+                let b = match own {
                     Some(b) => b,
-                    None => BedrockBlock { name: tags::text(bytes.0)?, states: bedrock_states(states)? },
+                    None => read()?,
                 };
                 let place = *self.bedrock_index.entry(bedrock_key(&b.name, &b.states)).or_insert_with(|| {
                     shared.blocks.push((std::sync::Arc::new(b), back));
@@ -490,6 +629,38 @@ impl Mappings {
         self.bedrock.push(b.clone());
         self.rank.push(rank);
         Some(())
+    }
+
+    /// What a Java block is called in Bedrock (in the version being written) in all of its states, each name once and that of the plainest state first:
+    /// a furnace that burns has a name of its own.
+    pub fn bedrock_names(&self, java: &str) -> Vec<String> {
+        self.other_names(self.java_by_name.get(java), |id| {
+            let b = &self.bedrock[id];
+            &downgraded(b).unwrap_or(b).name
+        })
+    }
+
+    /// The same the other way round. A name of then stands for all of its blocks. (What is in a flower pot no name says.)
+    pub fn java_names(&self, bedrock: &str) -> Vec<String> {
+        let kinds = if self.bedrock_by_name.contains_key(bedrock) { vec![bedrock.to_string()] } else { older::kinds(bedrock) };
+        let mut names: Vec<String> = Vec::new();
+        for kind in kinds {
+            let more = self.other_names(self.bedrock_by_name.get(&kind), |id| &self.java[id].name);
+            names.extend(more.into_iter().filter(|n| !n.starts_with("minecraft:potted_")));
+        }
+        names
+    }
+
+    fn other_names<'a>(&'a self, ids: Option<&Vec<u32>>, name: impl Fn(usize) -> &'a str) -> Vec<String> {
+        let mut ids: Vec<usize> = ids.into_iter().flatten().map(|id| *id as usize).collect();
+        ids.sort_by_key(|id| self.rank[*id]);
+        let mut names: Vec<String> = Vec::new();
+        for name in ids.into_iter().map(name) {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+        names
     }
 
     /// Records that the Java state state has id id (a later id for the same state replaces an earlier one).
@@ -564,17 +735,13 @@ impl Mappings {
     /// Bedrock state for a Java state (omitted properties take their defaults). Unknown
     /// property combinations fall back to the state of the same block sharing the most
     /// properties.
-    /// Whether this is a block state of the newest version.
-    fn is_bedrock_state(&self, b: &BedrockBlock) -> bool {
-        self.bedrock_index.contains_key(&bedrock_key(&b.name, &b.states))
-    }
-
     pub fn java_to_bedrock(&self, state: &BlockState) -> Option<&BedrockBlock> {
         let found = self.java_to_bedrock_newest(state)?;
         Some(downgraded(found).unwrap_or(found))
     }
 
-    fn java_to_bedrock_newest(&self, state: &BlockState) -> Option<&BedrockBlock> {
+    /// [`Self::java_to_bedrock`] as the newest version has it, whatever version is being written.
+    pub fn java_to_bedrock_newest(&self, state: &BlockState) -> Option<&BedrockBlock> {
         let state = &self.complete_java(state);
         if let Some(id) = self.java_id(state) {
             return Some(&self.bedrock[id as usize]);
@@ -613,7 +780,7 @@ impl Mappings {
                 .iter()
                 .filter(|(k, v)| candidate.get(*k) == Some(v))
                 .count();
-            (shared, std::cmp::Reverse(self.rank[id as usize]))
+            (shared, std::cmp::Reverse(apart(states, candidate)), std::cmp::Reverse(self.rank[id as usize]))
         })?;
         Some(&self.java[*best as usize])
     }
@@ -656,6 +823,17 @@ mod tests {
         assert_eq!(name(BlockState::new("minecraft:end_gateway")).as_deref(), Some("minecraft:end_gateway"));
     }
 
+    /// A world of an older version says `planks`, and which wood.
+    #[test]
+    fn an_entry_of_an_older_world_is_read_as_the_block_it_is_today() {
+        let states = Compound::from([("wood_type".to_string(), Tag::String("oak".into()))]);
+        let entry = BedrockBlock { name: "minecraft:planks".into(), states }.to_nbt();
+        let b = BedrockBlock::from_nbt(&entry).unwrap();
+        assert_eq!((b.name.as_str(), b.states.len()), ("minecraft:oak_planks", 0));
+        assert_eq!(mappings().bedrock_to_java(&b.name, &b.states), Some(&BlockState::new("minecraft:oak_planks")));
+        assert_eq!(BedrockBlock::as_saved(entry.tag.as_compound().unwrap()).unwrap().name, "minecraft:planks");
+    }
+
     /// The newest registry is read once: whoever asks gets the same one.
     #[test]
     fn the_newest_registry_is_kept() {
@@ -681,7 +859,11 @@ mod tests {
             assert!(tags("p").iter().map(|(k, v)| (k.as_str(), v.as_str().unwrap())).eq(java.properties.iter().map(|(k, v)| (k.as_str(), v.as_str()))), "{java}");
             if corrected(java).is_none() {
                 assert_eq!(text("b").unwrap_or(&java.name), bedrock.name);
-                assert_eq!(tags("s"), bedrock.states, "{java}");
+                let mut states = tags("s");
+                for (key, value) in completed(java) {
+                    states.get_mut(key).into_iter().for_each(|state| *state = value.clone());
+                }
+                assert_eq!(states, bedrock.states, "{java}");
             }
         }
         let biomes = root.tag.get("biomes").and_then(Tag::as_list).unwrap();
@@ -689,6 +871,49 @@ mod tests {
         for row in biomes.iter() {
             assert_eq!(m.biome_j2b[row.get("j").and_then(Tag::as_str).unwrap()], row.get("b").and_then(Tag::as_i64).unwrap() as i32);
         }
+    }
+
+    /// What the table once gave one Bedrock state for all of: every state of these blocks is one of its own there and comes back as it was.
+    #[test]
+    fn what_a_block_says_of_itself_is_there_in_the_other_edition() {
+        let m = mappings();
+        let kinds = [
+            ("snow", "layers"), ("farmland", "moisture"), ("cactus", "age"), ("sugar_cane", "age"), ("chorus_flower", "age"), ("cocoa", "age"), ("cocoa", "facing"),
+            ("nether_wart", "age"), ("mangrove_propagule", "age"), ("bamboo", "age"), ("bamboo", "leaves"), ("bamboo", "stage"), ("sea_pickle", "pickles"),
+            ("turtle_egg", "eggs"), ("turtle_egg", "hatch"), ("sniffer_egg", "hatch"), ("dried_ghast", "hydration"), ("suspicious_sand", "dusted"), ("composter", "level"),
+            ("respawn_anchor", "charges"), ("beehive", "honey_level"), ("bee_nest", "facing"), ("scaffolding", "distance"), ("chiseled_bookshelf", "slot_0_occupied"),
+            ("chiseled_bookshelf", "slot_5_occupied"), ("brewing_stand", "has_bottle_1"), ("hopper", "enabled"), ("hopper", "facing"), ("bubble_column", "drag"), ("sculk_catalyst", "bloom"),
+            ("vault", "vault_state"), ("structure_block", "mode"), ("nether_portal", "axis"), ("observer", "facing"), ("observer", "powered"), ("crafter", "orientation"),
+            ("powered_rail", "shape"), ("powered_rail", "powered"), ("lever", "face"), ("lever", "powered"), ("piston", "facing"), ("sticky_piston", "facing"), ("piston_head", "facing"),
+            ("end_rod", "facing"), ("attached_melon_stem", "facing"), ("melon_stem", "age"),
+        ];
+        let mut lost = std::collections::BTreeSet::new();
+        for state in m.java_states() {
+            let name = state.name.trim_start_matches("minecraft:");
+            for (_, key) in kinds.iter().filter(|(n, _)| *n == name) {
+                let b = m.java_to_bedrock_newest(state).unwrap();
+                let back = m.complete_java(m.bedrock_to_java(&b.name, &b.states).unwrap());
+                if back.name != state.name || back.properties.get(*key) != state.properties.get(*key) {
+                    lost.insert(format!("{name} {key} {}", state.properties[*key]));
+                }
+            }
+        }
+        assert_eq!(lost, Default::default());
+        let states = |java: &str| {
+            let (name, rest) = java.trim_end_matches(']').split_once('[').unwrap();
+            let state = rest.split(',').map(|p| p.split_once('=').unwrap()).fold(BlockState::new(format!("minecraft:{name}")), |s, (k, v)| s.with(k, v));
+            m.java_to_bedrock_newest(&state).unwrap().states.clone()
+        };
+        let int = |java: &str, key: &str| states(java).get(key).and_then(Tag::as_i64);
+        assert_eq!([int("snow[layers=8]", "height"), int("sea_pickle[pickles=4]", "cluster_count"), int("powered_rail[shape=ascending_south]", "rail_direction")], [Some(7), Some(3), Some(5)]);
+        for turned in ["piston", "end_rod"] {
+            assert_eq!(["north", "south", "west", "east", "up", "down"].map(|d| int(&format!("{turned}[facing={d}]"), "facing_direction")), [3, 2, 5, 4, 1, 0].map(Some), "{turned}");
+        }
+        assert_eq!(states("observer[facing=east]").get("minecraft:facing_direction"), Some(&Tag::String("east".into())));
+        assert_eq!(["face=floor,facing=south", "face=ceiling,facing=east", "face=wall,facing=west"].map(|l| states(&format!("lever[{l}]")).get("lever_direction").cloned()), ["up_north_south", "down_east_west", "west"].map(|d| Some(Tag::String(d.into()))));
+        // Where Bedrock counts in more steps, the nearest one.
+        let grown = |n: i32| m.bedrock_to_java("minecraft:beetroot", &Compound::from([("growth".to_string(), Tag::Int(n))])).map(|j| m.complete_java(j).properties["age"].clone()).unwrap();
+        assert_eq!((0..8).map(grown).collect::<Vec<_>>(), ["0", "0", "1", "1", "2", "2", "2", "3"]);
     }
 
     #[test]
@@ -755,21 +980,28 @@ mod tests {
 }
 
 #[cfg(test)]
-mod downgrade_rows {
+mod the_version_being_written {
     use super::*;
 
+    /// (No other test here is about andesite or the version number: they run beside this one.)
     #[test]
-    fn a_row_turning_a_block_into_another_one_is_ignored() {
-        // Rows as some versions' data has them: the first is a mistake, the second a real older spelling.
-        let rows = [
-            ("minecraft:air|".to_string(), "minecraft:snow_layer|covered_bit=b:0,height=i:0".to_string()),
-            ("minecraft:andesite|".to_string(), "minecraft:stone|stone_type=s:andesite".to_string()),
-        ];
-        set_downgrades(&rows);
-        let block = |name: &str| BedrockBlock { name: name.into(), states: Compound::new() };
-        let (air, andesite) = (downgraded(&block("minecraft:air")), downgraded(&block("minecraft:andesite")));
-        set_downgrades(&[]);
-        assert!(air.is_none(), "{air:?}");
-        assert_eq!(andesite.map(|b| b.name.as_str()), Some("minecraft:stone"));
+    fn an_edit_beside_a_conversion_to_an_older_version_is_written_as_the_newest_has_it() {
+        let mut registry = mctk_registry::Registry::new(mctk_registry::Edition::Bedrock, "a test");
+        registry.downgrades = vec![("minecraft:andesite|".into(), "minecraft:stone|stone_type=s:andesite".into())];
+        let written = || {
+            let b = mappings().java_to_bedrock(&BlockState::new("minecraft:andesite")).unwrap();
+            (b.name.clone(), b.to_nbt().tag.get("version").and_then(Tag::as_i64))
+        };
+        let newest = ("minecraft:andesite".to_string(), Some(BEDROCK_BLOCK_VERSION.into()));
+        set_downgrades(Some(Spellings::of(&registry)));
+        set_block_version(5);
+        let (converted, edited, after) = (written(), in_newest(written), written());
+        set_downgrades(None);
+        set_block_version(BEDROCK_BLOCK_VERSION);
+        assert_eq!((&converted, &edited, &after), (&("minecraft:stone".to_string(), Some(5)), &newest, &converted));
+        assert_eq!(written(), newest);
+        // One that panics leaves nothing behind.
+        assert!(std::panic::catch_unwind(|| in_newest(|| panic!("in an edit"))).is_err());
+        assert!(!IN_NEWEST.get());
     }
 }

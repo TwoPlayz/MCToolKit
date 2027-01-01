@@ -317,8 +317,47 @@ fn sign_side(java: Option<&Compound>) -> Compound {
     out
 }
 
+/// The number of 1.19.80, the first version whose signs have two sides.
+const FIRST_TWO_SIDES: i32 = 18_042_880;
+
+/// Writes a sign as the version being written has it: up to 1.19.70 it had one side, and what stands on that lay in the sign itself. Says whether
+/// words on the back were lost with it; `None` when it stays as it is.
+pub(crate) fn sign_of_then(sign: &mut Compound) -> Option<bool> {
+    if mctk_mapping::block_version() >= FIRST_TWO_SIDES {
+        return None;
+    }
+    let Some(Tag::Compound(front)) = sign.shift_remove("FrontText") else { return None };
+    let back = sign.shift_remove("BackText");
+    sign.shift_remove("IsWaxed");
+    // (Whether it glows counted only with the second of the two: older signs said so without glowing.)
+    let glows = front.get("IgnoreLighting").cloned().unwrap_or(Tag::Byte(0));
+    sign.insert("TextIgnoreLegacyBugResolved".into(), glows);
+    for key in ["IgnoreLighting", "PersistFormatting", "SignTextColor", "Text", "TextOwner"] {
+        if let Some(value) = front.get(key) {
+            sign.insert(key.into(), value.clone());
+        }
+    }
+    Some(back.is_some_and(|b| b.get("Text").and_then(Tag::as_str).is_some_and(|t| !t.trim().is_empty())))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Bedrock -> Java
+
+/// The front of a Bedrock sign of any version: up to 1.19.70 the sign itself says what stands on it, and in the oldest worlds line by line.
+fn front_of(sign: &Compound) -> Compound {
+    if let Some(front) = sign.get("FrontText").and_then(Tag::as_compound) {
+        return front.clone();
+    }
+    let lines: Vec<&str> = (1..=4).map(|n| text(sign, &format!("Text{n}")).unwrap_or("")).collect();
+    let mut front = Compound::from([("Text".to_string(), Tag::String(text(sign, "Text").map_or_else(|| lines.join("\n"), str::to_string)))]);
+    if let Some(color) = sign.get("SignTextColor") {
+        front.insert("SignTextColor".into(), color.clone());
+    }
+    if int(sign, "TextIgnoreLegacyBugResolved").is_some_and(|n| n != 0) {
+        front.insert("IgnoreLighting".into(), Tag::Byte(int(sign, "IgnoreLighting").unwrap_or(0) as i8));
+    }
+    front
+}
 
 fn java_items(c: &Compound, notes: &mut Notes) -> Tag {
     let mut out = Vec::new();
@@ -412,7 +451,9 @@ pub fn bedrock_to_java(bedrock: &Compound, block: Option<&BlockState>, notes: &m
             out.insert("OutputSignal".into(), Tag::Int(int(bedrock, "OutputSignal").unwrap_or(0) as i32));
         }
         "MobSpawner" => {
-            let entity = text(bedrock, "EntityIdentifier").and_then(crate::entity::java_entity_id_of).unwrap_or_default();
+            // (The mob of a spawner was a number too.)
+            let numbered = || mctk_mapping::old_bedrock::mob(int(bedrock, "EntityId")?);
+            let entity = text(bedrock, "EntityIdentifier").map(str::to_string).or_else(numbered).and_then(|id| crate::entity::java_entity_id_of(&id)).unwrap_or_default();
             if !entity.is_empty() {
                 let mut e = Compound::new();
                 e.insert("id".into(), Tag::String(entity));
@@ -427,7 +468,7 @@ pub fn bedrock_to_java(bedrock: &Compound, block: Option<&BlockState>, notes: &m
             }
         }
         "Sign" | "HangingSign" => {
-            out.insert("front_text".into(), Tag::Compound(java_sign_side(bedrock.get("FrontText").and_then(Tag::as_compound))));
+            out.insert("front_text".into(), Tag::Compound(java_sign_side(Some(&front_of(bedrock)))));
             out.insert("back_text".into(), Tag::Compound(java_sign_side(bedrock.get("BackText").and_then(Tag::as_compound))));
             out.insert("is_waxed".into(), Tag::Byte(int(bedrock, "IsWaxed").unwrap_or(0) as i8));
         }
@@ -532,6 +573,38 @@ mod tests {
         let back = j.get("front_text").and_then(Tag::as_compound).unwrap();
         assert_eq!(back.get("color"), Some(&s("red")));
         assert_eq!(back.get("messages").and_then(Tag::as_list).unwrap().len(), 4);
+    }
+
+    /// What stands on the front of the Java sign that a Bedrock one becomes: its lines, its color and whether it glows.
+    fn front(sign: &Compound) -> (Vec<String>, String, i64) {
+        let j = bedrock_to_java(sign, None, &mut Notes::default()).unwrap().nbt.unwrap();
+        let side = j.get("front_text").and_then(Tag::as_compound).unwrap();
+        let lines = side.get("messages").and_then(Tag::as_list).unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+        (lines, side.get("color").and_then(Tag::as_str).unwrap().to_string(), int(side, "has_glowing_text").unwrap())
+    }
+
+    /// As the servers up to 1.19.70 saved one, and as the oldest worlds have it.
+    #[test]
+    fn signs_with_one_side_keep_their_text() {
+        let words = |a: &str, b: &str, c: &str, d: &str| vec![a.to_string(), b.to_string(), c.to_string(), d.to_string()];
+        let mut sign = comp_of(&[("id", s("Sign")), ("IgnoreLighting", Tag::Byte(0)), ("PersistFormatting", Tag::Byte(1)), ("SignTextColor", Tag::Int(-16_777_216))]);
+        for (key, value) in [("Text", s("Mine\nKeep out")), ("TextIgnoreLegacyBugResolved", Tag::Byte(0)), ("TextOwner", s(""))] {
+            sign.insert(key.into(), value);
+        }
+        assert_eq!(front(&sign), (words("Mine", "Keep out", "", ""), "black".into(), 0));
+        // One that says it glows does so only since that means something.
+        sign.insert("IgnoreLighting".into(), Tag::Byte(1));
+        sign.insert("SignTextColor".into(), Tag::Int(0xFFFF_FF00u32 as i32));
+        assert_eq!(front(&sign), (words("Mine", "Keep out", "", ""), "yellow".into(), 0));
+        sign.insert("TextIgnoreLegacyBugResolved".into(), Tag::Byte(1));
+        assert_eq!(front(&sign).2, 1);
+        let old = comp_of(&[("id", s("Sign")), ("Text1", s("Welcome")), ("Text2", s("")), ("Text3", s("home")), ("Text4", s(""))]);
+        assert_eq!(front(&old), (words("Welcome", "", "home", ""), "black".into(), 0));
+        assert_eq!(front(&comp_of(&[("id", s("Sign"))])).0, words("", "", "", ""));
+    }
+
+    fn comp_of(pairs: &[(&str, Tag)]) -> Compound {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
     }
 
     #[test]

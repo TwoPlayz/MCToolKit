@@ -56,8 +56,10 @@ pub fn set_only_warnings(on: bool) {
 #[derive(Default)]
 pub struct Toasts {
     list: Vec<Toast>,
-    next: u64,
 }
+
+/// The number of the next message: the editor has a list of its own, and no two messages are to be taken for one.
+static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Toasts {
     /// Adds a message on top. Every message gets its own toast, even a repeat of one still
@@ -68,8 +70,8 @@ impl Toasts {
         }
         let now = ctx.input(|i| i.time);
         let delay = if self.list.is_empty() || motion::reduced() { 0.0 } else { PUSH_SECS };
-        self.list.push(Toast { id: self.next, text, since: now, frames: 0, delay, rect: None, closing: false });
-        self.next += 1;
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.list.push(Toast { id, text, since: now, frames: 0, delay, rect: None, closing: false });
         if self.list.len() > MAX_TOASTS {
             self.list.remove(0);
         }
@@ -77,13 +79,16 @@ impl Toasts {
 
     /// Draws the messages; call once a frame.
     pub fn show(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|i| i.time);        if self.list.is_empty() {
+        let now = ctx.input(|i| i.time);
+        if self.list.is_empty() {
             return;
         }
         // Asked outside `input`, which holds the context's lock.
         let pointer = ctx.input(|i| i.pointer.hover_pos());
-        // Under the title bar.
-        let mut top = crate::TITLE_BAR + 12.0;
+        // Under the title bar and the two bars a page can have there: each can have the button at its right end that closes it.
+        // (And under the messages of the other list, where that has any.)
+        let (pass, place) = (ctx.cumulative_pass_nr(), egui::Id::new("toasts-end"));
+        let mut top = ctx.data(|d| d.get_temp(place)).filter(|(p, _): &(u64, f32)| *p == pass).map_or(crate::TITLE_BAR + 40.0 + 56.0 + 8.0, |(_, end)| end);
         let mut animating = false;
         // It eases out at both ends: unrolled from the right edge, rolled back up the same way.
         let ease = |x: f64| 1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3);
@@ -173,6 +178,7 @@ impl Toasts {
             t.rect = Some(shown.response.rect);
             top += shown.response.rect.height() + 8.0;
         }
+        ctx.data_mut(|d| d.insert_temp(place, (pass, top)));
         self.list
             .retain(|t| now - t.since < TOAST_SECS);
         if animating {
@@ -180,5 +186,28 @@ impl Toasts {
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window and the editor each have messages of their own: they are shown under each other.
+    #[test]
+    fn messages_of_two_lists_do_not_cover_each_other() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let (mut a, mut b) = (Toasts::default(), Toasts::default());
+        a.push(&ctx, "error: one".into());
+        b.push(&ctx, "error: two".into());
+        for n in 0..12 {
+            let _ = ctx.run(egui::RawInput { time: Some(f64::from(n) * 0.2), ..Default::default() }, |ctx| {
+                a.show(ctx);
+                b.show(ctx);
+            });
+        }
+        let (a, b) = (a.list[0].rect.unwrap(), b.list[0].rect.unwrap());
+        assert!(a.height() > 10.0 && a.bottom() < b.top(), "{a:?} {b:?}");
     }
 }

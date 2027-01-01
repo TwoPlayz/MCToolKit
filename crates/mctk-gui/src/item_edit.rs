@@ -28,7 +28,7 @@ fn is_bedrock(c: &Compound) -> bool {
 
 /// Whether a stack keeps its data in components (Java 1.20.5 on).
 fn uses_components(c: &Compound, data_version: Option<i64>) -> bool {
-    let numeric = matches!(c.get("id"), Some(Tag::Short(_) | Tag::Int(_)));
+    let numeric = crate::mob_edit::old_stack(c);
     c.get("components").is_some_and(|t| t.as_compound().is_some())
         || (!numeric && !is_bedrock(c) && (c.contains_key("count") || data_version.is_some_and(|v| v >= DV_COMPONENTS)))
 }
@@ -390,8 +390,10 @@ pub fn rule_blocks(c: &Compound, rule: Rule, data_version: Option<i64>) -> Vec<S
     let mut out = Vec::new();
     if is_bedrock(c) {
         for b in c.get(rule.old_key()).and_then(Tag::as_list).into_iter().flat_map(|l| l.iter()).filter_map(Tag::as_str) {
-            let java = mctk_mapping::mappings().bedrock_to_java(b, &Compound::new()).map_or_else(|| b.to_string(), |s| s.name.clone());
-            out.push(java);
+            // (A name of an older version is the block the game takes for it today.)
+            let block = mctk_mapping::BedrockBlock::from_compound(&[("name".to_string(), Tag::String(b.into()))].into_iter().collect());
+            let java = block.as_ref().and_then(|b| mctk_mapping::mappings().bedrock_to_java(&b.name, &b.states));
+            out.push(java.map_or_else(|| b.to_string(), |s| s.name.clone()));
         }
         return out;
     }
@@ -426,7 +428,7 @@ pub fn set_rule_blocks(c: &mut Compound, rule: Rule, blocks: &[String], data_ver
         }
         let names = blocks
             .iter()
-            .map(|b| mctk_mapping::mappings().java_to_bedrock(&mctk_java::BlockState::new(b.clone())).map_or_else(|| b.clone(), |bb| bb.name.clone()))
+            .map(|b| mctk_mapping::mappings().java_to_bedrock_newest(&mctk_java::BlockState::new(b.clone())).map_or_else(|| b.clone(), |bb| bb.name.clone()))
             .collect();
         c.insert(rule.old_key().into(), strings(names));
         return;
@@ -498,26 +500,29 @@ pub fn is_shulker_box(id: &str) -> bool {
     id.trim_start_matches("minecraft:").ends_with("shulker_box")
 }
 
-/// Makes a stack another item (by Java id) in its own form, keeping everything else on it.
-pub fn set_item_id(c: &mut Compound, java_id: &str) {
-    match c.get("id").cloned() {
-        Some(Tag::String(_)) => {
-            c.insert("id".into(), Tag::String(java_id.to_string()));
-        }
-        Some(t @ (Tag::Short(_) | Tag::Int(_))) => {
-            if let Some((n, damage)) = mctk_mapping::legacy::legacy().numeric_item(java_id) {
-                c.insert("id".into(), if matches!(t, Tag::Int(_)) { Tag::Int(i32::from(n)) } else { Tag::Short(n as i16) });
-                c.insert("Damage".into(), Tag::Short(damage as i16));
-            }
-        }
-        _ => {
-            if c.contains_key("Name") {
-                let (name, data) = mctk_mapping::item_mappings().java_to_bedrock(java_id).map_or((java_id.to_string(), 0), |(n, d)| (n.to_string(), d));
-                c.insert("Name".into(), Tag::String(name));
-                c.insert("Damage".into(), Tag::Short(data));
-            }
-        }
+/// Makes a stack another item (by Java id) in its own form, keeping everything else on it; false when its world has no such item. (A tool's
+/// wear starts again, as the damage beside an id says which kind it is.)
+pub fn set_item_id(c: &mut Compound, java_id: &str, data_version: Option<i64>) -> bool {
+    let form = crate::mob_edit::StackForm::of(c, data_version);
+    if !form.has(java_id) {
+        return false;
     }
+    let new = crate::mob_edit::make_stack(form, java_id, 1);
+    for key in ["id", "Name", "Damage"] {
+        let Some(value) = new.get(key).cloned() else { continue };
+        // (Some console worlds have the number as an int.)
+        let value = match (c.get(key), value) {
+            (Some(Tag::Int(_)), Tag::Short(n)) => Tag::Int(i32::from(n)),
+            (_, value) => value,
+        };
+        c.insert(key.into(), value);
+    }
+    if let Some(Tag::Compound(t)) = new.get("tag") {
+        tag_of(c).extend(t.clone());
+    }
+    // (Bedrock keeps a block's stack with the block, which would still be the old one.)
+    c.shift_remove("Block");
+    true
 }
 
 impl ItemEdit {
@@ -537,7 +542,7 @@ impl ItemEdit {
     pub fn apply(&self, c: &mut Compound, data_version: Option<i64>) {
         match self {
             ItemEdit::Potion(e) => e.apply(c, data_version),
-            ItemEdit::Recolor(id) => set_item_id(c, id),
+            ItemEdit::Recolor(id) => drop(set_item_id(c, id, data_version)),
             ItemEdit::Attribute(e) => edit_attributes(c, e.clone(), data_version),
             ItemEdit::Rule(rule, block, add) => {
                 let mut list = rule_blocks(c, *rule, data_version);
@@ -683,7 +688,7 @@ pub fn stack_menu(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, id
     if let Some(e) = special_rows(ui, cx, key, id, stack, data_version) {
         out = Some(StackEdit::Item(e));
     }
-    if let Some(e) = crate::enchant::menu(ui, cx, &crate::enchant::read(stack)) {
+    if let Some(e) = crate::enchant::menu(ui, cx, &crate::enchant::read(stack), crate::mob_edit::old_stack(stack)) {
         out = Some(StackEdit::Enchant(e));
     }
     if crate::inventory::durability(id).is_some() {
@@ -795,17 +800,11 @@ pub fn menu_rows(ui: &mut egui::Ui, cx: &mut crate::ctx_menu::Cx, key: &str, mod
                 let chosen = ctx_menu::submenu_wide(ui, &mut inner, Icon::Rename, &label, 240.0, 560.0, |ui| {
                     let old = ctx_menu::set_row_width(ui.ctx(), 240.0);
                     let mut out = None;
-                    let id = egui::Id::new(("attr-amount", key, i));
-                    let mut v: f64 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(m.amount);
-                    let (changed, done) = ctx_menu::decimal_row(ui, Icon::Rename, t!("item_edit.amount"), &mut v, -1_000_000.0..=1_000_000.0);
-                    if changed {
-                        ui.ctx().data_mut(|d| d.insert_temp(id, v));
-                    }
-                    if done {
-                        ui.ctx().data_mut(|d| d.remove_temp::<f64>(id));
-                        if (v - m.amount).abs() > 1e-9 {
-                            out = Some(AttrEdit::Amount(i, v));
-                        }
+                    let amount = crate::number::let_go(ui, egui::Id::new(("attr-amount", key, i)), m.amount, |ui, v| {
+                        ctx_menu::decimal_row(ui, Icon::Rename, t!("item_edit.amount"), v, -1_000_000.0..=1_000_000.0)
+                    });
+                    if let Some(v) = amount {
+                        out = Some(AttrEdit::Amount(i, v));
                     }
                     ctx_menu::separator(ui);
                     for (k, name) in operations().iter().enumerate() {

@@ -97,7 +97,7 @@ pub fn tree_value(block: u16, liquid: u16) -> u16 {
     let fits = |v: u16| v != 0 && v >> 4 <= 255;
     if block >> 4 == 257 {
         // a plain pumpkin: the nearest one-byte block is the pumpkin with a face
-        return 0x860;
+        return 0x560;
     }
     if fits(block) {
         block
@@ -1048,7 +1048,7 @@ mod tests {
         assert_eq!((v.blocks[cell(7, 70, 2)], v.liquid[cell(7, 70, 2)]), (pumpkin, 0));
         // read back as a tree: the seagrass leaves its water, the pumpkin stands in as the faced one
         assert_eq!(tree_value(seagrass, 0x80), 0x80);
-        assert_eq!(tree_value(pumpkin, 0), 0x860);
+        assert_eq!(tree_value(pumpkin, 0), 0x560);
     }
 
     #[test]

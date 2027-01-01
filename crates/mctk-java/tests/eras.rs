@@ -34,6 +34,19 @@ fn sample_container() -> PalettedContainer<BlockState> {
     p
 }
 
+/// A chunk of the End with nothing but air in it still has mobs and biomes, which its version says how to read.
+#[test]
+fn an_empty_chunk_is_what_its_version_says() {
+    let era = |version: Option<i32>| {
+        let level = compound(vec![("xPos", Tag::Int(3)), ("zPos", Tag::Int(4)), ("Sections", list(TagType::Compound, Vec::new()))]);
+        let mut all = compound(vec![("Level", Tag::Compound(level))]);
+        all.extend(version.map(|v| ("DataVersion".to_string(), Tag::Int(v))));
+        Chunk::from_nbt(root(all)).unwrap().era
+    };
+    assert_eq!([era(Some(2586)), era(Some(1631))], [ChunkEra::Flattened { spanning: false }, ChunkEra::Flattened { spanning: true }]);
+    assert_eq!([era(Some(1343)), era(None)], [ChunkEra::Legacy; 2]);
+}
+
 #[test]
 fn legacy_numeric_chunk() {
     let mut blocks = vec![1i8; 4096]; // stone

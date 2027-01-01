@@ -10,6 +10,7 @@ use eframe::egui::{self, Align2, Color32, Id, Order, Pos2, Rect, Sense, Ui, pos2
 use crate::ctx_menu;
 use crate::icons::{self, Icon};
 use crate::item_picker;
+use crate::mob_edit::StackForm;
 
 /// One stack, as the screen needs to show it.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,7 +65,6 @@ pub struct State {
     pub bare: bool,
     dragging: Option<i8>,
     pending_count: Option<i64>,
-    pending_damage: Option<i64>,
 }
 
 impl State {
@@ -344,7 +344,7 @@ pub fn show(
     slots: &[SlotInfo],
     title: &str,
     kind: Kind,
-    numeric: bool,
+    form: StackForm,
     data_version: Option<i64>,
 ) -> (Vec<Edit>, bool) {
     let mut edits = Vec::new();
@@ -372,17 +372,20 @@ pub fn show(
             let grid = kind.body() + 4.0;
             let k = ((full.bottom() - bar.bottom() - 24.0 - 116.0) / grid).clamp(0.4, 1.0);
             let k = (k * 20.0).floor() / 20.0;
-            let left = (full.center().x - PANEL * k / 2.0).max(full.left() + 8.0);
+            // (The card under the slots does not get narrower with them: it has its texts to show.)
+            let width = (PANEL * k).max(PANEL.min(full.width() - 16.0));
+            let left = (full.center().x - width / 2.0).max(full.left() + 8.0);
             let mut inner = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(Rect::from_min_max(pos2(left, bar.bottom() + 24.0), pos2(left + PANEL * k, full.bottom())))
+                    .max_rect(Rect::from_min_max(pos2(left, bar.bottom() + 24.0), pos2(left + width, full.bottom())))
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             let ui = &mut inner;
             ui.style_mut().interaction.selectable_labels = false;
             let grid_and_card = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(0.0);
-            let (area, _) = ui.allocate_exact_size(vec2(PANEL * k, grid * k), Sense::hover());
+            let (area, _) = ui.allocate_exact_size(vec2(width, grid * k), Sense::hover());
+            let area = Rect::from_center_size(area.center(), vec2(PANEL * k, grid * k));
             // The layout counts from the top of the whole screen, whose first slots are at 26.
             let at = |p: Pos2| area.min + vec2(p.x * k, (p.y - 22.0) * k);            let by_slot = |slot: i8| slots.iter().find(|s| s.slot == slot);
             let mut rects: Vec<(i8, Rect)> = Vec::new();
@@ -408,9 +411,7 @@ pub fn show(
                 let stack = by_slot(slot);
                 if stack.is_none() {
                     if let Some(name) = empty_picture(slot) {
-                        if let Some(f) = icons::pack_texture(name) {
-                            icons::file_image(ui.painter(), r.shrink(6.0), &f);
-                        }
+                        icons::texture_ready(ui.painter(), r.shrink(6.0 * k), name);
                     }
                 }
                 if let Some(s) = stack {
@@ -468,7 +469,6 @@ pub fn show(
                 if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
                     state.selected = Some(slot);
                     state.pending_count = None;
-                    state.pending_damage = None;
                 }
                 if resp.drag_started() && stack.is_some() {
                     state.dragging = Some(slot);
@@ -478,7 +478,7 @@ pub fn show(
                     None => {
                         // The item, and how many at the top of the list.
                         let picked = ctx_menu::submenu_wide(ui, cx, Icon::Plus, t!("common.add_item"), item_picker::WIDTH, item_picker::HEIGHT + 30.0, |ui| {
-                            item_picker::show_counted(ui, "", numeric, 1, if numeric { 127 } else { 99 })
+                            item_picker::show_counted(ui, "", form, 1, if matches!(form, StackForm::Numeric | StackForm::Named(_)) { 127 } else { 99 })
                         });
                         if let Some((Some(id), count)) = picked {
                             edits.push(Edit::Add { slot, id, count });
@@ -495,7 +495,7 @@ pub fn show(
                         ctx_menu::widen(ui, 232.0);
                         // The item, and how many at the top of the list (the count on its own too).
                         let picked = ctx_menu::submenu_wide(ui, cx, Icon::Refresh, t!("common.change_item"), item_picker::WIDTH, item_picker::HEIGHT + 30.0, |ui| {
-                            item_picker::show_counted(ui, &s.id, numeric, s.count, s.max_count)
+                            item_picker::show_counted(ui, &s.id, form, s.count, s.max_count)
                         });
                         if let Some((id, count)) = picked {
                             if let Some(id) = id {
@@ -506,15 +506,11 @@ pub fn show(
                             }
                         }
                         if let (Some(damage), Some(max)) = (s.damage, s.durability) {
-                            let mut left = state.pending_damage.map_or((max - damage).max(0), |d| (max - d).max(0));
-                            let (changed, done) = ctx_menu::number_row(ui, Icon::Rename, t!("inventory.durability_2"), &mut left, (max - 32767)..=(max + 32767), &format!(" / {max}"));
-                            if changed {
-                                state.pending_damage = Some(max - left);
-                            }
-                            if done {
-                                if let Some(d) = state.pending_damage.take().filter(|d| *d != damage) {
-                                    edits.push(Edit::SetDamage { index: s.index, damage: d });
-                                }
+                            let left = crate::number::let_go(ui, Id::new(("inv-durability", slot, s.index)), (max - damage).max(0), |ui, left| {
+                                ctx_menu::number_row(ui, Icon::Rename, t!("inventory.durability_2"), left, (max - 32767)..=(max + 32767), &format!(" / {max}"))
+                            });
+                            if let Some(left) = left {
+                                edits.push(Edit::SetDamage { index: s.index, damage: max - left });
                             }
                         }
                         // Its enchantments, unbreakable, attributes, adventure-mode blocks and name:
@@ -567,7 +563,7 @@ pub fn show(
             ui.add_space(8.0);
             let chosen = state.selected.and_then(by_slot);
             let tall = chosen.is_some_and(|s| !s.enchants.is_empty());
-            let (card, _) = ui.allocate_exact_size(vec2(PANEL * k, if tall { 78.0 } else { 62.0 }), Sense::hover());
+            let (card, _) = ui.allocate_exact_size(vec2(width, if tall { 78.0 } else { 62.0 }), Sense::hover());
             ui.painter().rect_filled(card, crate::theme::radius(4), crate::theme::card());
             ui.painter().rect_stroke(card, crate::theme::radius(4), egui::Stroke::new(1.0_f32, crate::theme::border()), egui::StrokeKind::Inside);
             match chosen {
@@ -675,7 +671,7 @@ mod tests {
                 let mut result = (Vec::new(), true);
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        result = show(ui, &mut state, &slots, "Inventory", ender, false, None);
+                        result = show(ui, &mut state, &slots, "Inventory", ender, StackForm::Components, None);
                     });
                 });
                 assert!(result.1 && result.0.is_empty());
@@ -711,7 +707,7 @@ mod tests {
                 };
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let _ = show(ui, &mut state, &slots, "Inventory", Kind::Player, false, None);
+                        let _ = show(ui, &mut state, &slots, "Inventory", Kind::Player, StackForm::Components, None);
                     });
                 });
                 frames += 1;
@@ -726,7 +722,7 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let _ = show(ui, &mut state, &slots, "Inventory", Kind::Player, false, None);
+                    let _ = show(ui, &mut state, &slots, "Inventory", Kind::Player, StackForm::Components, None);
                 });
             });
         }

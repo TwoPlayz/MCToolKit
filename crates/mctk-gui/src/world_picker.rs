@@ -328,7 +328,8 @@ fn describe(path: &Path, edition: UiEdition) -> Option<Entry> {
         }
         UiEdition::Bedrock => {
             let packed = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mcworld")) && path.is_file();
-            if !packed && !path.join("db").is_dir() {
+            // (Its database may have been left aside: see `db_back` in `workspace`.)
+            if !packed && !["db"].iter().chain(&mctk_world::DB_ASIDE).any(|d| path.join(d).is_dir()) {
                 return None;
             }
             let [name, level, picture] = if packed {
@@ -1081,5 +1082,25 @@ impl WorldPicker {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Bedrock world whose save was cut off has its database under another name: it is still a world to pick, and to open.
+    #[test]
+    fn a_world_whose_database_was_left_aside_is_still_one() {
+        let dir = std::env::temp_dir().join(format!("mctk-left-aside-{}", std::process::id()));
+        for name in ["db", "db_mctk_old", "db_mctk_new", "other"] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join("level.dat"), b"x").unwrap();
+            let bedrock = name != "other";
+            assert_eq!(describe(&dir, UiEdition::Bedrock).is_some(), bedrock, "{name}");
+            assert_eq!(mctk_world::detect(&dir) == Some(mctk_world::Edition::Bedrock), bedrock, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

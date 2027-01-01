@@ -16,6 +16,7 @@ const LINE_PX: u32 = 90;
 const WIDTH: f32 = 640.0;
 
 /// What is being edited, as a copy until it is applied.
+#[derive(Clone)]
 pub enum Draft {
     Sign { sides: Vec<Side>, face: usize },
     Book { book: Book, page: usize },
@@ -23,6 +24,8 @@ pub enum Draft {
 
 pub struct State {
     pub draft: Draft,
+    /// The same as the tags have it.
+    was: Draft,
     /// The field the cursor was last in (0 to 3 a sign's lines; 10 a page; 11 a title), which
     /// the format buttons write into.
     last: usize,
@@ -36,11 +39,36 @@ pub enum Done {
 impl State {
     pub fn sign(c: &Compound) -> Option<State> {
         let sides = rich_text::sign_sides(c);
-        (!sides.is_empty()).then_some(State { draft: Draft::Sign { sides, face: 0 }, last: 0 })
+        (!sides.is_empty()).then(|| State::new(Draft::Sign { sides, face: 0 }, 0))
     }
 
     pub fn book(stack: &Compound) -> State {
-        State { draft: Draft::Book { book: rich_text::read_book(stack), page: 0 }, last: 10 }
+        State::new(Draft::Book { book: rich_text::read_book(stack), page: 0 }, 10)
+    }
+
+    fn new(draft: Draft, last: usize) -> State {
+        State { was: draft.clone(), draft, last }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.draft {
+            Draft::Sign { .. } => t!("text_edit.sign_title"),
+            Draft::Book { .. } => t!("text_edit.book_title"),
+        }
+    }
+
+    /// Whether anything in it was changed.
+    pub fn changed(&self) -> bool {
+        match (&self.draft, &self.was) {
+            (Draft::Sign { sides, .. }, Draft::Sign { sides: was, .. }) => sides != was,
+            (Draft::Book { book, .. }, Draft::Book { book: was, .. }) => book != was,
+            _ => true,
+        }
+    }
+
+    /// The tags have it as it is now.
+    pub fn applied(&mut self) {
+        self.was = self.draft.clone();
     }
 
     /// Writes the draft into the sign's block entity or the book's item stack.

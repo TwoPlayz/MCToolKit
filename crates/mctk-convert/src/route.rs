@@ -64,38 +64,48 @@ fn put_icon(world: &Path, replace: bool) {
 }
 
 /// MCToolKit's logo as the picture of a Java (`icon.png`) or Bedrock (`world_icon.jpeg`) world, replacing the one it has:
-/// what saving an edited world does, so that the world is known to have been through MCToolKit.
-pub fn put_logo(world: &Path, bedrock: bool) {
-    if bedrock {
-        put_bedrock_icon(world, true);
-    } else {
-        put_icon(world, true);
+/// what saving an edited world does, so that the world is known to have been through MCToolKit. One of its own is given to `keep`
+/// first, and stays when that fails.
+pub fn put_logo(world: &Path, bedrock: bool, keep: impl FnOnce(&Path) -> std::io::Result<()>) {
+    let (name, logo) = if bedrock { ("world_icon.jpeg", bedrock_logo()) } else { ("icon.png", Some(default_png(64, 64))) };
+    let (Some(logo), true) = (logo, world.is_dir()) else { return };
+    let file = world.join(name);
+    match std::fs::read(&file) {
+        Ok(was) if was == logo => return,
+        Ok(_) if keep(&file).is_err() => return,
+        _ => {}
     }
+    let _ = std::fs::write(file, logo);
 }
 
 /// The same for a PlayStation 3 save folder: its menu icon (`ICON0.PNG`) and thumbnail (`THUMB`) are written again as
-/// the logo. The caller signs the folder afterwards, which records them.
+/// the logo, and what they were is kept beside them. The caller signs the folder afterwards, which records them.
 pub fn put_ps3_logos(folder: &Path) -> Result<(), String> {
     let find = |name: &str| std::fs::read_dir(folder).ok().and_then(|d| d.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name)).map(|e| e.path()));
     for (name, png) in [("ICON0.PNG", default_ps3_icon()), ("THUMB", default_png(64, 64))] {
-        if let Some(file) = find(name) {
-            std::fs::write(file, png).map_err(|e| e.to_string())?;
+        // (The other files' backup is of no use without these: METADATA says how long THUMB is.)
+        if let Some(file) = find(name).filter(|f| std::fs::read(f).map_or(true, |was| was != png)) {
+            mctk_console::back_up_file(&file).and_then(|()| std::fs::write(file, png)).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
 }
 
-/// The same for a Bedrock world: `world_icon.jpeg`, in the 16:9 the game shows.
-fn put_bedrock_icon(world: &Path, replace: bool) {
+/// The logo as a Bedrock world's picture is, in the 16:9 the game shows.
+fn bedrock_logo() -> Option<Vec<u8>> {
     use image::{DynamicImage, ImageFormat};
+    let png = image::load_from_memory(&default_png(640, 360)).ok()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(png.to_rgb8()).write_to(&mut out, ImageFormat::Jpeg).ok()?;
+    Some(out.into_inner())
+}
+
+/// The same for a Bedrock world: `world_icon.jpeg`.
+fn put_bedrock_icon(world: &Path, replace: bool) {
     let file = world.join("world_icon.jpeg");
-    if !world.is_dir() || (!replace && file.exists()) {
-        return;
-    }
-    if let Ok(png) = image::load_from_memory(&default_png(640, 360)) {
-        let mut out = std::io::Cursor::new(Vec::new());
-        if DynamicImage::ImageRgb8(png.to_rgb8()).write_to(&mut out, ImageFormat::Jpeg).is_ok() {
-            let _ = std::fs::write(file, out.into_inner());
+    if world.is_dir() && (replace || !file.exists()) {
+        if let Some(logo) = bedrock_logo() {
+            let _ = std::fs::write(file, logo);
         }
     }
 }
@@ -209,7 +219,7 @@ pub fn route(
     let none = ReplacementMap::default();
     // What the first leg's output is passed on with: the offset was applied there already.
     let pass = ConvertOptions { offset: (0, 0), ..options.clone() };
-    let stage = target.with_extension("java-stage");
+    let stage = between(target);
     let console = !matches!(ed, Edition::Java | Edition::Bedrock);
     let result = (|| -> Result<String, String> {
         // A console save as the output: a Java world in the newest version first, then the
@@ -334,6 +344,12 @@ pub fn route(
     }
     let _ = std::fs::remove_dir_all(&stage);
     result
+}
+
+/// Where the world in between is put: beside the one that is made of it, by that one's whole name. (Of two that are made at the same time,
+/// the names may differ only after the last dot, as "World 1.12.2" and "World 1.12.1" do.)
+fn between(target: &Path) -> PathBuf {
+    target.with_file_name(format!("{}.java-stage", target.file_name().unwrap_or_default().to_string_lossy()))
 }
 
 /// Whether a conversion was asked to leave anything out, move or change anything.
@@ -493,7 +509,7 @@ pub fn bedrock_to_java_job(
     // A Bedrock world being read is read as the newest version of the game, whatever Bedrock
     // version may have been picked for an output.
     let bedrock = mctk_registry::builtin::bedrock(mctk_registry::builtin::bedrock_versions()[0]).ok_or("unknown Bedrock version")?;
-    crate::set_bedrock_target(&bedrock);
+    let _target = crate::set_bedrock_target(&bedrock);
     let replace = crate::JavaReplacements::new(replacements.clone(), &java, &bedrock);
     let report = crate::bedrock_to_java_replacing(src, dst, options, progress, Some(&replace))
         .map_err(|e| e.to_string())?;
@@ -529,7 +545,7 @@ pub fn java_to_bedrock_job(
     progress: &Progress,
 ) -> Result<String, String> {
     let bedrock = mctk_registry::builtin::bedrock(bedrock_version).ok_or("unknown Bedrock version")?;
-    crate::set_bedrock_target(&bedrock);
+    let _target = crate::set_bedrock_target(&bedrock);
     let replace = crate::BedrockReplacements::new(replacements.clone(), &bedrock);
     let report = crate::java_to_bedrock_replacing(src, dst, options, progress, Some(&replace))
         .map_err(|e| e.to_string())?;
@@ -556,6 +572,9 @@ fn bedrock_report_text(report: &crate::EditionReport) -> String {
     if lines.len() > 6 {
         text += &format!("\nand {} more kinds", lines.len() - 6);
     }
+    for note in &report.notes {
+        text += &format!("\n{note}");
+    }
     text
 }
 
@@ -580,7 +599,7 @@ fn bedrock_to_bedrock_job(
         progress.chunks_done.fetch_add(chunks, Ordering::Relaxed);
         return Ok(format!("{chunks}\nSame or newer version, nothing to change: the world was copied as it is"));
     }
-    crate::set_bedrock_target(&target);
+    let _target = crate::set_bedrock_target(&target);
     let replace = crate::BedrockReplacements::new(replacements.clone(), &target);
     let report = crate::bedrock_native::edit_bedrock_world(world, dst, &target, downgrade, &replace, options, progress)
         .map_err(|e| e.to_string())?;
@@ -798,6 +817,13 @@ pub fn resign_after_change(gamedata: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod picture_tests {
     use super::*;
+
+    #[test]
+    fn worlds_made_at_the_same_time_stay_apart() {
+        let stages = ["World 1.12.2", "World 1.12.1", "World 1", "World", "."].map(|name| between(Path::new(name)));
+        assert_eq!(stages.each_ref().map(|s| s.to_str().unwrap().replace('\\', "/")), ["World 1.12.2.java-stage", "World 1.12.1.java-stage", "World 1.java-stage", "World.java-stage", "./.java-stage"]);
+        assert_eq!(between(Path::new("out/World/")), Path::new("out/World.java-stage"));
+    }
 
     /// A world's own name is what the console save dialog starts with
     /// (its `level.dat`'s name, not its folder's).
